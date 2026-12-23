@@ -9,10 +9,12 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
+mod contract;
 mod dxbc;
 
 pub const MAX_SHADER_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024;
+const MANIFEST_SCHEMA: u32 = 2;
 const ABI: &str = "gge.d3d11.copy.v1";
 
 #[derive(Clone, Copy)]
@@ -116,6 +118,7 @@ struct Artifact {
 struct Manifest {
     schema: u32,
     abi: String,
+    effect: contract::Effect,
     shaders: [Artifact; 2],
 }
 
@@ -182,8 +185,9 @@ pub fn reference_manifest(dir: &Path) -> Result<Vec<u8>, PackError> {
 pub fn offline_manifest(dir: &Path, layout: Layout) -> Result<Vec<u8>, PackError> {
     let [vs, ps] = layout.specs();
     let manifest = Manifest {
-        schema: 1,
+        schema: MANIFEST_SCHEMA,
         abi: layout.abi().into(),
+        effect: contract::expected(layout),
         shaders: [artifact(dir, vs)?, artifact(dir, ps)?],
     };
     let mut bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| PackError(e.to_string()))?;
@@ -217,10 +221,28 @@ fn parse_manifest(bytes: &[u8], layout: Layout) -> Result<Manifest, PackError> {
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(PackError("manifest exceeds limit".into()));
     }
-    let m: Manifest =
-        serde_json::from_slice(bytes).map_err(|e| PackError(format!("invalid manifest: {e}")))?;
-    if m.schema != 1 || m.abi != layout.abi() {
-        return Err(PackError("unsupported schema or bundle ABI".into()));
+    // Inspect the version before decoding required v2 fields so old installs get a useful error.
+    #[derive(Deserialize)]
+    struct Header {
+        schema: u32,
+    }
+    let invalid = |e: serde_json::Error| PackError(format!("invalid manifest: {e}"));
+    let v: Header = serde_json::from_slice(bytes).map_err(invalid)?;
+    if v.schema != MANIFEST_SCHEMA {
+        return Err(PackError(format!(
+            "unsupported shader manifest schema {}; expected {}",
+            v.schema, MANIFEST_SCHEMA
+        )));
+    }
+    let m: Manifest = serde_json::from_slice(bytes).map_err(invalid)?;
+    if m.abi != layout.abi() {
+        return Err(PackError("unsupported bundle ABI".into()));
+    }
+    if m.effect != contract::expected(layout) {
+        return Err(PackError(format!(
+            "effect contract mismatch for {}",
+            layout.abi()
+        )));
     }
     Ok(m)
 }

@@ -112,6 +112,13 @@ pub(in crate::native) struct FrameInputs<'a> {
     qualified_motion: Option<&'a ID3D11ShaderResourceView>,
     absent: Unavailable<'a>,
 }
+/// One inseparable live HDR capability; the consumer cannot supply its own light, serial or texture.
+pub(in crate::native) struct QualifiedHdr<'a> {
+    pub(in crate::native) meta: &'a Metadata,
+    pub(in crate::native) srv: &'a ID3D11ShaderResourceView,
+    pub(in crate::native) submission: NonZeroU64,
+    pub(in crate::native) lamp: &'static str,
+}
 pub(in crate::native) struct ValidatedView<'a> {
     pub(in crate::native) kind: Channel,
     pub(in crate::native) srv: &'a ID3D11ShaderResourceView,
@@ -277,6 +284,25 @@ impl<'a> FrameInputs<'a> {
             .map_err(|_| "frame producer is changing")?;
         let verified = self.resolved(ctx, req)?;
         operation(&self.meta, &verified, self.qualified_motion)
+    }
+    pub(in crate::native) fn with_current_hdr<T>(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        req: Request,
+        use_view: impl FnOnce(QualifiedHdr<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.with_current_views(ctx, req, |meta, views, _| {
+            let hdr = views
+                .iter()
+                .find(|v| v.kind == Channel::SceneLinearRec709)
+                .ok_or("no current scene HDR view")?;
+            use_view(QualifiedHdr {
+                meta,
+                srv: hdr.srv,
+                submission: self.serial,
+                lamp: self.light.name(),
+            })
+        })
     }
     pub(super) fn stage(&self, ctx: &ID3D11DeviceContext, req: Request) -> Result<(), String> {
         self.with_current_views(ctx, req, |_, views, _| {

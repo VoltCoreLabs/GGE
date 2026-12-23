@@ -1,6 +1,6 @@
 //! Developer-only offline compiler entry point; verify never invokes a process.
 #![forbid(unsafe_code)]
-use gge_shader_pack::{Layout, offline_manifest, verify_bundle, verify_scene_depth_bundle};
+use gge_shader_pack::{Layout, checked_programs, offline_manifest};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{File, create_dir};
@@ -10,7 +10,7 @@ use std::process::{Command, ExitCode};
 use tempfile::Builder;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const USAGE: &str = "usage: gge-shader-pack <build|build-scene-depth> --fxc <absolute SDK fxc.exe> --shaders <source dir> --out <NEW directory> | <verify|verify-scene-depth> --bundle <directory>";
+const USAGE: &str = "usage: gge-shader-pack <build|build-scene-depth|build-surface-motion> --fxc <absolute SDK fxc.exe> --shaders <source dir> --out <NEW directory> | <verify|verify-scene-depth|verify-surface-motion> --bundle <directory>";
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     File::create_new(path)?.write_all(bytes)?;
@@ -54,12 +54,13 @@ fn build(fxc: &Path, shaders: &Path, out: &Path, layout: Layout) -> Result<()> {
     }
     let manifest = offline_manifest(stage.path(), layout)?;
     write_new(&stage.path().join("manifest.json"), &manifest)?;
-    let [vs, ps] = verified(layout, stage.path())?;
-    // Only claim a fresh path after both compiler runs and verification. Never overwrite a release.
+    let blobs = checked_programs(stage.path(), layout)?;
+    // Only claim a fresh path after all compiler runs and verification. Never overwrite a release.
     // A publish I/O failure may leave an incomplete directory. The manifest is always written last.
     create_dir(out)?;
-    write_new(&out.join(specs[0].file), &vs)?;
-    write_new(&out.join(specs[1].file), &ps)?;
+    for (spec, blob) in specs.iter().zip(blobs) {
+        write_new(&out.join(spec.file), &blob)?;
+    }
     write_new(&out.join("manifest.json"), &manifest)?;
     println!(
         "Built {} verified shaders in {}",
@@ -69,47 +70,38 @@ fn build(fxc: &Path, shaders: &Path, out: &Path, layout: Layout) -> Result<()> {
     Ok(())
 }
 
-fn verified(layout: Layout, dir: &Path) -> Result<[Box<[u8]>; 2]> {
-    Ok(match layout {
-        Layout::Copy => {
-            let b = verify_bundle(dir)?;
-            [b.fullscreen_vs, b.copy_ps]
-        }
-        Layout::SceneDepth => {
-            let b = verify_scene_depth_bundle(dir)?;
-            [b.scene_vs, b.scene_color_ps]
-        }
-    })
+fn command(name: &OsString) -> Option<(bool, Layout)> {
+    match name.to_str()? {
+        "build" => Some((true, Layout::Copy)),
+        "verify" => Some((false, Layout::Copy)),
+        "build-scene-depth" => Some((true, Layout::SceneDepth)),
+        "verify-scene-depth" => Some((false, Layout::SceneDepth)),
+        "build-surface-motion" => Some((true, Layout::SurfaceMotion)),
+        "verify-surface-motion" => Some((false, Layout::SurfaceMotion)),
+        _ => None,
+    }
 }
 
 fn run(args: &[OsString]) -> Result<()> {
+    let (build_mode, layout) = args.first().and_then(command).ok_or(USAGE)?;
     match args {
-        [cmd, a, dir] if (cmd == "verify" || cmd == "verify-scene-depth") && a == "--bundle" => {
-            let layout = if cmd == "verify" {
-                Layout::Copy
+        [_, flag, dir] if !build_mode && flag == "--bundle" => {
+            let blobs = checked_programs(Path::new(dir), layout)?;
+            if let [vs, ps] = blobs.as_slice() {
+                println!(
+                    "Verified {}: VS {} bytes; PS {} bytes",
+                    layout.abi(),
+                    vs.len(),
+                    ps.len()
+                );
             } else {
-                Layout::SceneDepth
-            };
-            let [vs, ps] = verified(layout, Path::new(dir))?;
-            println!(
-                "Verified {}: VS {} bytes; PS {} bytes",
-                layout.abi(),
-                vs.len(),
-                ps.len()
-            );
+                println!("Verified {}: {} fixed programs", layout.abi(), blobs.len());
+            }
             Ok(())
         }
-        [cmd, a, compiler, b, src, c, out]
-            if (cmd == "build" || cmd == "build-scene-depth")
-                && a == "--fxc"
-                && b == "--shaders"
-                && c == "--out" =>
+        [_, a, compiler, b, src, c, out]
+            if build_mode && a == "--fxc" && b == "--shaders" && c == "--out" =>
         {
-            let layout = if cmd == "build" {
-                Layout::Copy
-            } else {
-                Layout::SceneDepth
-            };
             build(Path::new(compiler), Path::new(src), Path::new(out), layout)
         }
         _ => Err(USAGE.into()),

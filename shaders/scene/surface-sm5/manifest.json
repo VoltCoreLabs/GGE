@@ -1,0 +1,166 @@
+{
+  "schema": 2,
+  "abi": "gge.d3d11.surface-motion.v1",
+  "effect": {
+    "effect_id": "gge.reference.surface-motion",
+    "effect_version": "1.0.0",
+    "scope": "owned_synthetic_fixture",
+    "author": "GGE contributors",
+    "license": "MIT",
+    "inputs": [
+      {
+        "name": "world_position",
+        "format": "R32G32B32_FLOAT",
+        "binding": {
+          "kind": "vertex_attribute",
+          "slot": 0,
+          "semantic": "POSITION",
+          "index": 0,
+          "offset_bytes": 0
+        }
+      },
+      {
+        "name": "world_normal",
+        "format": "R32G32B32_FLOAT",
+        "binding": {
+          "kind": "vertex_attribute",
+          "slot": 0,
+          "semantic": "NORMAL",
+          "index": 0,
+          "offset_bytes": 12
+        }
+      },
+      {
+        "name": "current_vp",
+        "format": "ROW_MAJOR_FLOAT4X4",
+        "binding": {
+          "kind": "constant_field",
+          "stage": "vertex",
+          "slot": 0,
+          "offset_bytes": 0,
+          "active": true
+        }
+      },
+      {
+        "name": "previous_vp",
+        "format": "ROW_MAJOR_FLOAT4X4",
+        "binding": {
+          "kind": "constant_field",
+          "stage": "vertex",
+          "slot": 0,
+          "offset_bytes": 64,
+          "active": true
+        }
+      },
+      {
+        "name": "controls",
+        "format": "FLOAT4",
+        "binding": {
+          "kind": "constant_field",
+          "stage": "vertex",
+          "slot": 0,
+          "offset_bytes": 128,
+          "active": true
+        }
+      },
+      {
+        "name": "history_controls",
+        "format": "FLOAT4",
+        "binding": {
+          "kind": "program_constant_field",
+          "stage": "pixel",
+          "slot": 0,
+          "program": "surface_history_ps",
+          "offset_bytes": 128
+        }
+      },
+      {
+        "name": "previous_depth",
+        "format": "R32_FLOAT",
+        "binding": {
+          "kind": "program_resource",
+          "stage": "pixel",
+          "slot": 0,
+          "program": "surface_history_ps"
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "name": "world_normal_xyz_valid",
+        "format": "R32G32B32A32_FLOAT",
+        "binding": {
+          "kind": "render_target",
+          "slot": 0
+        }
+      },
+      {
+        "name": "previous_minus_current_uv_valid_reason",
+        "format": "R32G32B32A32_FLOAT",
+        "binding": {
+          "kind": "render_target",
+          "slot": 1
+        }
+      },
+      {
+        "name": "current_depth",
+        "format": "D32_FLOAT",
+        "binding": {
+          "kind": "depth_stencil"
+        }
+      }
+    ],
+    "requirements": {
+      "api": "D3D11",
+      "min_feature_level": "11_0",
+      "shader_model": "5_0",
+      "capabilities": [
+        "owned_static_geometry",
+        "validated_current_camera",
+        "writable_depth_target",
+        "two_float_mrts",
+        "previous_depth_and_camera_only_for_history_program"
+      ],
+      "topology": "triangle_list",
+      "samples": 1,
+      "viewport": "origin_zero_target_extent",
+      "culling": "none",
+      "blending": "off",
+      "depth": "less_write_clip_zero_to_one",
+      "vertex_stride_bytes": 40,
+      "vs_b0_bytes": 144
+    },
+    "dependencies": [],
+    "tunable_params": [],
+    "quality": {
+      "applicability": "not_applicable_reference_fixture",
+      "levels": []
+    }
+  },
+  "shaders": [
+    {
+      "id": "surface_vs",
+      "entry": "VSMain",
+      "profile": "vs_5_0",
+      "file": "surface_vs.dxbc",
+      "bytes": 1376,
+      "sha256": "6148abf231f6e6413b20ad5fbf375e2c94bd03db56e54d535e2aefb625fdc6e3"
+    },
+    {
+      "id": "surface_no_history_ps",
+      "entry": "PSNoHistory",
+      "profile": "ps_5_0",
+      "file": "surface_no_history_ps.dxbc",
+      "bytes": 784,
+      "sha256": "2978c8dd86c94d4ce52ace377bf037c8f00ce5a14a6cfde04ca15bb8f29179f9"
+    },
+    {
+      "id": "surface_history_ps",
+      "entry": "PSHistory",
+      "profile": "ps_5_0",
+      "file": "surface_history_ps.dxbc",
+      "bytes": 3688,
+      "sha256": "61468323d941c334afebfd37b95a0cab5cb102f17a56798131a4c3b30d605d8b"
+    }
+  ]
+}

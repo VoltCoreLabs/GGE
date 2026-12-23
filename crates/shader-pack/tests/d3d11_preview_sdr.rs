@@ -4,8 +4,7 @@
 mod sdr_support;
 use gge_shader_pack::{
     preview::{self, Action, Evidence, FrameKey, ProducerStage},
-    verify_bundle, verify_lit_water_bundle, verify_preview_sdr_bundle,
-    verify_surface_motion_bundle,
+    verify_bundle, verify_preview_sdr_bundle,
 };
 use sdr_support::*;
 use std::{
@@ -13,13 +12,9 @@ use std::{
     num::NonZeroU64,
     path::{Path, PathBuf},
 };
-use windows::{
-    Win32::Graphics::{
-        Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
-        Direct3D11::*,
-        Dxgi::Common::*,
-    },
-    core::s,
+use windows::Win32::Graphics::{
+    Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
+    Direct3D11::*,
 };
 
 const MAGENTA: [u8; 4] = [255, 0, 255, 255];
@@ -155,91 +150,6 @@ fn clear(g: &Gpu, t: &ID3D11Texture2D) -> R<()> {
     Ok(())
 }
 
-// Actual existing light+material PS generates MRT2; the same texture becomes the post SRV.
-// One full-view test triangle only. This is not Core's full scene/occlusion test.
-fn light_target(g: &Gpu, root: &Path) -> R<ID3D11Texture2D> {
-    let surface = verify_surface_motion_bundle(&root.join("scene/surface-sm5"))?;
-    let lit = verify_lit_water_bundle(&root.join("scene/lit-water-sm5"))?;
-    let (vs, ps) = g.stage(&surface.surface_vs, &lit.lit_no_history_ps)?;
-    let positions = [[-1., -1., 0.5], [-1., 3., 0.5], [3., -1., 0.5]];
-    let mut verts = Vec::new();
-    for p in positions {
-        verts.extend_from_slice(&p);
-        verts.extend_from_slice(&[0., 1., 0., 0., 0., 0., 0.]);
-    }
-    let vb = g.buf(D3D11_BIND_VERTEX_BUFFER, &bytes(&verts))?;
-    let mut matrices = [0f32; 36];
-    for offset in [0, 16] {
-        for i in [0, 5, 10, 15] {
-            matrices[offset + i] = 1.;
-        }
-    }
-    let b0 = g.buf(D3D11_BIND_CONSTANT_BUFFER, &bytes(&matrices))?;
-    let b1 = g.buf(
-        D3D11_BIND_CONSTANT_BUFFER,
-        &bytes(&[0., 1., 0., 4., 0.25, 0.5, 0.75, 1., 0.125, 0.25, 0.5, 0.]),
-    )?;
-    let elems =
-        [(s!("POSITION"), 0), (s!("NORMAL"), 12)].map(|(name, offset)| D3D11_INPUT_ELEMENT_DESC {
-            SemanticName: name,
-            Format: DXGI_FORMAT_R32G32B32_FLOAT,
-            AlignedByteOffset: offset,
-            InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
-            ..Default::default()
-        });
-    let mut layout = None;
-    // SAFETY: static semantic names, verified vertex program and live DXBC storage.
-    unsafe {
-        g.device
-            .CreateInputLayout(&elems, &surface.surface_vs, Some(&mut layout))?
-    };
-    let layout = take(layout, "layout")?;
-    let rt = D3D11_BIND_RENDER_TARGET.0 as u32;
-    let surfaces = [
-        g.tex(HDR, rt, None)?,
-        g.tex(HDR, rt, None)?,
-        g.tex(HDR, rt | D3D11_BIND_SHADER_RESOURCE.0 as u32, None)?,
-        g.tex(DXGI_FORMAT_R32_UINT, rt, None)?,
-    ];
-    let rtvs = surfaces
-        .iter()
-        .map(|t| g.rtv(t).map(Some))
-        .collect::<R<Vec<_>>>()?;
-    let depth = g.tex(
-        DXGI_FORMAT_D32_FLOAT,
-        D3D11_BIND_DEPTH_STENCIL.0 as u32,
-        None,
-    )?;
-    let mut dv = None;
-    // SAFETY: same private device and extent; default D3D depth state is writable LESS.
-    unsafe {
-        g.device
-            .CreateDepthStencilView(&depth, None, Some(&mut dv))?;
-        g.ctx.ClearState()
-    };
-    let dv = take(dv, "depth view")?;
-    g.viewport()?;
-    unsafe {
-        for v in rtvs.iter().flatten() {
-            g.ctx.ClearRenderTargetView(v, &[0., 0., 0., 0.]);
-        }
-        g.ctx.ClearDepthStencilView(&dv, D3D11_CLEAR_DEPTH.0, 1., 0);
-        g.ctx.IASetInputLayout(&layout);
-        g.ctx
-            .IASetVertexBuffers(0, 1, Some([Some(vb)].as_ptr()), Some(&40u32), Some(&0u32));
-        g.ctx.VSSetShader(&vs, None);
-        g.ctx.PSSetShader(&ps, None);
-        g.ctx.VSSetConstantBuffers(0, Some(&[Some(b0)]));
-        g.ctx.PSSetConstantBuffers(1, Some(&[Some(b1)]));
-        g.ctx.OMSetRenderTargets(Some(&rtvs), &dv);
-        g.ctx.Draw(3, 0);
-        g.ctx
-            .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
-        g.ctx.ClearState();
-    }
-    Ok(surfaces[2].clone())
-}
-
 fn exercise(driver: D3D_DRIVER_TYPE) -> R<()> {
     let root = env::var_os("GGE_SDR_SHADERS")
         .map(PathBuf::from)
@@ -329,7 +239,13 @@ fn exercise(driver: D3D_DRIVER_TYPE) -> R<()> {
             );
         }
     }
-    let radiance = light_target(&g, &root)?;
+    let radiance = g.tex(HDR, rt | sr, None)?;
+    light::light_target(
+        &g,
+        &root,
+        &radiance,
+        [0., 1., 0., 4., 0.25, 0.5, 0.75, 1., 0.125, 0.25, 0.5, 0.],
+    )?;
     const RGB: [f32; 4] = [1.03125, 2.125, 3.375, 1.];
     let evidence = g.read(&radiance)?;
     assert_eq!(

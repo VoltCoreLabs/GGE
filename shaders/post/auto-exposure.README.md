@@ -1,0 +1,23 @@
+# Owned HDR auto-exposure fixture (P02.3b)
+
+`gge.d3d11.auto-exposure.v1` is an original Shader Model 5 bundle with a strict manifest, four FXC-compiled DXBCs, a checked host dispatch plan and a private Windows test dispatcher. It meters a **proven pre-UI, scene-linear Rec.709** source, not a random float back buffer. It neither samples a game nor claims an end-user preset, HDR10 output, automatic in-game stage discovery, FPS savings or a complete G01. The pack requires the verified fullscreen VS from `post/reference-sm5`.
+
+### Three GPU passes
+
+1. **Meter.** Source `R32G32B32A32_FLOAT`, 1× sample, mip 0, array slice 0, same owner/device and frame, each axis 1…4096. Clear a 1-KiB, 256-element typed `R32_UINT` UAV; dispatch `ceil(width/16) × ceil(height/16)`. Each 16×16 group builds one shared histogram, then adds nonempty bins to the global histogram. Tail lanes participate in both barriers. Meter nonnegative finite RGB with finite alpha in (0,1]; alpha ≤ 0 contributes no weight. Positive-alpha coverage is unweighted. Black is in bin zero. With linear luminance `Y = 0.2126R + 0.7152G + 0.0722B`, bins span log2(Y) −12…+12 and clamp at both ends. Extreme finite highlights remain finite even on hardware that flushes subnormal reciprocals to zero.
+2. **Resolve.** One 1×1 compute invocation reads the histogram on GPU. Discard `floor(n/20)` samples from each end, including partial end bins, and average the surviving log bin centers. The target is `clamp(log2(key) − mean_log2_Y, min_ev, max_ev)`. Defaults: key 0.18, EV limits −6/+6. First/cut/reset uses the target immediately and **binds no history SRV**. Otherwise interpolate previous EV toward target using `1 − 2^(−dt/half_life)`. Default half-lives: brighten 1 s, darken 0.25 s. Bind the separate prior state as SRV and the next state as UAV, never the same texture. State float4 is **applied EV, target EV, mean log2 luminance, valid sample count**. Zero contributors = zero state, no SDR writes; recovery starts at current target. The configured bounds reject nonfinite/invalid values rather than silently normalizing them.
+3. **Compose.** Read the same linear scene SRV (PS t0) and the resolved 1×1 state (t1). Apply `2^EV` then the existing neutral knee 0.25/white 4 shoulder, one sRGB transfer into a **non-sRGB** `R8G8B8A8_UNORM` RTV and explicit nearest-even 8-bit straight alpha. No sampler, no second sRGB conversion, no fake exposure when metering fails. Straight zero-alpha pixels are composited only when other valid pixels establish an exposure.
+
+### Frame ownership
+
+The host checks device generation, frame, exact source view, camera epoch, submission and monotonic **camera** clock. Within one device, retired camera epochs, out-of-order frame/submission IDs and duplicate submissions are refusals. The finite clock is provided by the owning producer, not inferred from render-call frequency. A subsequent submission of the same camera frame/tick re-meters current color but integrates exactly zero elapsed time. The same frame with a changed time is rejected. Reset on changing source/subresource/extent, device generation, camera epoch/cut, settings or a time gap over 0.5 s. A disabled owner discards its history pairing and issues no work. Unknown/pre-UI-unproven or display-referred inputs cannot silently become HDR sources.
+
+The private dispatcher unbinds UAVs before SRVs and owns its context; GPU state remains GPU-resident. No CPU readback, query polling or implicit frame timing in its submit path. The diagnostics copy to staging **after** submissions only to check numeric results. This does not yet integrate the graph/state guard into another renderer, nor benchmark it.
+
+### Reproduce on Windows
+
+- `cargo test --locked -p gge-shader-pack --test exposure_policy`
+- `cargo test --locked -p gge-shader-pack --test windows_fxc original_exposure_programs` (Windows SDK FXC)
+- `cargo test --locked -p gge-shader-pack --test d3d11_exposure -- --include-ignored --nocapture` (WARP + a real FL11 hardware adapter; hardware run refuses a software fallback)
+
+The native test and packaged CLI verification require no compiler at runtime. To rerun the test executable independently, set `GGE_EXPOSURE_SHADERS` to an **absolute** shader root containing `post/reference-sm5`, `post/exposure-sm5`, `scene/surface-sm5`, and `scene/lit-water-sm5`. It submits nine changing-light renders from the same owned scene-linear surface without CPU exposure feedback, compares GPU states to an independent sorted-bin CPU oracle, checks SDR pixels/alpha, and exercises mixed colors, cut/reset, stale/off, empty recovery and a 33×19 six-group image with both tail axes. These are offscreen lab measurements, not game or wall-clock performance results.

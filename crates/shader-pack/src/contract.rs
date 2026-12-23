@@ -40,6 +40,10 @@ enum Binding {
         stage: String,
         slot: u8,
     },
+    ProgramUav {
+        program: String,
+        slot: u8,
+    },
     ProgramResource {
         stage: String,
         slot: u8,
@@ -178,6 +182,120 @@ pub(super) fn expected(layout: Layout) -> Effect {
             0,
             0,
         ),
+        Layout::AutoExposure => {
+            let resource = |name, fmt, stage: &str, program: &str, slot| {
+                port(
+                    name,
+                    fmt,
+                    Binding::ProgramResource {
+                        stage: stage.into(),
+                        slot,
+                        program: program.into(),
+                    },
+                )
+            };
+            let mut rows = vec![
+                resource(
+                    "pre_ui_scene_linear_rec709",
+                    "R32G32B32A32_FLOAT",
+                    "compute",
+                    "exposure_histogram_cs",
+                    0,
+                ),
+                resource(
+                    "prior_exposure_state",
+                    "R32G32B32A32_FLOAT",
+                    "compute",
+                    "exposure_adapt_cs",
+                    1,
+                ),
+                resource(
+                    "pre_ui_scene_linear_rec709",
+                    "R32G32B32A32_FLOAT",
+                    "pixel",
+                    "exposure_preview_ps",
+                    0,
+                ),
+                resource(
+                    "new_exposure_state",
+                    "R32G32B32A32_FLOAT",
+                    "pixel",
+                    "exposure_preview_ps",
+                    1,
+                ),
+            ];
+            for name in ["exposure_reset_cs", "exposure_adapt_cs"] {
+                rows.push(resource(
+                    "bounded_luminance_histogram",
+                    "R32_UINT[256]",
+                    "compute",
+                    name,
+                    0,
+                ));
+                for (field, offset) in [("range", 0), ("timing", 16)] {
+                    rows.push(port(
+                        field,
+                        "FLOAT4",
+                        Binding::ProgramConstantField {
+                            stage: "compute".into(),
+                            slot: 0,
+                            program: name.into(),
+                            offset_bytes: offset,
+                        },
+                    ));
+                }
+            }
+            let uav = |name, fmt, program: &str| {
+                port(
+                    name,
+                    fmt,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )
+            };
+            (
+                "gge.reference.auto-exposure",
+                rows,
+                vec![
+                    uav(
+                        "bounded_luminance_histogram",
+                        "R32_UINT[256]",
+                        "exposure_histogram_cs",
+                    ),
+                    uav(
+                        "reset_state",
+                        "R32G32B32A32_FLOAT[1x1]",
+                        "exposure_reset_cs",
+                    ),
+                    uav(
+                        "adapted_state",
+                        "R32G32B32A32_FLOAT[1x1]",
+                        "exposure_adapt_cs",
+                    ),
+                    port(
+                        "sdr_srgb_encoded",
+                        "R8G8B8A8_UNORM",
+                        Binding::RenderTarget { slot: 0 },
+                    ),
+                ],
+                vec![
+                    "owned_pre_ui_scene_linear_rec709",
+                    "valid_frame_and_monotonic_submission_clock",
+                    "bounded_4096_extent_per_axis",
+                    "256_log2_bins_-12_12",
+                    "trim_5_percent_per_tail",
+                    "previous_state_only_on_adapt",
+                    "separate_uav_srv_no_readback",
+                    "distinct_equal_extent_preview",
+                ],
+                "origin_zero_source_extent",
+                "off",
+                0,
+                0,
+            )
+        }
         Layout::PreviewSdr => (
             "gge.reference.preview-sdr",
             vec![port(
@@ -349,7 +467,12 @@ pub(super) fn expected(layout: Layout) -> Effect {
             min_feature_level: "11_0".into(),
             shader_model: "5_0".into(),
             capabilities: caps.into_iter().map(str::to_owned).collect(),
-            topology: "triangle_list".into(),
+            topology: if matches!(layout, Layout::AutoExposure) {
+                "compute_then_triangle_list"
+            } else {
+                "triangle_list"
+            }
+            .into(),
             samples: 1,
             viewport: viewport.into(),
             culling: "none".into(),
@@ -361,19 +484,42 @@ pub(super) fn expected(layout: Layout) -> Effect {
         },
         dependencies: match layout {
             Layout::LitWater => vec!["gge.d3d11.surface-motion.v1:surface_vs".into()],
-            Layout::PreviewSdr => vec!["gge.d3d11.copy.v1:fullscreen_vs".into()],
+            Layout::PreviewSdr | Layout::AutoExposure => {
+                vec!["gge.d3d11.copy.v1:fullscreen_vs".into()]
+            }
             _ => vec![],
         },
-        color_transform: matches!(layout, Layout::PreviewSdr).then(|| ColorTransform {
-            input_domain: "scene_linear_rec709_nonnegative".into(),
-            output_domain: "sdr_srgb_encoded_in_unorm".into(),
-            knee: 0.25,
-            white_point: 4.0,
-            shoulder_power: 5,
-            transfer: "iec_srgb_once".into(),
-            alpha: "straight_linear_passthrough_quantized_unorm8".into(),
+        color_transform: matches!(layout, Layout::PreviewSdr | Layout::AutoExposure).then(|| {
+            ColorTransform {
+                input_domain: "scene_linear_rec709_nonnegative".into(),
+                output_domain: "sdr_srgb_encoded_in_unorm".into(),
+                knee: 0.25,
+                white_point: 4.0,
+                shoulder_power: 5,
+                transfer: "iec_srgb_once".into(),
+                alpha: "straight_linear_passthrough_quantized_unorm8".into(),
+            }
         }),
-        tunable_params: vec![],
+        tunable_params: if matches!(layout, Layout::AutoExposure) {
+            [
+                ("middle_gray", 0.18, 0.01, 1.0, "linear_relative"),
+                ("min_ev", -6., -12., 0., "stops"),
+                ("max_ev", 6., 0., 12., "stops"),
+                ("brighten_half_life", 1., 0.01, 16., "seconds"),
+                ("darken_half_life", 0.25, 0.01, 16., "seconds"),
+            ]
+            .into_iter()
+            .map(|(name, default, min, max, unit)| Tunable {
+                name: name.into(),
+                default,
+                min,
+                max,
+                unit: unit.into(),
+            })
+            .collect()
+        } else {
+            vec![]
+        },
         quality: Quality {
             applicability: "not_applicable_reference_fixture".into(),
             levels: vec![],

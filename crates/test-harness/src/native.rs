@@ -1,5 +1,8 @@
+mod debug;
+mod swapchain;
+
 use crate::Options;
-use crate::fixture::{FRAMES, Frame, HEIGHT, PATCH_H, PATCH_W, ROW_BYTES, WIDTH, row_offset};
+use crate::fixture::{FRAMES, HEIGHT, PATCH_H, PATCH_W, WIDTH, row_offset};
 use windows::{
     Win32::{
         Foundation::HMODULE,
@@ -85,19 +88,36 @@ impl<'a> ReadMap<'a> {
         })
     }
 
-    fn validate(&self, frame: Frame) -> Result<(), String> {
+    fn rows(
+        &self,
+        size: (u32, u32),
+        mut check: impl FnMut(u32, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: staging is a live texture; the out descriptor is correctly typed and writable.
+        unsafe { self.staging.GetDesc(&mut desc) };
+        if (desc.Width, desc.Height) != size
+            || size.0 == 0
+            || size.1 == 0
+            || desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+            || desc.SampleDesc.Count != 1
+        {
+            return Err("unexpected mapped texture extent, format, or sample count".into());
+        }
+        let bytes = (size.0 as usize)
+            .checked_mul(4)
+            .ok_or("row byte count overflow")?;
         if self.data.pData.is_null() {
             return Err("Map returned null pData".into());
         }
-        for y in 0..HEIGHT {
-            let offset = row_offset(self.data.RowPitch as usize, y)?;
-            // SAFETY: this successful map remains active through &self. The owned staging texture
-            // is WIDTH x HEIGHT RGBA8, fully initialized by CopyResource. D3D11 guarantees
-            // RowPitch bytes between row starts. Do not construct a slice containing padding.
+        for y in 0..size.1 {
+            let offset = row_offset(self.data.RowPitch as usize, y, size.1, bytes)?;
+            // SAFETY: GetDesc confirmed the actual texture layout, CopyResource initialized
+            // all pixels, and Map remains active. Never form a slice containing driver padding.
             let row = unsafe {
-                std::slice::from_raw_parts(self.data.pData.cast::<u8>().add(offset), ROW_BYTES)
+                std::slice::from_raw_parts(self.data.pData.cast::<u8>().add(offset), bytes)
             };
-            frame.validate_row(y, row)?;
+            check(y, row)?;
         }
         Ok(())
     }
@@ -110,7 +130,16 @@ impl Drop for ReadMap<'_> {
     }
 }
 
-pub(super) fn run(options: Options) -> Result<(), String> {
+fn create_device(
+    options: &Options,
+) -> Result<
+    (
+        ID3D11Device,
+        ID3D11DeviceContext,
+        windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL,
+    ),
+    String,
+> {
     let driver = if options.warp {
         D3D_DRIVER_TYPE_WARP
     } else {
@@ -145,6 +174,16 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     )?;
     let device = output(device, "D3D11CreateDevice(device)")?;
     let context = output(context, "D3D11CreateDevice(immediate context)")?;
+    Ok((device, context, level))
+}
+
+pub(super) fn run(options: Options) -> Result<(), String> {
+    let (device, context, level) = create_device(&options)?;
+    let label = if options.warp { "warp" } else { "hardware" };
+    let audit = options
+        .debug
+        .then(|| debug::Audit::new(&device))
+        .transpose()?;
     let dxgi: IDXGIDevice = checked("QueryInterface(IDXGIDevice)", device.cast())?;
     // SAFETY: this live DXGI device owns its adapter; windows-rs manages returned COM refs.
     let adapter: IDXGIAdapter1 = checked("GetAdapter", unsafe { dxgi.GetAdapter() })?
@@ -180,19 +219,36 @@ pub(super) fn run(options: Options) -> Result<(), String> {
             context.CopyResource(&staging, &render);
         }
         ReadMap::new(&context, &staging)?
-            .validate(frame)
+            .rows((WIDTH, HEIGHT), |y, row| frame.validate_row(y, row))
             .map_err(|e| format!("frame {index}: {e}"))?;
     }
+    let swap_receipt = if options.offscreen_only {
+        None
+    } else {
+        Some(swapchain::exercise(&device, &context, &adapter)?)
+    };
+    let queue_status = if let Some(audit) = audit {
+        let before = audit.verify()?;
+        format!("clean pre_scope_storage_denied={before}")
+    } else {
+        "not_requested".to_owned()
+    };
     // SAFETY: final query on the still-live device; report failure, not success, on removal.
     checked("GetDeviceRemovedReason", unsafe {
         device.GetDeviceRemovedReason()
     })?;
     println!(
-        "PASS offscreen-rgba8 driver={label} adapter={name:?} software_adapter={software_adapter} feature_level={:#x} debug_layer={} size={WIDTH}x{HEIGHT} frames={} verified_pixels={}",
+        "PASS offscreen-rgba8 driver={label} adapter={name:?} software_adapter={software_adapter} feature_level={:#x} debug_layer={} d3d11_debug_queue={queue_status} size={WIDTH}x{HEIGHT} frames={} verified_pixels={}",
         level.0,
         options.debug,
         FRAMES.len(),
         WIDTH as usize * HEIGHT as usize * FRAMES.len()
     );
+    if let Some(r) = swap_receipt {
+        println!(
+            "PASS hidden-swapchain driver={label} initial=37x19 suspended_at=0x0 resumed=83x41 frames=2 verified_pixels={} presents={}/{} d3d11_debug_queue={queue_status}",
+            r.pixels, r.first_present, r.second_present
+        );
+    }
     Ok(())
 }

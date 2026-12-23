@@ -1,0 +1,290 @@
+use super::{ReadMap, checked, descriptor, texture, view};
+use std::marker::PhantomData;
+use std::rc::Rc;
+use windows::{
+    Win32::{
+        Foundation::{DXGI_STATUS_OCCLUDED, HWND, RECT, S_OK},
+        Graphics::{
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+        },
+        UI::WindowsAndMessaging::*,
+    },
+    core::w,
+};
+
+const FIRST: (u32, u32) = (37, 19);
+const SECOND: (u32, u32) = (83, 41);
+
+struct Window {
+    handle: HWND,
+    // Creation/destruction and all DXGI operations stay on the one owner thread.
+    _same_thread: PhantomData<Rc<()>>,
+}
+
+impl Window {
+    fn new() -> Result<Self, String> {
+        // SAFETY: STATIC is a system class; owned top-level popup, no parent, menu, custom
+        // creation data, activation or WS_VISIBLE. DestroyWindow is paired in Drop.
+        let handle = checked("CreateWindowExW(hidden STATIC)", unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("GGE owned DXGI fixture"),
+                WS_POPUP,
+                0,
+                0,
+                FIRST.0 as i32,
+                FIRST.1 as i32,
+                None,
+                None,
+                None,
+                None,
+            )
+        })?;
+        Ok(Self {
+            handle,
+            _same_thread: PhantomData,
+        })
+    }
+
+    fn extent(&self) -> Result<(u32, u32), String> {
+        let mut rect = RECT::default();
+        // SAFETY: owned HWND and a valid RECT output. GetClientRect returns origin (0,0).
+        checked("GetClientRect", unsafe {
+            GetClientRect(self.handle, &mut rect)
+        })?;
+        Ok((
+            u32::try_from(rect.right).map_err(|_| "negative client width")?,
+            u32::try_from(rect.bottom).map_err(|_| "negative client height")?,
+        ))
+    }
+
+    fn resize(&self, size: (u32, u32)) -> Result<(), String> {
+        let width = i32::try_from(size.0).map_err(|_| "unrepresentable window width")?;
+        let height = i32::try_from(size.1).map_err(|_| "unrepresentable window height")?;
+        // SAFETY: size change on the calling thread's own hidden undecorated HWND.
+        // SetWindowPos sends sizing messages synchronously; do not activate, show or reorder it.
+        checked("SetWindowPos", unsafe {
+            SetWindowPos(
+                self.handle,
+                None,
+                0,
+                0,
+                width,
+                height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        })?;
+        if self.extent()? != size {
+            return Err("requested and observed client extents differ".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: owner-thread-only handle. All swapchain COM refs drop before this owner.
+        let _ = unsafe { DestroyWindow(self.handle) };
+    }
+}
+
+fn chain(
+    factory: &IDXGIFactory2,
+    device: &ID3D11Device,
+    window: &Window,
+) -> Result<IDXGISwapChain1, String> {
+    let (width, height) = window.extent()?;
+    if (width, height) != FIRST {
+        return Err("wrong initial window extent".into());
+    }
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: width,
+        Height: height,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+        ..Default::default()
+    };
+    // SAFETY: compatible factory/device and our valid hidden HWND; the descriptor describes
+    // two single-sample, windowed flip-model buffers. Nothing targets the user's/game window.
+    checked("CreateSwapChainForHwnd", unsafe {
+        factory.CreateSwapChainForHwnd(device, window.handle, &desc, None, None::<&IDXGIOutput>)
+    })
+}
+
+struct Binding<'a>(&'a ID3D11DeviceContext);
+impl Drop for Binding<'_> {
+    fn drop(&mut self) {
+        // SAFETY: clear all output bindings on our private immediate context, including on error.
+        unsafe {
+            self.0
+                .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>)
+        }
+    }
+}
+
+fn frame(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    swap: &IDXGISwapChain1,
+    size: (u32, u32),
+    color: [u8; 4],
+) -> Result<&'static str, String> {
+    {
+        // SAFETY: buffer zero exists on this live two-buffer swapchain. COM/view/bind/map
+        // references live in this block only; ResizeBuffers must never see a retained buffer.
+        let back: ID3D11Texture2D = checked("GetBuffer(0)", unsafe { swap.GetBuffer(0) })?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: backbuffer and correctly typed out descriptor remain alive.
+        unsafe { back.GetDesc(&mut desc) };
+        if (desc.Width, desc.Height) != size || desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
+            return Err("GetBuffer returned the wrong dimensions or format".into());
+        }
+        let rtv = view(device, &back)?;
+        let staging = texture(
+            device,
+            &D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..descriptor(size.0, size.1)
+            },
+        )?;
+        // SAFETY: render target belongs to this context's device. Binding guard releases
+        // the D3D11 OM reference even if copy validation returns early.
+        unsafe {
+            context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>)
+        };
+        let _binding = Binding(context);
+        // SAFETY: valid view, compatible distinct resources with matching observed descriptor;
+        // the staging resource is not mapped until after the copy.
+        unsafe {
+            context.ClearRenderTargetView(&rtv, &color.map(|c| f32::from(c) / 255.0));
+            context.CopyResource(&staging, &back);
+        }
+        ReadMap::new(context, &staging)?.rows(size, |y, row| {
+            if let Some(x) = row.as_chunks::<4>().0.iter().position(|p| *p != color) {
+                return Err(format!("wrong backbuffer pixel at ({x},{y})"));
+            }
+            Ok(())
+        })?;
+    }
+    // SAFETY: our own windowed chain; interval 0, no flags, no fullscreen changes.
+    let hr = unsafe { swap.Present(0, DXGI_PRESENT(0)) };
+    if hr == S_OK {
+        Ok("accepted")
+    } else if hr == DXGI_STATUS_OCCLUDED {
+        Ok("occluded")
+    } else {
+        Err(format!("unexpected Present HRESULT 0x{:08X}", hr.0 as u32))
+    }
+}
+
+// Never pass zero dimensions to ResizeBuffers: DXGI interprets them as auto-size.
+// Zero client area means suspended; do not render or present until restored.
+fn apply_extent(swap: &IDXGISwapChain1, size: (u32, u32)) -> Result<bool, String> {
+    if size.0 == 0 || size.1 == 0 {
+        return Ok(false);
+    }
+    // SAFETY: no backbuffer/view/context binding retained across frame(). Keep buffer count
+    // and format, and preserve the original zero flags for this chain.
+    checked("ResizeBuffers", unsafe {
+        swap.ResizeBuffers(
+            0,
+            size.0,
+            size.1,
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_SWAP_CHAIN_FLAG(0),
+        )
+    })?;
+    Ok(true)
+}
+
+pub(super) struct Receipt {
+    pub(super) pixels: u32,
+    pub(super) first_present: &'static str,
+    pub(super) second_present: &'static str,
+}
+
+pub(super) fn exercise(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    adapter: &IDXGIAdapter1,
+) -> Result<Receipt, String> {
+    // SAFETY: use the actual factory of the device's adapter (no mix with an unrelated factory).
+    let factory: IDXGIFactory2 =
+        checked("GetParent(IDXGIFactory2)", unsafe { adapter.GetParent() })?;
+    let window = Window::new()?;
+    let swap = chain(&factory, device, &window)?;
+    let first_present = frame(device, context, &swap, FIRST, [218, 91, 13, 255])?;
+    window.resize((0, 0))?;
+    if apply_extent(&swap, window.extent()?)? {
+        return Err("zero-area swapchain resize was not suspended".into());
+    }
+    // SAFETY: read back the still-live chain; suspended state must have kept its old buffers.
+    let paused = checked("GetDesc1(after suspend)", unsafe { swap.GetDesc1() })?;
+    if (paused.Width, paused.Height) != FIRST {
+        return Err("suspended state changed DXGI extent".into());
+    }
+    window.resize(SECOND)?;
+    if !apply_extent(&swap, window.extent()?)? {
+        return Err("restored positive extent was skipped".into());
+    }
+    let second_present = frame(device, context, &swap, SECOND, [31, 74, 199, 255])?;
+    Ok(Receipt {
+        pixels: FIRST.0 * FIRST.1 + SECOND.0 * SECOND.1,
+        first_present,
+        second_present,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Options, native::create_device};
+    use windows::core::Interface;
+
+    #[test]
+    fn retained_backbuffer_blocks_resize_only_until_its_last_reference_drops() {
+        let options = Options {
+            warp: true,
+            ..Default::default()
+        };
+        let (device, _context, _) = create_device(&options).unwrap();
+        let dxgi: IDXGIDevice = device.cast().unwrap();
+        // SAFETY: all COM objects and the hidden HWND below belong to this isolated test device.
+        let adapter = unsafe { dxgi.GetAdapter() }.unwrap();
+        let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }.unwrap();
+        let window = Window::new().unwrap();
+        let swap = chain(&factory, &device, &window).unwrap();
+        let held: ID3D11Texture2D = unsafe { swap.GetBuffer(0) }.unwrap();
+        window.resize(SECOND).unwrap();
+        // SAFETY: deliberate documented failure on our own swapchain: DXGI returns INVALID_CALL
+        // while one direct buffer reference remains. It must leave the old buffers intact.
+        let result = unsafe {
+            swap.ResizeBuffers(
+                0,
+                SECOND.0,
+                SECOND.1,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+        };
+        assert_eq!(result.unwrap_err().code(), DXGI_ERROR_INVALID_CALL);
+        let before = unsafe { swap.GetDesc1() }.unwrap();
+        assert_eq!((before.Width, before.Height), FIRST);
+        drop(held);
+        assert!(apply_extent(&swap, SECOND).unwrap());
+        let after = unsafe { swap.GetDesc1() }.unwrap();
+        assert_eq!((after.Width, after.Height), SECOND);
+    }
+}

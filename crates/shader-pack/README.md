@@ -52,8 +52,14 @@ x64 SDK FXC, or accepts an explicit absolute path in `GGE_FXC`. It compiles the
 real sources twice, compares manifests and shipped-vs-fresh SDK disassembly, exercises FXC
 failure after the VS step, and checks that existing output stays untouched.
 
-Manifest v1 identifies both fixed ordered files, entries, targets, byte sizes
-and SHA-256 digests. The loader caps manifest/shader sizes and validates the bounded
+Manifest schema 2 identifies both fixed ordered files, entries, targets, byte sizes
+and SHA-256 digests. It binds the actual formats, resource slots, pipeline requirements,
+provenance and revision to a known synthetic effect. Neither reference fixture has effect
+dependencies, user-adjustable parameters or quality presets; these lists are explicitly empty.
+The shipped ABI and DXBC did not change. Schema 1 belongs to the old tool/bundle pair;
+the new verifier rejects it with the version number and never retries a weaker parser.
+External bundles and presets cannot invent formats, slots, parameters or code.
+The loader caps manifest/shader sizes and validates the bounded
 DXBC chunk layout and embedded SM5 stage, not all shader instructions or arbitrary
 bytecode. A modified manifest and matching blobs can still be substituted:
 this is an **integrity** check, not publisher authentication. Presets must not

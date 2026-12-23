@@ -9,10 +9,12 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
+mod contract;
 mod dxbc;
 
 pub const MAX_SHADER_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024;
+const MANIFEST_SCHEMA: u32 = 2;
 const ABI: &str = "gge.d3d11.copy.v1";
 
 #[derive(Clone, Copy)]
@@ -44,6 +46,52 @@ pub const SHADERS: [ShaderSpec; 2] = [
     },
 ];
 
+/// Closed set of first-party stage pairs. No schema or filename is supplied by presets.
+#[derive(Clone, Copy)]
+pub enum Layout {
+    Copy,
+    SceneDepth,
+}
+
+impl Layout {
+    pub fn abi(self) -> &'static str {
+        match self {
+            Self::Copy => ABI,
+            Self::SceneDepth => "gge.d3d11.scene-depth.v1",
+        }
+    }
+    pub fn specs(self) -> [ShaderSpec; 2] {
+        match self {
+            Self::Copy => SHADERS,
+            Self::SceneDepth => [
+                ShaderSpec {
+                    id: "scene_vs",
+                    source: "scene_vs.hlsl",
+                    entry: "VSMain",
+                    profile: "vs_5_0",
+                    file: "scene_vs.dxbc",
+                    version: 0x0001_0050,
+                },
+                ShaderSpec {
+                    id: "scene_color_ps",
+                    source: "scene_color_ps.hlsl",
+                    entry: "PSMain",
+                    profile: "ps_5_0",
+                    file: "scene_color_ps.dxbc",
+                    version: 0x0000_0050,
+                },
+            ],
+        }
+    }
+}
+
+/// The same scene stage pair can be owned (disk) or borrowed (embedded read-only bytes).
+#[derive(Debug)]
+pub struct SceneDepthPack<T = Box<[u8]>> {
+    pub scene_vs: T,
+    pub scene_color_ps: T,
+}
+
 #[derive(Debug)]
 pub struct PackError(String);
 
@@ -70,6 +118,7 @@ struct Artifact {
 struct Manifest {
     schema: u32,
     abi: String,
+    effect: contract::Effect,
     shaders: [Artifact; 2],
 }
 
@@ -129,17 +178,24 @@ fn artifact(dir: &Path, spec: ShaderSpec) -> Result<Artifact, PackError> {
 
 /// Offline builder step. Only accepts the two fixed names and actual expected DXBC stage tokens.
 pub fn reference_manifest(dir: &Path) -> Result<Vec<u8>, PackError> {
+    offline_manifest(dir, Layout::Copy)
+}
+
+/// Emit canonical manifest bytes for a fixed, first-party bundle.
+pub fn offline_manifest(dir: &Path, layout: Layout) -> Result<Vec<u8>, PackError> {
+    let [vs, ps] = layout.specs();
     let manifest = Manifest {
-        schema: 1,
-        abi: ABI.into(),
-        shaders: [artifact(dir, SHADERS[0])?, artifact(dir, SHADERS[1])?],
+        schema: MANIFEST_SCHEMA,
+        abi: layout.abi().into(),
+        effect: contract::expected(layout),
+        shaders: [artifact(dir, vs)?, artifact(dir, ps)?],
     };
     let mut bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| PackError(e.to_string()))?;
     bytes.push(b'\n');
     Ok(bytes)
 }
 
-fn load_artifact(dir: &Path, spec: ShaderSpec, a: &Artifact) -> Result<Box<[u8]>, PackError> {
+fn validate_bytes(spec: ShaderSpec, a: &Artifact, bytes: &[u8]) -> Result<(), PackError> {
     if (
         a.id.as_str(),
         a.entry.as_str(),
@@ -152,29 +208,103 @@ fn load_artifact(dir: &Path, spec: ShaderSpec, a: &Artifact) -> Result<Box<[u8]>
             spec.id
         )));
     }
-    // Never use a path supplied by the manifest.
-    let bytes = read_bounded(&dir.join(spec.file), MAX_SHADER_BYTES)?;
-    if a.bytes != bytes.len() || a.sha256 != digest(&bytes) {
+    if bytes.len() > MAX_SHADER_BYTES || a.bytes != bytes.len() || a.sha256 != digest(bytes) {
         return Err(PackError(format!(
             "size or SHA-256 mismatch: {}",
             spec.file
         )));
     }
-    dxbc::check(&bytes, spec.version).map_err(|why| PackError(format!("{}: {why}", spec.file)))?;
+    dxbc::check(bytes, spec.version).map_err(|why| PackError(format!("{}: {why}", spec.file)))
+}
+
+fn parse_manifest(bytes: &[u8], layout: Layout) -> Result<Manifest, PackError> {
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(PackError("manifest exceeds limit".into()));
+    }
+    // Inspect the version first; a pre-v2 installation must get the actual version error.
+    let invalid = |e: serde_json::Error| PackError(format!("invalid manifest: {e}"));
+    let wire: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid)?;
+    let v = wire
+        .as_object()
+        .and_then(|o| o.get("schema"))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            PackError("manifest must be a named object with an integer schema".into())
+        })?;
+    if v != u64::from(MANIFEST_SCHEMA) {
+        return Err(PackError(format!(
+            "unsupported shader manifest schema {v}; expected {MANIFEST_SCHEMA}"
+        )));
+    }
+    // Parse the original input, not Value, so duplicate fields are still rejected. Serde's
+    // derived named structs also accept positional sequences; our wire contract is narrower.
+    // The full bounded shape comparison rejects such arrays at every nesting level.
+    let m: Manifest = serde_json::from_slice(bytes).map_err(invalid)?;
+    if wire != serde_json::to_value(&m).map_err(invalid)? {
+        return Err(PackError(
+            "manifest record shapes must use named JSON objects".into(),
+        ));
+    }
+    if m.abi != layout.abi() {
+        return Err(PackError("unsupported bundle ABI".into()));
+    }
+    if m.effect != contract::expected(layout) {
+        return Err(PackError(format!(
+            "effect contract mismatch for {}",
+            layout.abi()
+        )));
+    }
+    Ok(m)
+}
+
+fn load_artifact(dir: &Path, spec: ShaderSpec, a: &Artifact) -> Result<Box<[u8]>, PackError> {
+    // Always use a name from the selected layout, never a path from the manifest.
+    let bytes = read_bounded(&dir.join(spec.file), MAX_SHADER_BYTES)?;
+    validate_bytes(spec, a, &bytes)?;
     Ok(bytes.into_boxed_slice())
 }
 
-/// Verify an explicitly selected trusted bundle directory. The domain is fixed and ordered.
-/// A signed release manifest remains a separate requirement; hashes do not authenticate a publisher.
-pub fn verify_bundle(dir: &Path) -> Result<VerifiedPack, PackError> {
+fn read_pair(dir: &Path, layout: Layout) -> Result<[Box<[u8]>; 2], PackError> {
     let bytes = read_bounded(&dir.join("manifest.json"), MAX_MANIFEST_BYTES)?;
-    let m: Manifest =
-        serde_json::from_slice(&bytes).map_err(|e| PackError(format!("invalid manifest: {e}")))?;
-    if m.schema != 1 || m.abi != ABI {
-        return Err(PackError("unsupported schema or bundle ABI".into()));
-    }
+    let m = parse_manifest(&bytes, layout)?;
+    let [vs, ps] = layout.specs();
+    Ok([
+        load_artifact(dir, vs, &m.shaders[0])?,
+        load_artifact(dir, ps, &m.shaders[1])?,
+    ])
+}
+
+/// Verify an explicitly selected trusted copy directory. Hashes do not authenticate a publisher.
+pub fn verify_bundle(dir: &Path) -> Result<VerifiedPack, PackError> {
+    let [fullscreen_vs, copy_ps] = read_pair(dir, Layout::Copy)?;
     Ok(VerifiedPack {
-        fullscreen_vs: load_artifact(dir, SHADERS[0], &m.shaders[0])?,
-        copy_ps: load_artifact(dir, SHADERS[1], &m.shaders[1])?,
+        fullscreen_vs,
+        copy_ps,
+    })
+}
+
+/// Verify the scene bundle; the separate copy ABI is rejected.
+pub fn verify_scene_depth_bundle(dir: &Path) -> Result<SceneDepthPack, PackError> {
+    let [scene_vs, scene_color_ps] = read_pair(dir, Layout::SceneDepth)?;
+    Ok(SceneDepthPack {
+        scene_vs,
+        scene_color_ps,
+    })
+}
+
+/// Verify a shipped, embedded scene bundle in memory: no path lookup, FXC, or binary copy.
+pub fn verify_scene_depth_slices<'a>(
+    manifest: &[u8],
+    scene_vs: &'a [u8],
+    scene_color_ps: &'a [u8],
+) -> Result<SceneDepthPack<&'a [u8]>, PackError> {
+    let layout = Layout::SceneDepth;
+    let m = parse_manifest(manifest, layout)?;
+    let [vs, ps] = layout.specs();
+    validate_bytes(vs, &m.shaders[0], scene_vs)?;
+    validate_bytes(ps, &m.shaders[1], scene_color_ps)?;
+    Ok(SceneDepthPack {
+        scene_vs,
+        scene_color_ps,
     })
 }

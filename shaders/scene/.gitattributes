@@ -1,0 +1,4 @@
+*.hlsl text eol=lf
+*.hlsli text eol=lf
+depth-sm5/manifest.json text eol=lf
+depth-sm5/*.dxbc binary

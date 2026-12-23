@@ -62,3 +62,32 @@ fn offscreen_only_does_not_claim_a_swapchain_result() {
     assert!(!out.contains("hidden-swapchain"));
     assert!(out.contains("d3d11_debug_queue=not_requested"));
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn cli_scene_uses_embedded_shaders_and_two_real_d32_readbacks() {
+    // An ordinary built executable must not rely on the current checkout or an installed shader SDK.
+    let output = Command::new(EXE)
+        .current_dir(std::env::temp_dir())
+        .args(["--warp", "--offscreen-only"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let out = String::from_utf8_lossy(&output.stdout);
+    let scene: Vec<_> = out
+        .lines()
+        .filter(|l| l.starts_with("PASS scene-depth "))
+        .collect();
+    assert_eq!(scene.len(), 2);
+    assert!(scene[0].contains("frame=1 generation=1 size=64x64 camera_x=0 previous_frame=none"));
+    assert!(scene[1].contains("frame=2 generation=1 size=64x64 camera_x=0.375 previous_frame=1"));
+    assert!(scene[0].contains("pixel_38_32_rgba=[255, 0, 0, 255]"));
+    assert!(scene[1].contains("pixel_38_32_rgba=[0, 255, 0, 255]"));
+    for line in scene {
+        assert!(line.contains("motion=unavailable normals=unavailable"));
+    }
+}

@@ -4,3 +4,6 @@
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod raster;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod color_target;

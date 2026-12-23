@@ -86,6 +86,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gge-core"
+version = "0.1.0"
+
+[[package]]
 name = "gge-presets"
 version = "0.1.0"
 dependencies = [
@@ -101,12 +105,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "windows",
 ]
 
 [[package]]
 name = "gge-test-harness"
 version = "0.1.0"
 dependencies = [
+ "gge-shader-pack",
  "windows",
 ]
 

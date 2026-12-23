@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "abi": "gge.d3d11.scene-depth.v1",
+  "shaders": [
+    {
+      "id": "scene_vs",
+      "entry": "VSMain",
+      "profile": "vs_5_0",
+      "file": "scene_vs.dxbc",
+      "bytes": 1160,
+      "sha256": "34e11a8185e38f618b596f03cfc2c9e5a3b46b2c2252ec66d0e5a1d51ee90218"
+    },
+    {
+      "id": "scene_color_ps",
+      "entry": "PSMain",
+      "profile": "ps_5_0",
+      "file": "scene_color_ps.dxbc",
+      "bytes": 552,
+      "sha256": "b2d75401b1bcfe525de47f8122e61b1194b652576e68b2b79fd7785c113e568d"
+    }
+  ]
+}

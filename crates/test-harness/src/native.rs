@@ -1,4 +1,5 @@
 mod debug;
+mod scene;
 mod swapchain;
 
 use crate::Options;
@@ -91,15 +92,29 @@ impl<'a> ReadMap<'a> {
     fn rows(
         &self,
         size: (u32, u32),
+        check: impl FnMut(u32, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.rows4(size, DXGI_FORMAT_R8G8B8A8_UNORM, check)
+    }
+
+    fn rows4(
+        &self,
+        size: (u32, u32),
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
         mut check: impl FnMut(u32, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+        // Only these two explicitly supported formats have one initialized 4-byte texel.
+        if format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_R32_TYPELESS {
+            return Err("unsupported 4-byte validation format".into());
+        }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: staging is a live texture; the out descriptor is correctly typed and writable.
         unsafe { self.staging.GetDesc(&mut desc) };
         if (desc.Width, desc.Height) != size
             || size.0 == 0
             || size.1 == 0
-            || desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+            || desc.Format != format
             || desc.SampleDesc.Count != 1
         {
             return Err("unexpected mapped texture extent, format, or sample count".into());
@@ -227,6 +242,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     } else {
         Some(swapchain::exercise(&device, &context, &adapter)?)
     };
+    let scene_frames = scene::exercise(&device, &context)?;
     let queue_status = if let Some(audit) = audit {
         let before = audit.verify()?;
         format!("clean pre_scope_storage_denied={before}")
@@ -248,6 +264,23 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         println!(
             "PASS hidden-swapchain driver={label} initial=37x19 suspended_at=0x0 resumed=83x41 frames=2 verified_pixels={} presents={}/{} d3d11_debug_queue={queue_status}",
             r.pixels, r.first_present, r.second_present
+        );
+    }
+    for r in scene_frames {
+        println!(
+            "PASS scene-depth driver={label} source=synthetic frame={} generation={} size=64x64 camera_x={} previous_frame={} rgba_and_d32_pixels={} clear={} near={} far={} pixel_38_32_rgba={:?} pixel_38_32_depth={:.6} depth=0..1-less near_clip=0.5 far_clip=10 motion=unavailable normals=unavailable",
+            r.step.id,
+            r.step.generation,
+            r.step.eye_x,
+            r.step
+                .previous
+                .map_or_else(|| "none".into(), |(id, _)| id.to_string()),
+            r.counts.iter().sum::<u32>(),
+            r.counts[0],
+            r.counts[1],
+            r.counts[2],
+            r.witness_rgba,
+            r.witness_depth
         );
     }
     Ok(())

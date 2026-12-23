@@ -14,3 +14,6 @@ windows = { version = "=0.62.2", default-features = false, features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ] }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dev-dependencies]
+windows = { version = "=0.62.2", default-features = false, features = ["Win32_UI_WindowsAndMessaging"] }

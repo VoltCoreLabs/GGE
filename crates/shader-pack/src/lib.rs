@@ -383,6 +383,17 @@ pub fn verify_bundle(dir: &Path) -> Result<VerifiedPack, PackError> {
     })
 }
 
+/// Return the actual verified borrowed fullscreen vertex program for other owned passes.
+/// Both shipped programs and the complete copy contract must match one embedded bundle.
+pub fn verify_fullscreen_slices<'a>(
+    manifest: &[u8],
+    fullscreen_vs: &'a [u8],
+    copy_ps: &[u8],
+) -> Result<&'a [u8], PackError> {
+    check_embedded(Layout::Copy, manifest, &[fullscreen_vs, copy_ps])?;
+    Ok(fullscreen_vs)
+}
+
 /// Verify the scene bundle; the separate copy ABI is rejected.
 pub fn verify_scene_depth_bundle(dir: &Path) -> Result<SceneDepthPack, PackError> {
     let [scene_vs, scene_color_ps] = read_fixed(dir, Layout::SceneDepth)?;

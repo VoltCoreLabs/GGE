@@ -324,7 +324,7 @@ pub(super) struct Receipt {
     pub(super) tilt: [f32; 4],
     pub(super) panel: [f32; 4],
 }
-fn texel(raw: &[u8; 16]) -> [f32; 4] {
+pub(super) fn texel(raw: &[u8; 16]) -> [f32; 4] {
     let chunks = raw.as_chunks::<4>().0;
     std::array::from_fn(|i| f32::from_le_bytes(chunks[i]))
 }

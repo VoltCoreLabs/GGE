@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "abi": "gge.d3d11.copy.v1",
+  "shaders": [
+    {
+      "id": "fullscreen_vs",
+      "entry": "VSMain",
+      "profile": "vs_5_0",
+      "file": "fullscreen_vs.dxbc",
+      "bytes": 668,
+      "sha256": "d93a987c044684c2a63a86676ad10253caa6673380135c56fa47c5ef409a1dc1"
+    },
+    {
+      "id": "copy_ps",
+      "entry": "PSMain",
+      "profile": "ps_5_0",
+      "file": "copy_ps.dxbc",
+      "bytes": 632,
+      "sha256": "672fbf826c6fd17f9911a304868a90d039c9a5999939cce068dd0a56f3f18e57"
+    }
+  ]
+}

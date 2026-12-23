@@ -1,5 +1,9 @@
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod export_scene;
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 mod fixture;
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+mod frame_model;
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 mod lit_model;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -11,22 +15,30 @@ mod surface_model;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "gge-test-harness [--warp] [--debug-layer] [--offscreen-only]\nDefault: Windows x64 hardware D3D11. --warp explicitly selects software. No silent fallback. Default also exercises a hidden owned HWND; --offscreen-only runs no window test.";
+const USAGE: &str = "gge-test-harness [--warp] [--debug-layer] [--offscreen-only] [--export-scene <NEW_ABSOLUTE_DIRECTORY>]\nOpt-in: write three RGBA8/sRGB PNGs under a trusted local parent with no concurrent changes. Requires a new directory; existing files are not overwritten.\nDefault: Windows x64 hardware D3D11. --warp explicitly selects software. No silent fallback. Default also exercises a hidden owned HWND; --offscreen-only runs no window test.";
 
 #[derive(Default)]
 struct Options {
     warp: bool,
     debug: bool,
     offscreen_only: bool,
+    export_scene: Option<std::path::PathBuf>,
 }
 
 fn entry() -> Result<(), String> {
     let mut options = Options::default();
-    for arg in std::env::args_os().skip(1) {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--warp") if !options.warp => options.warp = true,
             Some("--debug-layer") if !options.debug => options.debug = true,
             Some("--offscreen-only") if !options.offscreen_only => options.offscreen_only = true,
+            Some("--export-scene") if options.export_scene.is_none() => {
+                let p = args
+                    .next()
+                    .ok_or("--export-scene requires a new absolute directory")?;
+                options.export_scene = Some(p.into());
+            }
             Some("-h" | "--help") => {
                 println!("{USAGE}");
                 return Ok(());

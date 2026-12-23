@@ -2,3 +2,7 @@
 *.hlsli text eol=lf
 depth-sm5/manifest.json text eol=lf
 depth-sm5/*.dxbc binary
+surface-sm5/manifest.json text eol=lf
+surface-sm5/*.dxbc binary
+lit-water-sm5/manifest.json text eol=lf
+lit-water-sm5/*.dxbc binary

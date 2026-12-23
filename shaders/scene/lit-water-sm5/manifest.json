@@ -1,0 +1,213 @@
+{
+  "schema": 2,
+  "abi": "gge.d3d11.lit-water.v1",
+  "effect": {
+    "effect_id": "gge.reference.lit-water",
+    "effect_version": "1.0.0",
+    "scope": "owned_synthetic_fixture",
+    "author": "GGE contributors",
+    "license": "MIT",
+    "inputs": [
+      {
+        "name": "world_position",
+        "format": "R32G32B32_FLOAT",
+        "binding": {
+          "kind": "vertex_attribute",
+          "slot": 0,
+          "semantic": "POSITION",
+          "index": 0,
+          "offset_bytes": 0
+        }
+      },
+      {
+        "name": "world_normal",
+        "format": "R32G32B32_FLOAT",
+        "binding": {
+          "kind": "vertex_attribute",
+          "slot": 0,
+          "semantic": "NORMAL",
+          "index": 0,
+          "offset_bytes": 12
+        }
+      },
+      {
+        "name": "current_vp",
+        "format": "ROW_MAJOR_FLOAT4X4",
+        "binding": {
+          "kind": "constant_field",
+          "stage": "vertex",
+          "slot": 0,
+          "offset_bytes": 0,
+          "active": true
+        }
+      },
+      {
+        "name": "previous_vp",
+        "format": "ROW_MAJOR_FLOAT4X4",
+        "binding": {
+          "kind": "constant_field",
+          "stage": "vertex",
+          "slot": 0,
+          "offset_bytes": 64,
+          "active": true
+        }
+      },
+      {
+        "name": "controls",
+        "format": "FLOAT4",
+        "binding": {
+          "kind": "constant_field",
+          "stage": "vertex",
+          "slot": 0,
+          "offset_bytes": 128,
+          "active": true
+        }
+      },
+      {
+        "name": "history_controls",
+        "format": "FLOAT4",
+        "binding": {
+          "kind": "program_constant_field",
+          "stage": "pixel",
+          "slot": 0,
+          "program": "lit_history_ps",
+          "offset_bytes": 128
+        }
+      },
+      {
+        "name": "previous_depth",
+        "format": "R32_FLOAT",
+        "binding": {
+          "kind": "program_resource",
+          "stage": "pixel",
+          "slot": 0,
+          "program": "lit_history_ps"
+        }
+      },
+      {
+        "name": "world_surface_to_light_intensity",
+        "format": "FLOAT4",
+        "binding": {
+          "kind": "constant_field",
+          "stage": "pixel",
+          "slot": 1,
+          "offset_bytes": 0,
+          "active": true
+        }
+      },
+      {
+        "name": "linear_albedo_water_flag",
+        "format": "FLOAT4",
+        "binding": {
+          "kind": "constant_field",
+          "stage": "pixel",
+          "slot": 1,
+          "offset_bytes": 16,
+          "active": true
+        }
+      },
+      {
+        "name": "ambient_diffuse_reserved_zero",
+        "format": "FLOAT4",
+        "binding": {
+          "kind": "constant_field",
+          "stage": "pixel",
+          "slot": 1,
+          "offset_bytes": 32,
+          "active": true
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "name": "world_normal_xyz_valid",
+        "format": "R32G32B32A32_FLOAT",
+        "binding": {
+          "kind": "render_target",
+          "slot": 0
+        }
+      },
+      {
+        "name": "previous_minus_current_uv_valid_reason",
+        "format": "R32G32B32A32_FLOAT",
+        "binding": {
+          "kind": "render_target",
+          "slot": 1
+        }
+      },
+      {
+        "name": "scene_linear_radiance",
+        "format": "R32G32B32A32_FLOAT",
+        "binding": {
+          "kind": "render_target",
+          "slot": 2
+        }
+      },
+      {
+        "name": "visible_water_material",
+        "format": "R32_UINT",
+        "binding": {
+          "kind": "render_target",
+          "slot": 3
+        }
+      },
+      {
+        "name": "current_depth",
+        "format": "D32_FLOAT",
+        "binding": {
+          "kind": "depth_stencil"
+        }
+      }
+    ],
+    "requirements": {
+      "api": "D3D11",
+      "min_feature_level": "11_0",
+      "shader_model": "5_0",
+      "capabilities": [
+        "owned_static_geometry",
+        "validated_current_camera",
+        "writable_depth_target",
+        "three_float_and_one_uint_mrts",
+        "previous_depth_and_camera_only_for_history_program",
+        "validated_directional_light",
+        "explicit_per_draw_material",
+        "opaque_water_mesh_for_coverage_only"
+      ],
+      "topology": "triangle_list",
+      "samples": 1,
+      "viewport": "origin_zero_target_extent",
+      "culling": "none",
+      "blending": "off",
+      "depth": "less_write_clip_zero_to_one",
+      "vertex_stride_bytes": 40,
+      "vs_b0_bytes": 144,
+      "ps_b1_bytes": 48
+    },
+    "dependencies": [
+      "gge.d3d11.surface-motion.v1:surface_vs"
+    ],
+    "tunable_params": [],
+    "quality": {
+      "applicability": "not_applicable_reference_fixture",
+      "levels": []
+    }
+  },
+  "shaders": [
+    {
+      "id": "lit_no_history_ps",
+      "entry": "PSLitNoHistory",
+      "profile": "ps_5_0",
+      "file": "lit_no_history_ps.dxbc",
+      "bytes": 2360,
+      "sha256": "79076ebb816c0093dc9e244d149fece332ea5def7041127e0e9732a322c9f25d"
+    },
+    {
+      "id": "lit_history_ps",
+      "entry": "PSLitHistory",
+      "profile": "ps_5_0",
+      "file": "lit_history_ps.dxbc",
+      "bytes": 5320,
+      "sha256": "0b7397be68649bd5061ba0d4b99deee8185856db1827cc6fe17bde024711bcbd"
+    }
+  ]
+}

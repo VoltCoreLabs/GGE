@@ -25,6 +25,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Set up pinned Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - name: Verify and build Manager frontend
+        working-directory: apps/manager
+        shell: pwsh
+        run: bun install --frozen-lockfile && bun run typecheck && bun run lint && bun run test && bun run build
       - run: rustc -Vv
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -36,4 +44,19 @@ jobs:
         run: ./tests/fixtures/qa/verify-frametime-oracles.ps1
       - name: Build Windows x64 release
         if: runner.os == 'Windows'
-        run: cargo build --locked --release --workspace --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --workspace --exclude gge-manager --target x86_64-pc-windows-msvc
+      - name: Build embedded x64 Manager with the locked workspace
+        working-directory: apps/manager
+        run: bun run tauri build --target x86_64-pc-windows-msvc --no-bundle -- --locked
+      - name: Build unsigned manager-only x64 NSIS package (do not install)
+        working-directory: apps/manager
+        run: bun run tauri bundle --target x86_64-pc-windows-msvc --bundles nsis --no-binary-patching --no-sign
+      - name: Report built manager package checksum
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -LiteralPath 'target/x86_64-pc-windows-msvc/release/bundle/nsis' -Filter '*-setup.exe' -File)
+          if ($files.Count -ne 1 -or $files[0].Length -le 0) { throw 'Expected one non-empty manager-only setup.' }
+          Get-FileHash -LiteralPath $files[0].FullName -Algorithm SHA256
+      - name: Verify native Manager version and disconnected bridge
+        shell: pwsh
+        run: ./apps/manager/tests/native-smoke.ps1 -Exe ./target/x86_64-pc-windows-msvc/release/gge-manager.exe

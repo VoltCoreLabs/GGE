@@ -182,3 +182,6 @@ impl Preset {
         self.0.quality.max_vram_mib
     }
 }
+
+#[cfg(any(windows, target_os = "linux"))]
+pub mod storage;

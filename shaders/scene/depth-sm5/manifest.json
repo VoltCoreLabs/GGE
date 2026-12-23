@@ -1,6 +1,122 @@
 {
-  "schema": 1,
+  "schema": 2,
   "abi": "gge.d3d11.scene-depth.v1",
+  "effect": {
+    "effect_id": "gge.reference.scene-depth",
+    "effect_version": "1.0.0",
+    "scope": "owned_synthetic_fixture",
+    "author": "GGE contributors",
+    "license": "MIT",
+    "inputs": [
+      {
+        "name": "world_position",
+        "format": "R32G32B32_FLOAT",
+        "binding": {
+          "kind": "vertex_attribute",
+          "slot": 0,
+          "semantic": "POSITION",
+          "index": 0,
+          "offset_bytes": 0
+        }
+      },
+      {
+        "name": "world_normal",
+        "format": "R32G32B32_FLOAT",
+        "binding": {
+          "kind": "vertex_attribute",
+          "slot": 0,
+          "semantic": "NORMAL",
+          "index": 0,
+          "offset_bytes": 12
+        }
+      },
+      {
+        "name": "vertex_color",
+        "format": "R32G32B32A32_FLOAT",
+        "binding": {
+          "kind": "vertex_attribute",
+          "slot": 0,
+          "semantic": "COLOR",
+          "index": 0,
+          "offset_bytes": 24
+        }
+      },
+      {
+        "name": "current_vp",
+        "format": "ROW_MAJOR_FLOAT4X4",
+        "binding": {
+          "kind": "constant_field",
+          "stage": "vertex",
+          "slot": 0,
+          "offset_bytes": 0,
+          "active": true
+        }
+      },
+      {
+        "name": "previous_vp",
+        "format": "ROW_MAJOR_FLOAT4X4",
+        "binding": {
+          "kind": "constant_field",
+          "stage": "vertex",
+          "slot": 0,
+          "offset_bytes": 64,
+          "active": false
+        }
+      },
+      {
+        "name": "controls",
+        "format": "FLOAT4",
+        "binding": {
+          "kind": "constant_field",
+          "stage": "vertex",
+          "slot": 0,
+          "offset_bytes": 128,
+          "active": false
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "name": "color",
+        "format": "R8G8B8A8_UNORM",
+        "binding": {
+          "kind": "render_target",
+          "slot": 0
+        }
+      },
+      {
+        "name": "depth",
+        "format": "D32_FLOAT",
+        "binding": {
+          "kind": "depth_stencil"
+        }
+      }
+    ],
+    "requirements": {
+      "api": "D3D11",
+      "min_feature_level": "11_0",
+      "shader_model": "5_0",
+      "capabilities": [
+        "owned_geometry",
+        "validated_current_camera",
+        "writable_depth_target"
+      ],
+      "topology": "triangle_list",
+      "samples": 1,
+      "viewport": "origin_zero_target_extent",
+      "culling": "none",
+      "blending": "off",
+      "depth": "less_write_clip_zero_to_one",
+      "vertex_stride_bytes": 40,
+      "vs_b0_bytes": 144
+    },
+    "dependencies": [],
+    "tunable_params": [],
+    "quality": {
+      "applicability": "not_applicable_reference_fixture",
+      "levels": []
+    }
+  },
   "shaders": [
     {
       "id": "scene_vs",

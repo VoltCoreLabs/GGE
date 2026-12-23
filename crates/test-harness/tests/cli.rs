@@ -91,3 +91,32 @@ fn cli_scene_uses_embedded_shaders_and_two_real_d32_readbacks() {
         assert!(line.contains("motion=unavailable normals=unavailable"));
     }
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn cli_surface_uses_explicit_history_and_y_down_motion() {
+    let out = Command::new(EXE)
+        .current_dir(std::env::temp_dir())
+        .args(["--warp", "--offscreen-only"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<_> = raw
+        .lines()
+        .filter(|x| x.starts_with("PASS synthetic-surface "))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0].contains("frame=1 previous=none")
+            && lines[0].contains("panel_valid=0 panel_reason=1")
+    );
+    assert!(
+        lines[1].contains("frame=2 previous=1")
+            && lines[1].contains("panel_du_dv=[0.046875,-0.031250] panel_valid=1 panel_reason=4")
+    );
+}

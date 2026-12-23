@@ -4,6 +4,8 @@ mod fixture;
 mod native;
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 mod scene_model;
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+mod surface_model;
 
 use std::process::ExitCode;
 

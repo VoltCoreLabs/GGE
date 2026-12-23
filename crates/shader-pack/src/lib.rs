@@ -9,10 +9,12 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
+mod contract;
 mod dxbc;
 
 pub const MAX_SHADER_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024;
+const MANIFEST_SCHEMA: u32 = 2;
 const ABI: &str = "gge.d3d11.copy.v1";
 
 #[derive(Clone, Copy)]
@@ -44,11 +46,13 @@ pub const SHADERS: [ShaderSpec; 2] = [
     },
 ];
 
-/// Closed set of first-party stage pairs. No schema or filename is supplied by presets.
+/// Closed set of first-party program sets. No schema or filename is supplied by presets.
 #[derive(Clone, Copy)]
 pub enum Layout {
     Copy,
     SceneDepth,
+    SurfaceMotion,
+    LitWater,
 }
 
 impl Layout {
@@ -56,12 +60,14 @@ impl Layout {
         match self {
             Self::Copy => ABI,
             Self::SceneDepth => "gge.d3d11.scene-depth.v1",
+            Self::SurfaceMotion => "gge.d3d11.surface-motion.v1",
+            Self::LitWater => "gge.d3d11.lit-water.v1",
         }
     }
-    pub fn specs(self) -> [ShaderSpec; 2] {
+    pub fn specs(self) -> &'static [ShaderSpec] {
         match self {
-            Self::Copy => SHADERS,
-            Self::SceneDepth => [
+            Self::Copy => &SHADERS,
+            Self::SceneDepth => &[
                 ShaderSpec {
                     id: "scene_vs",
                     source: "scene_vs.hlsl",
@@ -79,6 +85,50 @@ impl Layout {
                     version: 0x0000_0050,
                 },
             ],
+            Self::LitWater => &[
+                ShaderSpec {
+                    id: "lit_no_history_ps",
+                    source: "lit_water_ps.hlsl",
+                    entry: "PSLitNoHistory",
+                    profile: "ps_5_0",
+                    file: "lit_no_history_ps.dxbc",
+                    version: 0x0000_0050,
+                },
+                ShaderSpec {
+                    id: "lit_history_ps",
+                    source: "lit_water_ps.hlsl",
+                    entry: "PSLitHistory",
+                    profile: "ps_5_0",
+                    file: "lit_history_ps.dxbc",
+                    version: 0x0000_0050,
+                },
+            ],
+            Self::SurfaceMotion => &[
+                ShaderSpec {
+                    id: "surface_vs",
+                    source: "surface_vs.hlsl",
+                    entry: "VSMain",
+                    profile: "vs_5_0",
+                    file: "surface_vs.dxbc",
+                    version: 0x0001_0050,
+                },
+                ShaderSpec {
+                    id: "surface_no_history_ps",
+                    source: "surface_ps.hlsl",
+                    entry: "PSNoHistory",
+                    profile: "ps_5_0",
+                    file: "surface_no_history_ps.dxbc",
+                    version: 0x0000_0050,
+                },
+                ShaderSpec {
+                    id: "surface_history_ps",
+                    source: "surface_ps.hlsl",
+                    entry: "PSHistory",
+                    profile: "ps_5_0",
+                    file: "surface_history_ps.dxbc",
+                    version: 0x0000_0050,
+                },
+            ],
         }
     }
 }
@@ -88,6 +138,21 @@ impl Layout {
 pub struct SceneDepthPack<T = Box<[u8]>> {
     pub scene_vs: T,
     pub scene_color_ps: T,
+}
+
+/// The first/cut path must use the no-history PS, not a dummy previous image.
+#[derive(Debug)]
+pub struct SurfaceMotionPack<T = Box<[u8]>> {
+    pub surface_vs: T,
+    pub surface_no_history_ps: T,
+    pub surface_history_ps: T,
+}
+
+/// Holds only the two pixel programs. The renderer must bind the verified surface-motion VS separately.
+#[derive(Debug)]
+pub struct LitWaterPack<T = Box<[u8]>> {
+    pub lit_no_history_ps: T,
+    pub lit_history_ps: T,
 }
 
 #[derive(Debug)]
@@ -116,7 +181,8 @@ struct Artifact {
 struct Manifest {
     schema: u32,
     abi: String,
-    shaders: [Artifact; 2],
+    effect: contract::Effect,
+    shaders: Vec<Artifact>,
 }
 
 /// Verified in-memory bytecode; pass these same bytes to Create*Shader, never reopen the file.
@@ -180,11 +246,15 @@ pub fn reference_manifest(dir: &Path) -> Result<Vec<u8>, PackError> {
 
 /// Emit canonical manifest bytes for a fixed, first-party bundle.
 pub fn offline_manifest(dir: &Path, layout: Layout) -> Result<Vec<u8>, PackError> {
-    let [vs, ps] = layout.specs();
     let manifest = Manifest {
-        schema: 1,
+        schema: MANIFEST_SCHEMA,
         abi: layout.abi().into(),
-        shaders: [artifact(dir, vs)?, artifact(dir, ps)?],
+        effect: contract::expected(layout),
+        shaders: layout
+            .specs()
+            .iter()
+            .map(|&spec| artifact(dir, spec))
+            .collect::<Result<_, _>>()?,
     };
     let mut bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| PackError(e.to_string()))?;
     bytes.push(b'\n');
@@ -217,10 +287,41 @@ fn parse_manifest(bytes: &[u8], layout: Layout) -> Result<Manifest, PackError> {
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(PackError("manifest exceeds limit".into()));
     }
-    let m: Manifest =
-        serde_json::from_slice(bytes).map_err(|e| PackError(format!("invalid manifest: {e}")))?;
-    if m.schema != 1 || m.abi != layout.abi() {
-        return Err(PackError("unsupported schema or bundle ABI".into()));
+    // Inspect the version first; a pre-v2 installation must get the actual version error.
+    let invalid = |e: serde_json::Error| PackError(format!("invalid manifest: {e}"));
+    let wire: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid)?;
+    let v = wire
+        .as_object()
+        .and_then(|o| o.get("schema"))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            PackError("manifest must be a named object with an integer schema".into())
+        })?;
+    if v != u64::from(MANIFEST_SCHEMA) {
+        return Err(PackError(format!(
+            "unsupported shader manifest schema {v}; expected {MANIFEST_SCHEMA}"
+        )));
+    }
+    // Parse the original input, not Value, so duplicate fields are still rejected. Serde's
+    // derived named structs also accept positional sequences; our wire contract is narrower.
+    // The full bounded shape comparison rejects such arrays at every nesting level.
+    let m: Manifest = serde_json::from_slice(bytes).map_err(invalid)?;
+    if wire != serde_json::to_value(&m).map_err(invalid)? {
+        return Err(PackError(
+            "manifest record shapes must use named JSON objects".into(),
+        ));
+    }
+    if m.abi != layout.abi() {
+        return Err(PackError("unsupported bundle ABI".into()));
+    }
+    if m.shaders.len() != layout.specs().len() {
+        return Err(PackError("unexpected program count".into()));
+    }
+    if m.effect != contract::expected(layout) {
+        return Err(PackError(format!(
+            "effect contract mismatch for {}",
+            layout.abi()
+        )));
     }
     Ok(m)
 }
@@ -232,19 +333,39 @@ fn load_artifact(dir: &Path, spec: ShaderSpec, a: &Artifact) -> Result<Box<[u8]>
     Ok(bytes.into_boxed_slice())
 }
 
-fn read_pair(dir: &Path, layout: Layout) -> Result<[Box<[u8]>; 2], PackError> {
+/// Return the exact verified original program bytes for each entry of the closed Layout.
+/// For binding from the renderer, prefer the layout-specific named types below.
+pub fn checked_programs(dir: &Path, layout: Layout) -> Result<Vec<Box<[u8]>>, PackError> {
     let bytes = read_bounded(&dir.join("manifest.json"), MAX_MANIFEST_BYTES)?;
     let m = parse_manifest(&bytes, layout)?;
-    let [vs, ps] = layout.specs();
-    Ok([
-        load_artifact(dir, vs, &m.shaders[0])?,
-        load_artifact(dir, ps, &m.shaders[1])?,
-    ])
+    layout
+        .specs()
+        .iter()
+        .zip(&m.shaders)
+        .map(|(&s, a)| load_artifact(dir, s, a))
+        .collect()
+}
+
+fn read_fixed<const N: usize>(dir: &Path, layout: Layout) -> Result<[Box<[u8]>; N], PackError> {
+    checked_programs(dir, layout)?
+        .try_into()
+        .map_err(|_| PackError("unexpected program count for layout".into()))
+}
+
+fn check_embedded(layout: Layout, manifest: &[u8], blobs: &[&[u8]]) -> Result<(), PackError> {
+    let m = parse_manifest(manifest, layout)?;
+    if blobs.len() != m.shaders.len() {
+        return Err(PackError("unexpected embedded program count".into()));
+    }
+    for ((&spec, entry), &bytes) in layout.specs().iter().zip(&m.shaders).zip(blobs) {
+        validate_bytes(spec, entry, bytes)?;
+    }
+    Ok(())
 }
 
 /// Verify an explicitly selected trusted copy directory. Hashes do not authenticate a publisher.
 pub fn verify_bundle(dir: &Path) -> Result<VerifiedPack, PackError> {
-    let [fullscreen_vs, copy_ps] = read_pair(dir, Layout::Copy)?;
+    let [fullscreen_vs, copy_ps] = read_fixed(dir, Layout::Copy)?;
     Ok(VerifiedPack {
         fullscreen_vs,
         copy_ps,
@@ -253,7 +374,7 @@ pub fn verify_bundle(dir: &Path) -> Result<VerifiedPack, PackError> {
 
 /// Verify the scene bundle; the separate copy ABI is rejected.
 pub fn verify_scene_depth_bundle(dir: &Path) -> Result<SceneDepthPack, PackError> {
-    let [scene_vs, scene_color_ps] = read_pair(dir, Layout::SceneDepth)?;
+    let [scene_vs, scene_color_ps] = read_fixed(dir, Layout::SceneDepth)?;
     Ok(SceneDepthPack {
         scene_vs,
         scene_color_ps,
@@ -266,13 +387,65 @@ pub fn verify_scene_depth_slices<'a>(
     scene_vs: &'a [u8],
     scene_color_ps: &'a [u8],
 ) -> Result<SceneDepthPack<&'a [u8]>, PackError> {
-    let layout = Layout::SceneDepth;
-    let m = parse_manifest(manifest, layout)?;
-    let [vs, ps] = layout.specs();
-    validate_bytes(vs, &m.shaders[0], scene_vs)?;
-    validate_bytes(ps, &m.shaders[1], scene_color_ps)?;
+    check_embedded(Layout::SceneDepth, manifest, &[scene_vs, scene_color_ps])?;
     Ok(SceneDepthPack {
         scene_vs,
         scene_color_ps,
+    })
+}
+
+/// Verify the independent scene MRT programs in a trusted directory.
+pub fn verify_surface_motion_bundle(dir: &Path) -> Result<SurfaceMotionPack, PackError> {
+    let [surface_vs, surface_no_history_ps, surface_history_ps] =
+        read_fixed(dir, Layout::SurfaceMotion)?;
+    Ok(SurfaceMotionPack {
+        surface_vs,
+        surface_no_history_ps,
+        surface_history_ps,
+    })
+}
+
+/// Verify the manifest and the three shipped, embedded programs in their fixed roles.
+pub fn verify_surface_motion_slices<'a>(
+    manifest: &[u8],
+    surface_vs: &'a [u8],
+    surface_no_history_ps: &'a [u8],
+    surface_history_ps: &'a [u8],
+) -> Result<SurfaceMotionPack<&'a [u8]>, PackError> {
+    check_embedded(
+        Layout::SurfaceMotion,
+        manifest,
+        &[surface_vs, surface_no_history_ps, surface_history_ps],
+    )?;
+    Ok(SurfaceMotionPack {
+        surface_vs,
+        surface_no_history_ps,
+        surface_history_ps,
+    })
+}
+
+/// Verify the two PS from the lit-water bundle. Does not resolve filesystem dependencies.
+pub fn verify_lit_water_bundle(dir: &Path) -> Result<LitWaterPack, PackError> {
+    let [lit_no_history_ps, lit_history_ps] = read_fixed(dir, Layout::LitWater)?;
+    Ok(LitWaterPack {
+        lit_no_history_ps,
+        lit_history_ps,
+    })
+}
+/// Verify the two original embedded PS in their named roles. Use the already verified
+/// surface-motion vertex shader from the same checkout; this pack does not ship a copy.
+pub fn verify_lit_water_slices<'a>(
+    manifest: &[u8],
+    lit_no_history_ps: &'a [u8],
+    lit_history_ps: &'a [u8],
+) -> Result<LitWaterPack<&'a [u8]>, PackError> {
+    check_embedded(
+        Layout::LitWater,
+        manifest,
+        &[lit_no_history_ps, lit_history_ps],
+    )?;
+    Ok(LitWaterPack {
+        lit_no_history_ps,
+        lit_history_ps,
     })
 }

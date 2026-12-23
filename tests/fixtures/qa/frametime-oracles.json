@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "kind": "synthetic_math_oracle_not_benchmark",
+  "interval_unit": "ms",
+  "quantile_rule": "nearest-rank for p95/p99; median = average of middle pair for even N",
+  "tail_count": "ceil(0.01*N)",
+  "cases": [
+    {
+      "name": "trailing_slow_frames",
+      "interval_runs": [
+        {
+          "ms": 10,
+          "count": 98
+        },
+        {
+          "ms": 40,
+          "count": 1
+        },
+        {
+          "ms": 60,
+          "count": 1
+        }
+      ],
+      "expected": {
+        "n": 100,
+        "duration_ms": 1080,
+        "fps": 92.592592592593,
+        "median_ms": 10,
+        "p95_ms": 10,
+        "p99_ms": 40,
+        "low_1pct_fps": 16.666666666667,
+        "worst_ms": 60,
+        "over_33_ms": 2,
+        "over_50_ms": 1
+      }
+    },
+    {
+      "name": "ceil_tail_and_strict_thresholds",
+      "interval_runs": [
+        {
+          "ms": 8,
+          "count": 98
+        },
+        {
+          "ms": 33,
+          "count": 1
+        },
+        {
+          "ms": 50,
+          "count": 1
+        },
+        {
+          "ms": 100,
+          "count": 1
+        }
+      ],
+      "expected": {
+        "n": 101,
+        "duration_ms": 967,
+        "fps": 104.446742502585,
+        "median_ms": 8,
+        "p95_ms": 8,
+        "p99_ms": 50,
+        "low_1pct_fps": 13.333333333333,
+        "worst_ms": 100,
+        "over_33_ms": 2,
+        "over_50_ms": 1
+      }
+    }
+  ]
+}

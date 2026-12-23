@@ -69,17 +69,21 @@ pub(crate) fn mesh_for(set: SceneSet) -> Vec<u8> {
 #[derive(Clone, Copy)]
 pub(crate) struct Pose {
     pub(crate) id: u64,
+    // Synthetic camera timeline only. Relighting the same pose does not advance this tick.
+    pub(crate) tick: u64,
     pub(crate) eye: (f32, f32),
     pub(crate) previous: Option<(u64, (f32, f32))>,
 }
 pub(crate) const POSES: [Pose; 2] = [
     Pose {
         id: 1,
+        tick: 0,
         eye: (0., 0.),
         previous: None,
     },
     Pose {
         id: 2,
+        tick: 1,
         eye: (0.375, 0.25),
         previous: Some((1, (0., 0.))),
     },

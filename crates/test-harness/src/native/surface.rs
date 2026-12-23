@@ -22,6 +22,7 @@ const PS_PREV: &[u8] =
 struct Target {
     gpu: ID3D11Texture2D,
     view: ID3D11RenderTargetView,
+    sample: ID3D11ShaderResourceView,
     read: ID3D11Texture2D,
 }
 impl Target {
@@ -31,10 +32,12 @@ impl Target {
     fn with_format(device: &ID3D11Device, format: DXGI_FORMAT) -> Result<Self, String> {
         let desc = D3D11_TEXTURE2D_DESC {
             Format: format,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
             ..descriptor(SIZE.0, SIZE.1)
         };
         let gpu = texture(device, &desc)?;
         let view = view(device, &gpu)?;
+        let sample = sample_view(device, &gpu, format)?;
         let read = texture(
             device,
             &D3D11_TEXTURE2D_DESC {
@@ -44,14 +47,40 @@ impl Target {
                 ..desc
             },
         )?;
-        Ok(Self { gpu, view, read })
+        Ok(Self {
+            gpu,
+            view,
+            sample,
+            read,
+        })
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-struct Stamp {
-    generation: NonZeroU64,
-    frame: u64,
+type Stamp = crate::frame_model::Key;
+
+/// Every published input is a real single-mip texture view, never an RTV relabelled as sampleable.
+fn sample_view(
+    device: &ID3D11Device,
+    tex: &ID3D11Texture2D,
+    fmt: DXGI_FORMAT,
+) -> Result<ID3D11ShaderResourceView, String> {
+    let d = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: fmt,
+        ViewDimension: windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+            },
+        },
+    };
+    let mut result = None;
+    // SAFETY: the owner creates sampleable textures with one mip/slice; the supplied typed
+    // formats match their storage. Both descriptor and COM out slot live through synchronous creation.
+    checked("CreateShaderResourceView(frame input)", unsafe {
+        device.CreateShaderResourceView(tex, Some(&d), Some(&mut result))
+    })?;
+    output(result, "frame input SRV")
 }
 
 struct DepthSlot {
@@ -77,17 +106,8 @@ impl DepthSlot {
             },
             ..Default::default()
         };
-        let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_FLOAT,
-            ViewDimension: windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_SRV {
-                    MostDetailedMip: 0,
-                    MipLevels: 1,
-                },
-            },
-        };
-        let (mut dsv, mut srv) = (None, None);
+        let mut dsv = None;
+        let srv = sample_view(device, &resource, DXGI_FORMAT_R32_FLOAT)?;
         // SAFETY: owned R32 typeless texture, one mip and array slice. Both typed views
         // are compatible; the same slot is never bound for depth writing and sampling at once.
         unsafe {
@@ -95,16 +115,12 @@ impl DepthSlot {
                 "surface D32 DSV",
                 device.CreateDepthStencilView(&resource, Some(&dsv_desc), Some(&mut dsv)),
             )?;
-            checked(
-                "surface previous depth SRV",
-                device.CreateShaderResourceView(&resource, Some(&srv_desc), Some(&mut srv)),
-            )?;
         }
         Ok(Self {
             submitted: Cell::new(None),
             resource,
             dsv: output(dsv, "surface DSV")?,
-            srv: output(srv, "surface SRV")?,
+            srv,
         })
     }
 }
@@ -221,10 +237,10 @@ impl Gpu {
             lighting.map(|(o, _)| o.mask.view.clone()),
         ];
         let count = if lighting.is_some() { 4 } else { 2 };
-        current.submitted.set(None);
         if let Some((o, _)) = lighting {
-            o.invalidate();
+            o.invalidate()?;
         }
+        current.submitted.set(None);
         self.pipe.bind(context, index);
         self.pipe.bind_pixel_constants(context, index);
         // SAFETY: these two/four distinct same-size MRTs are owned by this device. First-pass shader has
@@ -247,17 +263,26 @@ impl Gpu {
             }
             context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
             context.PSSetShaderResources(0, Some(&[None]));
-            context.CopyResource(&self.normal.read, &self.normal.gpu);
-            context.CopyResource(&self.motion.read, &self.motion.gpu);
+            if lighting.is_none() {
+                context.CopyResource(&self.normal.read, &self.normal.gpu);
+                context.CopyResource(&self.motion.read, &self.motion.gpu);
+            }
         }
         let stamp = Stamp {
             generation: self.generation,
             frame: pose.id,
         };
         if let Some((o, case)) = lighting {
-            o.finish(context, current, stamp, case);
+            o.record(current, stamp, case)?;
         }
         current.submitted.set(Some(stamp));
+        if let Some((o, case)) = lighting
+            && let Err(error) = lit::stage_inputs(context, self, current, pose, case)
+        {
+            o.invalidate()?;
+            current.submitted.set(None);
+            return Err(error);
+        }
         Ok(())
     }
 }

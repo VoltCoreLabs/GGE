@@ -146,3 +146,40 @@ fn cli_wet_scene_qualifies_five_coherent_outputs_and_fixed_camera_relight() {
     assert!(lines[1].contains("frame=2 light=key") && lines[2].contains("frame=2 light=raking"));
     assert!(lines[2].contains("fixed_camera_nonlight_bytes_equal=163840"));
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn cli_frame_inputs_expose_fixed_clock_and_never_advertise_game_buffers() {
+    let out = Command::new(EXE)
+        .current_dir(std::env::temp_dir())
+        .args(["--warp", "--offscreen-only"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<_> = raw
+        .lines()
+        .filter(|l| l.starts_with("PASS frame-inputs "))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert!(
+        lines[0].contains("tick=0/60 delta_ticks=none previous_frame=none")
+            && lines[0].contains("motion_vectors=unavailable")
+    );
+    for line in &lines[1..] {
+        assert!(
+            line.contains("tick=1/60 delta_ticks=1 previous_frame=1")
+                && line.contains("motion_vectors=per-pixel-validity")
+        );
+    }
+    assert!(lines[1].contains("submission=2") && lines[2].contains("submission=3"));
+    for line in lines {
+        assert!(line.contains(
+            "game_pre_ui=unavailable general_materials=unavailable transparent=unavailable"
+        ));
+    }
+}

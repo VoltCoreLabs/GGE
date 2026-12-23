@@ -37,3 +37,19 @@ the observed lit water must change. The clear sky isn't invented geometry. Indep
 ray/plane tests intentionally exclude silhouette / texel ambiguities and nearly coincident
 surfaces. World-space materials here are opaque diagnostics, not finished water shading,
 transparency, GTA lighting integration, timing or an FPS claim.
+
+### Native frame-input adapter
+
+The synthetic wet-scene producer exposes borrowed shader-resource views for linear Rec.709
+HDR, regular LH/D3D depth, world normals, temporal status and visible-water tags. Software
+validates each role against its actual owner texture/view/device, one base mip, dimensions,
+frame/generation and producer submission before the five readback copies start. The adapter
+rejects stale handles even if the same logical frame is redrawn with the same lamp. Motion
+vectors and previous camera are absent on the first frame; the status texture still exists.
+No gameplay buffer, transparent composition, broad material set or displayed color is implied.
+
+The ordinary executable uses the adapter and the inverse of its uploaded camera transform to
+reconstruct a known point from native D32. Scenario ticks 0 and 1 belong to a scripted 60 Hz
+timeline; the independent relight replay stays on tick 1. This is neither measured time nor
+an FPS figure. Nonzero resized outputs require matching regenerated inputs; this scene is
+qualified at 64x64 and intentionally rejects rather than rescales other requested extents.

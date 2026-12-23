@@ -17,6 +17,8 @@ pub(crate) struct Effect {
     dependencies: Vec<String>,
     tunable_params: Vec<Tunable>,
     quality: Quality,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color_transform: Option<ColorTransform>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -102,6 +104,18 @@ struct Quality {
     levels: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct ColorTransform {
+    input_domain: String,
+    output_domain: String,
+    knee: f64,
+    white_point: f64,
+    shoulder_power: u8,
+    transfer: String,
+    alpha: String,
+}
+
 fn port(name: &str, format: &str, binding: Binding) -> Port {
     Port {
         name: name.into(),
@@ -159,6 +173,32 @@ pub(super) fn expected(layout: Layout) -> Effect {
             ],
             vec![base_rt()],
             vec!["owned_color_ldr"],
+            "origin_zero_source_extent",
+            "off",
+            0,
+            0,
+        ),
+        Layout::PreviewSdr => (
+            "gge.reference.preview-sdr",
+            vec![port(
+                "pre_ui_scene_linear_rec709",
+                "R32G32B32A32_FLOAT",
+                Binding::ShaderResource {
+                    stage: "pixel".into(),
+                    slot: 0,
+                },
+            )],
+            vec![port(
+                "sdr_srgb_encoded",
+                "R8G8B8A8_UNORM",
+                Binding::RenderTarget { slot: 0 },
+            )],
+            vec![
+                "owned_pre_ui_scene_linear_rec709",
+                "matched_frame_resource_generation",
+                "explicit_linear_views_no_hardware_transfer",
+                "distinct_equal_extent_targets",
+            ],
             "origin_zero_source_extent",
             "off",
             0,
@@ -319,11 +359,20 @@ pub(super) fn expected(layout: Layout) -> Effect {
             vs_b0_bytes: b0,
             ps_b1_bytes: matches!(layout, Layout::LitWater).then_some(48),
         },
-        dependencies: if matches!(layout, Layout::LitWater) {
-            vec!["gge.d3d11.surface-motion.v1:surface_vs".into()]
-        } else {
-            vec![]
+        dependencies: match layout {
+            Layout::LitWater => vec!["gge.d3d11.surface-motion.v1:surface_vs".into()],
+            Layout::PreviewSdr => vec!["gge.d3d11.copy.v1:fullscreen_vs".into()],
+            _ => vec![],
         },
+        color_transform: matches!(layout, Layout::PreviewSdr).then(|| ColorTransform {
+            input_domain: "scene_linear_rec709_nonnegative".into(),
+            output_domain: "sdr_srgb_encoded_in_unorm".into(),
+            knee: 0.25,
+            white_point: 4.0,
+            shoulder_power: 5,
+            transfer: "iec_srgb_once".into(),
+            alpha: "straight_linear_passthrough_quantized_unorm8".into(),
+        }),
         tunable_params: vec![],
         quality: Quality {
             applicability: "not_applicable_reference_fixture".into(),

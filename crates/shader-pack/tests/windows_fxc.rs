@@ -333,3 +333,39 @@ fn lit_water_programs_match_source_and_existing_vertex_linkage() {
         assert!(!op("dcl_sampler"));
     }
 }
+
+#[test]
+fn actual_neutral_preview_rebuilds_matches_shipped_and_uses_no_sampler() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/post");
+    let sdk = sdk_fxc();
+    let scratch = tempdir().unwrap();
+    let out = scratch.path().join("preview");
+    let run = build_layout("build-preview-sdr", &sdk, &src, &out);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let name = "preview_sdr_ps.dxbc";
+    let built = dump_normalized(&sdk, &out.join(name));
+    let old = dump_normalized(&sdk, &src.join("preview-sdr-sm5").join(name));
+    let ops = shader_ops(&built, "ps_5_0");
+    assert!(ops.len() > 1);
+    assert_eq!(ops, shader_ops(&old, "ps_5_0"));
+    assert!(
+        built
+            .iter()
+            .any(|v| v == "// SceneLinear texture float4 2d t0 1")
+    );
+    assert!(
+        built
+            .iter()
+            .any(|v| v == "// SV_Target 0 xyzw 0 TARGET float xyzw")
+    );
+    assert!(ops.iter().any(|op| op.starts_with("ld_indexable(")));
+    assert!(ops.iter().any(|op| op.starts_with("round_ne ")));
+    assert!(
+        !ops.iter()
+            .any(|op| op.starts_with("dcl_sampler") || op.starts_with("dcl_constantbuffer"))
+    );
+}

@@ -117,3 +117,36 @@ fn arrays_cannot_stand_in_for_json_objects_and_duplicate_keys_remain_invalid() {
     assert_ne!(doubled, text);
     assert!(verify_scene_depth_slices(doubled.as_bytes(), VS, PS).is_err());
 }
+
+#[test]
+fn effect_record_cannot_be_a_positional_array() {
+    check_rejection(|m| {
+        let keys = [
+            "effect_id",
+            "effect_version",
+            "scope",
+            "author",
+            "license",
+            "inputs",
+            "outputs",
+            "requirements",
+            "dependencies",
+            "tunable_params",
+            "quality",
+        ];
+        let effect = &m["effect"];
+        m["effect"] = Value::Array(keys.iter().map(|k| effect[*k].clone()).collect());
+    });
+}
+
+#[test]
+fn reordered_named_records_and_whitespace_verify() {
+    let m: Value = serde_json::from_slice(MANIFEST).unwrap();
+    // Different root order; serde_json's Value maps use sorted nested keys without preserve_order.
+    let reordered = format!(
+        "{{\n \"shaders\":{}, \"effect\":{},\n \"abi\":{}, \"schema\":2 }}\n",
+        m["shaders"], m["effect"], m["abi"]
+    );
+    assert_ne!(reordered.as_bytes(), MANIFEST);
+    assert!(verify_scene_depth_slices(reordered.as_bytes(), VS, PS).is_ok());
+}

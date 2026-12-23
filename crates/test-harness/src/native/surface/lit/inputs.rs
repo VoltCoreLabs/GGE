@@ -199,8 +199,7 @@ impl<'a> FrameInputs<'a> {
     ) -> Result<Vec<ValidatedView<'_>>, String> {
         self.gate(req)?;
         let hdr = self.hdr_srv(req)?;
-        // SAFETY: this live context is owned by the synthetic fixture.
-        let dev = unsafe { ctx.GetDevice() }.map_err(|e| format!("frame context device: {e}"))?;
+        let dev = self.gpu.immediate_device(ctx)?;
         let mut out = Vec::with_capacity(CHANNELS.len());
         for (i, (v, wanted_kind)) in self.views.iter().zip(CHANNELS).enumerate() {
             let wanted = owned(self.gpu, self.o, self.slot, wanted_kind);
@@ -298,6 +297,7 @@ impl<'a> FrameInputs<'a> {
     }
     pub(super) fn probe(&self, ctx: &ID3D11DeviceContext, req: Request) -> Result<Report, String> {
         self.gate(req)?;
+        self.gpu.immediate_device(ctx)?;
         let (x, y) = (32u32, 42u32);
         let mut sampled = None;
         ReadMap::new(ctx, self.views[1].staging)?.rows_for_format(
@@ -404,6 +404,55 @@ mod tests {
         native::{create_device, descriptor, scene::Reset, texture},
         surface_model::POSES,
     };
+    #[test]
+    fn native_frame_rejects_same_device_deferred_before_callback_or_staging() {
+        let (device, ctx, _) = create_device(&Options {
+            warp: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut deferred = None;
+        // SAFETY: this test owns both contexts; never execute nor submit a deferred command list.
+        unsafe {
+            device
+                .CreateDeferredContext(0, Some(&mut deferred))
+                .unwrap()
+        };
+        let deferred = deferred.unwrap();
+        assert_eq!(unsafe { deferred.GetType() }, D3D11_DEVICE_CONTEXT_DEFERRED);
+        let gpu = Gpu::for_scene(&device, NonZeroU64::MIN, SceneSet::WithWater).unwrap();
+        let slot = DepthSlot::new(&device).unwrap();
+        let _reset = Reset(&ctx);
+        gpu.draw_inner(&ctx, 0, &slot, None, Some(Case::Key))
+            .unwrap();
+        let req = request(&gpu, POSES[0]);
+        let frame = FrameInputs::acquire(&gpu, &slot, POSES[0], Case::Key, req).unwrap();
+        let called = std::cell::Cell::new(false);
+        let admission = frame.with_current_views(&deferred, req, |_, _, _| {
+            called.set(true);
+            Ok(())
+        });
+        assert!(
+            matches!(admission,Err(ref reason) if reason.contains("owned immediate"))
+                && !called.get(),
+            "same-device deferred admission={admission:?}, callback_called={}",
+            called.get()
+        );
+        assert!(
+            frame
+                .stage(&deferred, req)
+                .unwrap_err()
+                .contains("owned immediate")
+        );
+        assert!(matches!(frame.probe(&deferred,req),Err(e) if e.contains("owned immediate")));
+        assert!(
+            gpu.draw_inner(&deferred, 0, &slot, None, Some(Case::Key))
+                .unwrap_err()
+                .contains("owned immediate")
+        );
+        frame.stage(&ctx, req).unwrap();
+        frame.probe(&ctx, req).unwrap();
+    }
     #[test]
     fn native_packet_rejects_stale_same_frame_foreign_roles_device_and_resize() {
         let (device, ctx, _) = create_device(&Options {

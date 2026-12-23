@@ -176,6 +176,34 @@ impl Gpu {
         })
     }
 
+    /// Every synchronous draw/readback belongs to this specific device's immediate context.
+    /// A deferred context can share its device but would only record CopyResource commands.
+    fn immediate_device(&self, ctx: &ID3D11DeviceContext) -> Result<ID3D11Device, String> {
+        use windows::core::{IUnknown, Interface};
+        // SAFETY: all queried COM objects are live; getters return owned references.
+        let owner = unsafe { self.normal.gpu.GetDevice() }
+            .map_err(|e| format!("frame texture device: {e}"))?;
+        let supplied =
+            unsafe { ctx.GetDevice() }.map_err(|e| format!("frame context device: {e}"))?;
+        if owner != supplied {
+            return Err("different native device for frame input".into());
+        }
+        if unsafe { ctx.GetType() } != D3D11_DEVICE_CONTEXT_IMMEDIATE {
+            return Err("frame requires its owned immediate context".into());
+        }
+        let immediate = unsafe { owner.GetImmediateContext() }
+            .map_err(|e| format!("owned immediate context: {e}"))?;
+        let known = immediate
+            .cast::<IUnknown>()
+            .map_err(|e| format!("immediate identity: {e}"))?;
+        let actual = ctx
+            .cast::<IUnknown>()
+            .map_err(|e| format!("caller context identity: {e}"))?;
+        if known != actual {
+            return Err("frame requires its owned immediate context identity".into());
+        }
+        Ok(owner)
+    }
     fn draw(
         &self,
         context: &ID3D11DeviceContext,
@@ -193,6 +221,7 @@ impl Gpu {
         previous: Option<&DepthSlot>,
         light: Option<lit::Case>,
     ) -> Result<(), String> {
+        self.immediate_device(context)?;
         if self.lit.is_some() != light.is_some() {
             return Err("lighting configuration does not match fixture".into());
         }

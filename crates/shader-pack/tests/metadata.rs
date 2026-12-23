@@ -81,3 +81,39 @@ fn reference_fixtures_do_not_claim_user_tunables_or_advanced_effect_capabilities
     assert_eq!(s["outputs"][1]["binding"]["kind"], "depth_stencil");
     assert_eq!(s["outputs"].as_array().unwrap().len(), 2); // color + native depth, no normal/motion MRTs
 }
+
+#[test]
+fn arrays_cannot_stand_in_for_json_objects_and_duplicate_keys_remain_invalid() {
+    check_rejection(|m| {
+        let r = &m["effect"]["requirements"];
+        let keys = [
+            "api",
+            "min_feature_level",
+            "shader_model",
+            "capabilities",
+            "topology",
+            "samples",
+            "viewport",
+            "culling",
+            "blending",
+            "depth",
+            "vertex_stride_bytes",
+            "vs_b0_bytes",
+        ];
+        let positional = keys.iter().map(|k| r[*k].clone()).collect::<Vec<_>>();
+        m["effect"]["requirements"] = Value::Array(positional);
+    });
+    check_rejection(|m| {
+        let p = &m["effect"]["inputs"][0];
+        let encoded = json!([p["name"], p["format"], p["binding"]]);
+        m["effect"]["inputs"][0] = encoded;
+    });
+    let text = std::str::from_utf8(MANIFEST).unwrap();
+    let doubled = text.replacen(
+        "\"effect_version\": \"1.0.0\"",
+        "\"effect_version\": \"bad\", \"effect_version\": \"1.0.0\"",
+        1,
+    );
+    assert_ne!(doubled, text);
+    assert!(verify_scene_depth_slices(doubled.as_bytes(), VS, PS).is_err());
+}

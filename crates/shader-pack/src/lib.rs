@@ -221,20 +221,30 @@ fn parse_manifest(bytes: &[u8], layout: Layout) -> Result<Manifest, PackError> {
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(PackError("manifest exceeds limit".into()));
     }
-    // Inspect the version before decoding required v2 fields so old installs get a useful error.
-    #[derive(Deserialize)]
-    struct Header {
-        schema: u32,
-    }
+    // Inspect the version first; a pre-v2 installation must get the actual version error.
     let invalid = |e: serde_json::Error| PackError(format!("invalid manifest: {e}"));
-    let v: Header = serde_json::from_slice(bytes).map_err(invalid)?;
-    if v.schema != MANIFEST_SCHEMA {
+    let wire: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid)?;
+    let v = wire
+        .as_object()
+        .and_then(|o| o.get("schema"))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            PackError("manifest must be a named object with an integer schema".into())
+        })?;
+    if v != u64::from(MANIFEST_SCHEMA) {
         return Err(PackError(format!(
-            "unsupported shader manifest schema {}; expected {}",
-            v.schema, MANIFEST_SCHEMA
+            "unsupported shader manifest schema {v}; expected {MANIFEST_SCHEMA}"
         )));
     }
+    // Parse the original input, not Value, so duplicate fields are still rejected. Serde's
+    // derived named structs also accept positional sequences; our wire contract is narrower.
+    // The full bounded shape comparison rejects such arrays at every nesting level.
     let m: Manifest = serde_json::from_slice(bytes).map_err(invalid)?;
+    if wire != serde_json::to_value(&m).map_err(invalid)? {
+        return Err(PackError(
+            "manifest record shapes must use named JSON objects".into(),
+        ));
+    }
     if m.abi != layout.abi() {
         return Err(PackError("unsupported bundle ABI".into()));
     }

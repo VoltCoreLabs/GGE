@@ -1,0 +1,264 @@
+{
+  "schema": 2,
+  "abi": "gge.d3d11.auto-exposure.v1",
+  "effect": {
+    "effect_id": "gge.reference.auto-exposure",
+    "effect_version": "1.0.0",
+    "scope": "owned_synthetic_fixture",
+    "author": "GGE contributors",
+    "license": "MIT",
+    "inputs": [
+      {
+        "name": "pre_ui_scene_linear_rec709",
+        "format": "R32G32B32A32_FLOAT",
+        "binding": {
+          "kind": "program_resource",
+          "stage": "compute",
+          "slot": 0,
+          "program": "exposure_histogram_cs"
+        }
+      },
+      {
+        "name": "prior_exposure_state",
+        "format": "R32G32B32A32_FLOAT",
+        "binding": {
+          "kind": "program_resource",
+          "stage": "compute",
+          "slot": 1,
+          "program": "exposure_adapt_cs"
+        }
+      },
+      {
+        "name": "pre_ui_scene_linear_rec709",
+        "format": "R32G32B32A32_FLOAT",
+        "binding": {
+          "kind": "program_resource",
+          "stage": "pixel",
+          "slot": 0,
+          "program": "exposure_preview_ps"
+        }
+      },
+      {
+        "name": "new_exposure_state",
+        "format": "R32G32B32A32_FLOAT",
+        "binding": {
+          "kind": "program_resource",
+          "stage": "pixel",
+          "slot": 1,
+          "program": "exposure_preview_ps"
+        }
+      },
+      {
+        "name": "bounded_luminance_histogram",
+        "format": "R32_UINT[256]",
+        "binding": {
+          "kind": "program_resource",
+          "stage": "compute",
+          "slot": 0,
+          "program": "exposure_reset_cs"
+        }
+      },
+      {
+        "name": "range",
+        "format": "FLOAT4",
+        "binding": {
+          "kind": "program_constant_field",
+          "stage": "compute",
+          "slot": 0,
+          "program": "exposure_reset_cs",
+          "offset_bytes": 0
+        }
+      },
+      {
+        "name": "timing",
+        "format": "FLOAT4",
+        "binding": {
+          "kind": "program_constant_field",
+          "stage": "compute",
+          "slot": 0,
+          "program": "exposure_reset_cs",
+          "offset_bytes": 16
+        }
+      },
+      {
+        "name": "bounded_luminance_histogram",
+        "format": "R32_UINT[256]",
+        "binding": {
+          "kind": "program_resource",
+          "stage": "compute",
+          "slot": 0,
+          "program": "exposure_adapt_cs"
+        }
+      },
+      {
+        "name": "range",
+        "format": "FLOAT4",
+        "binding": {
+          "kind": "program_constant_field",
+          "stage": "compute",
+          "slot": 0,
+          "program": "exposure_adapt_cs",
+          "offset_bytes": 0
+        }
+      },
+      {
+        "name": "timing",
+        "format": "FLOAT4",
+        "binding": {
+          "kind": "program_constant_field",
+          "stage": "compute",
+          "slot": 0,
+          "program": "exposure_adapt_cs",
+          "offset_bytes": 16
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "name": "bounded_luminance_histogram",
+        "format": "R32_UINT[256]",
+        "binding": {
+          "kind": "program_uav",
+          "program": "exposure_histogram_cs",
+          "slot": 0
+        }
+      },
+      {
+        "name": "reset_state",
+        "format": "R32G32B32A32_FLOAT[1x1]",
+        "binding": {
+          "kind": "program_uav",
+          "program": "exposure_reset_cs",
+          "slot": 0
+        }
+      },
+      {
+        "name": "adapted_state",
+        "format": "R32G32B32A32_FLOAT[1x1]",
+        "binding": {
+          "kind": "program_uav",
+          "program": "exposure_adapt_cs",
+          "slot": 0
+        }
+      },
+      {
+        "name": "sdr_srgb_encoded",
+        "format": "R8G8B8A8_UNORM",
+        "binding": {
+          "kind": "render_target",
+          "slot": 0
+        }
+      }
+    ],
+    "requirements": {
+      "api": "D3D11",
+      "min_feature_level": "11_0",
+      "shader_model": "5_0",
+      "capabilities": [
+        "owned_pre_ui_scene_linear_rec709",
+        "valid_frame_and_monotonic_submission_clock",
+        "bounded_4096_extent_per_axis",
+        "256_log2_bins_-12_12",
+        "trim_5_percent_per_tail",
+        "previous_state_only_on_adapt",
+        "separate_uav_srv_no_readback",
+        "distinct_equal_extent_preview"
+      ],
+      "topology": "compute_then_triangle_list",
+      "samples": 1,
+      "viewport": "origin_zero_source_extent",
+      "culling": "none",
+      "blending": "off",
+      "depth": "off",
+      "vertex_stride_bytes": 0,
+      "vs_b0_bytes": 0
+    },
+    "dependencies": [
+      "gge.d3d11.copy.v1:fullscreen_vs"
+    ],
+    "tunable_params": [
+      {
+        "name": "middle_gray",
+        "default": 0.18,
+        "min": 0.01,
+        "max": 1.0,
+        "unit": "linear_relative"
+      },
+      {
+        "name": "min_ev",
+        "default": -6.0,
+        "min": -12.0,
+        "max": 0.0,
+        "unit": "stops"
+      },
+      {
+        "name": "max_ev",
+        "default": 6.0,
+        "min": 0.0,
+        "max": 12.0,
+        "unit": "stops"
+      },
+      {
+        "name": "brighten_half_life",
+        "default": 1.0,
+        "min": 0.01,
+        "max": 16.0,
+        "unit": "seconds"
+      },
+      {
+        "name": "darken_half_life",
+        "default": 0.25,
+        "min": 0.01,
+        "max": 16.0,
+        "unit": "seconds"
+      }
+    ],
+    "quality": {
+      "applicability": "not_applicable_reference_fixture",
+      "levels": []
+    },
+    "color_transform": {
+      "input_domain": "scene_linear_rec709_nonnegative",
+      "output_domain": "sdr_srgb_encoded_in_unorm",
+      "knee": 0.25,
+      "white_point": 4.0,
+      "shoulder_power": 5,
+      "transfer": "iec_srgb_once",
+      "alpha": "straight_linear_passthrough_quantized_unorm8"
+    }
+  },
+  "shaders": [
+    {
+      "id": "exposure_histogram_cs",
+      "entry": "CSHistogram",
+      "profile": "cs_5_0",
+      "file": "exposure_histogram_cs.dxbc",
+      "bytes": 1784,
+      "sha256": "2c7c03b3c78f01228b5febe125d7eea83d9ed0b718455f9df4309c8d04eb5948"
+    },
+    {
+      "id": "exposure_reset_cs",
+      "entry": "CSReset",
+      "profile": "cs_5_0",
+      "file": "exposure_reset_cs.dxbc",
+      "bytes": 2748,
+      "sha256": "54242118211da6914a5a3df6d60d3ccf2b10808fadc51f3ac8dd7cf9894aa524"
+    },
+    {
+      "id": "exposure_adapt_cs",
+      "entry": "CSAdapt",
+      "profile": "cs_5_0",
+      "file": "exposure_adapt_cs.dxbc",
+      "bytes": 3560,
+      "sha256": "46aafb30f2b4bc24664e74027dd3533dbc326a10273d8eb899e28be7ee27d536"
+    },
+    {
+      "id": "exposure_preview_ps",
+      "entry": "PSExposedSDR",
+      "profile": "ps_5_0",
+      "file": "exposure_preview_ps.dxbc",
+      "bytes": 2536,
+      "sha256": "1849cae7eb72d0a62d44826bed89cfcab86e4f0eabbc03e8f538b575dc6d824c"
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 //! Small owned validation context. No HWND, game API, runtime compiler or shared context.
+pub mod light;
 use gge_shader_pack::preview::{View, ViewFormat};
 use std::num::NonZeroU64;
 use windows::Win32::{
@@ -229,7 +230,7 @@ impl Gpu {
         };
         Ok((take(v, "VS")?, take(p, "PS")?))
     }
-    pub fn viewport(&self) -> R<()> {
+    pub fn fullscreen_raster(&self) -> R<ID3D11RasterizerState> {
         let rd = D3D11_RASTERIZER_DESC {
             FillMode: D3D11_FILL_SOLID,
             CullMode: D3D11_CULL_NONE,
@@ -239,9 +240,11 @@ impl Gpu {
         let mut rs = None;
         // SAFETY: valid D3D11 state on a new private context with real target dimensions.
         unsafe { self.device.CreateRasterizerState(&rd, Some(&mut rs))? };
-        let raster = take(rs, "raster")?;
+        take(rs, "raster")
+    }
+    pub fn bind_viewport(&self, raster: &ID3D11RasterizerState) {
         unsafe {
-            self.ctx.RSSetState(&raster);
+            self.ctx.RSSetState(raster);
             self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: W as f32,
                 Height: H as f32,
@@ -251,6 +254,9 @@ impl Gpu {
             self.ctx
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
         };
+    }
+    pub fn viewport(&self) -> R<()> {
+        self.bind_viewport(&self.fullscreen_raster()?);
         Ok(())
     }
 }

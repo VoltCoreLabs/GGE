@@ -960,6 +960,13 @@ name = "gge-core"
 version = "0.1.0"
 
 [[package]]
+name = "gge-gfx-d3d11"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "gge-manager"
 version = "0.1.0"
 dependencies = [

@@ -1,4 +1,5 @@
 //! Independent, original auxiliary-buffer scene. These are synthetic inputs, never a game G-buffer.
+pub(super) mod lit;
 use super::{
     ReadMap, checked, descriptor, output,
     scene::{Pipeline, Reset, VertexSignature},
@@ -6,7 +7,7 @@ use super::{
 };
 use crate::{
     scene_model::SIZE,
-    surface_model::{POSES, Pose, Reason, Surface, expected, mesh},
+    surface_model::{POSES, Pose, Reason, SceneSet, Surface, expected_for, mesh_for},
 };
 use std::{cell::Cell, num::NonZeroU64};
 use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
@@ -25,8 +26,11 @@ struct Target {
 }
 impl Target {
     fn new(device: &ID3D11Device) -> Result<Self, String> {
+        Self::with_format(device, DXGI_FORMAT_R32G32B32A32_FLOAT)
+    }
+    fn with_format(device: &ID3D11Device, format: DXGI_FORMAT) -> Result<Self, String> {
         let desc = D3D11_TEXTURE2D_DESC {
-            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Format: format,
             ..descriptor(SIZE.0, SIZE.1)
         };
         let gpu = texture(device, &desc)?;
@@ -106,6 +110,8 @@ impl DepthSlot {
 }
 
 struct Gpu {
+    set: SceneSet,
+    lit: Option<lit::Outputs>,
     generation: NonZeroU64,
     pipe: Pipeline,
     history_ps: ID3D11PixelShader,
@@ -114,27 +120,39 @@ struct Gpu {
 }
 impl Gpu {
     fn new(device: &ID3D11Device, generation: NonZeroU64) -> Result<Self, String> {
+        Self::for_scene(device, generation, SceneSet::Dry)
+    }
+    fn for_scene(
+        device: &ID3D11Device,
+        generation: NonZeroU64,
+        set: SceneSet,
+    ) -> Result<Self, String> {
         let pack = gge_shader_pack::verify_surface_motion_slices(MANIFEST, VS, PS_FIRST, PS_PREV)
             .map_err(|e| format!("embedded surface-motion bundle: {e}"))?;
+        let (first_bytes, history_bytes) = match set {
+            SceneSet::Dry => (pack.surface_no_history_ps, pack.surface_history_ps),
+            SceneSet::WithWater => lit::programs()?,
+        };
+        let lit = (set == SceneSet::WithWater)
+            .then(|| lit::Outputs::new(device))
+            .transpose()?;
         let pipe = Pipeline::from_abi(
             device,
             pack.surface_vs,
-            pack.surface_no_history_ps,
+            first_bytes,
             VertexSignature::PositionNormal,
-            &mesh(),
+            &mesh_for(set),
             [POSES[0].uniform().bytes(), POSES[1].uniform().bytes()],
         )?;
         let mut ps = None;
         // SAFETY: owned, verified PS bytecode and live COM out slot; no runtime shader compiler.
         checked("surface history PS", unsafe {
-            device.CreatePixelShader(
-                pack.surface_history_ps,
-                None::<&ID3D11ClassLinkage>,
-                Some(&mut ps),
-            )
+            device.CreatePixelShader(history_bytes, None::<&ID3D11ClassLinkage>, Some(&mut ps))
         })?;
         Ok(Self {
             generation,
+            set,
+            lit,
             pipe,
             history_ps: output(ps, "surface history PS")?,
             normal: Target::new(device)?,
@@ -149,6 +167,20 @@ impl Gpu {
         current: &DepthSlot,
         previous: Option<&DepthSlot>,
     ) -> Result<(), String> {
+        self.draw_inner(context, index, current, previous, None)
+    }
+    fn draw_inner(
+        &self,
+        context: &ID3D11DeviceContext,
+        index: usize,
+        current: &DepthSlot,
+        previous: Option<&DepthSlot>,
+        light: Option<lit::Case>,
+    ) -> Result<(), String> {
+        if self.lit.is_some() != light.is_some() {
+            return Err("lighting configuration does not match fixture".into());
+        }
+        let lighting = self.lit.as_ref().zip(light);
         let pose = *POSES
             .get(index)
             .ok_or("surface pose index outside fixture")?;
@@ -182,10 +214,20 @@ impl Gpu {
                 );
             }
         }
+        let targets = [
+            Some(self.normal.view.clone()),
+            Some(self.motion.view.clone()),
+            lighting.map(|(o, _)| o.hdr.view.clone()),
+            lighting.map(|(o, _)| o.mask.view.clone()),
+        ];
+        let count = if lighting.is_some() { 4 } else { 2 };
         current.submitted.set(None);
+        if let Some((o, _)) = lighting {
+            o.invalidate();
+        }
         self.pipe.bind(context, index);
         self.pipe.bind_pixel_constants(context, index);
-        // SAFETY: the two distinct same-size MRTs are owned by this device. First-pass shader has
+        // SAFETY: these two/four distinct same-size MRTs are owned by this device. First-pass shader has
         // no history SRV in its signature. On the second pass prev is a separately allocated,
         // completed first-frame depth, never the active DSV. Clear all owned bindings before copies.
         unsafe {
@@ -193,27 +235,29 @@ impl Gpu {
             if previous.is_some() {
                 context.PSSetShader(&self.history_ps, None);
             }
-            context.OMSetRenderTargets(
-                Some(&[
-                    Some(self.normal.view.clone()),
-                    Some(self.motion.view.clone()),
-                ]),
-                &current.dsv,
-            );
+            context.OMSetRenderTargets(Some(&targets[..count]), &current.dsv);
             context.ClearRenderTargetView(&self.normal.view, &[0.; 4]);
             context.ClearRenderTargetView(&self.motion.view, &[0.; 4]);
             context.ClearDepthStencilView(&current.dsv, D3D11_CLEAR_DEPTH.0, 1.0, 0);
-            context.Draw(3, 0);
-            context.Draw(6, 3);
+            if let Some((o, case)) = lighting {
+                o.clear_and_draw(context, case);
+            } else {
+                context.Draw(3, 0);
+                context.Draw(6, 3);
+            }
             context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
             context.PSSetShaderResources(0, Some(&[None]));
             context.CopyResource(&self.normal.read, &self.normal.gpu);
             context.CopyResource(&self.motion.read, &self.motion.gpu);
         }
-        current.submitted.set(Some(Stamp {
+        let stamp = Stamp {
             generation: self.generation,
             frame: pose.id,
-        }));
+        };
+        if let Some((o, case)) = lighting {
+            o.finish(context, current, stamp, case);
+        }
+        current.submitted.set(Some(stamp));
         Ok(())
     }
 }
@@ -240,7 +284,7 @@ fn validate(context: &ID3D11DeviceContext, gpu: &Gpu, pose: Pose) -> Result<Rece
             DXGI_FORMAT_R32G32B32A32_FLOAT,
             |y, row| {
                 for (x, raw) in row.as_chunks::<16>().0.iter().enumerate() {
-                    let Some(sample) = expected(pose, x as u32, y) else {
+                    let Some(sample) = expected_for(gpu.set, pose, x as u32, y) else {
                         continue;
                     };
                     let got = texel(raw);
@@ -270,7 +314,7 @@ fn validate(context: &ID3D11DeviceContext, gpu: &Gpu, pose: Pose) -> Result<Rece
                     }
                     if !is_normal {
                         histogram[sample.reason as usize] += 1;
-                        if (x, y) == (12, 30) {
+                        if (x, y) == (12, 30) && sample.surface == Surface::Panel {
                             panel = Some(got);
                         }
                     }

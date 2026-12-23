@@ -22,7 +22,7 @@ pub(super) struct Pipeline {
     raster: ID3D11RasterizerState,
 }
 
-fn buffer(
+pub(super) fn buffer(
     device: &ID3D11Device,
     bind: D3D11_BIND_FLAG,
     data: &[u8],

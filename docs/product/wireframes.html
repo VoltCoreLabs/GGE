@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>GGE · Product wireframes</title>
+  <link rel="stylesheet" href="wireframes.css">
+  <script defer src="wireframes.js"></script>
+</head>
+<body>
+  <header class="proof">
+    <strong data-i="proof">Макет интерфейса</strong>
+    <nav aria-label="Макеты" data-navlabel="views">
+      <a href="#manager" id="link-manager" data-i="manager">Менеджер</a>
+      <a href="#overlay" id="link-overlay" data-i="overlay">Игровое меню</a>
+    </nav>
+    <button id="language" type="button" lang="en" aria-label="Switch to English">English</button>
+  </header>
+  <main>
+    <section id="manager" aria-labelledby="manager-title">
+      <div class="shell">
+        <aside>
+          <div class="brand"><span class="mark" aria-hidden="true">ƒ</span>GGE</div>
+          <p data-i="brandSub">Менеджер графики</p>
+          <div class="rail-nav" aria-label="Разделы макета" data-navlabel="sections" role="group">
+            <button type="button" class="selected" data-panel="home" aria-pressed="true" data-i="home">Главная</button>
+            <button type="button" data-panel="presets" aria-pressed="false" data-i="presets">Пресеты</button>
+          </div>
+          <div class="edition" lang="en">GTA V Legacy<br>Direct3D 11</div>
+        </aside>
+        <div class="desk">
+          <div class="desk-header"><div><p data-i="workspace">Локальная копия игры</p><h1 id="manager-title" data-i="managerHome">Главная</h1></div>
+          <span class="connection"><i aria-hidden="true"></i><span data-i="offline">Нет подключения</span></span></div>
+          <section id="home-panel" class="content" aria-labelledby="copy-title">
+            <div class="frame"><div class="frame-lines" aria-hidden="true"><i></i><i></i><i></i></div>
+              <p data-i="target">Сюжетный режим</p><h2 id="copy-title" data-i="choose">Копия игры не выбрана</h2>
+              <p data-i="chooseHelp">До проверки версии и файлов установка недоступна. Этот макет не читает диск.</p>
+            </div>
+            <div class="rows">
+              <div><span data-i="compat">Совместимость</span><strong data-i="notChecked">Не проверена</strong></div>
+              <div><span data-i="monitor">Производительность</span><strong data-i="noSession">Нет данных сессии</strong></div>
+            </div>
+            <button type="button" disabled data-i="install">Установить</button>
+          </section>
+          <section id="presets-panel" class="content" aria-labelledby="preset-title" hidden>
+            <h2 id="preset-title" data-i="localPreset">Локальный выбор</h2>
+            <p data-i="presetHelp">Выбор остаётся в макете до закрытия страницы. Без ответа движка настройки не применены.</p>
+            <div class="form-grid">
+              <label><span data-i="look">Вид изображения</span><select id="look"><option>Natural</option><option>Cinematic</option><option>Performance</option></select></label>
+              <label><span data-i="quality">Профиль качества</span><select id="quality"><option>Balanced</option><option>Performance</option><option>Quality</option><option>Ultra</option></select></label>
+            </div>
+            <div class="rows">
+              <div><span data-i="selection">Выбрано в макете</span><strong id="draft" aria-live="polite">Natural / Balanced</strong></div>
+              <div><span data-i="runtime">Состояние движка</span><strong data-i="unconfirmed">Не подтверждено</strong></div>
+            </div>
+            <div class="sample">
+              <label for="scenario" data-i="scenario">Сценарий ответа (макет)</label>
+              <select id="scenario">
+                <option value="offline" data-i="simOffline">Нет соединения</option>
+                <option value="pending" data-i="simPending">Запрос ожидает ответа</option>
+                <option value="conflict" data-i="simConflict">Другая ревизия</option>
+                <option value="applied" data-i="simApplied">Получен соответствующий ACK</option>
+              </select>
+              <p id="receipt" role="status"></p>
+            </div>
+            <button type="button" disabled data-i="apply">Применить в игре</button>
+          </section>
+        </div>
+      </div>
+    </section>
+    <section id="overlay" aria-labelledby="overlay-title" hidden>
+      <div class="film"><div class="native">
+        <div class="native-title"><div class="brand"><span class="mark" aria-hidden="true">ƒ</span>GGE</div>
+          <span class="connection"><i aria-hidden="true"></i><span data-i="noSnapshot">Нет снимка движка</span></span></div>
+        <h1 id="overlay-title" data-i="quick">Быстрые настройки</h1>
+        <p data-i="overlayHelp">Показано состояние без подтверждённых данных. Ни один эффект не считается включённым.</p>
+        <div class="rows">
+          <div><span data-i="master">Главный переключатель</span><strong data-i="unavailable">Недоступен</strong></div>
+          <div><span data-i="currentPreset">Активный пресет</span><strong data-i="unknown">Неизвестен</strong></div>
+          <div><span data-i="frameTime">Время кадра</span><strong data-i="notMeasured">Нет измерений</strong></div>
+        </div>
+        <details><summary data-i="why">Почему настройки недоступны?</summary><p data-i="reason">Нужны действительный снимок возможностей и текущая сессия. Сохранённый пресет не заменяет эти данные.</p></details>
+        <div class="native-foot"><span data-i="previewOnly">Прототип нативного меню</span><a href="#manager" data-i="back">К менеджеру</a></div>
+      </div></div>
+    </section>
+  </main>
+  <noscript>Для переключения макетов нужен JavaScript. / Enable JavaScript to switch wireframes.</noscript>
+</body>
+</html>

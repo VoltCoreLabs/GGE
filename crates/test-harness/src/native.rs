@@ -1,0 +1,198 @@
+use crate::Options;
+use crate::fixture::{FRAMES, Frame, HEIGHT, PATCH_H, PATCH_W, ROW_BYTES, WIDTH, row_offset};
+use windows::{
+    Win32::{
+        Foundation::HMODULE,
+        Graphics::{
+            Direct3D::{
+                D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+                D3D_FEATURE_LEVEL_11_1,
+            },
+            Direct3D11::*,
+            Dxgi::{
+                Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
+                DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice,
+            },
+        },
+    },
+    core::{Interface, Result as WinResult},
+};
+
+fn checked<T>(operation: &str, result: WinResult<T>) -> Result<T, String> {
+    result.map_err(|e| format!("{operation}: {e}"))
+}
+
+fn output<T>(value: Option<T>, operation: &str) -> Result<T, String> {
+    value.ok_or_else(|| format!("{operation}: successful call returned no COM object"))
+}
+
+fn descriptor(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
+    D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        ..Default::default()
+    }
+}
+
+fn texture(device: &ID3D11Device, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D, String> {
+    let mut out = None;
+    // SAFETY: single mip, no initial-data pointers, descriptor and COM out slot live through call.
+    checked("CreateTexture2D", unsafe {
+        device.CreateTexture2D(desc, None, Some(&mut out))
+    })?;
+    output(out, "CreateTexture2D")
+}
+
+fn view(
+    device: &ID3D11Device,
+    texture: &ID3D11Texture2D,
+) -> Result<ID3D11RenderTargetView, String> {
+    let mut out = None;
+    // SAFETY: the owned render texture is single-sample, typed RGBA8 and RTV-bindable on this device.
+    checked("CreateRenderTargetView", unsafe {
+        device.CreateRenderTargetView(texture, None, Some(&mut out))
+    })?;
+    output(out, "CreateRenderTargetView")
+}
+
+struct ReadMap<'a> {
+    context: &'a ID3D11DeviceContext,
+    staging: &'a ID3D11Texture2D,
+    data: D3D11_MAPPED_SUBRESOURCE,
+}
+
+impl<'a> ReadMap<'a> {
+    fn new(context: &'a ID3D11DeviceContext, staging: &'a ID3D11Texture2D) -> Result<Self, String> {
+        let mut data = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: this is our CPU_READ staging texture with one subresource; no other active map.
+        // The blocking Map is deliberate evidence collection, never part of a game render path.
+        checked("Map(READ)", unsafe {
+            context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut data))
+        })?;
+        Ok(Self {
+            context,
+            staging,
+            data,
+        })
+    }
+
+    fn validate(&self, frame: Frame) -> Result<(), String> {
+        if self.data.pData.is_null() {
+            return Err("Map returned null pData".into());
+        }
+        for y in 0..HEIGHT {
+            let offset = row_offset(self.data.RowPitch as usize, y)?;
+            // SAFETY: this successful map remains active through &self. The owned staging texture
+            // is WIDTH x HEIGHT RGBA8, fully initialized by CopyResource. D3D11 guarantees
+            // RowPitch bytes between row starts. Do not construct a slice containing padding.
+            let row = unsafe {
+                std::slice::from_raw_parts(self.data.pData.cast::<u8>().add(offset), ROW_BYTES)
+            };
+            frame.validate_row(y, row)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ReadMap<'_> {
+    fn drop(&mut self) {
+        // SAFETY: constructed only after successful Map. No borrowed row escapes validate.
+        unsafe { self.context.Unmap(self.staging, 0) }
+    }
+}
+
+pub(super) fn run(options: Options) -> Result<(), String> {
+    let driver = if options.warp {
+        D3D_DRIVER_TYPE_WARP
+    } else {
+        D3D_DRIVER_TYPE_HARDWARE
+    };
+    let label = if options.warp { "warp" } else { "hardware" };
+    let flags = if options.debug {
+        D3D11_CREATE_DEVICE_DEBUG
+    } else {
+        D3D11_CREATE_DEVICE_FLAG(0)
+    };
+    let (mut device, mut context, mut level) = (None, None, D3D_FEATURE_LEVEL_11_0);
+    // SAFETY: no foreign device or window. Out slots/feature-level slice are valid during creation.
+    checked(
+        &format!(
+            "D3D11CreateDevice(driver={label}, debug_layer={})",
+            options.debug
+        ),
+        unsafe {
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                driver,
+                HMODULE::default(),
+                flags,
+                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                Some(&mut level),
+                Some(&mut context),
+            )
+        },
+    )?;
+    let device = output(device, "D3D11CreateDevice(device)")?;
+    let context = output(context, "D3D11CreateDevice(immediate context)")?;
+    let dxgi: IDXGIDevice = checked("QueryInterface(IDXGIDevice)", device.cast())?;
+    // SAFETY: this live DXGI device owns its adapter; windows-rs manages returned COM refs.
+    let adapter: IDXGIAdapter1 = checked("GetAdapter", unsafe { dxgi.GetAdapter() })?
+        .cast()
+        .map_err(|e| format!("QueryInterface(IDXGIAdapter1): {e}"))?;
+    // SAFETY: adapter is still owned and windows-rs allocates the correctly typed out descriptor.
+    let info = checked("GetDesc1", unsafe { adapter.GetDesc1() })?;
+    let name = String::from_utf16_lossy(info.Description.split(|&v| v == 0).next().unwrap_or(&[]));
+    let software_adapter = info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+
+    let full = descriptor(WIDTH, HEIGHT);
+    let render = texture(&device, &full)?;
+    let patch = texture(&device, &descriptor(PATCH_W, PATCH_H))?;
+    let staging = texture(
+        &device,
+        &D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..full
+        },
+    )?;
+    let rtv = view(&device, &render)?;
+    let ink = view(&device, &patch)?;
+    for (index, frame) in FRAMES.into_iter().enumerate() {
+        let to_unorm = |bytes: [u8; 4]| bytes.map(|b| f32::from(b) / 255.0);
+        // SAFETY: single-threaded immediate context. All objects belong to our device. Copies use
+        // distinct, unmapped, compatible subresources. Both fixed marker rectangles fit in render.
+        unsafe {
+            context.ClearRenderTargetView(&rtv, &to_unorm(frame.base));
+            context.ClearRenderTargetView(&ink, &to_unorm(frame.ink));
+            context.CopySubresourceRegion(&render, 0, frame.left, frame.top, 0, &patch, 0, None);
+            context.CopyResource(&staging, &render);
+        }
+        ReadMap::new(&context, &staging)?
+            .validate(frame)
+            .map_err(|e| format!("frame {index}: {e}"))?;
+    }
+    // SAFETY: final query on the still-live device; report failure, not success, on removal.
+    checked("GetDeviceRemovedReason", unsafe {
+        device.GetDeviceRemovedReason()
+    })?;
+    println!(
+        "PASS offscreen-rgba8 driver={label} adapter={name:?} software_adapter={software_adapter} feature_level={:#x} debug_layer={} size={WIDTH}x{HEIGHT} frames={} verified_pixels={}",
+        level.0,
+        options.debug,
+        FRAMES.len(),
+        WIDTH as usize * HEIGHT as usize * FRAMES.len()
+    );
+    Ok(())
+}

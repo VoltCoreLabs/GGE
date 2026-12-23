@@ -313,3 +313,75 @@ fn four_distinct_programs_and_exact_closed_contract_are_required() {
         );
     }
 }
+
+#[test]
+fn cut_resets_filter_but_cannot_rewind_received_clock_or_retime_same_frame() {
+    let (t, v) = origin();
+    let s = Settings::default();
+    let history = Some(run(t, v, s, None).unwrap().submitted());
+    let cut = Tick {
+        camera_cut: true,
+        submission: nz(21),
+        ..t
+    };
+    let next = FrameKey {
+        frame_id: nz(10),
+        ..t.frame
+    };
+    let backwards = run(
+        Tick {
+            frame: next,
+            clock_ns: t.clock_ns - 1,
+            ..cut
+        },
+        v,
+        s,
+        history,
+    );
+    let retimed = run(
+        Tick {
+            clock_ns: t.clock_ns + 1,
+            ..cut
+        },
+        v,
+        s,
+        history,
+    );
+    assert!(
+        matches!(backwards, Err(Refusal::StaleTime))
+            && matches!(retimed, Err(Refusal::InconsistentFrameClock)),
+        "backward-cut={backwards:?}; retimed-same-frame-cut={retimed:?}"
+    );
+    assert_eq!(run(cut, v, s, history).unwrap().mode, Mode::Reset);
+    assert_eq!(
+        run(
+            Tick {
+                frame: next,
+                clock_ns: t.clock_ns + 1,
+                ..cut
+            },
+            v,
+            s,
+            history
+        )
+        .unwrap()
+        .mode,
+        Mode::Reset
+    );
+    assert_eq!(
+        run(
+            Tick {
+                frame: next,
+                camera_epoch: nz(4),
+                clock_ns: 0,
+                ..cut
+            },
+            v,
+            s,
+            history
+        )
+        .unwrap()
+        .mode,
+        Mode::Reset
+    );
+}

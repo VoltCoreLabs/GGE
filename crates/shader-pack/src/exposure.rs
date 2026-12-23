@@ -136,7 +136,8 @@ pub fn plan(
         {
             return Err(Refusal::StaleSubmission);
         }
-        if tick.camera_epoch == p.tick.camera_epoch && !tick.camera_cut {
+        // A cut invalidates image history, not time ordering in this camera epoch.
+        if tick.camera_epoch == p.tick.camera_epoch {
             let dt = tick
                 .clock_ns
                 .checked_sub(p.tick.clock_ns)
@@ -144,7 +145,11 @@ pub fn plan(
             if tick.frame.frame_id == p.tick.frame.frame_id && dt != 0 {
                 return Err(Refusal::InconsistentFrameClock);
             }
-            if dt <= MAX_DELTA_NS && source == p.source && settings == p.settings {
+            if !tick.camera_cut
+                && dt <= MAX_DELTA_NS
+                && source == p.source
+                && settings == p.settings
+            {
                 mode = Mode::Adapt {
                     delta_seconds: dt as f32 * 1.0e-9,
                 };

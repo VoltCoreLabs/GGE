@@ -100,6 +100,16 @@ fn exercise(driver: D3D_DRIVER_TYPE) -> R<()> {
         "replayed submission"
     );
     last.tick.submission = std::num::NonZeroU64::new(10).unwrap();
+    // A cut must not accept a different time for this same camera frame or a regressed tick.
+    let mut bad_cut = last;
+    bad_cut.tick.camera_cut = true;
+    bad_cut.tick.clock_ns += 1;
+    assert!(auto.submit(&g, &hdr, &out, bad_cut).is_err());
+    bad_cut.tick.frame.frame_id = std::num::NonZeroU64::new(9).unwrap();
+    bad_cut.evidence.as_mut().unwrap().frame = bad_cut.tick.frame;
+    bad_cut.tick.clock_ns = 1_749_999_999;
+    assert!(auto.submit(&g, &hdr, &out, bad_cut).is_err());
+    assert_eq!(auto.submitted, before);
     last.evidence = None;
     assert!(auto.submit(&g, &hdr, &out, last).is_err());
     last.enabled = false;

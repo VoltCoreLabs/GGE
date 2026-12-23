@@ -340,27 +340,43 @@ fn nonlight_bytes(ctx: &ID3D11DeviceContext, gpu: &Gpu) -> Result<Vec<u8>, Strin
 pub(in crate::native) fn exercise(
     device: &ID3D11Device,
     ctx: &ID3D11DeviceContext,
-) -> Result<[Receipt; 3], String> {
+    export: bool,
+) -> Result<([Receipt; 3], Vec<crate::export_scene::Captured>), String> {
     // A separate generation is important: dry-scene history isn't this wet scene's history.
     let gpu = Gpu::for_scene(device, NonZeroU64::new(2).unwrap(), SceneSet::WithWater)?;
     let (first, next) = (DepthSlot::new(device)?, DepthSlot::new(device)?);
     let _reset = Reset(ctx);
+    let pass = export
+        .then(|| crate::native::preview::Pass::new(device))
+        .transpose()?;
+    let mut captures = Vec::new();
+    let mut capture = |pose, slot: &DepthSlot, case: Case| -> Result<(), String> {
+        if let Some(pass) = &pass {
+            let req = inputs::request(&gpu, pose);
+            let packet = inputs::FrameInputs::acquire(&gpu, slot, pose, case, req)?;
+            captures.push(pass.capture(ctx, &packet, req)?);
+        }
+        Ok(())
+    };
     gpu.draw_inner(ctx, 0, &first, None, Some(Case::Key))?;
     let a = qualify(ctx, &gpu, &first, POSES[0], Case::Key)?;
+    capture(POSES[0], &first, Case::Key)?;
     if a.marker != [1, 0] {
         return Err("reference camera lost independent water occlusion probes".into());
     }
     gpu.draw_inner(ctx, 1, &next, Some(&first), Some(Case::Key))?;
     let b = qualify(ctx, &gpu, &next, POSES[1], Case::Key)?;
+    capture(POSES[1], &next, Case::Key)?;
     let prior = nonlight_bytes(ctx, &gpu)?;
     gpu.draw_inner(ctx, 1, &next, Some(&first), Some(Case::Raking))?;
     let mut c = qualify(ctx, &gpu, &next, POSES[1], Case::Raking)?;
+    capture(POSES[1], &next, Case::Raking)?;
     let after = nonlight_bytes(ctx, &gpu)?;
     if prior != after || b.water_xy != c.water_xy || (b.water_rgb[2] - c.water_rgb[2]).abs() < 0.5 {
         return Err("unmatched fixed-camera relight or no observed linear light response".into());
     }
     c.unchanged = Some(after.len());
-    Ok([a, b, c])
+    Ok(([a, b, c], captures))
 }
 
 #[cfg(test)]
@@ -411,6 +427,41 @@ mod tests {
             ctx.CopyResource(&o.hdr.read, &o.hdr.gpu);
         }
         assert!(matches!(check(),Err(e) if e.contains("HDR")));
+    }
+    #[test]
+    fn native_display_export_refuses_previous_submission_of_same_frame_and_lamp() {
+        let (device, ctx, _) = create_device(&Options {
+            warp: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let gpu = Gpu::for_scene(&device, NonZeroU64::MIN, SceneSet::WithWater).unwrap();
+        let slot = DepthSlot::new(&device).unwrap();
+        let pass = crate::native::preview::Pass::new(&device).unwrap();
+        let req = inputs::request(&gpu, POSES[0]);
+        let draw = || {
+            gpu.draw_inner(&ctx, 0, &slot, None, Some(Case::Key))
+                .unwrap()
+        };
+        let packet =
+            || inputs::FrameInputs::acquire(&gpu, &slot, POSES[0], Case::Key, req).unwrap();
+        draw();
+        let first = packet();
+        let (other_device, _, _) = create_device(&Options {
+            warp: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let other_pass = crate::native::preview::Pass::new(&other_device).unwrap();
+        assert!(
+            matches!(other_pass.capture(&ctx,&first,req),Err(e) if e.contains("another device"))
+        );
+        let a = pass.capture(&ctx, &first, req).unwrap();
+        draw(); // Same camera, logical frame, lamp and physical textures. New content ticket.
+        assert!(matches!(pass.capture(&ctx,&first,req),Err(e) if e.contains("stale frame")));
+        let b = pass.capture(&ctx, &packet(), req).unwrap();
+        assert_eq!(b.submission, a.submission + 1);
+        assert_eq!(b.rgba, a.rgba);
     }
     #[test]
     fn invalid_shader_material_preserves_every_mrt_and_depth_clear_byte() {

@@ -1011,6 +1011,7 @@ name = "gge-test-harness"
 version = "0.1.0"
 dependencies = [
  "gge-shader-pack",
+ "png",
  "windows",
 ]
 

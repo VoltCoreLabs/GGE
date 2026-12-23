@@ -53,3 +53,38 @@ reconstruct a known point from native D32. Scenario ticks 0 and 1 belong to a sc
 timeline; the independent relight replay stays on tick 1. This is neither measured time nor
 an FPS figure. Nonzero resized outputs require matching regenerated inputs; this scene is
 qualified at 64x64 and intentionally rejects rather than rescales other requested extents.
+
+### Opt-in PNGs of the same native scene
+
+On Windows x64, choose a **new folder inside an existing local directory you control**.
+Use a private parent where no other process or person is renaming or replacing directories. No output is
+written by the ordinary run, and the fixture never reads the desktop or starts GTA.
+
+```powershell
+$out = Join-Path $env:TEMP ('gge-native-scene-' + [guid]::NewGuid().ToString('N'))
+cargo run --locked -p gge-test-harness -- --export-scene $out
+```
+
+Open `01-camera-a-key.png` and `02-camera-b-key.png` to compare two camera poses. Compare
+the second image with `03-camera-b-raking.png` for the different light at the same pose and
+scenario tick. These 64×64 diagnostic shapes are not game footage or a production visual
+effect. Each PNG stores the native top-left scanlines, straight alpha (clear sky is transparent)
+and an sRGB tag. Its Source text records the matching device generation, frame, submission,
+camera, light and synthetic clock. Some viewers show a checkerboard behind transparent pixels.
+
+The draw reads the producer-verified linear Rec.709 HDR SRV from that submission, runs the
+shipped fullscreen VS and neutral SDR PS once into a distinct non-sRGB RGBA8 target, then
+compares every measured pixel with the same bound HDR resource (RGB ≤1 code, alpha exact).
+CPU readback is opt-in diagnostics, not a game-frame or profiling path. No new shaders, no
+screen capture and no FXC install are needed. Add `--warp` to explicitly run the software
+adapter, or `--debug-layer` when Windows Graphics Tools are installed.
+
+The exporter requires an absolute local drive path and checks each opened directory for
+reparse points. It rejects UNC/device path syntax, traversal, missing parents and an
+existing output directory. In stable paths, directory handles remain pinned through the
+writes. Creating the final directory and opening its handle are separate operations: this
+is not an atomic directory-identity guarantee against another writer replacing it in that
+interval. Do not select a shared or concurrently modified parent. All three images are
+rendered, verified and encoded before writing files. Each fixed filename is opened for
+exclusive creation, not replacement; an I/O failure can leave a new incomplete folder.
+If that happens, choose another new folder for the retry.

@@ -30,15 +30,20 @@ pub(crate) const FRAMES: [Frame; 2] = [
 ];
 
 /// The mapped allocation may have padding; only form a slice over initialized pixels.
-pub(crate) fn row_offset(pitch: usize, y: u32) -> Result<usize, &'static str> {
-    if y >= HEIGHT || pitch < ROW_BYTES {
+pub(crate) fn row_offset(
+    pitch: usize,
+    y: u32,
+    height: u32,
+    bytes: usize,
+) -> Result<usize, &'static str> {
+    if y >= height || bytes == 0 || pitch < bytes {
         return Err("invalid mapped row layout");
     }
     pitch
         .checked_mul(y as usize)
         .filter(|&offset| {
             offset
-                .checked_add(ROW_BYTES)
+                .checked_add(bytes)
                 .is_some_and(|end| end <= isize::MAX as usize)
         })
         .ok_or("mapped row offset overflow")
@@ -69,10 +74,13 @@ mod tests {
 
     #[test]
     fn native_stride_not_logical_width_controls_row_start() {
-        assert_eq!(row_offset(256, HEIGHT - 1), Ok(256 * (HEIGHT as usize - 1)));
-        assert!(row_offset(ROW_BYTES - 1, 0).is_err());
-        assert!(row_offset(ROW_BYTES, HEIGHT).is_err());
-        assert!(row_offset(usize::MAX, 1).is_err());
+        assert_eq!(
+            row_offset(256, HEIGHT - 1, HEIGHT, ROW_BYTES),
+            Ok(256 * (HEIGHT as usize - 1))
+        );
+        assert!(row_offset(ROW_BYTES - 1, 0, HEIGHT, ROW_BYTES).is_err());
+        assert!(row_offset(ROW_BYTES, HEIGHT, HEIGHT, ROW_BYTES).is_err());
+        assert!(row_offset(usize::MAX, 1, HEIGHT, ROW_BYTES).is_err());
     }
 
     #[test]

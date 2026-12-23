@@ -5,12 +5,13 @@ mod native;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "gge-test-harness [--warp] [--debug-layer]\nDefault: Windows x64 hardware D3D11. --warp explicitly selects software. No silent fallback.";
+const USAGE: &str = "gge-test-harness [--warp] [--debug-layer] [--offscreen-only]\nDefault: Windows x64 hardware D3D11. --warp explicitly selects software. No silent fallback. Default also exercises a hidden owned HWND; --offscreen-only runs no window test.";
 
 #[derive(Default)]
 struct Options {
     warp: bool,
     debug: bool,
+    offscreen_only: bool,
 }
 
 fn entry() -> Result<(), String> {
@@ -19,6 +20,7 @@ fn entry() -> Result<(), String> {
         match arg.to_str() {
             Some("--warp") if !options.warp => options.warp = true,
             Some("--debug-layer") if !options.debug => options.debug = true,
+            Some("--offscreen-only") if !options.offscreen_only => options.offscreen_only = true,
             Some("-h" | "--help") => {
                 println!("{USAGE}");
                 return Ok(());

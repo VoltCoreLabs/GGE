@@ -278,3 +278,15 @@ fn bounded_inputs_exact_limit_and_out_of_scope_observations() {
             .has_blockers()
     );
 }
+
+#[test]
+fn unrelated_prior_assets_are_neither_planned_nor_removed() {
+    let report = check(
+        &[intent(A)],
+        &[file(A, Observation::VerifiedAbsent)],
+        &[old("gge/previous/only.bin", OLD)],
+    )
+    .unwrap();
+    assert_eq!(report.decisions(), [Decision::New]);
+    assert!(!report.has_blockers());
+}

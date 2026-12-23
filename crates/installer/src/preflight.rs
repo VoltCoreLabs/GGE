@@ -148,6 +148,8 @@ fn index<T>(rows: &[T], path: impl Fn(&T) -> &str) -> Result<BTreeMap<String, &T
 
 /// Evaluates only explicit, bounded fixture evidence. A caller must treat any Err or
 /// blocking row as refusal of the entire plan, including otherwise eligible siblings.
+/// Prior-only assets outside the requested paths are not evaluated for removal or
+/// preservation. A blocker-free list is not an uninstall plan or full reconciliation.
 /// There is intentionally no installer, writer, or conversion to executable actions.
 pub fn plan(
     intents: &[AssetIntent<'_>],

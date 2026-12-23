@@ -6,10 +6,6 @@ rust-version = "1.99"
 license = "MIT"
 description = "Local desktop manager for GGE Legacy"
 
-# Temporary during independent development; integrated into the root Cargo workspace before PR.
-[workspace]
-resolver = "3"
-
 [target.'cfg(windows)'.dependencies]
 serde = { version = "=1.0.230", features = ["derive"] }
 tauri = { version = "=2.13.0", default-features = false, features = ["wry"] }

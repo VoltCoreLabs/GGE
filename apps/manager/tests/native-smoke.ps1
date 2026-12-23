@@ -1,6 +1,31 @@
 # Run in a signed-in Windows desktop session against a locally built release EXE.
-param([Parameter(Mandatory=$true)][string]$Exe, [switch]$ExerciseLanguage)
+[CmdletBinding(DefaultParameterSetName='Run')]
+param(
+    [Parameter(Mandatory,ParameterSetName='Run')][string]$Exe,
+    [Parameter(ParameterSetName='Run')][switch]$ExerciseLanguage,
+    [Parameter(Mandatory,ParameterSetName='Test')][switch]$ObserverSelfTest
+)
 $ErrorActionPreference = 'Stop'
+
+# Each set belongs to exactly one top-level HWND under the launched PID. Never
+# combine the version from one root with the disconnected state from another.
+function Select-ReceiptRoot($sets, [string]$expectedVersion, [string]$offline) {
+    for ($i=0; $i -lt $sets.Count; $i++) {
+        if ($sets[$i].Known -ccontains $expectedVersion -and $sets[$i].Known -ccontains $offline) {return $i}
+    }
+    return -1
+}
+if ($ObserverSelfTest) {
+    $v='1.2.3'; $offline='Движок не подключён'
+    $split=@([pscustomobject]@{Known=@($v)},[pscustomobject]@{Known=@($offline)})
+    if ((Select-ReceiptRoot $split $v $offline) -ne -1) {throw 'split roots must not satisfy the gate'}
+    $good=@([pscustomobject]@{Known=@('Веб-предпросмотр')},[pscustomobject]@{Known=@($v,$offline)})
+    if ((Select-ReceiptRoot $good $v $offline) -ne 1) {throw 'valid receipt in later owned root was missed'}
+    if ((Select-ReceiptRoot $good '2.0.0' $offline) -ne -1) {throw 'wrong version'}
+    if ((Select-ReceiptRoot $good $v 'Engine disconnected') -ne -1) {throw 'unexpected initial locale'}
+    Write-Output 'PASS observer only: split roots, later root, wrong version and locale. No native launch.'
+    return
+}
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $binary = Get-Item -LiteralPath $Exe
@@ -19,18 +44,48 @@ try {
     $owner = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty,$process.Id)
     $children = [Windows.Automation.TreeScope]::Children
     $desc = [Windows.Automation.TreeScope]::Descendants
-    $all = [Windows.Automation.Condition]::TrueCondition
-    $stop = (Get-Date).AddSeconds(25)
-    do {
-        Start-Sleep -Milliseconds 180
-        if ($process.HasExited) { throw 'Manager exited before native status was rendered.' }
-        $window = [Windows.Automation.AutomationElement]::RootElement.FindFirst($children,$owner)
-        if ($null -eq $window) {continue}
-        $nodes = $window.FindAll($desc,$all)
-        $words = @($nodes | ForEach-Object {$_.Current.Name})
-        if ($words -contains $version -and $words -contains 'Движок не подключён') {break}
-    } while ((Get-Date) -lt $stop)
-    if ($words -notcontains $version -or $words -notcontains 'Движок не подключён') {throw 'Native command receipt not established.'}
+    $markers=[ordered]@{
+        expectedVersion=$version; disconnectedRU='Движок не подключён'; disconnectedEN='Engine disconnected'
+        previewRU='Веб-предпросмотр'; previewEN='Web preview'; errorRU='Нет ответа от менеджера'; errorEN='Manager did not respond'
+        checkingRU='Читаем статус менеджера…'; checkingEN='Reading manager status…'
+    }
+    $conditions=[Windows.Automation.Condition[]]@($markers.Values | ForEach-Object {
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$_)
+    })
+    $known=[Windows.Automation.OrCondition]::new($conditions)
+    $document=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Document)
+    $seen=[Collections.Generic.HashSet[string]]::new()
+    $diag=@{MaxRoots=0;Document=$false;Transient=0;Polls=0;ReceiptRoot=0}
+    function Read-OwnedRoots {
+        # Only enumerate top-level elements with the exact child PID. Read names only
+        # of known fixed UI markers, not arbitrary headings, fields or unowned windows.
+        $roots=[Windows.Automation.AutomationElement]::RootElement.FindAll($children,$owner)
+        $diag.MaxRoots=[Math]::Max([int]$diag.MaxRoots,$roots.Count)
+        $diag.Polls++
+        if($roots.Count -gt 32){throw 'Unexpected number of owned UIA roots.'}
+        foreach($w in $roots){
+            try {
+                if(!$diag.Document -and $null -ne $w.FindFirst($desc,$document)){$diag.Document=$true}
+                $matches=$w.FindAll($desc,$known)
+                $labels=@($matches | ForEach-Object {$_.Current.Name})
+                foreach($label in $markers.Keys){if($labels -ccontains $markers[$label]){[void]$seen.Add($label)}}
+                [pscustomobject]@{Root=$w;Known=$labels}
+            } catch [Windows.Automation.ElementNotAvailableException] { $diag.Transient++ }
+        }
+    }
+    function Wait-Receipt([string]$offline,[int]$seconds){
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            if ($process.HasExited) {throw 'Manager exited before native status was rendered.'}
+            $sets=@(Read-OwnedRoots)
+            $idx=Select-ReceiptRoot $sets $version $offline
+            if($idx -ge 0){$diag.ReceiptRoot=$idx+1;return $sets[$idx].Root}
+            Start-Sleep -Milliseconds 180
+        } while($timer.Elapsed.TotalSeconds -lt $seconds)
+        $phases=(($seen | Sort-Object) -join ',');if(!$phases){$phases='none'}
+        throw "Native command receipt not established; elapsedMs=$($timer.ElapsedMilliseconds) polls=$($diag.Polls) maxOwnedRoots=$($diag.MaxRoots) documentSeen=$($diag.Document) staleElements=$($diag.Transient) knownMarkers=$phases (both required in same root)."
+    }
+    $window=Wait-Receipt 'Движок не подключён' 25
     if ($ExerciseLanguage) {
         # Some hidden or noninteractive WebView2 sessions expose a read-only accessibility tree
         # but do not deliver Invoke. Do not steal focus or send global keyboard input.
@@ -39,16 +94,10 @@ try {
         $toggle = $window.FindFirst($desc,(New-Object Windows.Automation.AndCondition($name,$kind)))
         if ($null -eq $toggle) {throw 'Named language button not exposed by native WebView.'}
         $toggle.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-        $stop = (Get-Date).AddSeconds(8)
-        do {
-            Start-Sleep -Milliseconds 150
-            $window = [Windows.Automation.AutomationElement]::RootElement.FindFirst($children,$owner)
-            $en = @($window.FindAll($desc,$all) | ForEach-Object {$_.Current.Name})
-        } while (($en -notcontains 'Engine disconnected' -or $en -notcontains $version) -and (Get-Date) -lt $stop)
-        if ($en -notcontains 'Engine disconnected' -or $en -notcontains $version) {throw 'Native UIA did not deliver the language action in this desktop session.'}
+        [void](Wait-Receipt 'Engine disconnected' 8)
         Write-Output 'PASS native accessibility action: English state and same version.'
     }
-    Write-Output "PASS native launch, disconnected receipt and actual manager version; exe SHA256 $sha"
+    Write-Output "PASS native launch, disconnected receipt and actual manager version; maxOwnedRoots=$($diag.MaxRoots) receiptRoot=$($diag.ReceiptRoot) documentSeen=$($diag.Document) polls=$($diag.Polls) exe SHA256 $sha"
 } finally {
     $env:WEBVIEW2_USER_DATA_FOLDER = $previous
     if ($null -ne $process -and !$process.HasExited -and $process.MainModule.FileName -eq $binary.FullName) {

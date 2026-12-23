@@ -11,6 +11,7 @@ use std::path::Path;
 
 mod contract;
 mod dxbc;
+pub mod preview;
 
 pub const MAX_SHADER_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024;
@@ -53,6 +54,7 @@ pub enum Layout {
     SceneDepth,
     SurfaceMotion,
     LitWater,
+    PreviewSdr,
 }
 
 impl Layout {
@@ -62,6 +64,7 @@ impl Layout {
             Self::SceneDepth => "gge.d3d11.scene-depth.v1",
             Self::SurfaceMotion => "gge.d3d11.surface-motion.v1",
             Self::LitWater => "gge.d3d11.lit-water.v1",
+            Self::PreviewSdr => "gge.d3d11.preview-sdr.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -85,6 +88,14 @@ impl Layout {
                     version: 0x0000_0050,
                 },
             ],
+            Self::PreviewSdr => &[ShaderSpec {
+                id: "preview_sdr_ps",
+                source: "preview_sdr_ps.hlsl",
+                entry: "PSPreviewSDR",
+                profile: "ps_5_0",
+                file: "preview_sdr_ps.dxbc",
+                version: 0x50,
+            }],
             Self::LitWater => &[
                 ShaderSpec {
                     id: "lit_no_history_ps",
@@ -448,4 +459,17 @@ pub fn verify_lit_water_slices<'a>(
         lit_no_history_ps,
         lit_history_ps,
     })
+}
+
+/// One original neutral preview pixel program. The fullscreen VS is a declared, separate dependency.
+pub fn verify_preview_sdr_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [ps] = read_fixed(dir, Layout::PreviewSdr)?;
+    Ok(ps)
+}
+pub fn verify_preview_sdr_slices<'a>(
+    manifest: &[u8],
+    preview_sdr_ps: &'a [u8],
+) -> Result<&'a [u8], PackError> {
+    check_embedded(Layout::PreviewSdr, manifest, &[preview_sdr_ps])?;
+    Ok(preview_sdr_ps)
 }

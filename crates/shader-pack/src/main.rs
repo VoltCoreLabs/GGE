@@ -10,7 +10,7 @@ use std::process::{Command, ExitCode};
 use tempfile::Builder;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const USAGE: &str = "usage: gge-shader-pack <build|build-scene-depth|build-surface-motion|build-lit-water> --fxc <absolute SDK fxc.exe> --shaders <source dir> --out <NEW directory> | <verify|verify-scene-depth|verify-surface-motion|verify-lit-water> --bundle <directory>";
+const USAGE: &str = "usage: gge-shader-pack <build|build-scene-depth|build-surface-motion|build-lit-water|build-preview-sdr> --fxc <absolute SDK fxc.exe> --shaders <source dir> --out <NEW directory> | <verify|verify-scene-depth|verify-surface-motion|verify-lit-water|verify-preview-sdr> --bundle <directory>";
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     File::create_new(path)?.write_all(bytes)?;
@@ -76,6 +76,8 @@ fn command(name: &OsString) -> Option<(bool, Layout)> {
         "verify" => Some((false, Layout::Copy)),
         "build-scene-depth" => Some((true, Layout::SceneDepth)),
         "verify-scene-depth" => Some((false, Layout::SceneDepth)),
+        "build-preview-sdr" => Some((true, Layout::PreviewSdr)),
+        "verify-preview-sdr" => Some((false, Layout::PreviewSdr)),
         "build-lit-water" => Some((true, Layout::LitWater)),
         "verify-lit-water" => Some((false, Layout::LitWater)),
         "build-surface-motion" => Some((true, Layout::SurfaceMotion)),

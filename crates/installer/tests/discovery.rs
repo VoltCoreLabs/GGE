@@ -90,7 +90,7 @@ fn strict_json_and_byte_boundaries() {
         "{}",
         "[]",
         "null",
-        r#"["A","B","C",false,"D"]"#,
+        r#"["x:/Synthetic Games/FIXTURE",false,"synthetic","item-42","FixtureApp"]"#,
         &format!("{original} []"),
         &original.replacen('{', r#"{"AppName":"FixtureApp","#, 1),
     ] {

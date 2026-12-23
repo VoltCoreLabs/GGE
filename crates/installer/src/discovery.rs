@@ -37,7 +37,8 @@ pub enum Discovery {
 
 /// Match complete local drive directories conservatively. This is NOT a path resolver:
 /// no drive-relative/UNC/device/ADS, dot segments, alternate short names or DOS devices.
-/// Even a successful comparison is not filesystem identity or a containment check.
+/// ASCII case folding can identify distinct names in a case-sensitive Windows directory.
+/// A match is not filesystem identity, containment proof, or a destination for writes.
 fn location_key(root: &str) -> Option<String> {
     let b = root.as_bytes();
     if b.len() < 4

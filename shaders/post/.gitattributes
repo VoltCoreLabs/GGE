@@ -1,0 +1,3 @@
+*.hlsl text eol=lf
+reference-sm5/manifest.json text eol=lf
+reference-sm5/*.dxbc binary

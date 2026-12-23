@@ -81,7 +81,7 @@ fn reject_paths_unknown_schema_unknown_fields_and_oversized_manifest() {
     let mut path_spec = base.clone();
     path_spec["shaders"][0]["file"] = "../outside.dxbc".into();
     let mut schema = base.clone();
-    schema["schema"] = 2.into();
+    schema["schema"] = 999.into();
     let mut fields = base;
     fields["execute"] = "no".into();
     for data in [path_spec, schema, fields] {

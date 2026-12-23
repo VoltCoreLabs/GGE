@@ -2,6 +2,15 @@
 //! Input geometry and camera ground truth are in world space; the oracle never samples GPU outputs.
 use crate::scene_model::{FAR, NEAR, SIZE, Uniform, Vertex, vertices_bytes};
 
+pub(crate) const WATER_Y: f32 = -0.55;
+const WATER_HALF_X: f32 = 2.25;
+const WATER_NEAR: f32 = 1.20;
+const WATER_FAR: f32 = 3.80;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SceneSet {
+    Dry,
+    WithWater,
+}
 pub(crate) const TOLERANCE: f32 = 0.0035;
 const SLOPE_X: f32 = 0.25;
 const SLOPE_Y: f32 = 0.125;
@@ -10,7 +19,11 @@ fn near_normal() -> [f32; 3] {
     let len = (SLOPE_X * SLOPE_X + SLOPE_Y * SLOPE_Y + 1.).sqrt();
     [SLOPE_X / len, SLOPE_Y / len, -1. / len]
 }
+#[cfg(test)]
 pub(crate) fn mesh() -> Vec<u8> {
+    mesh_for(SceneSet::Dry)
+}
+pub(crate) fn mesh_for(set: SceneSet) -> Vec<u8> {
     // Build the uploaded normal from the actual winding/positions. The oracle instead
     // uses the analytic plane gradient; a mistaken input normal is not its own reference.
     let point = |x, y| [x, y, 2. + SLOPE_X * x + SLOPE_Y * y];
@@ -27,7 +40,7 @@ pub(crate) fn mesh() -> Vec<u8> {
     let near =
         |x, y| Vertex::with_normal([x, y, 2. + SLOPE_X * x + SLOPE_Y * y], n, [1., 0., 0., 1.]);
     let far = |x, y| Vertex::with_normal([x, y, 4.], [0., 0., -1.], [0., 1., 0., 1.]);
-    vertices_bytes(&[
+    let mut bytes = vertices_bytes(&[
         near(-1., -0.8),
         near(0., 1.),
         near(1., -0.8),
@@ -37,7 +50,19 @@ pub(crate) fn mesh() -> Vec<u8> {
         far(4.5, -3.),
         far(-4.5, 3.),
         far(4.5, 3.),
-    ])
+    ]);
+    if set == SceneSet::WithWater {
+        let water =
+            |x, z| Vertex::with_normal([x, WATER_Y, z], [0., 1., 0.], [0.08, 0.42, 0.64, 1.]);
+        let (a, b, c, d) = (
+            water(-WATER_HALF_X, WATER_NEAR),
+            water(-WATER_HALF_X, WATER_FAR),
+            water(WATER_HALF_X, WATER_NEAR),
+            water(WATER_HALF_X, WATER_FAR),
+        );
+        bytes.extend(vertices_bytes(&[a, b, c, c, b, d]));
+    }
+    bytes
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +98,7 @@ pub(crate) enum Surface {
     Sky,
     Facet,
     Panel,
+    Water,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -89,12 +115,17 @@ pub(crate) struct Sample {
     pub(crate) surface: Surface,
     pub(crate) reason: Reason,
     pub(crate) vector: [f32; 2],
+    world_z: f32,
 }
 impl Sample {
+    pub(crate) fn d32(self) -> f32 {
+        ndc_depth(self.world_z)
+    }
     pub(crate) fn normal(self) -> [f32; 4] {
         match self.surface {
             Surface::Sky => [0.; 4],
             Surface::Panel => [0., 0., -1., 1.],
+            Surface::Water => [0., 1., 0., 1.],
             Surface::Facet => {
                 let [x, y, z] = near_normal();
                 [x, y, z, 1.]
@@ -117,7 +148,7 @@ fn ray(x: u32, y: u32) -> (f32, f32) {
         1. - (y as f32 + 0.5) * 2. / SIZE.1 as f32,
     )
 }
-fn world_hit(eye: (f32, f32), x: u32, y: u32) -> Option<(Surface, f32)> {
+fn solids_hit(eye: (f32, f32), x: u32, y: u32) -> Option<(Surface, f32)> {
     if x >= SIZE.0 || y >= SIZE.1 {
         return None;
     }
@@ -142,6 +173,35 @@ fn world_hit(eye: (f32, f32), x: u32, y: u32) -> Option<(Surface, f32)> {
         None
     }
 }
+/// Intersect the actual horizontal rectangle and choose the nearest visible world surface.
+fn world_hit(set: SceneSet, eye: (f32, f32), x: u32, y: u32) -> Option<(Surface, f32)> {
+    let solid = solids_hit(eye, x, y)?;
+    if set == SceneSet::Dry {
+        return Some(solid);
+    }
+    let (rx, ry) = ray(x, y);
+    if ry >= -1.0e-6 {
+        return Some(solid);
+    }
+    let z = (WATER_Y - eye.1) / ry;
+    let wx = eye.0 + rx * z;
+    let m = (WATER_HALF_X - wx.abs())
+        .min(z - WATER_NEAR)
+        .min(WATER_FAR - z);
+    if m < -0.075 {
+        return Some(solid);
+    }
+    // Deliberately omit finite bands around water silhouette/intersecting solids; no whole-frame
+    // or subpixel-edge correctness claim follows from these stable centre samples.
+    if m <= 0.075 || (z - solid.1).abs() < 0.035 {
+        return None;
+    }
+    Some(if z < solid.1 {
+        (Surface::Water, z)
+    } else {
+        solid
+    })
+}
 fn ndc_depth(z: f32) -> f32 {
     if z.is_infinite() {
         1.
@@ -150,13 +210,18 @@ fn ndc_depth(z: f32) -> f32 {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn expected(pose: Pose, x: u32, y: u32) -> Option<Sample> {
-    let (surface, z) = world_hit(pose.eye, x, y)?;
+    expected_for(SceneSet::Dry, pose, x, y)
+}
+pub(crate) fn expected_for(set: SceneSet, pose: Pose, x: u32, y: u32) -> Option<Sample> {
+    let (surface, z) = world_hit(set, pose.eye, x, y)?;
     let reject = |reason| {
         Some(Sample {
             surface,
             reason,
             vector: [0., 0.],
+            world_z: z,
         })
     };
     if surface == Surface::Sky {
@@ -185,8 +250,12 @@ pub(crate) fn expected(pose: Pose, x: u32, y: u32) -> Option<Sample> {
     {
         return reject(Reason::Outside);
     }
-    let (_, prev_depth_world) =
-        world_hit(prev, prev_px[0].floor() as u32, prev_px[1].floor() as u32)?;
+    let (_, prev_depth_world) = world_hit(
+        set,
+        prev,
+        prev_px[0].floor() as u32,
+        prev_px[1].floor() as u32,
+    )?;
     if prev_depth_world.is_infinite() {
         return reject(Reason::Disoccluded);
     }
@@ -201,6 +270,7 @@ pub(crate) fn expected(pose: Pose, x: u32, y: u32) -> Option<Sample> {
         surface,
         reason: Reason::Valid,
         vector,
+        world_z: z,
     })
 }
 

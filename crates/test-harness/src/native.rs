@@ -105,11 +105,11 @@ impl<'a> ReadMap<'a> {
         mut check: impl FnMut(u32, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
         use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
+            DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
         };
         // Byte width and driver-verified format stay coupled. These are the only fully initialized layouts used.
         let bytes_per_pixel = match format {
-            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R32_TYPELESS => 4,
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_UINT => 4,
             DXGI_FORMAT_R32G32B32A32_FLOAT => 16,
             _ => return Err("unsupported validation format".into()),
         };
@@ -249,6 +249,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     };
     let scene_frames = scene::exercise(&device, &context)?;
     let surface_frames = surface::exercise(&device, &context)?;
+    let wet_frames = surface::lit::exercise(&device, &context)?;
     let queue_status = if let Some(audit) = audit {
         let before = audit.verify()?;
         format!("clean pre_scope_storage_denied={before}")
@@ -310,6 +311,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
             r.panel[2],
             r.panel[3]
         );
+    }
+    for r in wet_frames {
+        r.print(label);
     }
     Ok(())
 }

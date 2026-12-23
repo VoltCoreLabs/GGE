@@ -1,5 +1,7 @@
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 mod fixture;
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+mod lit_model;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native;
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]

@@ -25,3 +25,15 @@ D3D11 API contracts: [device](https://learn.microsoft.com/en-us/windows/win32/ap
 A second fixture uses a real tilted triangle and far panel, two RGBA32F render targets and two distinct D32 surfaces. The uploaded normal is generated with the face cross product; the CPU reference uses its analytic plane gradient independently. Camera motion includes X **and** Y. The first draw uses a shader with no prior-depth resource at all; the second reads the previous native depth SRV, never the current DSV. Only a previous in-bounds surface with matching depth can give valid motion. The vector is previous UV minus current UV with +Y down. A revealed surface and an offscreen projection are explicitly distinguished from true zero motion (the invalid sentinel has validity zero). A negative test rejects wrong frame IDs, resource aliasing and corrupted previous depth.
 
 The executable reports actual tilted normals, motion/status counts and a far-panel witness (12,30). The geometry-only fixture above still has no auxiliary buffers; this separate synthetic fixture does not establish that these inputs exist in GTA. No lighting, water, temporal accumulation quality or performance claim follows from it.
+
+### Same-frame diagnostic lighting and water
+
+The wet fixture draws a real finite horizontal water trapezoid alongside the tilted facet
+and far panel. A single depth-tested geometry pass writes float normals, motion/status,
+unclamped linear HDR and an unsigned integer visible-water mask, plus native D32. Three
+draws qualify two camera poses: the second pose is drawn twice with different world-space
+directional lights. Its normal, motion, mask and depth rows must match byte-for-byte, while
+the observed lit water must change. The clear sky isn't invented geometry. Independent
+ray/plane tests intentionally exclude silhouette / texel ambiguities and nearly coincident
+surfaces. World-space materials here are opaque diagnostics, not finished water shading,
+transparency, GTA lighting integration, timing or an FPS claim.

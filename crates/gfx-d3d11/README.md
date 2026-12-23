@@ -27,3 +27,5 @@ cargo test --locked -p gge-gfx-d3d11 --test raster_restore hardware_restores -- 
 The first command exercises a real WARP immediate context. The second explicitly
 requires a physical GPU. The fixture checks actual D3D11 getter results using an
 independent count-first read and exact component bits. No window is created.
+
+See [generation-checked owned color surfaces](docs/owned-color.md) for the separate resource-lifecycle increment.

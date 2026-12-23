@@ -46,12 +46,13 @@ pub const SHADERS: [ShaderSpec; 2] = [
     },
 ];
 
-/// Closed set of first-party stage pairs. No schema or filename is supplied by presets.
+/// Closed set of first-party program sets. No schema or filename is supplied by presets.
 #[derive(Clone, Copy)]
 pub enum Layout {
     Copy,
     SceneDepth,
     SurfaceMotion,
+    LitWater,
 }
 
 impl Layout {
@@ -60,6 +61,7 @@ impl Layout {
             Self::Copy => ABI,
             Self::SceneDepth => "gge.d3d11.scene-depth.v1",
             Self::SurfaceMotion => "gge.d3d11.surface-motion.v1",
+            Self::LitWater => "gge.d3d11.lit-water.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -80,6 +82,24 @@ impl Layout {
                     entry: "PSMain",
                     profile: "ps_5_0",
                     file: "scene_color_ps.dxbc",
+                    version: 0x0000_0050,
+                },
+            ],
+            Self::LitWater => &[
+                ShaderSpec {
+                    id: "lit_no_history_ps",
+                    source: "lit_water_ps.hlsl",
+                    entry: "PSLitNoHistory",
+                    profile: "ps_5_0",
+                    file: "lit_no_history_ps.dxbc",
+                    version: 0x0000_0050,
+                },
+                ShaderSpec {
+                    id: "lit_history_ps",
+                    source: "lit_water_ps.hlsl",
+                    entry: "PSLitHistory",
+                    profile: "ps_5_0",
+                    file: "lit_history_ps.dxbc",
                     version: 0x0000_0050,
                 },
             ],
@@ -126,6 +146,13 @@ pub struct SurfaceMotionPack<T = Box<[u8]>> {
     pub surface_vs: T,
     pub surface_no_history_ps: T,
     pub surface_history_ps: T,
+}
+
+/// Holds only the two pixel programs. The renderer must bind the verified surface-motion VS separately.
+#[derive(Debug)]
+pub struct LitWaterPack<T = Box<[u8]>> {
+    pub lit_no_history_ps: T,
+    pub lit_history_ps: T,
 }
 
 #[derive(Debug)]
@@ -394,5 +421,31 @@ pub fn verify_surface_motion_slices<'a>(
         surface_vs,
         surface_no_history_ps,
         surface_history_ps,
+    })
+}
+
+/// Verify the two PS from the lit-water bundle. Does not resolve filesystem dependencies.
+pub fn verify_lit_water_bundle(dir: &Path) -> Result<LitWaterPack, PackError> {
+    let [lit_no_history_ps, lit_history_ps] = read_fixed(dir, Layout::LitWater)?;
+    Ok(LitWaterPack {
+        lit_no_history_ps,
+        lit_history_ps,
+    })
+}
+/// Verify the two original embedded PS in their named roles. Use the already verified
+/// surface-motion vertex shader from the same checkout; this pack does not ship a copy.
+pub fn verify_lit_water_slices<'a>(
+    manifest: &[u8],
+    lit_no_history_ps: &'a [u8],
+    lit_history_ps: &'a [u8],
+) -> Result<LitWaterPack<&'a [u8]>, PackError> {
+    check_embedded(
+        Layout::LitWater,
+        manifest,
+        &[lit_no_history_ps, lit_history_ps],
+    )?;
+    Ok(LitWaterPack {
+        lit_no_history_ps,
+        lit_history_ps,
     })
 }

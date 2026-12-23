@@ -2,6 +2,8 @@
 mod fixture;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod native;
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+mod scene_model;
 
 use std::process::ExitCode;
 

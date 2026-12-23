@@ -2,10 +2,11 @@
 //! Input geometry and camera ground truth are in world space; the oracle never samples GPU outputs.
 use crate::scene_model::{FAR, NEAR, SIZE, Uniform, Vertex, vertices_bytes};
 
-pub(crate) const WATER_Y: f32 = -0.55;
-const WATER_HALF_X: f32 = 2.25;
-const WATER_NEAR: f32 = 1.20;
-const WATER_FAR: f32 = 3.80;
+pub(crate) const WATER_Y: f32 = -0.5625;
+const WATER_NEAR_HALF_X: f32 = 0.5;
+const WATER_FAR_HALF_X: f32 = 2.75;
+const WATER_NEAR: f32 = 1.0;
+const WATER_FAR: f32 = 4.0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SceneSet {
     Dry,
@@ -55,10 +56,10 @@ pub(crate) fn mesh_for(set: SceneSet) -> Vec<u8> {
         let water =
             |x, z| Vertex::with_normal([x, WATER_Y, z], [0., 1., 0.], [0.08, 0.42, 0.64, 1.]);
         let (a, b, c, d) = (
-            water(-WATER_HALF_X, WATER_NEAR),
-            water(-WATER_HALF_X, WATER_FAR),
-            water(WATER_HALF_X, WATER_NEAR),
-            water(WATER_HALF_X, WATER_FAR),
+            water(-WATER_NEAR_HALF_X, WATER_NEAR),
+            water(-WATER_FAR_HALF_X, WATER_FAR),
+            water(WATER_NEAR_HALF_X, WATER_NEAR),
+            water(WATER_FAR_HALF_X, WATER_FAR),
         );
         bytes.extend(vertices_bytes(&[a, b, c, c, b, d]));
     }
@@ -173,7 +174,7 @@ fn solids_hit(eye: (f32, f32), x: u32, y: u32) -> Option<(Surface, f32)> {
         None
     }
 }
-/// Intersect the actual horizontal rectangle and choose the nearest visible world surface.
+/// Intersect the actual horizontal trapezoid and choose the nearest visible world surface.
 fn world_hit(set: SceneSet, eye: (f32, f32), x: u32, y: u32) -> Option<(Surface, f32)> {
     let solid = solids_hit(eye, x, y)?;
     if set == SceneSet::Dry {
@@ -185,9 +186,11 @@ fn world_hit(set: SceneSet, eye: (f32, f32), x: u32, y: u32) -> Option<(Surface,
     }
     let z = (WATER_Y - eye.1) / ry;
     let wx = eye.0 + rx * z;
-    let m = (WATER_HALF_X - wx.abs())
-        .min(z - WATER_NEAR)
-        .min(WATER_FAR - z);
+    // The horizontal trapezoid stays fully inside both frusta. Its dyadic
+    // endpoint projections land exactly on the raster subpixel grid for both poses.
+    let t = (z - WATER_NEAR) / (WATER_FAR - WATER_NEAR);
+    let half_x = WATER_NEAR_HALF_X + t * (WATER_FAR_HALF_X - WATER_NEAR_HALF_X);
+    let m = (half_x - wx.abs()).min(z - WATER_NEAR).min(WATER_FAR - z);
     if m < -0.075 {
         return Some(solid);
     }

@@ -28,7 +28,7 @@ The executable reports actual tilted normals, motion/status counts and a far-pan
 
 ### Same-frame diagnostic lighting and water
 
-The wet fixture draws a real horizontal finite water rectangle alongside the tilted facet
+The wet fixture draws a real finite horizontal water trapezoid alongside the tilted facet
 and far panel. A single depth-tested geometry pass writes float normals, motion/status,
 unclamped linear HDR and an unsigned integer visible-water mask, plus native D32. Three
 draws qualify two camera poses: the second pose is drawn twice with different world-space

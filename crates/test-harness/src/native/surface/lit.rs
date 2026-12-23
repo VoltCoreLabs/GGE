@@ -10,7 +10,7 @@ use crate::{
     scene_model::SIZE,
     surface_model::{POSES, Pose, SceneSet, Surface, expected_for},
 };
-use std::{cell::Cell, num::NonZeroU64};
+use std::{cell::RefCell, num::NonZeroU64};
 use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
 
 const MANIFEST: &[u8] = include_bytes!("../../../../../shaders/scene/lit-water-sm5/manifest.json");
@@ -48,12 +48,17 @@ impl Case {
         }
     }
 }
+struct Submitted {
+    stamp: Stamp,
+    light: Case,
+    depth: ID3D11Texture2D,
+}
 pub(super) struct Outputs {
     pub(super) hdr: Target,
     pub(super) mask: Target,
     depth_read: ID3D11Texture2D,
     uniforms: [[ID3D11Buffer; 3]; 2],
-    last: Cell<Option<(Stamp, Case)>>,
+    last: RefCell<Option<Submitted>>,
 }
 impl Outputs {
     pub(super) fn new(device: &ID3D11Device) -> Result<Self, String> {
@@ -76,11 +81,11 @@ impl Outputs {
             mask: Target::with_format(device, DXGI_FORMAT_R32_UINT)?,
             depth_read,
             uniforms: [row(Light::KEY)?, row(Light::RAKING)?],
-            last: Cell::new(None),
+            last: RefCell::new(None),
         })
     }
     pub(super) fn invalidate(&self) {
-        self.last.set(None);
+        self.last.replace(None);
     }
     pub(super) fn clear_and_draw(&self, ctx: &ID3D11DeviceContext, case: Case) {
         // SAFETY: this method is called only with this fixture's four MRTs and matching D32
@@ -111,7 +116,11 @@ impl Outputs {
             ctx.CopyResource(&self.mask.read, &self.mask.gpu);
             ctx.CopyResource(&self.depth_read, &slot.resource);
         }
-        self.last.set(Some((stamp, case)));
+        self.last.replace(Some(Submitted {
+            stamp,
+            light: case,
+            depth: slot.resource.clone(),
+        }));
     }
 }
 
@@ -166,7 +175,12 @@ fn qualify(
         generation: gpu.generation,
         frame: pose.id,
     };
-    if slot.submitted.get() != Some(stamp) || o.last.get() != Some((stamp, case)) {
+    let matching = o
+        .last
+        .borrow()
+        .as_ref()
+        .is_some_and(|v| v.stamp == stamp && v.light == case && v.depth == slot.resource);
+    if slot.submitted.get() != Some(stamp) || !matching {
         return Err("mixed wet frame, generation or lamp receipt".into());
     }
     let temporal = validate(ctx, gpu, pose)?;
@@ -206,8 +220,8 @@ fn qualify(
     {
         return Err("insufficient coherent wet coverage on this camera pose".into());
     }
-    // Both preselected GPU water-over-solid / solid-over-water probes are inside the oracle
-    // on reference pose. A later moving pose may legitimately move a probe into an omitted band.
+    // The chosen reference and translated poses keep both preselected probes inside the
+    // accepted domain. Other cameras would need new probes, not a guessed mask value.
     let marker = match (marker[0], marker[1]) {
         (Some(a), Some(b)) => [a, b],
         _ => return Err("wet material probe lies outside the accepted interior".into()),
@@ -345,8 +359,16 @@ mod tests {
                 .unwrap()
         };
         let check = || qualify(&ctx, &gpu, &slot, POSES[0], Case::Key);
+        let other = DepthSlot::new(&device).unwrap();
+        gpu.draw_inner(&ctx, 0, &other, None, Some(Case::Key))
+            .unwrap();
         fresh();
-        assert!(check().is_ok());
+        check().unwrap();
+        // Both depth resources were genuinely rendered with the same generation/frame. Only the
+        // specific one used for this set of MRTs is a valid current-frame attachment.
+        assert!(
+            matches!(qualify(&ctx,&gpu,&other,POSES[0],Case::Key),Err(e) if e.contains("mixed"))
+        );
         assert!(
             matches!(qualify(&ctx,&gpu,&slot,POSES[0],Case::Raking),Err(e) if e.contains("mixed"))
         );
@@ -359,11 +381,65 @@ mod tests {
         }
         assert!(matches!(check(),Err(e) if e.contains("water mask")));
         fresh();
-        assert!(check().is_ok());
+        check().unwrap();
         unsafe {
             ctx.ClearRenderTargetView(&o.hdr.view, &[1.; 4]);
             ctx.CopyResource(&o.hdr.read, &o.hdr.gpu);
         }
         assert!(matches!(check(),Err(e) if e.contains("HDR")));
+    }
+    #[test]
+    fn invalid_shader_material_preserves_every_mrt_and_depth_clear_byte() {
+        let (device, ctx, _) = create_device(&Options {
+            warp: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut gpu =
+            Gpu::for_scene(&device, NonZeroU64::new(2).unwrap(), SceneSet::WithWater).unwrap();
+        let slot = DepthSlot::new(&device).unwrap();
+        let _reset = Reset(&ctx);
+        gpu.draw_inner(&ctx, 0, &slot, None, Some(Case::Key))
+            .unwrap();
+        qualify(&ctx, &gpu, &slot, POSES[0], Case::Key).unwrap();
+        // Test-only fault at the shader ABI boundary, after the typed host validation. A nonbinary
+        // material value must discard even the native D32 fragment, not just paint a black pixel.
+        let mut invalid = Light::KEY.constants(Surface::Water).unwrap();
+        invalid[28..32].copy_from_slice(&0.25f32.to_le_bytes());
+        let bad = buffer(&device, D3D11_BIND_CONSTANT_BUFFER, &invalid).unwrap();
+        gpu.lit.as_mut().unwrap().uniforms[Case::Key.index()] = [bad.clone(), bad.clone(), bad];
+        gpu.draw_inner(&ctx, 0, &slot, None, Some(Case::Key))
+            .unwrap();
+        let o = gpu.lit.as_ref().unwrap();
+        let zero_rgba = [0u8; 16];
+        let zero_mask = [0u8; 4];
+        let far = 1f32.to_le_bytes();
+        let sky: Vec<u8> = CLEAR_SKY.iter().flat_map(|f| f.to_le_bytes()).collect();
+        for (tex, fmt, clear) in [
+            (
+                &gpu.normal.read,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                &zero_rgba[..],
+            ),
+            (&gpu.motion.read, DXGI_FORMAT_R32G32B32A32_FLOAT, &zero_rgba),
+            (&o.hdr.read, DXGI_FORMAT_R32G32B32A32_FLOAT, &sky),
+            (&o.mask.read, DXGI_FORMAT_R32_UINT, &zero_mask),
+            (&o.depth_read, DXGI_FORMAT_R32_TYPELESS, &far),
+        ] {
+            let mut checked = 0usize;
+            ReadMap::new(&ctx, tex)
+                .unwrap()
+                .rows_for_format(SIZE, fmt, |y, row| {
+                    for (x, p) in row.chunks_exact(clear.len()).enumerate() {
+                        if p != clear {
+                            return Err(format!("invalid material wrote at ({x},{y}) in {fmt:?}"));
+                        }
+                        checked += 1;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(checked, SIZE.0 as usize * SIZE.1 as usize);
+        }
     }
 }

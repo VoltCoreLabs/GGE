@@ -188,3 +188,78 @@ fn original_geometry_shader_abi_and_shipped_instructions_match() {
         }
     }
 }
+
+#[test]
+fn original_surface_variants_match_shipped_programs_and_reflected_resources() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/scene");
+    let sdk = sdk_fxc();
+    let scratch = tempdir().unwrap();
+    let dest = scratch.path().join("verified surface programs");
+    let result = build_layout("build-surface-motion", &sdk, &source, &dest);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for (i, s) in gge_shader_pack::Layout::SurfaceMotion
+        .specs()
+        .iter()
+        .enumerate()
+    {
+        let dump = |file: PathBuf| {
+            let o = Command::new(&sdk)
+                .args(["/nologo", "/dumpbin"])
+                .arg(file)
+                .output()
+                .unwrap();
+            assert!(o.status.success());
+            String::from_utf8(o.stdout)
+                .unwrap()
+                .lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect::<Vec<String>>()
+        };
+        let fresh = dump(dest.join(s.file));
+        let shipped = dump(source.join("surface-sm5").join(s.file));
+        let asm = |lines: &[String]| {
+            lines
+                .iter()
+                .skip_while(|l| l.as_str() != s.profile)
+                .filter(|l| !l.is_empty() && !l.starts_with("//"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let got = asm(&fresh);
+        assert!(got.len() > 1);
+        assert_eq!(got, asm(&shipped), "source vs shipped {}", s.id);
+        let has = |line: &str| fresh.iter().any(|actual| actual == line);
+        let has_prefix = |op: &str| got.iter().any(|line| line.starts_with(op));
+        if i == 0 {
+            for l in [
+                "// POSITION 0 xyz 0 NONE float xyz",
+                "// NORMAL 0 xyz 1 NONE float xyz",
+                "// row_major float4x4 CurrentVP; // Offset: 0 Size: 64",
+                "// row_major float4x4 PreviousVP; // Offset: 64 Size: 64",
+                "// float4 Controls; // Offset: 128 Size: 16",
+                "dcl_output_siv o0.xyzw, position",
+            ] {
+                assert!(has(l), "{l} missing in VS");
+            }
+            assert!(!fresh.iter().any(|l| l.starts_with("// COLOR ")));
+        } else {
+            for l in [
+                "// SV_Target 0 xyzw 0 TARGET float xyzw",
+                "// SV_Target 1 xyzw 1 TARGET float xyzw",
+            ] {
+                assert!(has(l), "{l} missing for {}", s.id);
+            }
+            assert!(!has_prefix("dcl_sampler"), "unexpected sampler");
+            let history = i == 2;
+            assert_eq!(has("// PreviousDepth texture float 2d t0 1"), history);
+            assert_eq!(has("// SceneFrame cbuffer NA NA cb0 1"), history);
+            assert_eq!(has_prefix("dcl_resource_texture2d "), history);
+            assert_eq!(has_prefix("resinfo_indexable("), history);
+            assert_eq!(has_prefix("ld_indexable("), history);
+        }
+    }
+}

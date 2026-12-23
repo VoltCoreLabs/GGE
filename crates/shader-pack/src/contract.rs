@@ -1,4 +1,4 @@
-//! Schema 2 metadata. There are exactly two reviewed first-party fixture contracts.
+//! Schema 2 metadata. Only enumerated first-party fixture contracts are supported.
 //! The on-disk contract must equal the selected layout, including types and empty lists.
 use crate::Layout;
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,17 @@ enum Binding {
     ShaderResource {
         stage: String,
         slot: u8,
+    },
+    ProgramResource {
+        stage: String,
+        slot: u8,
+        program: String,
+    },
+    ProgramConstantField {
+        stage: String,
+        slot: u8,
+        program: String,
+        offset_bytes: u16,
     },
     VertexAttribute {
         slot: u8,
@@ -169,6 +180,59 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 "owned_geometry",
                 "validated_current_camera",
                 "writable_depth_target",
+            ],
+            "origin_zero_target_extent",
+            "less_write_clip_zero_to_one",
+            40,
+            144,
+        ),
+        Layout::SurfaceMotion => (
+            "gge.reference.surface-motion",
+            vec![
+                attr("world_position", "POSITION", "R32G32B32_FLOAT", 0),
+                attr("world_normal", "NORMAL", "R32G32B32_FLOAT", 12),
+                cb("current_vp", "ROW_MAJOR_FLOAT4X4", 0, true),
+                cb("previous_vp", "ROW_MAJOR_FLOAT4X4", 64, true),
+                cb("controls", "FLOAT4", 128, true),
+                port(
+                    "history_controls",
+                    "FLOAT4",
+                    Binding::ProgramConstantField {
+                        stage: "pixel".into(),
+                        slot: 0,
+                        program: "surface_history_ps".into(),
+                        offset_bytes: 128,
+                    },
+                ),
+                port(
+                    "previous_depth",
+                    "R32_FLOAT",
+                    Binding::ProgramResource {
+                        stage: "pixel".into(),
+                        slot: 0,
+                        program: "surface_history_ps".into(),
+                    },
+                ),
+            ],
+            vec![
+                port(
+                    "world_normal_xyz_valid",
+                    "R32G32B32A32_FLOAT",
+                    Binding::RenderTarget { slot: 0 },
+                ),
+                port(
+                    "previous_minus_current_uv_valid_reason",
+                    "R32G32B32A32_FLOAT",
+                    Binding::RenderTarget { slot: 1 },
+                ),
+                port("current_depth", "D32_FLOAT", Binding::DepthStencil {}),
+            ],
+            vec![
+                "owned_static_geometry",
+                "validated_current_camera",
+                "writable_depth_target",
+                "two_float_mrts",
+                "previous_depth_and_camera_only_for_history_program",
             ],
             "origin_zero_target_extent",
             "less_write_clip_zero_to_one",

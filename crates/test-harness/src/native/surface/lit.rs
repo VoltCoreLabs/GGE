@@ -1,4 +1,5 @@
 //! One original wet scene, one pose/depth test, four simultaneous MRTs. No foreign device or game.
+pub(in crate::native) mod inputs;
 use super::{DepthSlot, Gpu, Stamp, Target, texel, validate};
 use crate::{
     lit_model::{CLEAR_SKY, Light},
@@ -10,7 +11,10 @@ use crate::{
     scene_model::SIZE,
     surface_model::{POSES, Pose, SceneSet, Surface, expected_for},
 };
-use std::{cell::RefCell, num::NonZeroU64};
+use std::{
+    cell::{Cell, RefCell},
+    num::NonZeroU64,
+};
 use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
 
 const MANIFEST: &[u8] = include_bytes!("../../../../../shaders/scene/lit-water-sm5/manifest.json");
@@ -49,6 +53,7 @@ impl Case {
     }
 }
 struct Submitted {
+    serial: NonZeroU64,
     stamp: Stamp,
     light: Case,
     depth: ID3D11Texture2D,
@@ -59,6 +64,7 @@ pub(super) struct Outputs {
     depth_read: ID3D11Texture2D,
     uniforms: [[ID3D11Buffer; 3]; 2],
     last: RefCell<Option<Submitted>>,
+    sequence: Cell<u64>,
 }
 impl Outputs {
     pub(super) fn new(device: &ID3D11Device) -> Result<Self, String> {
@@ -82,10 +88,15 @@ impl Outputs {
             depth_read,
             uniforms: [row(Light::KEY)?, row(Light::RAKING)?],
             last: RefCell::new(None),
+            sequence: Cell::new(0),
         })
     }
-    pub(super) fn invalidate(&self) {
-        self.last.replace(None);
+    pub(super) fn invalidate(&self) -> Result<(), String> {
+        self.last
+            .try_borrow_mut()
+            .map_err(|_| "frame consumer is using these resources")?
+            .take();
+        Ok(())
     }
     pub(super) fn clear_and_draw(&self, ctx: &ID3D11DeviceContext, case: Case) {
         // SAFETY: this method is called only with this fixture's four MRTs and matching D32
@@ -102,29 +113,38 @@ impl Outputs {
             }
         }
     }
-    pub(super) fn finish(
-        &self,
-        ctx: &ID3D11DeviceContext,
-        slot: &DepthSlot,
-        stamp: Stamp,
-        case: Case,
-    ) {
-        // SAFETY: all four RTVs and the DSV have been unbound; each staging resource is distinct,
-        // single-mip, same extent and bit-compatible with the corresponding initialized source.
-        unsafe {
-            ctx.CopyResource(&self.hdr.read, &self.hdr.gpu);
-            ctx.CopyResource(&self.mask.read, &self.mask.gpu);
-            ctx.CopyResource(&self.depth_read, &slot.resource);
-        }
+    pub(super) fn record(&self, slot: &DepthSlot, stamp: Stamp, case: Case) -> Result<(), String> {
+        // Even rendering the same logical frame under A→B→A lighting is a new submission.
+        let seq = self
+            .sequence
+            .get()
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or("wet submission counter exhausted")?;
+        self.sequence.set(seq.get());
         self.last.replace(Some(Submitted {
+            serial: seq,
             stamp,
             light: case,
             depth: slot.resource.clone(),
         }));
+        Ok(())
     }
 }
 
+pub(super) fn stage_inputs(
+    ctx: &ID3D11DeviceContext,
+    gpu: &Gpu,
+    slot: &DepthSlot,
+    pose: Pose,
+    case: Case,
+) -> Result<(), String> {
+    let req = inputs::request(gpu, pose);
+    inputs::FrameInputs::acquire(gpu, slot, pose, case, req)?.stage(ctx, req)
+}
+
 pub(in crate::native) struct Receipt {
+    inputs: inputs::Report,
     stamp: Stamp,
     case: Case,
     counts: [u32; 4],
@@ -136,6 +156,7 @@ pub(in crate::native) struct Receipt {
 }
 impl Receipt {
     pub(in crate::native) fn print(&self, driver: &str) {
+        self.inputs.print(driver);
         println!(
             "PASS lit-water driver={driver} frame={} light={} generation={} size=64x64 same_frame_five_target_pixels={} sky={} facet={} panel={} water={} peak_linear_rgb={:.6} water_probe=({},{}) water_rgb=[{:.6},{:.6},{:.6}] mask_32_42={} mask_32_37={} fixed_camera_nonlight_bytes_equal={}",
             self.stamp.frame,
@@ -285,7 +306,10 @@ fn qualify(
         return Err("key light did not preserve linear HDR headroom".into());
     }
     let (water_xy, water_rgb) = water.ok_or("no visible water reference")?;
+    let req = inputs::request(gpu, pose);
+    let inputs = inputs::FrameInputs::acquire(gpu, slot, pose, case, req)?.probe(ctx, req)?;
     Ok(Receipt {
+        inputs,
         stamp,
         case,
         counts,

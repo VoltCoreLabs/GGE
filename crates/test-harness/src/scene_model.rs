@@ -42,7 +42,7 @@ pub(crate) const MESH: [Vertex; 9] = [
     vertex(3.0, 3.0, 4.0, GREEN),
 ];
 
-type Matrix = [[f32; 4]; 4];
+pub(crate) type Matrix = [[f32; 4]; 4];
 #[repr(C, align(16))]
 pub(crate) struct Uniform {
     current: Matrix,
@@ -56,7 +56,7 @@ const _: () = {
 
 // Square aspect, 90-degree vertical FOV, +Z forward, row vector * row_major VP
 // and regular (not reversed) Direct3D NDC depth 0..1. Texture UV +Y points down.
-fn view_projection((eye_x, eye_y): (f32, f32)) -> Matrix {
+pub(crate) fn view_projection((eye_x, eye_y): (f32, f32)) -> Matrix {
     let a = FAR / (FAR - NEAR);
     [
         [1.0, 0.0, 0.0, 0.0],

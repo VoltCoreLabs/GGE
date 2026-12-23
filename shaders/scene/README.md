@@ -30,6 +30,11 @@ shaders/scene --out <new-directory>` on Windows. The loader
 `verify_scene_depth_bundle` returns the exact verified bytes for `scene_vs` and
 `scene_color_ps`; the copy-only loader rejects this manifest and vice versa.
 
+Manifest schema 2 describes the reserved (inactive) previous matrix and controls,
+the CPU-owned camera and geometry, and the fixed-function depth output. The schema
+version is independent from the unchanged scene ABI. Use artifacts + parser from
+one checkout; the pre-v2 manifest is intentionally not accepted by a v2 loader.
+
 All scene HLSL is original, MIT. The checked-in bundle is from the x64 Microsoft
 Windows SDK FXC 10.0.26100.0 (file 10.0.26100.7705), `/Ges /WX /O3` SM5/DXBC.
 It is for GGE's own stand-alone device. No GTA graphics data, geometry or assets

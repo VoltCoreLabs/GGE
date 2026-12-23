@@ -35,9 +35,12 @@ fn sdk_fxc() -> PathBuf {
 }
 
 fn build(fxc: &Path, sources: &Path, out: &Path) -> std::process::Output {
+    build_layout("build", fxc, sources, out)
+}
+fn build_layout(command: &str, fxc: &Path, sources: &Path, out: &Path) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_gge-shader-pack"))
         .args([
-            OsString::from("build"),
+            OsString::from(command),
             "--fxc".into(),
             fxc.into(),
             "--shaders".into(),
@@ -117,4 +120,71 @@ fn original_sources_compile_with_real_fxc_and_errors_do_not_publish() {
             && String::from_utf8_lossy(&err.stderr).contains("FXC failed for copy_ps")
     );
     assert!(!refused.exists());
+}
+
+#[test]
+fn original_geometry_shader_abi_and_shipped_instructions_match() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/scene");
+    let fxc = sdk_fxc();
+    let scratch = tempdir().unwrap();
+    let dest = scratch.path().join("scene output");
+    let result = build_layout("build-scene-depth", &fxc, &source, &dest);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for (i, s) in gge_shader_pack::Layout::SceneDepth
+        .specs()
+        .iter()
+        .enumerate()
+    {
+        let dump = |file: &Path| {
+            let out = Command::new(&fxc)
+                .args(["/nologo", "/dumpbin"])
+                .arg(file)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let text = String::from_utf8(out.stdout).unwrap();
+            text.lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect::<Vec<_>>()
+        };
+        let fresh = dump(&dest.join(s.file));
+        let shipped = dump(&source.join("depth-sm5").join(s.file));
+        let instructions = |lines: &[String]| {
+            lines
+                .iter()
+                .skip_while(|l| l.as_str() != s.profile)
+                .filter(|l| !l.is_empty() && !l.starts_with("//"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let got = instructions(&fresh);
+        assert!(got.len() > 1);
+        assert_eq!(got, instructions(&shipped), "source vs shipped {}", s.id);
+        let abi_lines: &[&str] = if i == 0 {
+            &[
+                "// row_major float4x4 CurrentVP; // Offset: 0 Size: 64",
+                "// row_major float4x4 PreviousVP; // Offset: 64 Size: 64 [unused]",
+                "// float4 Controls; // Offset: 128 Size: 16 [unused]",
+                "// SceneFrame cbuffer NA NA cb0 1",
+                "// POSITION 0 xyz 0 NONE float xyz",
+                "// NORMAL 0 xyz 1 NONE float xyz",
+                "// COLOR 0 xyzw 2 NONE float xyzw",
+            ]
+        } else {
+            &[
+                "// COLOR 0 xyzw 2 NONE float xyzw",
+                "// SV_Target 0 xyzw 0 TARGET float xyzw",
+            ]
+        };
+        for l in abi_lines {
+            assert!(
+                fresh.iter().any(|actual| actual == l),
+                "missing reflected {l}: {fresh:?}"
+            );
+        }
+    }
 }

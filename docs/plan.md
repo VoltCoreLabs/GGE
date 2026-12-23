@@ -6,7 +6,7 @@
 
 | ID | Владелец GGE | Зависимости | Проверяемый результат |
 | --- | --- | --- | --- |
-| P00.1 | Main / Product | — | Воспроизводимые Rust+Bun/Tauri, CI Windows/Linux и документация. |
+| P00.1 | Main / Product | — | Воспроизводимые Rust+Bun/Tauri, CI только на Windows x64 (включая переносимые тесты) и документация. |
 | P00.2 | Main / QA | P00.1 | Правила разрешённой интеграции, матрица источников/версий, неизвестная среда закрыта. |
 | P00.3 | Product | P00.1 | Направление, оригинальные wireframes Desktop и native overlay, согласование до сложного UI. |
 | P01.1 | Core | P00.1 | Собственные D3D11 device/context/swapchain, сцена/входы, resize и debug layer. |

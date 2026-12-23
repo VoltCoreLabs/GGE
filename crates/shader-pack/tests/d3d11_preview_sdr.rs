@@ -239,6 +239,29 @@ fn exercise(driver: D3D_DRIVER_TYPE) -> R<()> {
             );
         }
     }
+    // Finite highlights from each channel, including values whose reciprocal is subnormal.
+    // Preserve the chromaticity and straight alpha, not merely the maximum output channel.
+    let values = [f32::MAX, f32::MAX / 4., 1.0e37, 1.0e21, 65536., 4.];
+    let highlights: Vec<[f32; 4]> = values
+        .into_iter()
+        .flat_map(|x| {
+            [
+                [x, x, x, 1.],
+                [x, x / 8., x / 16., 0.5],
+                [x / 16., x, x / 8., 0.],
+                [0., x / 16., x, 1.],
+            ]
+        })
+        .collect();
+    let extremes = g.tex(HDR, sr, Some(&bytes(highlights.as_flattened())))?;
+    let (_, extreme_out) = pass.apply(
+        &g,
+        true,
+        Some(proof(&extremes, ProducerStage::OwnedPreUiSceneLinearRec709)),
+        &extremes,
+        &dst,
+    )?;
+    validate_output(&g, &extreme_out, &highlights)?;
     let radiance = g.tex(HDR, rt | sr, None)?;
     light::light_target(
         &g,
@@ -266,7 +289,7 @@ fn exercise(driver: D3D_DRIVER_TYPE) -> R<()> {
     // SAFETY: still-live, process-owned device.
     unsafe { g.device.GetDeviceRemovedReason()? };
     println!(
-        "PASS driver={} adapter={:?} FL={:#x} native_lit_HDR={RGB:?} SDR={:?} matched={PIXELS} chart={} alpha_codes=256/256 alpha_half=128 off/display_byte_identity=yes rejected_before_draw=3",
+        "PASS driver={} adapter={:?} FL={:#x} native_lit_HDR={RGB:?} SDR={:?} matched={PIXELS} chart={} finite_highlights=24/24 alpha_codes=256/256 alpha_half=128 off/display_byte_identity=yes rejected_before_draw=3",
         if driver == D3D_DRIVER_TYPE_WARP {
             "WARP"
         } else {

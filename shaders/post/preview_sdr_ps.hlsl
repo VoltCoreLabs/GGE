@@ -33,13 +33,15 @@ float4 PSPreviewSDR(float4 screen : SV_Position) : SV_Target0
     const float gain = exp2(state.x);
     // Compare before multiplication so even a finite FLT_MAX highlight cannot overflow.
     const float scaledPeak = peak >= 4.0/gain ? 4.0 : peak*gain;
+#endif
     // Scale very bright finite inputs first: reciprocal(FLT_MAX) may flush to zero.
     const float coarseScale = peak>1.0e20 ? 1.0e-20 : 1.0;
     precise float3 coarseRgb = v.rgb*coarseScale;
     precise float coarsePeak = peak*coarseScale;
+#ifdef GGE_AUTO_EXPOSURE_COMPOSITE
     const float3 display = scaledPeak <= 0.25 ? v.rgb * gain : (coarseRgb/coarsePeak)*neutralPeak(scaledPeak);
 #else
-    const float3 display = peak <= 0.25 ? v.rgb : (v.rgb / peak) * neutralPeak(peak);
+    const float3 display = peak <= 0.25 ? v.rgb : (coarseRgb/coarsePeak)*neutralPeak(peak);
 #endif
     // A direct half-code (e.g. alpha=0.5) can be quantized differently by real RTV backends.
     // Choose the 8-bit alpha once, nearest-even; the RTV receives a representable code.

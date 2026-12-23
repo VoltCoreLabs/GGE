@@ -967,6 +967,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gge-installer"
+version = "0.1.0"
+dependencies = [
+ "gge-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gge-manager"
 version = "0.1.0"
 dependencies = [

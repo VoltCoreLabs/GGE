@@ -1,0 +1,6 @@
+//! Native rendering helpers for a context that the caller legitimately owns.
+//! No adapter discovery, game access or host state mutation occurs at startup.
+#![forbid(unsafe_op_in_unsafe_fn)]
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod raster;

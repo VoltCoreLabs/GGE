@@ -56,13 +56,13 @@ const _: () = {
 
 // Square aspect, 90-degree vertical FOV, +Z forward, row vector * row_major VP
 // and regular (not reversed) Direct3D NDC depth 0..1. Texture UV +Y points down.
-fn view_projection(eye_x: f32) -> Matrix {
+fn view_projection((eye_x, eye_y): (f32, f32)) -> Matrix {
     let a = FAR / (FAR - NEAR);
     [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
         [0.0, 0.0, a, 1.0],
-        [-eye_x, 0.0, -NEAR * a, 0.0],
+        [-eye_x, -eye_y, -NEAR * a, 0.0],
     ]
 }
 
@@ -90,17 +90,11 @@ pub(crate) const STEPS: [Step; 2] = [
 
 impl Step {
     pub(crate) fn uniform(self) -> Uniform {
-        let current = view_projection(self.eye_x);
-        // All bytes are initialized for upload. A missing history has an explicit validity
-        // bit of zero; the duplicate matrix is not exposed as valid camera history or motion.
-        let (previous, valid) = self
-            .previous
-            .map_or((current, 0.0), |(_, x)| (view_projection(x), 1.0));
-        Uniform {
-            current,
-            previous,
-            controls: [valid, 0.0, 0.0, 0.0],
-        }
+        Uniform::camera_pair(
+            (self.eye_x, 0.),
+            self.previous.map(|(_, x)| (x, 0.)),
+            [0.; 3],
+        )
     }
 
     pub(crate) fn expected(self, x: u32, y: u32) -> Option<Layer> {
@@ -133,12 +127,41 @@ impl Step {
 
 /// Serialize explicitly; never send Rust padding or host-dependent struct bytes to D3D.
 pub(crate) fn mesh_bytes() -> Vec<u8> {
-    MESH.iter()
+    vertices_bytes(&MESH)
+}
+impl Vertex {
+    pub(crate) fn with_normal(position: [f32; 3], normal: [f32; 3], color: [f32; 4]) -> Self {
+        Self {
+            position,
+            normal,
+            color,
+        }
+    }
+}
+pub(crate) fn vertices_bytes(vertices: &[Vertex]) -> Vec<u8> {
+    vertices
+        .iter()
         .flat_map(|v| v.position.iter().chain(&v.normal).chain(&v.color))
         .flat_map(|f| f.to_le_bytes())
         .collect()
 }
 impl Uniform {
+    pub(crate) fn camera_pair(
+        current_eye: (f32, f32),
+        previous_eye: Option<(f32, f32)>,
+        extra: [f32; 3],
+    ) -> Self {
+        let current = view_projection(current_eye);
+        // Missing history initializes storage only; valid=0 forbids using it as a previous frame.
+        let (previous, valid) =
+            previous_eye.map_or((current, 0.), |eye| (view_projection(eye), 1.));
+        Self {
+            current,
+            previous,
+            controls: [valid, extra[0], extra[1], extra[2]],
+        }
+    }
+
     pub(crate) fn bytes(&self) -> [u8; 144] {
         let mut out = [0u8; 144];
         let values = self

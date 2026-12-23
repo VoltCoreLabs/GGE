@@ -1,0 +1,78 @@
+{
+  "schema": 2,
+  "abi": "gge.d3d11.preview-sdr.v1",
+  "effect": {
+    "effect_id": "gge.reference.preview-sdr",
+    "effect_version": "1.0.0",
+    "scope": "owned_synthetic_fixture",
+    "author": "GGE contributors",
+    "license": "MIT",
+    "inputs": [
+      {
+        "name": "pre_ui_scene_linear_rec709",
+        "format": "R32G32B32A32_FLOAT",
+        "binding": {
+          "kind": "shader_resource",
+          "stage": "pixel",
+          "slot": 0
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "name": "sdr_srgb_encoded",
+        "format": "R8G8B8A8_UNORM",
+        "binding": {
+          "kind": "render_target",
+          "slot": 0
+        }
+      }
+    ],
+    "requirements": {
+      "api": "D3D11",
+      "min_feature_level": "11_0",
+      "shader_model": "5_0",
+      "capabilities": [
+        "owned_pre_ui_scene_linear_rec709",
+        "matched_frame_resource_generation",
+        "explicit_linear_views_no_hardware_transfer",
+        "distinct_equal_extent_targets"
+      ],
+      "topology": "triangle_list",
+      "samples": 1,
+      "viewport": "origin_zero_source_extent",
+      "culling": "none",
+      "blending": "off",
+      "depth": "off",
+      "vertex_stride_bytes": 0,
+      "vs_b0_bytes": 0
+    },
+    "dependencies": [
+      "gge.d3d11.copy.v1:fullscreen_vs"
+    ],
+    "tunable_params": [],
+    "quality": {
+      "applicability": "not_applicable_reference_fixture",
+      "levels": []
+    },
+    "color_transform": {
+      "input_domain": "scene_linear_rec709_nonnegative",
+      "output_domain": "sdr_srgb_encoded_in_unorm",
+      "knee": 0.25,
+      "white_point": 4.0,
+      "shoulder_power": 5,
+      "transfer": "iec_srgb_once",
+      "alpha": "straight_linear_passthrough_quantized_unorm8"
+    }
+  },
+  "shaders": [
+    {
+      "id": "preview_sdr_ps",
+      "entry": "PSPreviewSDR",
+      "profile": "ps_5_0",
+      "file": "preview_sdr_ps.dxbc",
+      "bytes": 1828,
+      "sha256": "0cad20b5d0bf1253defaadbb7f2bacd8ab9fdd02adcfaba80e08dee548a203c1"
+    }
+  ]
+}

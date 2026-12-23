@@ -17,6 +17,8 @@ pub(crate) struct Effect {
     dependencies: Vec<String>,
     tunable_params: Vec<Tunable>,
     quality: Quality,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color_transform: Option<ColorTransform>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -82,6 +84,8 @@ struct Requirements {
     depth: String,
     vertex_stride_bytes: u16,
     vs_b0_bytes: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ps_b1_bytes: Option<u16>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -98,6 +102,18 @@ struct Tunable {
 struct Quality {
     applicability: String,
     levels: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct ColorTransform {
+    input_domain: String,
+    output_domain: String,
+    knee: f64,
+    white_point: f64,
+    shoulder_power: u8,
+    transfer: String,
+    alpha: String,
 }
 
 fn port(name: &str, format: &str, binding: Binding) -> Port {
@@ -162,6 +178,32 @@ pub(super) fn expected(layout: Layout) -> Effect {
             0,
             0,
         ),
+        Layout::PreviewSdr => (
+            "gge.reference.preview-sdr",
+            vec![port(
+                "pre_ui_scene_linear_rec709",
+                "R32G32B32A32_FLOAT",
+                Binding::ShaderResource {
+                    stage: "pixel".into(),
+                    slot: 0,
+                },
+            )],
+            vec![port(
+                "sdr_srgb_encoded",
+                "R8G8B8A8_UNORM",
+                Binding::RenderTarget { slot: 0 },
+            )],
+            vec![
+                "owned_pre_ui_scene_linear_rec709",
+                "matched_frame_resource_generation",
+                "explicit_linear_views_no_hardware_transfer",
+                "distinct_equal_extent_targets",
+            ],
+            "origin_zero_source_extent",
+            "off",
+            0,
+            0,
+        ),
         Layout::SceneDepth => (
             "gge.reference.scene-depth",
             vec![
@@ -186,9 +228,14 @@ pub(super) fn expected(layout: Layout) -> Effect {
             40,
             144,
         ),
-        Layout::SurfaceMotion => (
-            "gge.reference.surface-motion",
-            vec![
+        Layout::SurfaceMotion | Layout::LitWater => {
+            let lit = matches!(layout, Layout::LitWater);
+            let ps = if lit {
+                "lit_history_ps"
+            } else {
+                "surface_history_ps"
+            };
+            let mut inputs = vec![
                 attr("world_position", "POSITION", "R32G32B32_FLOAT", 0),
                 attr("world_normal", "NORMAL", "R32G32B32_FLOAT", 12),
                 cb("current_vp", "ROW_MAJOR_FLOAT4X4", 0, true),
@@ -200,7 +247,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     Binding::ProgramConstantField {
                         stage: "pixel".into(),
                         slot: 0,
-                        program: "surface_history_ps".into(),
+                        program: ps.into(),
                         offset_bytes: 128,
                     },
                 ),
@@ -210,11 +257,11 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     Binding::ProgramResource {
                         stage: "pixel".into(),
                         slot: 0,
-                        program: "surface_history_ps".into(),
+                        program: ps.into(),
                     },
                 ),
-            ],
-            vec![
+            ];
+            let mut outputs = vec![
                 port(
                     "world_normal_xyz_valid",
                     "R32G32B32A32_FLOAT",
@@ -225,20 +272,69 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     "R32G32B32A32_FLOAT",
                     Binding::RenderTarget { slot: 1 },
                 ),
-                port("current_depth", "D32_FLOAT", Binding::DepthStencil {}),
-            ],
-            vec![
+            ];
+            let mut caps = vec![
                 "owned_static_geometry",
                 "validated_current_camera",
                 "writable_depth_target",
-                "two_float_mrts",
+                if lit {
+                    "three_float_and_one_uint_mrts"
+                } else {
+                    "two_float_mrts"
+                },
                 "previous_depth_and_camera_only_for_history_program",
-            ],
-            "origin_zero_target_extent",
-            "less_write_clip_zero_to_one",
-            40,
-            144,
-        ),
+            ];
+            if lit {
+                for (field, offset) in [
+                    ("world_surface_to_light_intensity", 0),
+                    ("linear_albedo_water_flag", 16),
+                    ("ambient_diffuse_reserved_zero", 32),
+                ] {
+                    inputs.push(port(
+                        field,
+                        "FLOAT4",
+                        Binding::ConstantField {
+                            stage: "pixel".into(),
+                            slot: 1,
+                            offset_bytes: offset,
+                            active: true,
+                        },
+                    ));
+                }
+                outputs.extend([
+                    port(
+                        "scene_linear_radiance",
+                        "R32G32B32A32_FLOAT",
+                        Binding::RenderTarget { slot: 2 },
+                    ),
+                    port(
+                        "visible_water_material",
+                        "R32_UINT",
+                        Binding::RenderTarget { slot: 3 },
+                    ),
+                ]);
+                caps.extend([
+                    "validated_directional_light",
+                    "explicit_per_draw_material",
+                    "opaque_water_mesh_for_coverage_only",
+                ]);
+            }
+            outputs.push(port("current_depth", "D32_FLOAT", Binding::DepthStencil {}));
+            (
+                if lit {
+                    "gge.reference.lit-water"
+                } else {
+                    "gge.reference.surface-motion"
+                },
+                inputs,
+                outputs,
+                caps,
+                "origin_zero_target_extent",
+                "less_write_clip_zero_to_one",
+                40,
+                144,
+            )
+        }
     };
     Effect {
         effect_id: id.into(),
@@ -261,8 +357,22 @@ pub(super) fn expected(layout: Layout) -> Effect {
             depth: depth.into(),
             vertex_stride_bytes: stride,
             vs_b0_bytes: b0,
+            ps_b1_bytes: matches!(layout, Layout::LitWater).then_some(48),
         },
-        dependencies: vec![],
+        dependencies: match layout {
+            Layout::LitWater => vec!["gge.d3d11.surface-motion.v1:surface_vs".into()],
+            Layout::PreviewSdr => vec!["gge.d3d11.copy.v1:fullscreen_vs".into()],
+            _ => vec![],
+        },
+        color_transform: matches!(layout, Layout::PreviewSdr).then(|| ColorTransform {
+            input_domain: "scene_linear_rec709_nonnegative".into(),
+            output_domain: "sdr_srgb_encoded_in_unorm".into(),
+            knee: 0.25,
+            white_point: 4.0,
+            shoulder_power: 5,
+            transfer: "iec_srgb_once".into(),
+            alpha: "straight_linear_passthrough_quantized_unorm8".into(),
+        }),
         tunable_params: vec![],
         quality: Quality {
             applicability: "not_applicable_reference_fixture".into(),

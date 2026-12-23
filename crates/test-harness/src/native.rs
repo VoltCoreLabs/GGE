@@ -1,5 +1,6 @@
 mod debug;
 mod scene;
+mod surface;
 mod swapchain;
 
 use crate::Options;
@@ -94,20 +95,24 @@ impl<'a> ReadMap<'a> {
         size: (u32, u32),
         check: impl FnMut(u32, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.rows4(size, DXGI_FORMAT_R8G8B8A8_UNORM, check)
+        self.rows_for_format(size, DXGI_FORMAT_R8G8B8A8_UNORM, check)
     }
 
-    fn rows4(
+    fn rows_for_format(
         &self,
         size: (u32, u32),
         format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
         mut check: impl FnMut(u32, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
-        // Only these two explicitly supported formats have one initialized 4-byte texel.
-        if format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_R32_TYPELESS {
-            return Err("unsupported 4-byte validation format".into());
-        }
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        };
+        // Byte width and driver-verified format stay coupled. These are the only fully initialized layouts used.
+        let bytes_per_pixel = match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_UINT => 4,
+            DXGI_FORMAT_R32G32B32A32_FLOAT => 16,
+            _ => return Err("unsupported validation format".into()),
+        };
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: staging is a live texture; the out descriptor is correctly typed and writable.
         unsafe { self.staging.GetDesc(&mut desc) };
@@ -120,7 +125,7 @@ impl<'a> ReadMap<'a> {
             return Err("unexpected mapped texture extent, format, or sample count".into());
         }
         let bytes = (size.0 as usize)
-            .checked_mul(4)
+            .checked_mul(bytes_per_pixel)
             .ok_or("row byte count overflow")?;
         if self.data.pData.is_null() {
             return Err("Map returned null pData".into());
@@ -243,6 +248,8 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         Some(swapchain::exercise(&device, &context, &adapter)?)
     };
     let scene_frames = scene::exercise(&device, &context)?;
+    let surface_frames = surface::exercise(&device, &context)?;
+    let wet_frames = surface::lit::exercise(&device, &context)?;
     let queue_status = if let Some(audit) = audit {
         let before = audit.verify()?;
         format!("clean pre_scope_storage_denied={before}")
@@ -282,6 +289,31 @@ pub(super) fn run(options: Options) -> Result<(), String> {
             r.witness_rgba,
             r.witness_depth
         );
+    }
+    for r in surface_frames {
+        println!(
+            "PASS synthetic-surface driver={label} frame={} previous={} generation={} normal_and_motion_pixels={} background={} no_history={} outside={} disoccluded={} valid={} tilt_normal=[{:.6},{:.6},{:.6}] panel_du_dv=[{:.6},{:.6}] panel_valid={} panel_reason={}",
+            r.id,
+            r.previous_id
+                .map_or_else(|| "none".into(), |id| id.to_string()),
+            r.generation,
+            r.histogram.iter().sum::<u32>(),
+            r.histogram[0],
+            r.histogram[1],
+            r.histogram[2],
+            r.histogram[3],
+            r.histogram[4],
+            r.tilt[0],
+            r.tilt[1],
+            r.tilt[2],
+            r.panel[0],
+            r.panel[1],
+            r.panel[2],
+            r.panel[3]
+        );
+    }
+    for r in wet_frames {
+        r.print(label);
     }
     Ok(())
 }

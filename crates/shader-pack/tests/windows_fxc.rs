@@ -206,32 +206,16 @@ fn original_surface_variants_match_shipped_programs_and_reflected_resources() {
         .iter()
         .enumerate()
     {
-        let dump = |file: PathBuf| {
-            let o = Command::new(&sdk)
-                .args(["/nologo", "/dumpbin"])
-                .arg(file)
-                .output()
-                .unwrap();
-            assert!(o.status.success());
-            String::from_utf8(o.stdout)
-                .unwrap()
-                .lines()
-                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-                .collect::<Vec<String>>()
-        };
-        let fresh = dump(dest.join(s.file));
-        let shipped = dump(source.join("surface-sm5").join(s.file));
-        let asm = |lines: &[String]| {
-            lines
-                .iter()
-                .skip_while(|l| l.as_str() != s.profile)
-                .filter(|l| !l.is_empty() && !l.starts_with("//"))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let got = asm(&fresh);
+        let fresh = dump_normalized(&sdk, &dest.join(s.file));
+        let shipped = dump_normalized(&sdk, &source.join("surface-sm5").join(s.file));
+        let got = shader_ops(&fresh, s.profile);
         assert!(got.len() > 1);
-        assert_eq!(got, asm(&shipped), "source vs shipped {}", s.id);
+        assert_eq!(
+            got,
+            shader_ops(&shipped, s.profile),
+            "source vs shipped {}",
+            s.id
+        );
         let has = |line: &str| fresh.iter().any(|actual| actual == line);
         let has_prefix = |op: &str| got.iter().any(|line| line.starts_with(op));
         if i == 0 {
@@ -262,4 +246,126 @@ fn original_surface_variants_match_shipped_programs_and_reflected_resources() {
             assert_eq!(has_prefix("ld_indexable("), history);
         }
     }
+}
+
+fn dump_normalized(sdk: &Path, file: &Path) -> Vec<String> {
+    let out = Command::new(sdk)
+        .args(["/nologo", "/dumpbin"])
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+fn shader_ops<'a>(lines: &'a [String], profile: &str) -> Vec<&'a str> {
+    lines
+        .iter()
+        .map(String::as_str)
+        .skip_while(|line| *line != profile)
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+        .collect()
+}
+
+#[test]
+fn lit_water_programs_match_source_and_existing_vertex_linkage() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/scene");
+    let sdk = sdk_fxc();
+    let scratch = tempdir().unwrap();
+    let dest = scratch.path().join("lit output");
+    let run = build_layout("build-lit-water", &sdk, &src, &dest);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let vs = dump_normalized(&sdk, &src.join("surface-sm5/surface_vs.dxbc"));
+    for prefix in [
+        "// SV_Position 0 xyzw 0 POS float",
+        "// NORMAL 0 xyz 1 NONE float",
+        "// TEXCOORD 0 xyzw 2 NONE float",
+        "// TEXCOORD 1 xyzw 3 NONE float",
+    ] {
+        assert!(
+            vs.iter().any(|line| line.starts_with(prefix)),
+            "VS outputs {prefix}"
+        );
+    }
+    for (i, s) in gge_shader_pack::Layout::LitWater.specs().iter().enumerate() {
+        let fresh = dump_normalized(&sdk, &dest.join(s.file));
+        let asm = shader_ops(&fresh, s.profile);
+        let shipped = dump_normalized(&sdk, &src.join("lit-water-sm5").join(s.file));
+        assert!(asm.len() > 1);
+        assert_eq!(asm, shader_ops(&shipped, s.profile), "{}", s.id);
+        for prefix in [
+            "// SV_Position 0 xyzw 0 POS float",
+            "// NORMAL 0 xyz 1 NONE float",
+            "// TEXCOORD 0 xyzw 2 NONE float",
+            "// TEXCOORD 1 xyzw 3 NONE float",
+        ] {
+            assert!(
+                fresh.iter().any(|line| line.starts_with(prefix)),
+                "PS inputs {prefix}"
+            );
+        }
+        let has = |line: &str| fresh.iter().any(|got| got == line);
+        for l in [
+            "// SV_Target 0 xyzw 0 TARGET float xyzw",
+            "// SV_Target 1 xyzw 1 TARGET float xyzw",
+            "// SV_Target 2 xyzw 2 TARGET float xyzw",
+            "// SV_Target 3 x 3 TARGET uint x",
+            "// float4 ToLightIntensity; // Offset: 0 Size: 16",
+            "// float4 AlbedoWater; // Offset: 16 Size: 16",
+            "// float4 AmbientReserved; // Offset: 32 Size: 16",
+            "// DrawLightMaterial cbuffer NA NA cb1 1",
+        ] {
+            assert!(has(l), "{l} missing in {}", s.id);
+        }
+        let op = |prefix: &str| asm.iter().any(|line| line.starts_with(prefix));
+        let history = i == 1;
+        assert_eq!(op("dcl_resource_texture2d "), history);
+        assert_eq!(op("resinfo_indexable("), history);
+        assert_eq!(op("ld_indexable("), history);
+        assert!(op("discard_"));
+        assert!(!op("dcl_sampler"));
+    }
+}
+
+#[test]
+fn actual_neutral_preview_rebuilds_matches_shipped_and_uses_no_sampler() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/post");
+    let sdk = sdk_fxc();
+    let scratch = tempdir().unwrap();
+    let out = scratch.path().join("preview");
+    let run = build_layout("build-preview-sdr", &sdk, &src, &out);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let name = "preview_sdr_ps.dxbc";
+    let built = dump_normalized(&sdk, &out.join(name));
+    let old = dump_normalized(&sdk, &src.join("preview-sdr-sm5").join(name));
+    let ops = shader_ops(&built, "ps_5_0");
+    assert!(ops.len() > 1);
+    assert_eq!(ops, shader_ops(&old, "ps_5_0"));
+    assert!(
+        built
+            .iter()
+            .any(|v| v == "// SceneLinear texture float4 2d t0 1")
+    );
+    assert!(
+        built
+            .iter()
+            .any(|v| v == "// SV_Target 0 xyzw 0 TARGET float xyzw")
+    );
+    assert!(ops.iter().any(|op| op.starts_with("ld_indexable(")));
+    assert!(ops.iter().any(|op| op.starts_with("round_ne ")));
+    assert!(
+        !ops.iter()
+            .any(|op| op.starts_with("dcl_sampler") || op.starts_with("dcl_constantbuffer"))
+    );
 }

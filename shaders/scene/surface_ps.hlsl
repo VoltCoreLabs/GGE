@@ -29,7 +29,12 @@ float2 toUv(float2 ndc)
 SurfaceOutput PSHistory(SurfaceVertex i)
 {
     SurfaceOutput o = baseOutput(i.worldNormal);
-    [branch] if (Controls.x != 1.0) return o;
+    // FXC's forced first early-return hint produces X4000 when this entry is inlined
+    // inside another PS. The bare entry keeps exactly its original instructions.
+#ifndef GGE_NESTED_SURFACE_EVALUATION
+    [branch]
+#endif
+    if (Controls.x != 1.0) return o;
     o.motionAndState.w = 2.0; // invalid coordinates/bindings/clip status
     [branch] if (!all(isfinite(i.currentClip)) || !all(isfinite(i.previousClip)) ||
                  i.currentClip.w <= 0.0 || i.previousClip.w <= 0.0) return o;

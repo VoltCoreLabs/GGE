@@ -12,7 +12,7 @@ const MANIFEST: &[u8] = include_bytes!("../../../../shaders/scene/depth-sm5/mani
 const VS: &[u8] = include_bytes!("../../../../shaders/scene/depth-sm5/scene_vs.dxbc");
 const PS: &[u8] = include_bytes!("../../../../shaders/scene/depth-sm5/scene_color_ps.dxbc");
 
-struct Pipeline {
+pub(super) struct Pipeline {
     layout: ID3D11InputLayout,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -59,16 +59,43 @@ fn element(name: PCSTR, format: DXGI_FORMAT, offset: u32) -> D3D11_INPUT_ELEMENT
     }
 }
 
+/// Exact input semantics consumed by each packaged vertex shader (shared 40-byte VB).
+pub(super) enum VertexSignature {
+    PositionNormalColor,
+    PositionNormal,
+}
 impl Pipeline {
     fn new(device: &ID3D11Device) -> Result<Self, String> {
         let pack = gge_shader_pack::verify_scene_depth_slices(MANIFEST, VS, PS)
             .map_err(|e| format!("embedded scene shader bundle: {e}"))?;
+        Self::from_abi(
+            device,
+            pack.scene_vs,
+            pack.scene_color_ps,
+            VertexSignature::PositionNormalColor,
+            &mesh_bytes(),
+            [STEPS[0].uniform().bytes(), STEPS[1].uniform().bytes()],
+        )
+    }
+
+    pub(super) fn from_abi(
+        device: &ID3D11Device,
+        vs_bytes: &[u8],
+        ps_bytes: &[u8],
+        signature: VertexSignature,
+        vertices: &[u8],
+        constants: [[u8; 144]; 2],
+    ) -> Result<Self, String> {
         let (mut vs, mut ps, mut layout, mut depth, mut raster) = (None, None, None, None, None);
         let attributes = [
             element(s!("POSITION"), DXGI_FORMAT_R32G32B32_FLOAT, 0),
             element(s!("NORMAL"), DXGI_FORMAT_R32G32B32_FLOAT, 12),
             element(s!("COLOR"), DXGI_FORMAT_R32G32B32A32_FLOAT, 24),
         ];
+        let attributes: &[_] = match signature {
+            VertexSignature::PositionNormalColor => &attributes,
+            VertexSignature::PositionNormal => &attributes[..2],
+        };
         let stencil = D3D11_DEPTH_STENCILOP_DESC {
             StencilFailOp: D3D11_STENCIL_OP_KEEP,
             StencilDepthFailOp: D3D11_STENCIL_OP_KEEP,
@@ -94,23 +121,15 @@ impl Pipeline {
         unsafe {
             checked(
                 "CreateVertexShader(scene)",
-                device.CreateVertexShader(
-                    pack.scene_vs,
-                    None::<&ID3D11ClassLinkage>,
-                    Some(&mut vs),
-                ),
+                device.CreateVertexShader(vs_bytes, None::<&ID3D11ClassLinkage>, Some(&mut vs)),
             )?;
             checked(
                 "CreatePixelShader(scene)",
-                device.CreatePixelShader(
-                    pack.scene_color_ps,
-                    None::<&ID3D11ClassLinkage>,
-                    Some(&mut ps),
-                ),
+                device.CreatePixelShader(ps_bytes, None::<&ID3D11ClassLinkage>, Some(&mut ps)),
             )?;
             checked(
                 "CreateInputLayout(scene)",
-                device.CreateInputLayout(&attributes, pack.scene_vs, Some(&mut layout)),
+                device.CreateInputLayout(attributes, vs_bytes, Some(&mut layout)),
             )?;
             checked(
                 "CreateDepthStencilState(scene)",
@@ -127,20 +146,49 @@ impl Pipeline {
             layout: output(layout, "scene layout")?,
             depth: output(depth, "scene depth state")?,
             raster: output(raster, "scene raster state")?,
-            geometry: buffer(device, D3D11_BIND_VERTEX_BUFFER, &mesh_bytes())?,
+            geometry: buffer(device, D3D11_BIND_VERTEX_BUFFER, vertices)?,
             uniforms: [
-                buffer(
-                    device,
-                    D3D11_BIND_CONSTANT_BUFFER,
-                    &STEPS[0].uniform().bytes(),
-                )?,
-                buffer(
-                    device,
-                    D3D11_BIND_CONSTANT_BUFFER,
-                    &STEPS[1].uniform().bytes(),
-                )?,
+                buffer(device, D3D11_BIND_CONSTANT_BUFFER, &constants[0])?,
+                buffer(device, D3D11_BIND_CONSTANT_BUFFER, &constants[1])?,
             ],
         })
+    }
+}
+
+impl Pipeline {
+    pub(super) fn bind(&self, context: &ID3D11DeviceContext, index: usize) {
+        let vertex = [Some(self.geometry.clone())];
+        let (strides, offsets) = ([40u32], [0u32]);
+        let viewport = D3D11_VIEWPORT {
+            Width: SIZE.0 as f32,
+            Height: SIZE.1 as f32,
+            MaxDepth: 1.0,
+            ..Default::default()
+        };
+        // SAFETY: all private state/resources from this same live D3D11 device. IA arrays each contain one
+        // valid element, constant-buffer index comes from the fixed two-step fixture. VB holds 9 vertices.
+        // Unbind outputs before copying them to matching unmapped staging resources.
+        unsafe {
+            context.IASetInputLayout(&self.layout);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.IASetVertexBuffers(
+                0,
+                1,
+                Some(vertex.as_ptr()),
+                Some(strides.as_ptr()),
+                Some(offsets.as_ptr()),
+            );
+            context.VSSetShader(&self.vs, None);
+            context.PSSetShader(&self.ps, None);
+            context.VSSetConstantBuffers(0, Some(&[Some(self.uniforms[index].clone())]));
+            context.RSSetState(&self.raster);
+            context.RSSetViewports(Some(&[viewport]));
+            context.OMSetDepthStencilState(&self.depth, 0);
+        }
+    }
+    pub(super) fn bind_pixel_constants(&self, context: &ID3D11DeviceContext, index: usize) {
+        // SAFETY: fixed two-step fixture index; matching ABI immutable buffer is live.
+        unsafe { context.PSSetConstantBuffers(0, Some(&[Some(self.uniforms[index].clone())])) }
     }
 }
 
@@ -198,7 +246,7 @@ impl Targets {
     }
 }
 
-struct Reset<'a>(&'a ID3D11DeviceContext);
+pub(super) struct Reset<'a>(pub(super) &'a ID3D11DeviceContext);
 impl Drop for Reset<'_> {
     fn drop(&mut self) {
         // SAFETY: only this fixture owns the immediate context. No host/game state to preserve.
@@ -214,33 +262,9 @@ pub(super) struct Receipt {
 }
 
 fn draw(context: &ID3D11DeviceContext, p: &Pipeline, t: &Targets, index: usize) {
-    let vertex = [Some(p.geometry.clone())];
-    let (strides, offsets) = ([40u32], [0u32]);
-    let viewport = D3D11_VIEWPORT {
-        Width: SIZE.0 as f32,
-        Height: SIZE.1 as f32,
-        MaxDepth: 1.0,
-        ..Default::default()
-    };
-    // SAFETY: all private state/resources from this same live D3D11 device. IA arrays each contain one
-    // valid element, constant-buffer index comes from the fixed two-step fixture. VB holds 9 vertices.
-    // Unbind outputs before copying them to matching unmapped staging resources.
+    p.bind(context, index);
+    // SAFETY: all bound targets belong to this same owned fixture and have matching extents.
     unsafe {
-        context.IASetInputLayout(&p.layout);
-        context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        context.IASetVertexBuffers(
-            0,
-            1,
-            Some(vertex.as_ptr()),
-            Some(strides.as_ptr()),
-            Some(offsets.as_ptr()),
-        );
-        context.VSSetShader(&p.vs, None);
-        context.PSSetShader(&p.ps, None);
-        context.VSSetConstantBuffers(0, Some(&[Some(p.uniforms[index].clone())]));
-        context.RSSetState(&p.raster);
-        context.RSSetViewports(Some(&[viewport]));
-        context.OMSetDepthStencilState(&p.depth, 0);
         context.OMSetRenderTargets(Some(&[Some(t.color_view.clone())]), &t.depth_view);
         context.ClearRenderTargetView(&t.color_view, &[0., 0., 0., 1.]);
         context.ClearDepthStencilView(&t.depth_view, D3D11_CLEAR_DEPTH.0, 1.0, 0);
@@ -283,7 +307,7 @@ fn validate(
     if counts.iter().sum::<u32>() < 3000 || counts.contains(&0) {
         return Err("insufficient interior coverage in scene oracle".into());
     }
-    ReadMap::new(context, &targets.depth_staging)?.rows4(
+    ReadMap::new(context, &targets.depth_staging)?.rows_for_format(
         SIZE,
         DXGI_FORMAT_R32_TYPELESS,
         |y, row| {

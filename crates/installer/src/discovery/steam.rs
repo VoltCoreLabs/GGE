@@ -258,3 +258,167 @@ fn assess(
         Some(Storefront::Steam),
     )))
 }
+
+// Native discovery uses the same bounded grammar and emits only path hints. Preserve
+// spelling here: lexical case folding is for the old supplied-byte comparison, not I/O.
+#[cfg(any(windows, test))]
+pub(super) fn manifest_path(bytes: &[u8], app: u32, library: &str) -> Parsed<Option<String>> {
+    let fields = manifest(bytes)?;
+    if decimal(fields.app_id.as_deref())? != app {
+        return Ok(None);
+    }
+    if app == 0 || decimal(fields.state_flags.as_deref())? != 4 {
+        return Err(UnknownReason::IncompleteInstall);
+    }
+    let dir = fields
+        .install_dir
+        .as_deref()
+        .ok_or(UnknownReason::InvalidManifest)?;
+    expected_folder(library, dir).ok_or(UnknownReason::InvalidLocation)?;
+    Ok(Some(format!(
+        "{}\\steamapps\\common\\{dir}",
+        library.trim_end_matches(['\\', '/'])
+    )))
+}
+
+#[cfg(any(windows, test))]
+pub(super) const MAX_LIBRARIES: usize = 32;
+
+#[cfg(any(windows, test))]
+fn skip_value(parser: &mut Parser<'_>, value: Option<Token>, depth: usize) -> Parsed<()> {
+    match value {
+        Some(Token::Text(_)) => Ok(()),
+        Some(Token::Open) => parser.block(depth, &mut Fields::default()),
+        _ => Err(UnknownReason::InvalidManifest),
+    }
+}
+
+/// Bounded modern `libraryfolders` numeric objects, and legacy numeric scalar paths.
+/// Unknown fields are syntax-checked, never followed as file references. `apps` does not
+/// establish a game identity: only the appmanifest's exact AppID and state filter do.
+#[cfg(any(windows, test))]
+pub(super) fn library_paths(bytes: &[u8]) -> Parsed<Vec<String>> {
+    use std::collections::BTreeSet;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(UnknownReason::SizeLimit);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| UnknownReason::InvalidManifest)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return Err(UnknownReason::InvalidManifest);
+    }
+    let mut p = Parser {
+        rest: text,
+        tokens: 0,
+    };
+    if !matches!(p.next()?, Some(Token::Text(root)) if root.eq_ignore_ascii_case("libraryfolders"))
+        || !matches!(p.next()?, Some(Token::Open))
+    {
+        return Err(UnknownReason::InvalidManifest);
+    }
+    let mut indices = BTreeSet::new();
+    let mut paths = Vec::new();
+    loop {
+        let key = match p.next()? {
+            Some(Token::Close) => break,
+            Some(Token::Text(k))
+                if !k.is_empty()
+                    && !k.starts_with(['#', '['])
+                    && !k.chars().any(char::is_control) =>
+            {
+                k
+            }
+            _ => return Err(UnknownReason::InvalidManifest),
+        };
+        let value = p.next()?;
+        if !key.bytes().all(|c| c.is_ascii_digit()) {
+            skip_value(&mut p, value, 2)?;
+            continue;
+        }
+        let index = decimal(Some(&key))?;
+        if !indices.insert(index) {
+            return Err(UnknownReason::InvalidManifest);
+        }
+        if indices.len() > MAX_LIBRARIES {
+            return Err(UnknownReason::SizeLimit);
+        }
+        let path = match value {
+            Some(Token::Text(path)) => path,
+            Some(Token::Open) => {
+                let mut path = None;
+                loop {
+                    let key = match p.next()? {
+                        Some(Token::Close) => break,
+                        Some(Token::Text(k))
+                            if !k.is_empty()
+                                && !k.starts_with(['#', '['])
+                                && !k.chars().any(char::is_control) =>
+                        {
+                            k
+                        }
+                        _ => return Err(UnknownReason::InvalidManifest),
+                    };
+                    let value = p.next()?;
+                    if key.eq_ignore_ascii_case("path") {
+                        let Some(Token::Text(v)) = value else {
+                            return Err(UnknownReason::InvalidManifest);
+                        };
+                        if path.replace(v).is_some() {
+                            return Err(UnknownReason::InvalidManifest);
+                        }
+                    } else {
+                        skip_value(&mut p, value, 3)?;
+                    }
+                }
+                path.ok_or(UnknownReason::InvalidManifest)?
+            }
+            _ => return Err(UnknownReason::InvalidManifest),
+        };
+        let root = path.as_bytes();
+        let drive_root = root.len() == 3
+            && root[0].is_ascii_alphabetic()
+            && root[1] == b':'
+            && matches!(root[2], b'\\' | b'/');
+        if !drive_root && location_key(&path).is_none() {
+            return Err(UnknownReason::InvalidLocation);
+        }
+        paths.push(path);
+    }
+    if p.next()?.is_some() {
+        return Err(UnknownReason::InvalidManifest);
+    }
+    Ok(paths)
+}
+
+#[cfg(test)]
+mod native_source_tests {
+    use super::*;
+    #[test]
+    fn library_paths_are_bounded_and_do_not_follow_subtrees() {
+        let raw = br#""libraryfolders" { "0" { "path" "C:\\Games" "apps" { "271590" "42" "path" "D:\\Ignored" } } "2" "D:\\Other" }"#;
+        assert_eq!(library_paths(raw).unwrap(), [r"C:\Games", r"D:\Other"]);
+        for malformed in [
+            br#""libraryfolders" { "0" { "path" "C:\\Games" "path" "D:\\Other" } }"#.as_slice(),
+            br#""libraryfolders" { "0" "C:\\Games" "0" "D:\\Other" }"#,
+            br#""libraryfolders" { "1" "\\\\server\\x" }"#,
+            br#""libraryfolders" { "1" "C:\\Games\\.." }"#,
+            br#""libraryfolders" { "1" "C:\\Games" } "trailing""#,
+        ] {
+            assert!(library_paths(malformed).is_err());
+        }
+        assert!(library_paths(&vec![b'x'; MAX_MANIFEST_BYTES + 1]).is_err());
+    }
+    #[test]
+    fn manifest_path_keeps_original_spelling_without_attribution() {
+        let manifest =
+            br#""AppState" { "appid" "123" "StateFlags" "4" "installdir" "Fixture Game" }"#;
+        assert_eq!(
+            manifest_path(manifest, 123, r"C:\Games").unwrap().unwrap(),
+            r"C:\Games\steamapps\common\Fixture Game"
+        );
+        assert_eq!(manifest_path(manifest, 124, r"C:\Games").unwrap(), None);
+    }
+}

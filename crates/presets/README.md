@@ -23,3 +23,35 @@ A validated preset is sealed together with store ID and revision. A writer reser
 This first version never unlinks or truncates anything (including stale/foreign staging files). One store has at most 128 revision names and 256 staging names, each bounded to 16 KiB plus a small envelope. Staging and committed names alias the same payload. Once full, it refuses rather than destroying history; compaction, app-level identity persistence, multiple-preset catalog, migration and damaged-store repair are future work. An interrupted initial creation may leave an unusable directory; it is not forcefully reinitialized. File ownership markers are identifiers, not authentication against a party with access to private application data.
 
 The flush receipt is platform-specific: Linux syncs the file and containing directory and requires local hard links and usable procfs. Windows confirms a synced file and visible no-clobber link on a supported local filesystem, **not power-loss-safe directory metadata**. If metadata sync fails after publication, re-open and inspect; never resubmit blindly. Process termination tests exercise process interruption, not physical power loss.
+
+## P02.4c: managed identity and reopen
+
+Call `Store::open_managed` with an **existing**, trusted, local application-data
+parent (same restrictions as the explicit identity API). The parent contains a
+fixed, versioned `gge-preset-owner-v1` receipt with one canonical lowercase v4
+UUID, and at most 16 fixed staging names. A first caller stages, flushes, closes,
+reads back and publishes the receipt with a single no-clobber hard link. Only the
+process that wins publication may exclusively create the fixed history child
+with that identity. The receipt and child are operated on through the same pinned
+parent. A concurrent caller may open the completed winning store or receive a
+failure while initialization is incomplete; it never creates another identity.
+
+Reopen validates the receipt, the child ownership marker and bounded contiguous
+revision history. It never adopts a pre-existing unmanaged child, guesses an
+identity from its contents, replaces files, or recreates missing history. A
+malformed or mismatched receipt, missing child after receipt publication, incomplete
+bootstrap, or detected corrupt history remains explicitly unavailable; manual
+inspection/repair is a separate task. An interrupted attempt **before** receipt
+publication can try a new unused staging name on a later explicit call. Staging
+names are never removed or truncated; exhaustion refuses safely. A retained
+receipt is an ownership identifier, not authentication against same-user tampering.
+
+Old `Store::create`/`Store::open` and revision file formats are unchanged; an
+unmanaged store is not implicitly migrated. The previous revision CAS, last-good
+explicit reads and platform-specific durability guarantees are preserved. Process
+interruption tests are not proof of physical power-loss safety; a valid contiguous
+history cannot detect deliberate tail deletion by a party with access to private
+application data. Removing both the receipt and entire history child is likewise
+indistinguishable from a fresh parent.
+This slice does not implement schema migration, user-facing
+repair/rollback, compaction, manager UI or runtime application of presets.

@@ -2,6 +2,7 @@
 //! The caller supplies its trusted application-data parent (not an arbitrary user input).
 //! The store itself creates a fixed private child and never replaces or removes a file.
 mod anchor;
+mod managed;
 
 use super::{MAX_DOCUMENT_BYTES, Preset};
 use anchor::Dir;
@@ -85,15 +86,18 @@ fn header(id: Identity, rev: u16) -> String {
     format!("{}{}\n", marker(id), rev)
 }
 fn bounded(file: &mut std::fs::File) -> Result<Vec<u8>, Error> {
+    bounded_at(file, LIMIT)
+}
+fn bounded_at(file: &mut std::fs::File, limit: usize) -> Result<Vec<u8>, Error> {
     let len = file.metadata().map_err(|_| Error::Io)?.len();
-    if len > LIMIT as u64 {
+    if len > limit as u64 {
         return Err(Error::Corrupt);
     }
     let mut bytes = Vec::with_capacity(len as usize);
-    file.take(LIMIT as u64 + 1)
+    file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Error::Io)?;
-    if bytes.len() > LIMIT {
+    if bytes.len() > limit {
         return Err(Error::Corrupt);
     }
     Ok(bytes)
@@ -116,6 +120,13 @@ impl Store {
     /// Exclusive creation; refuses any pre-existing child, even if it happens to contain valid data.
     pub fn create(app_parent: &Path) -> Result<Self, Error> {
         let root = Dir::parent(app_parent).map_err(|_| Error::Io)?;
+        Self::create_at(&root, Identity(Uuid::new_v4()), |_| {})
+    }
+    fn create_at(
+        root: &Dir,
+        id: Identity,
+        mut point: impl FnMut(CreatePhase),
+    ) -> Result<Self, Error> {
         let directory = root.child(CHILD, true).map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
                 Error::AlreadyExists
@@ -123,15 +134,19 @@ impl Store {
                 Error::Io
             }
         })?;
-        let id = Identity(Uuid::new_v4());
+        point(CreatePhase::ChildCreated);
         let file = directory.create(ID).map_err(|_| Error::Io)?;
         write_stage(file, marker(id).as_bytes())?;
+        point(CreatePhase::MarkerFlushed);
         directory.sync().map_err(|_| Error::Io)?;
         Ok(Self { directory, id })
     }
     /// Reopen only an application-owned directory with the expected previously retained identity.
     pub fn open(app_parent: &Path, id: Identity) -> Result<Self, Error> {
         let root = Dir::parent(app_parent).map_err(|_| Error::Io)?;
+        Self::open_at(&root, id)
+    }
+    fn open_at(root: &Dir, id: Identity) -> Result<Self, Error> {
         let directory = root.child(CHILD, false).map_err(|_| Error::Io)?;
         let mut f = directory.read(ID).map_err(|_| Error::WrongStore)?;
         if bounded(&mut f)? != marker(id).as_bytes() {
@@ -255,6 +270,12 @@ impl Store {
         })
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreatePhase {
+    ChildCreated,
+    MarkerFlushed,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Reserved,

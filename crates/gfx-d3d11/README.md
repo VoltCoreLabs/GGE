@@ -31,3 +31,6 @@ independent count-first read and exact component bits. No window is created.
 See [generation-checked owned color surfaces](docs/owned-color.md) for the separate resource-lifecycle increment.
 
 See [the fixed fullscreen post-state guard](docs/post-state.md) for a separate, bounded binding footprint and its native tests.
+
+See [owned physical scratch slots](docs/transient-pool.md) for the separate
+P02.1c laboratory pool and its Windows WARP identity/reuse/refusal tests.

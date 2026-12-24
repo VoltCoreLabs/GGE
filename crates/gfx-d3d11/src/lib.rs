@@ -15,3 +15,6 @@ pub mod color_target;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod post_state;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod transient_pool;

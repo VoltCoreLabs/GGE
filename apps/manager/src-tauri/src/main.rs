@@ -2,10 +2,16 @@
 
 #[cfg(windows)]
 mod preset_store;
+#[cfg(windows)]
+mod runtime_live;
 
 #[cfg(windows)]
 mod native {
     use super::preset_store::{self, EditRequest, LocalError, LocalSnapshot, RecoveryExport};
+    use super::runtime_live::{
+        self, ApplyRequest, BridgeError, ResetRequest, RuntimeAck, RuntimeSnapshot, SaveOutcome,
+        SaveRequest,
+    };
     use tauri::Manager;
     /// This describes the local manager process, never a scan or test of a running game.
     #[derive(serde::Serialize)]
@@ -60,13 +66,58 @@ mod native {
         preset_store::recover_local(&root, profile.as_deref())
     }
 
+    // Every explicit owned-lab invocation uses a native blocking worker; the WebView
+    // never receives a pipe handle, endpoint, process name or arbitrary command.
+    #[tauri::command]
+    async fn runtime_lab_connect() -> Result<RuntimeSnapshot, BridgeError> {
+        tauri::async_runtime::spawn_blocking(runtime_live::connect)
+            .await
+            .map_err(|_| BridgeError::Unavailable)?
+    }
+    #[tauri::command]
+    async fn runtime_lab_refresh(session_id: String) -> Result<RuntimeSnapshot, BridgeError> {
+        tauri::async_runtime::spawn_blocking(move || runtime_live::refresh(&session_id))
+            .await
+            .map_err(|_| BridgeError::Unavailable)?
+    }
+    #[tauri::command]
+    async fn runtime_lab_apply(request: ApplyRequest) -> Result<RuntimeAck, BridgeError> {
+        tauri::async_runtime::spawn_blocking(move || runtime_live::apply(request))
+            .await
+            .map_err(|_| BridgeError::Uncertain)?
+    }
+    #[tauri::command]
+    async fn runtime_lab_reset(request: ResetRequest) -> Result<RuntimeAck, BridgeError> {
+        tauri::async_runtime::spawn_blocking(move || runtime_live::reset(request))
+            .await
+            .map_err(|_| BridgeError::Uncertain)?
+    }
+    #[tauri::command]
+    async fn runtime_lab_save(
+        app: tauri::AppHandle,
+        request: SaveRequest,
+    ) -> Result<SaveOutcome, BridgeError> {
+        let root = app
+            .path()
+            .local_data_dir()
+            .map_err(|_| BridgeError::LocalUnavailable)?;
+        tauri::async_runtime::spawn_blocking(move || runtime_live::save(&root, request))
+            .await
+            .map_err(|_| BridgeError::Uncertain)?
+    }
+
     pub fn run() {
         tauri::Builder::default()
             .invoke_handler(tauri::generate_handler![
                 manager_status,
                 preset_local_open,
                 preset_local_change,
-                preset_local_recover
+                preset_local_recover,
+                runtime_lab_connect,
+                runtime_lab_refresh,
+                runtime_lab_apply,
+                runtime_lab_reset,
+                runtime_lab_save
             ])
             .run(tauri::generate_context!())
             .expect("GGE Manager could not start its native window");

@@ -5,7 +5,7 @@ const MAX_REVISION = 128;
 const EFFECTS = ["G01", "G02", "G03", "G04", "G05", "G06", "G07", "G08", "G09", "G10", "G11"] as const;
 export { EFFECTS };
 export type EffectId = typeof EFFECTS[number];
-type ErrorCode = "invalid" | "unavailable" | "conflict" | "capacity" | "immutable_builtin" | "uncertain" | "superseded";
+export type ErrorCode = "invalid" | "unavailable" | "conflict" | "capacity" | "immutable_builtin" | "uncertain" | "superseded";
 export type LocalResult<T> = { kind: "ok"; value: T } | { kind: "error"; code: ErrorCode } | { kind: "preview" };
 export type LocalOperation =
   | { op: "initialize_catalog" }

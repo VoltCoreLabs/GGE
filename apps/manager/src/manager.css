@@ -249,3 +249,15 @@ details p {
 .preset-panel details label { margin-top:.5rem; }
 .preset-panel p,.preset-gates li { color:var(--muted); }
 .preset-gates { margin:.6rem 0; padding-inline-start:1.3rem; }
+
+.runtime-panel .runtime-receipt {
+  overflow-wrap:anywhere;
+  font-variant-numeric:tabular-nums;
+}
+.runtime-panel code {
+  color:var(--accent);
+  font-size:.9em;
+}
+.runtime-panel details dl {
+  margin-block:.85rem;
+}

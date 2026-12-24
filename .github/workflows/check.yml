@@ -60,3 +60,7 @@ jobs:
       - name: Verify native Manager version and disconnected bridge
         shell: pwsh
         run: ./apps/manager/tests/native-smoke.ps1 -Exe ./target/x86_64-pc-windows-msvc/release/gge-manager.exe
+      - name: Verify built Manager UI and owned lab frame acknowledgement
+        shell: pwsh
+        timeout-minutes: 3
+        run: ./apps/manager/tests/native-live-smoke.ps1 -ManagerExe ./target/x86_64-pc-windows-msvc/release/gge-manager.exe -HarnessExe ./target/x86_64-pc-windows-msvc/release/gge-test-harness.exe

@@ -1,4 +1,5 @@
 mod debug;
+mod ipc_peer;
 mod preview;
 mod scene;
 mod surface;
@@ -199,6 +200,9 @@ fn create_device(
 }
 
 pub(super) fn run(options: Options) -> Result<(), String> {
+    if options.ipc_owned {
+        return ipc_peer::run(options);
+    }
     let destination = options
         .export_scene
         .as_deref()

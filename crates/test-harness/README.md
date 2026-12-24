@@ -115,3 +115,18 @@ The one-pass SDR export above remains a separate dedicated target. The
 tests real scratch allocation/reuse on an owned WARP context using
 `cargo test --locked -p gge-gfx-d3d11 --test transient_pool`. It is not
 wired into ordinary scene execution or a game-frame render loop.
+
+
+## Explicit owned runtime IPC peer (P02.5)
+
+`gge-test-harness --ipc-owned [--warp]` runs a standalone owned offscreen D3D11
+submission peer with the fixed same-user local IPC endpoint, no GTA access,
+launch/attach, window injection or automatic Manager startup. It is mutually
+exclusive with normal fixture/export/debug flags; Ctrl+C stops the peer. WARP
+is explicit and never evidence about physical GPU or in-game performance. The
+owner adopts typed v2 configuration only on successful actual submission
+boundaries and captures a save snapshot without performing local preset writes.
+See [`gge-ipc`](../ipc/README.md) for the closed contract and trust boundaries.
+Windows tests run the actual two-process peer/transport and verify config ACK,
+capture, conflict/replay, disconnect and new epoch; the Manager native worker
+fixture separately exercises the same fixed endpoint and local durable CAS.

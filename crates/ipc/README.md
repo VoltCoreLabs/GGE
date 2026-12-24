@@ -1,0 +1,83 @@
+# GGE owned-lab IPC (P02.5)
+
+This crate implements a **local owned D3D11 test-peer** configuration contract; it
+is not an adapter for GTA, a launcher, injection method, remote service, game
+configuration authority, installer or hardware performance result.
+
+## Closed protocol
+
+Each frame is a little-endian u32 length followed by one bounded UTF-8 compact
+object envelope (at most 65,536 body bytes, no framing-edge/trailing content).
+The v1 envelope contains `protocol_version`, nonzero `request_id`, `session`
+(opaque nonzero canonical 32-lowercase-hex runtime epoch, null only for initial
+`get_status`) and one closed command. The only methods are `get_status`,
+`get_capabilities`, `get_metrics`, `get_config`, `apply_config`, `save_preset`,
+and `reset_effect`. Unknown/missing/duplicate/wrong-type fields, wrong version,
+frame length/truncation, unsupported effects, wrong session/request correlation and
+stale revision fail closed. Config is the independently validated bounded v2
+preset codec, not arbitrary JSON or source code. No implicit v1 upgrade.
+
+`apply_config`/`reset_effect`/`save_preset` require the expected runtime revision;
+all subsequent queries/mutations bind the observed epoch. The exact accepted
+configuration and frame/revision ACK are returned only after actual successful
+owner submission. Apply/reset increment revision once; reset affects only the
+specified effect relative to the verified Natural baseline. Save captures the
+exact runtime v2 config at a frame boundary without changing runtime revision.
+A capture is not durable storage; Manager alone owns local preset identity/CAS.
+Errors never contain an ACK. No implicit retry of a mutation with uncertain
+outcome. No generic command, path, process name, shell/network operation, raw
+handle or frontend-supplied transport endpoint.
+
+`RuntimeOwner` is non-Send/non-Sync and the only adoption boundary. The local
+transport worker submits to a bounded 16-slot queue; the owner consumes at most
+one command per actual successful submission boundary and does not wait on I/O.
+At most 65,536 admitted request IDs per epoch are retained (no replay eviction);
+a new explicitly started peer has a new epoch. Query and reply consistency is
+checked at native and Manager boundaries; the Manager seeds a per-process
+nonzero native request sequence so independent restarts do not reuse 1..n.
+
+Only actual owned lab frame submissions and measured CPU submit duration may
+be returned; before evidence, fields are unavailable. These are not completed
+GPU timings, FPS or measurements of a physical GPU/GTA. Capabilities report
+G01–G11 raw requested/master-effective intent independently; always unavailable
+and applied false in this card. No unsupported effect is claimed to run.
+
+## Windows local transport
+
+A fixed local pipe is derived natively from current user SID/session, with
+restricted same-user ACL, first-instance startup refusal and remote-client
+rejection. Both connected endpoints verify actual process token user/session
+before exchange. A hostile process already running as the same user/session is
+outside this trust boundary; an epoch is not an authentication credential.
+One bounded connection per command, no arbitrary names, bounded overlapped I/O
+and cancellation, fixed read/owner/write deadlines; no automatic reconnect or
+command replay. The local pipe uses message mode: a single complete bounded
+message must match the declared frame length exactly before request admission or
+response acceptance, including refusal of `ERROR_MORE_DATA`, coalesced frames
+and same-message suffixes. The separate exact one-byte delivery receipt only
+ends the connection; no second command is dispatched on that connection. A
+valid complete first message is a request even if a later separate message is
+invalid. Wire replies are correlated before acceptance. No public fixture/test
+trust override or alternate endpoint is exposed.
+
+## Explicit owned peer / Manager use
+
+On Windows x64, with a built project, the user may explicitly start the owned
+standalone peer (hardware is the default, `--warp` selects WARP):
+
+```text
+cargo run --locked -p gge-test-harness -- --ipc-owned --warp
+```
+
+This is a non-game owned offscreen D3D11 submission loop. Ctrl+C stops it. The
+Manager never starts it, attaches to GTA or scans processes automatically. In the
+native Manager choose Connect to lab; read state/capabilities/metrics/config;
+load/edit v2 intent and explicitly apply/reset/capture. Keep local saved intent,
+runtime config ACK and unavailable game effects separate. Disconnect only forgets
+the Manager's authority/view; it does not stop another process.
+
+Windows CI exercises actual local named pipes and the real two-process owned WARP
+harness plus Manager's native worker over a fixed endpoint with actual test-owned
+WARP submissions, stale/late/error/restart, frame ACK and local durable CAS.
+Protocol pure fixtures check closed schema, bounds, IDs, revisions and correlation.
+A passing test is not GTA, physical GPU/FPS, release or gameplay acceptance.

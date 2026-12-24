@@ -5,11 +5,23 @@ import { copy, type Language } from "./copy";
 import { readReport, type Report } from "./status";
 import "./manager.css";
 import { PresetPanel } from "./PresetPanel";
+import { RuntimePanel } from "./RuntimePanel";
+import { LocalLease, type LocalEvent } from "./runtime-live";
+import type { LocalSnapshot, ErrorCode as LocalError } from "./preset-local";
 
 function App() {
   const [language, setLanguage] = useState<Language>("ru");
   const [report, setReport] = useState<Report>({ kind: "checking" });
   const sequence = useRef(0);
+  const lease=useRef(new LocalLease());
+  const [localBusy,setLocalBusy]=useState(false);
+  const [localSnapshot,setLocalSnapshot]=useState<LocalSnapshot|null>(null);
+  const [runtimeEvent,setRuntimeEvent]=useState<LocalEvent|null>(null);
+  const acquireLocal=useCallback(()=>{if(!lease.current.acquire())return false;setLocalBusy(true);return true;},[]);
+  const releaseLocal=useCallback(()=>{lease.current.release();setLocalBusy(false);},[]);
+  const onLocalResult=useCallback((snapshot:LocalSnapshot|null,code:LocalError|null)=>{
+    setLocalSnapshot(snapshot);setRuntimeEvent(previous=>({serial:(previous?.serial??0)+1,snapshot,code}));
+  },[]);
   const c = copy[language];
   const refresh = useCallback(async () => {
     const id = ++sequence.current;
@@ -42,7 +54,8 @@ function App() {
         <div><dt>{c.manager}</dt><dd>{report.kind === "native" ? report.status.managerVersion : c.noVersion}</dd></div>
       </dl>
       <div className="actions"><button type="button" disabled>{c.installing}</button><button type="button" disabled={report.kind === "checking" || report.kind === "preview"} onClick={() => { void refresh(); }}>{report.kind === "checking" ? c.checkingButton : c.refresh}</button></div>
-      <PresetPanel language={language} native={report.kind === "native"}/>
+      <PresetPanel language={language} native={report.kind === "native"} localBusy={localBusy} acquireLocal={acquireLocal} releaseLocal={releaseLocal} onSnapshot={setLocalSnapshot} runtimeEvent={runtimeEvent}/>
+      <RuntimePanel language={language} native={report.kind === "native"} localBusy={localBusy} localSnapshot={localSnapshot} acquireLocal={acquireLocal} releaseLocal={releaseLocal} onLocalResult={onLocalResult}/>
       <details id="check-details"><summary>{c.help}</summary><p>{c.explain}</p></details>
     </main>
   </div>;

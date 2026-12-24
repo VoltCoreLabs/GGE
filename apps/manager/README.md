@@ -55,8 +55,66 @@ paths and filesystem plug-ins are unnecessary; the advanced UI and native file
 dialogs are separate work. The panel presents persisted revision and local durability,
 original/current comparison, and each G01–G11 raw request/effective master gate.
 Production has no verified runtime capability, so effects are either off or
-unavailable, never applied. Status/FPS remain disconnected/not measured, and the
-UI provides no game installation or live runtime command. Real local adapter
+unavailable, never applied. This local panel and the original disconnected game
+status remain independent of the separate owned-lab IPC panel below. Real local adapter
 tests use isolated fixture directories, not the user's saved presets. Native
 Windows workspace CI remains mandatory; no game or physical power-loss acceptance
 is claimed by the local preset tests.
+
+
+## Explicit owned-lab runtime bridge (P02.5)
+
+No peer is started/connected automatically, even in the native Manager. Start
+only the explicitly owned D3D11 harness if desired (see
+[`gge-ipc`](../../crates/ipc/README.md)); the separate **GGE native lab** panel
+connects on user action. The existing `manager_status` command, local game
+status and strict disconnected native smoke remain unchanged. The framed
+same-user local protocol has exactly the seven U04 operations; the Tauri surface
+registers explicit native connect/refresh (four typed queries), apply, reset and
+save-capture commands. These run on bounded blocking workers off the UI thread;
+no frontend paths/endpoints/process names/generic commands or game access.
+
+- A checking/read result must match one runtime epoch and revision across
+  status/capabilities/metrics/config. Read errors, protocol mismatch, conflicts,
+  unverified peer or disconnect never produce a live authority. Native u64
+  counters/revisions are canonical decimal strings at the UI boundary (no JS
+  precision truncation). Connection is explicit and late results after
+  disconnect/new session are not adopted.
+- Apply sends only validated v2 JSON intent with expected runtime revision;
+  reset targets one G01–G11 effect and the owned runtime baseline. ACK includes
+  exact epoch/request/revision/frame and authoritative returned JSON, not actual
+  applied game effects. No automatic retry after uncertain results. A dirty
+  editor remains tied to its original epoch/revision; explicitly load current
+  runtime JSON or a saved local v2 preset before targeting a new state.
+- Save runtime preset first validates the selected existing active custom v2
+  local profile and exact store ID/expected revision, captures authoritative
+  runtime config at a frame boundary, then separately reopens/rechecks and
+  performs the existing durable local CAS. The captured config, not the editor
+  draft, is saved while retaining the local profile label. Runtime capture ACK
+  alone is not a disk receipt; local conflict/failure/uncertain/superseded is
+  displayed separately. No implicit initialization, migration, builtin edit or
+  retarget after local selection changes. The local panel refreshes from the
+  actual receipt while preserving dirty draft and stale-origin refusal. The
+  same-window local lease prevents overlapping local actions. A UI deadline reports
+  uncertainty immediately but retains both the request ticket and local lease until
+  the actual native invocation settles; late values are ignored and explicit
+  reconciliation is required. Durable CAS still protects against other Manager
+  instances and late writes.
+- Display separately runtime requests/ACKs, raw requested/master-effective
+  intent (all unavailable, applied false), and actual owned-lab submissions/CPU
+  submit duration if present. No GPU/FPS/VRAM measurements/fabricated values.
+  The panel is RU/EN with checking, empty, pending, mismatch/conflict/error,
+  disconnected and explicit unavailable states. Browser preview never invokes
+  the native bridge.
+
+Native worker fixtures exercise the actual fixed pipe and owned WARP submission
+boundary with all seven commands, actual local save, stale and partial CAS
+failure, malformed requests and session restart. Frontend tests exercise actual
+command helper names/arguments, strict receipts, local/epoch provenance, late
+response/timeout/no retry and RU/EN accessible rendering. The existing native
+UIA smoke keeps the original disconnected game status gate. A separate required
+hosted-Windows UIA test uses the already built Manager and owned WARP harness:
+actual named Connect, read epoch/revision, Reset G01 and assert same-session
+frame ACK with incremented revision, then Disconnect. It uses only fresh fixture
+WebView state and owned PID/root actions; no local preset save/import click, GTA,
+installed mod or hardware performance acceptance is claimed.

@@ -1037,15 +1037,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "gge-ipc"
+version = "0.1.0"
+dependencies = [
+ "gge-presets",
+ "serde",
+ "serde_json",
+ "sha2",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "gge-manager"
 version = "0.1.0"
 dependencies = [
+ "gge-ipc",
  "gge-presets",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tempfile",
+ "uuid",
+ "windows",
 ]
 
 [[package]]
@@ -1084,8 +1099,10 @@ version = "0.1.0"
 dependencies = [
  "gge-core",
  "gge-gfx-d3d11",
+ "gge-ipc",
  "gge-shader-pack",
  "png",
+ "tempfile",
  "windows",
 ]
 

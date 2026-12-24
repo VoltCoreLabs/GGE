@@ -343,6 +343,103 @@ pub(crate) fn edit_local(root: &Path, request: EditRequest) -> Result<LocalSnaps
     )
 }
 
+// A live snapshot may be saved only into the exact existing active custom v2 profile.
+// This is an independent local CAS: a runtime ACK never authorizes or confirms disk I/O.
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct RuntimeSaveTarget(
+    #[serde(deserialize_with = "map_only")] RuntimeSaveTargetFields,
+);
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RuntimeSaveTargetFields {
+    schema_version: u32,
+    store_id: String,
+    expected_revision: u16,
+    profile_id: String,
+}
+fn runtime_target(
+    root: &Path,
+    target: &RuntimeSaveTarget,
+) -> Result<(Store, CatalogSnapshot, ProfileId), LocalError> {
+    let target = &target.0;
+    if target.schema_version != PROTOCOL_VERSION
+        || target.store_id.len() != 32
+        || !target
+            .store_id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        || target.expected_revision == 0
+        || target.expected_revision > MAX_REVISIONS
+    {
+        return Err(LocalError::Invalid);
+    }
+    let id = profile_id(&target.profile_id)?;
+    if !matches!(id, ProfileId::Custom(_)) {
+        return Err(LocalError::ImmutableBuiltin);
+    }
+    let store = Store::reopen_managed_in_app_data(root).map_err(storage_error)?;
+    if token(&store) != target.store_id {
+        return Err(LocalError::Conflict);
+    }
+    let current = store.catalog_snapshot().map_err(storage_error)?;
+    if current.version.revision() != target.expected_revision {
+        return Err(LocalError::Conflict);
+    }
+    let CatalogState::Catalog(catalog) = &current.state else {
+        return Err(LocalError::Unavailable);
+    };
+    if catalog.active() != id {
+        return Err(LocalError::Conflict);
+    }
+    let profile = catalog.profile(id).ok_or(LocalError::Invalid)?;
+    if profile.current.schema_version() != gge_presets::SCHEMA_VERSION {
+        return Err(LocalError::Invalid);
+    }
+    Ok((store, current, id))
+}
+/// Entry precheck before asking the runtime for a snapshot. No store creation or write.
+pub(crate) fn validate_runtime_target(
+    root: &Path,
+    target: &RuntimeSaveTarget,
+) -> Result<(), LocalError> {
+    runtime_target(root, target).map(|_| ())
+}
+/// Save the **acknowledged runtime snapshot**, not the editor draft or a retargeted local
+/// profile. Recheck exact identity/revision/selection after IPC and publish via the same CAS.
+pub(crate) fn save_runtime_preset(
+    root: &Path,
+    target: &RuntimeSaveTarget,
+    preset: &Preset,
+) -> Result<LocalSnapshot, LocalError> {
+    if preset.schema_version() != gge_presets::SCHEMA_VERSION {
+        return Err(LocalError::Invalid);
+    }
+    let (store, current, id) = runtime_target(root, target)?;
+    let CatalogState::Catalog(mut catalog) = current.state else {
+        return Err(LocalError::Unavailable);
+    };
+    let before = catalog.clone();
+    catalog.save(id, preset).map_err(catalog_error)?;
+    if before == catalog {
+        // A no-op is still a receipt for the exact observed local revision, not
+        // a claim about a newer writer. Re-read before returning unchanged.
+        let after = store
+            .catalog_snapshot()
+            .map_err(|_| LocalError::Superseded)?;
+        if after.version != current.version {
+            return Err(LocalError::Conflict);
+        }
+        return local_snapshot(&store, after, "unchanged", None);
+    }
+    finish_saved(
+        &store,
+        store
+            .save_catalog(current.version, &catalog)
+            .map_err(storage_error)?,
+    )
+}
+
 fn change(catalog: &mut Catalog, operation: Operation) -> Result<(), LocalError> {
     match operation {
         Operation::Select { profile } => {

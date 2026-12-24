@@ -3,6 +3,9 @@
 use gge_core::compatibility::{Edition, GameBuild, Storefront};
 use serde::Deserialize;
 
+mod steam;
+pub use steam::{SteamMatch, steam_appmanifest};
+
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
 /// Metadata supplied by a separate local adapter for exactly this selected directory.

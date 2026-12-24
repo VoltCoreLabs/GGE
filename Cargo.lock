@@ -996,6 +996,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gge-profiler"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "gge-shader-pack"
 version = "0.1.0"
 dependencies = [

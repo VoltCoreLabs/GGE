@@ -67,6 +67,28 @@ pub fn select(
     if !enabled {
         return Ok(Action::MasterOffOriginal);
     }
+    if verified_stage(frame, proof, source)? == ProducerStage::OwnedAlreadyEncodedSrgb {
+        return Ok(Action::AlreadyEncodedOriginal);
+    }
+    if target.resource == source.resource {
+        return Err(Refusal::SameResource);
+    }
+    if target.format != ViewFormat::Rgba8Unorm
+        || target.extent != source.extent
+        || target.samples != 1
+        || target.mip_level != 0
+        || target.array_slice != 0
+    {
+        return Err(Refusal::UnsupportedTarget);
+    }
+    Ok(Action::DrawNeutralSdr)
+}
+
+pub(crate) fn verified_stage(
+    frame: FrameKey,
+    proof: Option<Evidence>,
+    source: View,
+) -> Result<ProducerStage, Refusal> {
     let proof = proof.ok_or(Refusal::NoEvidence)?;
     if proof.frame != frame {
         return Err(Refusal::StaleFrame);
@@ -87,23 +109,9 @@ pub fn select(
     {
         return Err(Refusal::UnsupportedSource);
     }
-    match proof.stage {
-        ProducerStage::OwnedAlreadyEncodedSrgb if source.format == ViewFormat::Rgba8Unorm => {
-            return Ok(Action::AlreadyEncodedOriginal);
-        }
-        ProducerStage::OwnedPreUiSceneLinearRec709 if source.format == ViewFormat::Rgba32Float => {}
-        _ => return Err(Refusal::UnsupportedSource),
+    match (proof.stage, source.format) {
+        (ProducerStage::OwnedAlreadyEncodedSrgb, ViewFormat::Rgba8Unorm)
+        | (ProducerStage::OwnedPreUiSceneLinearRec709, ViewFormat::Rgba32Float) => Ok(proof.stage),
+        _ => Err(Refusal::UnsupportedSource),
     }
-    if target.resource == source.resource {
-        return Err(Refusal::SameResource);
-    }
-    if target.format != ViewFormat::Rgba8Unorm
-        || target.extent != source.extent
-        || target.samples != 1
-        || target.mip_level != 0
-        || target.array_slice != 0
-    {
-        return Err(Refusal::UnsupportedTarget);
-    }
-    Ok(Action::DrawNeutralSdr)
 }

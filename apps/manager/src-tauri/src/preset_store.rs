@@ -90,12 +90,37 @@ pub(crate) struct RecoveryExport {
     read_only: bool,
 }
 
+// Both the whole command and its tagged operation are JSON objects, never tuple arrays.
+// A map visitor preserves serde's duplicate/unknown-field checks instead of normalizing a Value.
+fn map_only<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct MapOnly<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for MapOnly<T> {
+        type Value = T;
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("a local preset command object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(MapOnly(std::marker::PhantomData))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct EditRequest(#[serde(deserialize_with = "map_only")] EditRequestFields);
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct EditRequest {
+struct EditRequestFields {
     schema_version: u32,
     store_id: String,
     expected_revision: u16,
+    #[serde(deserialize_with = "map_only")]
     operation: Operation,
 }
 #[derive(Debug, Deserialize)]
@@ -252,6 +277,7 @@ pub(crate) fn open_local(root: &Path) -> Result<LocalSnapshot, LocalError> {
 }
 
 pub(crate) fn edit_local(root: &Path, request: EditRequest) -> Result<LocalSnapshot, LocalError> {
+    let EditRequest(request) = request;
     if request.schema_version != PROTOCOL_VERSION
         || request.store_id.len() != 32
         || !request

@@ -248,12 +248,7 @@ impl Catalog {
     }
     pub fn reset_effect(&mut self, id: ProfileId, effect: EffectId) -> Result<(), CatalogError> {
         let custom = self.custom_mut(id)?;
-        if custom.current.schema_version() != crate::SCHEMA_VERSION {
-            return Err(CatalogError::InvalidPreset(
-                crate::Error::UnsupportedVersion,
-            ));
-        }
-        custom.current = custom.current.reset_effect(effect, &custom.original);
+        custom.current = custom.current.reset_effect(effect, &custom.original)?;
         Ok(())
     }
     pub fn export(&self, id: ProfileId) -> Result<Vec<u8>, CatalogError> {

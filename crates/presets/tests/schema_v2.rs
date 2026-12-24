@@ -538,11 +538,95 @@ fn reset_one_effect_is_a_local_copy_without_touching_other_intent() {
     let baseline = Preset::from_json(V1).unwrap(); // migrate absent v1 effect to safe default
     let baseline_v2 = encoded(&baseline.migrate_v2());
     for (id, key) in EffectId::ALL.into_iter().zip(EFFECT_KEYS) {
-        let reset = p.reset_effect(id, &baseline);
+        let reset = p.reset_effect(id, &baseline).unwrap();
         let mut expected = raw.clone();
         expected["effects"][key] = baseline_v2["effects"][key].clone();
         assert_eq!(encoded(&reset), expected, "{key}");
         assert_eq!(encoded(&p), raw, "source immutable");
         assert_eq!(baseline.to_json().unwrap(), V1);
     }
+}
+
+#[test]
+fn effect_reset_refuses_v1_without_an_explicit_migration() {
+    let legacy = Preset::from_json(V1).unwrap();
+    let baseline = Preset::from_json(V2).unwrap();
+    for id in EffectId::ALL {
+        assert_eq!(
+            legacy.reset_effect(id, &baseline).err(),
+            Some(Error::UnsupportedVersion)
+        );
+        assert_eq!(legacy.to_json().unwrap(), V1);
+        assert_eq!(legacy.schema_version(), LEGACY_SCHEMA_VERSION);
+        assert_eq!(baseline.to_json().unwrap(), V2);
+    }
+}
+
+#[test]
+fn accepted_near_decimal_values_keep_typed_and_export_identity() {
+    // Raw input avoids serde_json::Value normalization before the parser under test.
+    let source = std::str::from_utf8(V2)
+        .unwrap()
+        .replace(
+            "\"target_extra_gpu_ms\":1.5",
+            "\"target_extra_gpu_ms\":0.12345678901234502",
+        )
+        .replace("\"intensity\":0.0", "\"intensity\":0.12345678901234502")
+        .replace("\"coverage\":0.0", "\"coverage\":0.12345678901234503");
+    let first = Preset::from_json(source.as_bytes()).unwrap();
+    let canonical = first.to_json().unwrap();
+    let reopened = Preset::from_json(&canonical).unwrap();
+    assert!(
+        first == reopened,
+        "typed values drifted: {} -> {}",
+        String::from_utf8_lossy(&canonical),
+        String::from_utf8_lossy(&reopened.to_json().unwrap())
+    );
+    assert_eq!(reopened.to_json().unwrap(), canonical);
+    assert_eq!(
+        first.target_extra_gpu_ms().to_bits(),
+        0.12345678901234502_f64.to_bits()
+    );
+
+    // Exercise the real append-only catalogue through two independent reopen/save cycles.
+    use gge_presets::storage::{CatalogState, Store};
+    let t = tempfile::tempdir().unwrap();
+    let s = Store::open_managed_in_app_data(t.path()).unwrap();
+    s.initialize_catalog(s.catalog_snapshot().unwrap().version)
+        .unwrap();
+    let snapshot = s.catalog_snapshot().unwrap();
+    let CatalogState::Catalog(mut catalog) = snapshot.state else {
+        panic!("expected catalogue")
+    };
+    let custom = catalog.import(source.as_bytes()).unwrap();
+    catalog.select(custom).unwrap();
+    let imported = s.save_catalog(snapshot.version, &catalog).unwrap();
+    drop(s);
+    let s = Store::reopen_managed_in_app_data(t.path()).unwrap();
+    let snapshot = s.catalog_snapshot().unwrap();
+    assert_eq!(snapshot.version, imported.version);
+    let CatalogState::Catalog(mut catalog) = snapshot.state else {
+        panic!("expected catalogue")
+    };
+    assert_eq!(
+        catalog.compare(custom).unwrap().original.to_json().unwrap(),
+        canonical
+    );
+    assert_eq!(catalog.export(custom).unwrap(), canonical);
+    catalog.rename(custom, "Edited").unwrap();
+    let edited = s.save_catalog(snapshot.version, &catalog).unwrap();
+    drop(s);
+    let s = Store::reopen_managed_in_app_data(t.path()).unwrap();
+    let snapshot = s.catalog_snapshot().unwrap();
+    assert_eq!(snapshot.version, edited.version);
+    let CatalogState::Catalog(catalog) = snapshot.state else {
+        panic!("expected catalogue")
+    };
+    let compare = catalog.compare(custom).unwrap();
+    assert_eq!(compare.original.to_json().unwrap(), canonical);
+    assert!(compare.current == &first.with_name("Edited").unwrap());
+    assert_eq!(
+        compare.current.target_extra_gpu_ms().to_bits(),
+        first.target_extra_gpu_ms().to_bits()
+    );
 }

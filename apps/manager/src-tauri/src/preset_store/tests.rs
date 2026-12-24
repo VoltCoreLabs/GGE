@@ -3,12 +3,12 @@ use std::fs;
 use tempfile::tempdir;
 
 fn request(current: &LocalSnapshot, operation: Operation) -> EditRequest {
-    EditRequest {
+    EditRequest(EditRequestFields {
         schema_version: 1,
         store_id: current.store_id.clone(),
         expected_revision: current.revision,
         operation,
-    }
+    })
 }
 fn active(current: &LocalSnapshot) -> String {
     current.active_profile.clone().unwrap()
@@ -282,7 +282,7 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
         .unwrap_err(),
         LocalError::Invalid
     );
-    wrong.store_id = "0".repeat(32);
+    wrong.0.store_id = "0".repeat(32);
     assert_eq!(edit_local(p, wrong).unwrap_err(), LocalError::Conflict);
     assert_eq!(open_local(p).unwrap().revision, restarted.revision);
 }
@@ -362,4 +362,30 @@ fn recover_is_read_only_and_edit_never_recreates_missing_history() {
     );
     assert!(!child.exists());
     assert_eq!(fs::read(held.join("rev-002.gge")).unwrap(), b"corrupt");
+}
+
+#[test]
+fn native_edit_command_accepts_only_closed_objects() {
+    use serde_json::from_str;
+    let valid = r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"select","profile":"builtin:natural"}}"#;
+    let decoded = from_str::<EditRequest>(valid).unwrap().0;
+    assert_eq!(decoded.schema_version, 1);
+    assert_eq!(decoded.expected_revision, 1);
+    assert!(
+        matches!(decoded.operation, Operation::Select { profile } if profile == "builtin:natural")
+    );
+    for malformed in [
+        r#"[1,"00000000000000000000000000000000",1,{"op":"select","profile":"builtin:natural"}]"#,
+        r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":["select","builtin:natural"]}"#,
+        r#"{"schemaVersion":1,"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"select","profile":"builtin:natural"}}"#,
+        r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"extra":false,"operation":{"op":"select","profile":"builtin:natural"}}"#,
+        r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"select","profile":"builtin:natural","profile":"builtin:performance"}}"#,
+        r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"select","profile":"builtin:natural","extra":false}}"#,
+        r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"unknown"}}"#,
+    ] {
+        assert!(
+            from_str::<EditRequest>(malformed).is_err(),
+            "accepted malformed command: {malformed}"
+        );
+    }
 }

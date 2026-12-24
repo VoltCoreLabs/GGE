@@ -266,13 +266,17 @@ impl Preset {
         self.effects().is_some_and(|e| e.requested(effect))
     }
     /// Copy one effect's settings from the baseline without affecting other requested fields.
-    pub fn reset_effect(&self, effect: EffectId, original: &Preset) -> Self {
-        let mut current = self.migrate_v2();
+    /// A v1 target has no effects; migrate it explicitly first. A v1 baseline contributes
+    /// only the safe defaults for its absent effects, without modifying that baseline.
+    pub fn reset_effect(&self, effect: EffectId, original: &Preset) -> Result<Self, Error> {
+        let Document::V2(mut current) = self.0.clone() else {
+            return Err(Error::UnsupportedVersion);
+        };
         let baseline = original.migrate_v2();
-        if let (Document::V2(current), Document::V2(baseline)) = (&mut current.0, &baseline.0) {
+        if let Document::V2(baseline) = &baseline.0 {
             current.effects.reset_from(effect, &baseline.effects);
         }
-        current
+        Ok(Self(Document::V2(current)))
     }
     pub fn name(&self) -> &str {
         match &self.0 {

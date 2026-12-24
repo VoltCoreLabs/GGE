@@ -1,0 +1,159 @@
+// Original GGE, MIT. P06.1a laboratory reference: finite 3D density, no game input,
+// no temporal feedback, no secondary sun shadow ray, no exposure or tone mapping.
+cbuffer CloudReference : register(b0)
+{
+    float4 OriginTime;       // xyz world-space camera (metres), w scripted seconds
+    float4 BoxMinExtinction; // xyz world-space lower bound, w max extinction (m^-1)
+    float4 BoxMaxVariation;  // xyz upper bound, w homogeneous-to-patterned mix
+    float4 WindScale;        // xz world-space m/s, y reserved zero, w noise cells per metre
+    float4 SunDirectionG;    // xyz unit to-sun, w Henyey-Greenstein anisotropy
+    float4 SunRadiance;      // linear RGB incident radiance, reserved w=0
+    float4 Ambient;          // linear RGB isotropic effective source radiance, reserved w=0
+    uint4 ExtentStepsSeed;   // xy non-MSAA texel dimensions, z [1,64], w lattice seed
+};
+Texture2D<float4> Background : register(t0); // same-frame owned, linear Rec.709 + alpha
+Texture2D<float4> RayDepth : register(t1);   // unit world-space ray xyz + first opaque distance in metres
+RWTexture2D<float4> Composite : register(u0);
+RWTexture2D<float4> ScatterT : register(u1); // RGB premultiplied cloud radiance, A transmittance
+
+static const float MaxDistance = 100000.0;
+static const float MinNormal = 1.17549435e-38;
+
+bool unitVector(float3 v)
+{
+    return all(isfinite(v)) && all(abs(v) <= 1.0) &&
+           abs(dot(v,v) - 1.0) <= 0.0001;
+}
+bool validSettings()
+{
+    return all(isfinite(OriginTime)) && all(abs(OriginTime.xyz) <= MaxDistance) &&
+           OriginTime.w >= 0.0 && OriginTime.w <= 10000.0 &&
+           all(isfinite(BoxMinExtinction)) && all(isfinite(BoxMaxVariation)) &&
+           all(abs(BoxMinExtinction.xyz) <= MaxDistance) && all(abs(BoxMaxVariation.xyz) <= MaxDistance) &&
+           all(BoxMaxVariation.xyz - BoxMinExtinction.xyz >= 0.01) &&
+           BoxMinExtinction.w >= 0.0 && BoxMinExtinction.w <= 1.0 &&
+           BoxMaxVariation.w >= 0.0 && BoxMaxVariation.w <= 1.0 &&
+           all(isfinite(WindScale)) && all(abs(WindScale.xz) <= 100.0) &&
+           WindScale.y == 0.0 && WindScale.w >= 0.00001 && WindScale.w <= 1.0 &&
+           unitVector(SunDirectionG.xyz) && isfinite(SunDirectionG.w) && abs(SunDirectionG.w) <= 0.8 &&
+           all(isfinite(SunRadiance)) && all(SunRadiance.xyz >= 0.0) &&
+           all(SunRadiance.xyz <= 1000.0) && SunRadiance.w == 0.0 &&
+           all(isfinite(Ambient)) && all(Ambient.xyz >= 0.0) && all(Ambient.xyz <= 1000.0) &&
+           Ambient.w == 0.0 &&
+           all(ExtentStepsSeed.xy >= 1u) && all(ExtentStepsSeed.xy <= 4096u) &&
+           ExtentStepsSeed.z >= 1u && ExtentStepsSeed.z <= 64u;
+}
+bool clipRay(float3 d, float distance, out float entry, out float exit)
+{
+    entry = 0.0;
+    exit = distance;
+    [loop] for (uint i = 0u; i < 3u; ++i)
+    {
+        float o = OriginTime[i];
+        float a = BoxMinExtinction[i], b = BoxMaxVariation[i];
+        // Avoid division by subnormal or zero. Large finite t (or infinity) from near-parallel
+        // normal components can safely be clipped by [0, finite distance].
+        [branch] if (abs(d[i]) < MinNormal)
+        {
+            if (o < a || o > b) return false;
+        }
+        else
+        {
+            float x = (a - o) / d[i], y = (b - o) / d[i];
+            entry = max(entry, min(x,y));
+            exit = min(exit, max(x,y));
+        }
+        if (exit <= entry) return false;
+    }
+    return exit > entry;
+}
+
+float lattice(int3 cell)
+{
+    uint3 c = asuint(cell);
+    uint h = ExtentStepsSeed.w ^ (c.x * 0x9e3779b9u) ^ (c.y * 0x85ebca6bu) ^ (c.z * 0xc2b2ae35u);
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    h *= 0x846ca68bu;
+    h ^= h >> 16;
+    return float(h >> 8) / 16777215.0;
+}
+float noise3(float3 q)
+{
+    int3 cell = int3(floor(q));
+    float3 w = frac(q);
+    w = w * w * (3.0 - 2.0 * w);
+    float x00 = lerp(lattice(cell), lattice(cell + int3(1,0,0)), w.x);
+    float x10 = lerp(lattice(cell + int3(0,1,0)), lattice(cell + int3(1,1,0)), w.x);
+    float x01 = lerp(lattice(cell + int3(0,0,1)), lattice(cell + int3(1,0,1)), w.x);
+    float x11 = lerp(lattice(cell + int3(0,1,1)), lattice(cell + int3(1,1,1)), w.x);
+    return lerp(lerp(x00,x10,w.y), lerp(x01,x11,w.y), w.z);
+}
+float extinction(float3 p)
+{
+    float3 q = (p - WindScale.xyz * OriginTime.w) * WindScale.w;
+    float height = saturate((p.y - BoxMinExtinction.y) / (BoxMaxVariation.y - BoxMinExtinction.y));
+    float vertical = smoothstep(0.0, 0.15, height) * smoothstep(0.0, 0.15, 1.0 - height);
+    float field = vertical * smoothstep(0.2, 0.8, noise3(q));
+    return BoxMinExtinction.w * lerp(1.0, field, BoxMaxVariation.w);
+}
+[numthreads(8,8,1)]
+void CSCloudReference(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= ExtentStepsSeed.xy)) return;
+    uint w, h;
+    Background.GetDimensions(w,h);
+    if (any(uint2(w,h) != ExtentStepsSeed.xy)) return;
+    RayDepth.GetDimensions(w,h);
+    if (any(uint2(w,h) != ExtentStepsSeed.xy)) return;
+    Composite.GetDimensions(w,h);
+    if (any(uint2(w,h) != ExtentStepsSeed.xy)) return;
+    ScatterT.GetDimensions(w,h);
+    if (any(uint2(w,h) != ExtentStepsSeed.xy)) return;
+
+    float4 source = Background.Load(int3(id.xy,0));
+    float4 ray = RayDepth.Load(int3(id.xy,0));
+    // Malformed radiance is an invalid fixture input, not a cloud. Return a finite diagnostic
+    // zero; callers must validate their synthetic producer. Invalid settings/ray do no cloud work.
+    if (!all(isfinite(source)) || any(source.rgb < 0.0) ||
+        any(source.rgb > 10000.0) || source.a < 0.0 || source.a > 1.0)
+    {
+        Composite[id.xy] = float4(0,0,0,0);
+        ScatterT[id.xy] = float4(0,0,0,1);
+        return;
+    }
+    Composite[id.xy] = source;
+    ScatterT[id.xy] = float4(0,0,0,1);
+    if (!validSettings() || !unitVector(ray.xyz) || !isfinite(ray.w) ||
+        ray.w < 0.0 || ray.w > MaxDistance || BoxMinExtinction.w == 0.0) return;
+
+    float entry, exit;
+    if (!clipRay(ray.xyz, ray.w, entry, exit)) return;
+    float interval = exit - entry;
+    // Constant effective source radiance along the ray lets us integrate extinction first
+    // and use its exact complementary weight rather than repeatedly rounding radiance.
+    float tau = 0.0;
+    [branch] if (BoxMaxVariation.w == 0.0) tau = interval * BoxMinExtinction.w;
+    else
+    {
+        const float step = interval / float(ExtentStepsSeed.z);
+        [loop] for (uint n = 0u; n < 64u; ++n)
+        {
+            if (n >= ExtentStepsSeed.z) break;
+            float t = entry + (float(n) + 0.5) * step;
+            tau += extinction(OriginTime.xyz + t * ray.xyz) * step;
+        }
+    }
+    float transmittance = exp(-tau);
+    // Stabilize the 1-exp(-tau) near-zero cancellation in f32.
+    float opacity = tau < 0.001 ? tau * (1.0 - 0.5 * tau) : 1.0 - transmittance;
+    float g = SunDirectionG.w;
+    float mu = clamp(dot(ray.xyz, SunDirectionG.xyz), -1.0, 1.0);
+    float denominator = 1.0 + g * g - 2.0 * g * mu;
+    float phase = (1.0 - g * g) / (12.566370614359172 * denominator * sqrt(denominator));
+    float3 scatter = opacity * (Ambient.rgb + phase * SunRadiance.rgb);
+    // Preserve source alpha; no claim about host transparency, premultiplication, or HUD.
+    Composite[id.xy] = float4(transmittance * source.rgb + scatter, source.a);
+    ScatterT[id.xy] = float4(scatter, transmittance);
+}

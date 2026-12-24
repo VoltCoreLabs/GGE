@@ -197,3 +197,15 @@ pub fn epic_item(
     }
     EpicMatch::Assessment(classify(folder, Some(Storefront::Epic)))
 }
+
+#[cfg(windows)]
+mod local;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use local::{
+    Candidate, CandidateSource, ScanIssue, ScanReport, discover_windows, manual_candidate,
+};
+
+#[cfg(all(windows, test))]
+pub(crate) use local::fixture;

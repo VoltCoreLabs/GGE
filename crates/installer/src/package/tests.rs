@@ -681,3 +681,120 @@ fn signed_windows_package_refuses_unmanifested_ntfs_named_data_streams() {
         assert_verified();
     }
 }
+
+#[test]
+fn staged_stream_hashes_actual_bytes_and_refuses_a_failed_writer() {
+    let source = b"actual signed bytes";
+    let asset = Asset {
+        path: "gge/a".into(),
+        size: source.len() as u64,
+        digest: sha256(source),
+    };
+    let mut output = Vec::new();
+    stream_asset(&mut Cursor::new(source), &asset, &mut output).unwrap();
+    assert_eq!(output, source);
+    let mut output = Vec::new();
+    assert_eq!(
+        stream_asset(&mut Cursor::new(b"short"), &asset, &mut output),
+        Err(PackageError::PayloadLengthMismatch)
+    );
+    let mut output = Vec::new();
+    let mut changed = source.to_vec();
+    changed[0] ^= 1;
+    assert_eq!(
+        stream_asset(&mut Cursor::new(changed), &asset, &mut output),
+        Err(PackageError::PayloadDigestMismatch)
+    );
+    struct BrokenWriter;
+    impl Write for BrokenWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    assert_eq!(
+        stream_asset(&mut Cursor::new(source), &asset, &mut BrokenWriter),
+        Err(PackageError::StageWrite)
+    );
+    let (raw, signature) = fixture::signed_manifest(&[("gge/a", source)]);
+    let verified = fixture::verify_manifest(&raw, &signature).unwrap();
+    assert_eq!(verified.raw_manifest(), raw);
+    assert_eq!(verified.signature(), &signature);
+    assert_eq!(verified.signature_digest(), sha256(&signature));
+}
+
+#[cfg(windows)]
+#[test]
+fn pinned_release_consumes_original_signed_files_once_and_finishes_only_complete() {
+    use crate::native::{NativeRoot, tests::fixture_tempdir};
+    use std::fs;
+    let temp = fixture_tempdir();
+    let root_path = temp.path();
+    let files: [(&str, &[u8]); 2] = [("gge/a", b"asset one"), ("gge/bin/b", b"asset two")];
+    let (raw, signature) = fixture::signed_manifest(&files);
+    fs::write(root_path.join(MANIFEST_FILE), &raw).unwrap();
+    fs::write(root_path.join(SIGNATURE_FILE), signature).unwrap();
+    for (name, bytes) in files {
+        let path = root_path.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let root = NativeRoot::open(root_path).unwrap();
+    assert_eq!(
+        open_pinned_release(&root).err(),
+        Some(PackageError::NoTrustedKey)
+    );
+    let mut package = fixture::open_pinned_release(&root).unwrap();
+    assert_eq!(package.manifest().raw_manifest(), raw);
+    assert_eq!(package.manifest().signature(), &signature);
+    let mut bytes = Vec::new();
+    package.stage_asset("gge/a", &mut bytes).unwrap();
+    assert_eq!(bytes, files[0].1);
+    // Holding the original pinned handle means an ordinary source rewrite cannot
+    // race staging. The transaction adapter separately owns/flushes private stage.
+    assert!(fs::write(root_path.join("gge/a"), b"mutated").is_err());
+    package.stage_asset("gge/bin/b", &mut io::sink()).unwrap();
+    let verified = package.finish().unwrap();
+    assert_eq!(verified.total_bytes(), 18);
+    assert_eq!(verified.manifest().signature_digest(), sha256(&signature));
+
+    let mut incomplete = fixture::open_pinned_release(&root).unwrap();
+    incomplete.stage_asset("gge/a", &mut io::sink()).unwrap();
+    assert_eq!(
+        incomplete.finish().err(),
+        Some(PackageError::PayloadInventoryMismatch)
+    );
+
+    let mut duplicate = fixture::open_pinned_release(&root).unwrap();
+    duplicate.stage_asset("gge/a", &mut io::sink()).unwrap();
+    assert_eq!(
+        duplicate.stage_asset("gge/a", &mut io::sink()),
+        Err(PackageError::PayloadInventoryMismatch)
+    );
+    assert_eq!(
+        duplicate.stage_asset("gge/bin/b", &mut io::sink()),
+        Err(PackageError::SourceChanged)
+    );
+    assert_eq!(
+        duplicate.finish().err(),
+        Some(PackageError::PayloadInventoryMismatch)
+    );
+
+    // The existing signed manifest is valid but the actual replacement payload
+    // (after dropping original pins) differs. No stale VerifiedPackage grants a
+    // second transfer: the fresh pinned source detects the actual byte mismatch.
+    drop(root);
+    fs::write(root_path.join("gge/a"), b"asset ONE").unwrap();
+    let root = NativeRoot::open(root_path).unwrap();
+    let mut fresh = fixture::open_pinned_release(&root).unwrap();
+    assert_eq!(
+        fresh.stage_asset("gge/a", &mut io::sink()),
+        Err(PackageError::PayloadDigestMismatch)
+    );
+    assert_eq!(
+        fresh.finish().err(),
+        Some(PackageError::PayloadInventoryMismatch)
+    );
+}

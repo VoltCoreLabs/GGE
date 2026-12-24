@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, REG_CREATED_NEW_KEY};
 
-static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 const FILES: [(&str, &[u8]); 2] = [
     ("gge/config/base.json", b"{}"),
     ("gge/shaders/a.bin", b"fixture payload"),

@@ -512,5 +512,56 @@ pub fn preflight_selected(candidate: &Candidate, package_root: Option<&Path>) ->
     inspect_with(candidate, package_root, InspectPolicy::Production)
 }
 
+// The transaction entry reuses the same actual game observations as P03.1. The
+// existing namespace may be provisionally present, but ownership is still proved
+// independently by the transactional state engine before any writer is acquired.
+#[derive(Clone, Copy)]
+pub(crate) enum TransactionPolicy {
+    Production,
+    #[cfg(test)]
+    Fixture,
+}
+
+pub(crate) fn transaction_game(
+    candidate: &Candidate,
+    policy: TransactionPolicy,
+) -> Result<(NativeRoot, GameBuild), Vec<Blocker>> {
+    let mut report = Inspection::new(candidate.sources());
+    let root = candidate
+        .reopen()
+        .map_err(|_| vec![Blocker::RootUnavailable])?;
+    let pe = observe_game(&root, candidate, &mut report);
+    if report.namespace_state == ObservedState::Present {
+        report.blockers.retain(|b| *b != Blocker::TargetCollision);
+    }
+    match policy {
+        TransactionPolicy::Production => {
+            InspectPolicy::Production.identity(&mut report, candidate, pe.as_ref())
+        }
+        #[cfg(test)]
+        TransactionPolicy::Fixture => {
+            // Manual selection is a valid test entry only for the exact synthetic
+            // PE fixture. This authority never exists in a production build.
+            if report.edition_hint != EditionHint::LegacyExecutableShape
+                || !pe.as_ref().is_some_and(|p| {
+                    p.original_filename.as_deref() == Some(LEGACY_EXE)
+                        && p.product_name.as_deref() == Some("GGE P03.1 Fixture")
+                })
+            {
+                report.block(Blocker::EditionUnverified);
+            }
+            if report.build != Some(GameBuild([1, 2, 3, 4])) {
+                report.block(Blocker::BuildUnverified);
+            }
+        }
+    }
+    if report.blockers.is_empty()
+        && let Some(build) = report.build
+    {
+        return Ok((root, build));
+    }
+    Err(report.blockers)
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

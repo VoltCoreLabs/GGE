@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 #[cfg(any(windows, test))]
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MANIFEST_KIND: &str = "gge.legacy.release";
@@ -51,6 +51,7 @@ pub enum PackageError {
     PayloadDigestMismatch,
     SourceUnavailable,
     SourceChanged,
+    StageWrite,
 }
 impl fmt::Display for PackageError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -72,6 +73,7 @@ impl fmt::Display for PackageError {
             Self::PayloadDigestMismatch => "release payload digest does not match manifest",
             Self::SourceUnavailable => "release package source unavailable",
             Self::SourceChanged => "release package inventory changed during verification",
+            Self::StageWrite => "release payload staging write failed",
         })
     }
 }
@@ -124,6 +126,9 @@ pub struct VerifiedManifest {
     release_version: String,
     key_id: String,
     manifest_digest: [u8; 32],
+    raw_manifest: Vec<u8>,
+    signature: [u8; SIGNATURE_BYTES],
+    signature_digest: [u8; 32],
     assets: Vec<Asset>,
     total_bytes: u64,
 }
@@ -136,6 +141,17 @@ impl VerifiedManifest {
     }
     pub fn manifest_digest(&self) -> [u8; 32] {
         self.manifest_digest
+    }
+    /// Exact authenticated canonical manifest bytes, not regenerated JSON.
+    pub fn raw_manifest(&self) -> &[u8] {
+        &self.raw_manifest
+    }
+    /// Exact detached signature as read and strictly verified.
+    pub fn signature(&self) -> &[u8; SIGNATURE_BYTES] {
+        &self.signature
+    }
+    pub fn signature_digest(&self) -> [u8; 32] {
+        self.signature_digest
     }
     pub fn assets(&self) -> &[Asset] {
         &self.assets
@@ -208,7 +224,7 @@ fn valid_release_version(version: &str) -> bool {
 // Same conservative ASCII gge/ ownership namespace and limits as preflight. Exclude
 // short aliases (~), devices (including COM0/LPT0), UNC/drive/ADS, trailing dots/spaces,
 // alternate separators and hidden/dot traversal. Exact spellings matter on NTFS too.
-fn path_key(path: &str) -> Result<String, PackageError> {
+pub(crate) fn path_key(path: &str) -> Result<String, PackageError> {
     if path.len() > MAX_PATH_BYTES || !path.starts_with("gge/") {
         return Err(PackageError::InvalidPath);
     }
@@ -348,6 +364,9 @@ fn verify_manifest_with(
         release_version: wire.release_version,
         key_id: wire.key_id,
         manifest_digest: sha256(raw),
+        raw_manifest: raw.to_vec(),
+        signature: signature.to_bytes(),
+        signature_digest: sha256(&signature.to_bytes()),
         assets,
         total_bytes,
     })
@@ -376,7 +395,11 @@ fn read_bounded(reader: &mut impl Read, cap: usize) -> Result<Vec<u8>, PackageEr
 }
 
 #[cfg(any(windows, test))]
-fn verify_asset(reader: &mut impl Read, asset: &Asset) -> Result<(), PackageError> {
+fn stream_asset(
+    reader: &mut impl Read,
+    asset: &Asset,
+    writer: &mut dyn Write,
+) -> Result<(), PackageError> {
     // At most the stated length plus one byte, even if a hostile source is much longer.
     // The full-length hash is calculated from actual bytes, never caller assertions.
     let mut limited = reader.take(asset.size + 1);
@@ -395,6 +418,11 @@ fn verify_asset(reader: &mut impl Read, asset: &Asset) -> Result<(), PackageErro
             return Err(PackageError::PayloadLengthMismatch);
         }
         hash.update(&buffer[..n]);
+        // Only declared bytes are written. A failing source or stage poisons the
+        // attempt; the caller must never publish an incomplete private stage.
+        writer
+            .write_all(&buffer[..n])
+            .map_err(|_| PackageError::StageWrite)?;
     }
     if count != asset.size {
         return Err(PackageError::PayloadLengthMismatch);
@@ -406,13 +434,19 @@ fn verify_asset(reader: &mut impl Read, asset: &Asset) -> Result<(), PackageErro
     Ok(())
 }
 
+#[cfg(test)]
+fn verify_asset(reader: &mut impl Read, asset: &Asset) -> Result<(), PackageError> {
+    stream_asset(reader, asset, &mut io::sink())
+}
+
 // The generic stream seam is private and used only through the actual native root or
 // test inputs. Callers cannot supply a claimed digest, incomplete path list, or verifier.
+// Authenticate metadata and inventory without consuming payload handles.
 #[cfg(any(windows, test))]
-fn verify_inventory<R: Read>(
+fn verify_inventory_manifest<R: Read>(
     files: &mut [(String, R)],
     trusted: &[[u8; 32]],
-) -> Result<VerifiedPackage, PackageError> {
+) -> Result<VerifiedManifest, PackageError> {
     if files.len() > MAX_ROOT_FILES {
         return Err(PackageError::SizeLimit);
     }
@@ -456,19 +490,42 @@ fn verify_inventory<R: Read>(
     }) {
         return Err(PackageError::PayloadInventoryMismatch);
     }
+    Ok(manifest)
+}
+
+#[cfg(test)]
+fn verify_inventory<R: Read>(
+    files: &mut [(String, R)],
+    trusted: &[[u8; 32]],
+) -> Result<VerifiedPackage, PackageError> {
+    let manifest = verify_inventory_manifest(files, trusted)?;
     for (name, reader) in files {
-        if let Some(asset) = by_path.get(name.as_str()) {
+        if let Some(asset) = manifest.assets.iter().find(|asset| asset.path == *name) {
             verify_asset(reader, asset)?;
         }
     }
     Ok(VerifiedPackage { manifest })
 }
 
+/// Transaction source: authenticated manifest and complete, held original package
+/// inventory. Payload bytes are NOT yet verified until each stream is consumed.
+/// This is crate-private; the transaction adapter alone supplies a scoped stage
+/// writer. It must flush/read back actual stage bytes and must not publish before
+/// finish() succeeds. No stale VerifiedPackage snapshot or CopyFile authority.
 #[cfg(windows)]
-fn verify_release_with(
-    source: &crate::native::NativeRoot,
+pub(crate) struct PinnedPackage<'a> {
+    source: &'a crate::native::NativeRoot,
+    files: Vec<(String, crate::native::PinnedFile<'a>)>,
+    manifest: VerifiedManifest,
+    completed: BTreeSet<String>,
+    poisoned: bool,
+}
+
+#[cfg(windows)]
+fn open_pinned_with<'a>(
+    source: &'a crate::native::NativeRoot,
     trusted: &[[u8; 32]],
-) -> Result<VerifiedPackage, PackageError> {
+) -> Result<PinnedPackage<'a>, PackageError> {
     // Core's anchored package inventory refuses nonregular/reparse/alias, duplicate-case,
     // empty descendant directories, named alternate streams and unknown/bounded-out
     // enumeration. Each file keeps its directory ancestors and unique ordinary handle
@@ -500,35 +557,140 @@ fn verify_release_with(
             }
         }
     }
-    let package = verify_inventory(&mut files, trusted)?;
-    // Keep every handle alive until the exact complete inventory is re-observed.
-    // A snapshot is not a transaction; later installation must revalidate.
-    let mut after = source
-        .walk_regular("", MAX_ROOT_FILES)
-        .map_err(|_| PackageError::SourceChanged)?
-        .ok_or(PackageError::SourceChanged)?;
-    after.sort_unstable();
-    if !files
-        .iter()
-        .map(|(path, _)| path.as_str())
-        .eq(after.iter().map(String::as_str))
-    {
-        return Err(PackageError::SourceChanged);
+    let manifest = verify_inventory_manifest(&mut files, trusted)?;
+    let package = PinnedPackage {
+        source,
+        files,
+        manifest,
+        completed: BTreeSet::new(),
+        poisoned: false,
+    };
+    package.verify_source()?;
+    Ok(package)
+}
+
+#[cfg(windows)]
+impl PinnedPackage<'_> {
+    pub(crate) fn manifest(&self) -> &VerifiedManifest {
+        &self.manifest
     }
-    for (_, file) in &files {
-        // Recheck the same held original handles after hashing, not only the paths
-        // returned by the final independent anchored inventory walk.
+
+    fn verify_source(&self) -> Result<(), PackageError> {
+        // Keep every handle alive for the complete independent final walk, then
+        // recheck the original pins (including named streams on root/dirs/files).
+        let mut after = self
+            .source
+            .walk_regular("", MAX_ROOT_FILES)
+            .map_err(|_| PackageError::SourceChanged)?
+            .ok_or(PackageError::SourceChanged)?;
+        after.sort_unstable();
+        if !self
+            .files
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .eq(after.iter().map(String::as_str))
+        {
+            return Err(PackageError::SourceChanged);
+        }
+        for (_, file) in &self.files {
+            file.verify_package_streams()
+                .map_err(|_| PackageError::SourceChanged)?;
+        }
+        Ok(())
+    }
+
+    /// Consume exactly one declared signed asset from its original pinned handle,
+    /// checking identity/stream metadata both before and after the actual transfer.
+    /// No path traversal or second read/claimed digest is accepted; a failure
+    /// permanently poisons this attempt. Unchanged assets may be verified to a sink.
+    pub(crate) fn stage_asset(
+        &mut self,
+        path: &str,
+        writer: &mut dyn Write,
+    ) -> Result<(), PackageError> {
+        if self.poisoned {
+            return Err(PackageError::SourceChanged);
+        }
+        self.poisoned = true;
+        if self.completed.contains(path) {
+            return Err(PackageError::PayloadInventoryMismatch);
+        }
+        let asset = self
+            .manifest
+            .assets
+            .iter()
+            .find(|a| a.path == path)
+            .ok_or(PackageError::PayloadInventoryMismatch)?;
+        let (_, file) = self
+            .files
+            .iter_mut()
+            .find(|(name, _)| name == path)
+            .ok_or(PackageError::PayloadInventoryMismatch)?;
         file.verify_package_streams()
             .map_err(|_| PackageError::SourceChanged)?;
+        stream_asset(file, asset, writer)?;
+        file.verify_package_streams()
+            .map_err(|_| PackageError::SourceChanged)?;
+        self.completed.insert(path.to_owned());
+        self.poisoned = false;
+        Ok(())
     }
-    Ok(package)
+
+    /// All actual signed bytes passed, the held native source still matches the
+    /// complete exact inventory. The returned metadata is NOT a durable receipt
+    /// and is not authority for later writes or a different source.
+    pub(crate) fn finish(self) -> Result<VerifiedPackage, PackageError> {
+        if self.poisoned || self.completed.len() != self.manifest.assets.len() {
+            return Err(PackageError::PayloadInventoryMismatch);
+        }
+        self.verify_source()?;
+        Ok(VerifiedPackage {
+            manifest: self.manifest,
+        })
+    }
+}
+
+/// Production staging source uses only the compiled, currently empty trust catalog.
+#[cfg(windows)]
+pub(crate) fn open_pinned_release(
+    source: &crate::native::NativeRoot,
+) -> Result<PinnedPackage<'_>, PackageError> {
+    open_pinned_with(source, TRUSTED_RELEASE_KEYS)
+}
+
+#[cfg(all(windows, test))]
+fn verify_release_with(
+    source: &crate::native::NativeRoot,
+    trusted: &[[u8; 32]],
+) -> Result<VerifiedPackage, PackageError> {
+    let mut package = open_pinned_with(source, trusted)?;
+    let paths: Vec<_> = package
+        .manifest()
+        .assets()
+        .iter()
+        .map(|asset| asset.path().to_owned())
+        .collect();
+    for path in paths {
+        package.stage_asset(&path, &mut io::sink())?;
+    }
+    package.finish()
 }
 
 /// Windows read-only production entry: fixed metadata and exact declared gge/ payload
 /// under one anchored root. There is deliberately no externally supplied trust override.
 #[cfg(windows)]
 pub fn verify_release(source: &crate::native::NativeRoot) -> Result<VerifiedPackage, PackageError> {
-    verify_release_with(source, TRUSTED_RELEASE_KEYS)
+    let mut package = open_pinned_release(source)?;
+    let paths: Vec<_> = package
+        .manifest()
+        .assets()
+        .iter()
+        .map(|asset| asset.path().to_owned())
+        .collect();
+    for path in paths {
+        package.stage_asset(&path, &mut io::sink())?;
+    }
+    package.finish()
 }
 
 #[cfg(test)]
@@ -568,6 +730,12 @@ pub(crate) mod fixture {
         verify_manifest_with(raw, signature, &[public_key()])
     }
     pub(crate) fn signed_manifest(files: &[(&str, &[u8])]) -> (Vec<u8>, [u8; SIGNATURE_BYTES]) {
+        signed_manifest_version(files, "1.2.3")
+    }
+    pub(crate) fn signed_manifest_version(
+        files: &[(&str, &[u8])],
+        release_version: &str,
+    ) -> (Vec<u8>, [u8; SIGNATURE_BYTES]) {
         let mut assets: Vec<_> = files
             .iter()
             .map(|(path, bytes)| WireAsset {
@@ -581,7 +749,7 @@ pub(crate) mod fixture {
             schema_version: SCHEMA_VERSION,
             kind: MANIFEST_KIND.to_owned(),
             key_id: key_id(),
-            release_version: "1.2.3".to_owned(),
+            release_version: release_version.to_owned(),
             assets,
         };
         let raw = serde_json::to_vec(&wire).unwrap();
@@ -593,6 +761,12 @@ pub(crate) mod fixture {
         source: &crate::native::NativeRoot,
     ) -> Result<VerifiedPackage, PackageError> {
         verify_release_with(source, &[public_key()])
+    }
+    #[cfg(windows)]
+    pub(crate) fn open_pinned_release(
+        source: &crate::native::NativeRoot,
+    ) -> Result<PinnedPackage<'_>, PackageError> {
+        open_pinned_with(source, &[public_key()])
     }
 }
 

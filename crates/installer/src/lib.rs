@@ -1,6 +1,7 @@
 //! Read-only installation discovery and preflight evidence. Supplied-byte parsers
 //! remain pure; Windows adapters inspect fixed local sources and selected paths.
-//! No installation, repair, launch, file writes, or game/runtime authorization.
+//! Transactional generation engine is gated by reviewed authority; production
+//! commercial build and trusted signing key are not yet available. No game launch.
 #![deny(unsafe_code)]
 pub mod discovery;
 #[cfg(windows)]
@@ -9,3 +10,5 @@ pub mod inspect;
 pub mod native;
 pub mod package;
 pub mod preflight;
+#[cfg(windows)]
+pub mod transaction;

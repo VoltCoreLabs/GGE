@@ -1,9 +1,10 @@
-# gge-installer: read-only installation evidence
+# gge-installer: read-only preflight and gated transactions
 
 The original supplied-byte parsers remain pure. P03.1 adds an actual bounded Windows
-read-only discovery and selected-folder preflight path. No code enumerates drives,
-executes launchers, modifies registry/game/package files, identifies a live story
-session, installs, repairs, uninstalls or grants permission to attach to a game.
+read-only discovery and selected-folder preflight path. P03.2 adds a separate
+fixture-verified native transaction engine with production authorization closed.
+No code sweeps drives, executes launchers, modifies storefront registry metadata,
+identifies a live story session, or grants permission to attach to a game.
 
 ## P03.1c: supplied Steam appmanifest
 
@@ -152,7 +153,8 @@ ownership receipt, and therefore no production eligibility/installation token.
 unit-test-only fixture policy drives the *same* native selected-folder orchestration
 with exact synthetic PE version resources and a separate signing key; only an
 actually empty, new private fixture namespace can yield read-only `New` decisions.
-All real install/backup/repair/uninstall/transaction actions are later cards.
+P03.1 itself remains read-only. The separately gated P03.2 transaction engine
+below does not convert its positive fixture preflight plan into a production token.
 
 Windows CI fixtures use uniquely owned temporary directory/registry sources, all
 three storefront paths (Steam VDF+ACF, Epic exact fixture `.item`, Rockstar fixture
@@ -164,3 +166,125 @@ is unchanged. These are native installer-level fixture results, not a test of a
 commercial GTA installation, licensing, runtime, FPS, real release credentials or
 actual installation. Windows `cargo test --locked -p gge-installer` exercises this
 entry; no GTA installation needed.
+
+
+## P03.2: native Windows immutable-generation transaction engine
+
+The production `transaction::execute` entry uses the same compiled native state
+machine as the unit-test-only signed fixtures. Authorization first reopens the
+selected candidate by exact directory identity and re-observes the Legacy-shaped
+PE/build, expected files, foreign graphics markers, recognized process names,
+locks and space. The reviewed commercial identity/adapter and production release
+signing catalogue are still empty; therefore **no production operation writes to
+any selected game folder**. The fixture identity/signature policy and fault hooks
+are not compiled into production. There is no launcher, game injection, installer
+UI, elevation or real release credential in this card.
+
+### Layout and ownership contract
+
+The signed manifest keeps one logical `gge/<tail>` path, but the transaction layout
+is deliberately generation-based, not a mutable DLL overlay:
+
+- `gge/generations/gNNNN/<tail>` is the physical, immutable owned payload of a
+  signed generation. No loader currently consumes this layout. A future approved
+  adapter must resolve logical paths through the active verified receipt; the
+  resolver is a finite local observation, not permission to load executable code.
+- `gge-install-state/identity.json`, `lock.bin`, `rNNNN.json` and `tNNNN/` form
+  the bound root owner, exclusive per-root lock, append-only canonical receipts
+  and operation journal. Each install UUID is distinct per pinned game root;
+  the lock identity, game build, control identity, exact signed manifest/key/
+  release version and every owned file/directory identity, size and digest are
+  checked. An unowned `gge` or control namespace is refused before bootstrap.
+- An operation first creates only private empty stage directories/attempt pool/
+  flat empty directory slots under `tNNNN/`. The durable Intent binds every native
+  directory ID, desired signed release, prior receipt digest and operation CAS.
+  No live directory/file mutation precedes durable Prepared. A claimed empty
+  asset attempt binds its exact native ID before any signed bytes are written;
+  only verified complete bytes are published no-clobber to the stage leaf. Each
+  stage file is verified again during leaf publication. Empty directory moves
+  are by exact handle in parent-first order, then stage-to-live file moves by
+  exact identity; the exact source is rechecked empty immediately before its native rename, and the target must be absent. A hostile concurrent child addition inside private state can still race the kernel call; post-move verification reports uncertainty and preserves rather than deleting anything. No atomic empty-plus-rename guarantee or target overwrite is claimed.
+- The three immutable phase records (Published, Verified, Cleaned) are not a
+  receipt. A separate exact receipt is appended only after actual complete
+  managed inventory verification, empty staging cleanup, and another process
+  snapshot. Existing payload files are pinned without write/delete sharing;
+  directory identity pins deny delete sharing but permit the kernel destination
+  write reopen required for cross-directory publication. Exact directory identity,
+  attributes, entries and file seals are rechecked through append/readback and
+  postcheck; the canonical owner marker and its observed native seal plus the complete prior receipt/journal are rechecked before append and on readback. Any drift after potential receipt
+  publication reports uncertainty, not success. User sibling data is not read
+  or removed by the managed inventory.
+
+`Expected::Revision` binds the unique install ID to the expected committed
+revision; the explicit Install/Update/Repair/Rollback/Uninstall/Recover enum has
+no arbitrary command, source URL or generic destination. Initial install only
+accepts an uninitialized root. Same exact signed release with intact active files
+is a true no-op (no new receipt/generation). An ordinary update is strictly newer
+numeric version; equal-version different signature/digest and downgrade refuse.
+Previous complete generations are retained, and explicit Rollback re-verifies
+and selects the previous generation by a new append, not a file overwrite.
+Repair creates an entirely new generation from the exact same authenticated
+release when owned files/subdirectories are genuinely absent, retaining explicit
+missing evidence in the old immutable generation. Modified/replaced present files
+refuse; no automatic overwrite or restore of user-modified data is authorized.
+Uninstall verifies and removes only known unchanged owned payloads in **all**
+active/retained generations, including known absent assets as absence. Foreign
+entries, aliases, alternate streams, hard links and modified/replaced files refuse.
+No recursive tree deletion. Uninstall retains minimal owner/lock/canonical receipt
+and journal history, empty owned `gge` and `gge/generations` parents, and bounded
+attempt claim/prefix metadata (including explicitly abandoned zero-byte unowned
+artifacts); no signed active/inactive/staged payload remains. User-local profiles,
+cache and other siblings outside managed generations stay untouched. Reinstall
+uses the same root-bound install UUID and monotonic tombstone CAS, not an implicit
+reset of history.
+
+### Recovery and limits
+
+Recovery is explicit and reopens the exact local state under its persistent
+exclusive lock (no stale-lock deletion). Known complete Intent/Prepared/phase/
+receipt records are canonical and digest-linked; a pending record can only be
+published if its bytes are exactly the deterministic expected record. Incomplete
+known prefixes remain untouched, and a bounded new no-clobber slot is used.
+A finalized record cannot coexist with a complete pending duplicate; pending-only slots may contain at most one complete terminal record. An exact owner-only genesis can be completed on reopen. A private bootstrap cut
+before durable owner/Intent, with no identity proof, is an explicit ambiguous
+refusal and leaves live files untouched. Same applies to unexplained record bytes,
+foreign identity or an exhausted retry bound. Neither a hash match nor a path
+alone adopts an unclaimed file. Unclaimed empty attempt objects are explicitly
+marked abandoned and preserved, never moved/deleted; claimed partial signed
+prefixes are rechecked against the actual signed bytes, then retried in a fresh
+bounded slot or promoted only when complete. A changed or unknown prefix refuses.
+Source may be required again for unfinished stage bytes; it must be the same
+exact authenticated manifest. Once Prepared is durable, source/destination sides
+are reconciled using exact preclaimed directory/file IDs and digests, including
+repeated interruption during recovery or uninstall. Receipt publication never
+silently rolls back or recreates history. An uncertain result requires a new
+status/recovery check rather than blindly repeating a mutation.
+
+The native writer requires an actual local NTFS root, excludes system/drive roots,
+checks pinned parent identities at each by-handle no-clobber mutation, refuses
+unsafe paths/links/ADS and checks real free space. Space reserve is 64 MiB plus
+signed payload bytes to stage; a bounded one-asset buffer (up to 128 MiB) is used
+for exact prefix comparison, not a game-memory measurement. No whole-file copy
+preserving unsigned ADS. The transaction has a conservative record/directory
+budget **before** creating control/operation layout: at most 256 directories per
+generation, eight retained generations, 32 committed revisions (the last is reserved exclusively for uninstall), 1 MiB canonical
+record limit and four private retry slots per record/asset. An aggregate conservative 24,000-entry control budget is below the native 32,768-entry/10 GiB tree limits; each new operation reserves all worst-case bounded attempt/record metadata plus terminal uninstall headroom. A package valid for
+read-only P03.1 may exceed this narrower transaction budget. Exhaustion refuses without pruning; terminal revision 32 allows a safe exit with no payload, repeated uninstall is a no-op, and reinstall is refused at that cap. Safe journal rotation/explicit external archival is required before production release. These controls address ordinary concurrent edits and process
+interruption, not an administrator or hostile same-user arbitrary deletion/
+rewriting of all local state; there is no protected external monotonic counter.
+Process-name snapshots cannot exclude a renamed process or a subsequent launch.
+Physical power-loss durability and real commercial GTA installation/release
+acceptance are not claimed.
+
+The Windows test entry is `cargo test --locked -p gge-installer`. Real owned temp
+fixtures exercise signed N/reinstall/N+1/update/rollback/repair/uninstall/reinstall,
+root CAS and copied/corrupt receipt, source/retained/staged identity/hash/ADS/lock/
+foreign failures, actual recognized-name process refusal, pristine game/third-party/
+user-profile/cache hashes, and actual separate child termination/reopen through
+bootstrap, claimed stage bytes, pending records, staged empty directory publication,
+file publication, verify/cleanup/receipt and repeated recovery. Deterministic denied
+write/space checks are injected fixture failures, not measured ACL/zero-disk
+conditions. Native process-cut results require the normal Windows CI; local portable
+codec tests and cross-target type/lint checks are not a substitute. No actual game,
+FPS, release signature, Setup.exe, or Manager uninstall UI claim follows from these
+fixtures.

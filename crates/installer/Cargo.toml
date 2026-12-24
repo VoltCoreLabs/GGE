@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 publish = false
-description = "Read-only installation candidate evidence for GGE Legacy"
+description = "Bounded installation preflight and transactional GGE generation engine"
 
 [dependencies]
 gge-core = { path = "../core" }
@@ -13,9 +13,10 @@ serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 sha2 = "=0.11.3"
 ed25519-dalek = "=3.0.0"
+uuid = { version = "=1.29.3", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_Globalization", "Win32_System_Registry", "Win32_System_Com", "Win32_UI_Shell"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_Globalization", "Win32_System_Registry", "Win32_System_Com", "Win32_UI_Shell", "Win32_Security", "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_IO", "Win32_System_SystemInformation"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile = "=3.27.0"

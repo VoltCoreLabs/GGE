@@ -523,3 +523,99 @@ fn discovery_hint_never_follows_a_differently_cased_junction() {
     assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"untouched");
     fs::remove_dir(p.join("PreservedLink")).unwrap();
 }
+
+fn fixture_ads(path: &Path) -> PathBuf {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":gge_fixture_hidden");
+    PathBuf::from(stream)
+}
+
+#[test]
+fn package_inventory_refuses_actual_attached_data_streams_without_touching_bytes() {
+    let t = fixture_tempdir();
+    let package = t.path().join("Package");
+    let nested = package.join("gge").join("assets");
+    fs::create_dir_all(&nested).unwrap();
+    let payload = nested.join("asset.bin");
+    fs::write(&payload, b"ordinary signed bytes").unwrap();
+    let metadata = package.join("release-manifest.json");
+    fs::write(&metadata, b"ordinary metadata").unwrap();
+    let expected = vec![
+        "gge/assets/asset.bin".to_owned(),
+        "release-manifest.json".to_owned(),
+    ];
+    // An ADS on an ancestor OUTSIDE the selected package is not part of package inventory.
+    let outside = fixture_ads(t.path());
+    fs::write(&outside, b"outside package").unwrap();
+    let root = NativeRoot::open(&package).unwrap();
+    assert_eq!(root.walk_regular("", 2).unwrap().unwrap(), expected);
+    assert_eq!(root.open_inventory("", 2).unwrap().unwrap().len(), 2);
+    drop(root);
+    for attached in [&payload, &metadata, &nested, &package] {
+        let stream = fixture_ads(attached);
+        // The fixture is on NTFS (Windows CI); create an actual distinct stream, not a file
+        // whose normal directory entry happens to have punctuation in its name.
+        fs::write(&stream, b"unsigned attachment").unwrap();
+        assert_eq!(fs::read(&stream).unwrap(), b"unsigned attachment");
+        let root = NativeRoot::open(&package).unwrap();
+        let ordinary = root
+            .hash_relative("gge/assets/asset.bin", 64)
+            .unwrap()
+            .unwrap();
+        assert!(ordinary.digest == Sha256(Hasher::digest(b"ordinary signed bytes").into()));
+        assert_eq!(
+            root.read_relative("release-manifest.json", 64)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"ordinary metadata"
+        );
+        assert!(root.walk_regular("", 2).is_err());
+        assert!(root.open_inventory("", 2).is_err());
+        assert_eq!(fs::read(&stream).unwrap(), b"unsigned attachment");
+        assert_eq!(fs::read(&payload).unwrap(), b"ordinary signed bytes");
+        assert_eq!(fs::read(&metadata).unwrap(), b"ordinary metadata");
+        drop(root);
+        // Remove only the test-created ADS (never the base path) after closing read pins.
+        fs::remove_file(&stream).unwrap();
+        assert!(!stream.exists());
+        let root = NativeRoot::open(&package).unwrap();
+        assert_eq!(root.walk_regular("", 2).unwrap().unwrap(), expected);
+        assert_eq!(root.open_inventory("", 2).unwrap().unwrap().len(), 2);
+    }
+    assert_eq!(fs::read(&outside).unwrap(), b"outside package");
+    fs::remove_file(outside).unwrap();
+}
+
+#[test]
+fn package_final_stream_check_uses_original_file_and_root_pins() {
+    let t = fixture_tempdir();
+    let p = t.path();
+    fs::create_dir(p.join("gge")).unwrap();
+    let asset = p.join("gge/asset.bin");
+    fs::write(&asset, b"signed bytes").unwrap();
+    let root = NativeRoot::open(p).unwrap();
+    let mut files = root.open_inventory("", 1).unwrap().unwrap();
+    let mut bytes = Vec::new();
+    files[0].1.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"signed bytes");
+    let stream = fixture_ads(p);
+    // Directory pins deny replacement/delete sharing; NTFS can permit a distinct named
+    // data stream even while the directory's ordinary handle is pinned. If this particular
+    // OS locks it, the pre-existing actual-stream fixtures cover rejection; never weaken pins.
+    let created = fs::write(&stream, b"late stream").is_ok();
+    if created {
+        assert!(files[0].1.verify_package_streams().is_err());
+        assert!(root.walk_regular("", 1).is_err());
+        assert_eq!(fs::read(&stream).unwrap(), b"late stream");
+    } else {
+        files[0].1.verify_package_streams().unwrap();
+        eprintln!("fixture OS refused adding a stream with root pins held");
+    }
+    assert_eq!(fs::read(&asset).unwrap(), b"signed bytes");
+    drop(files);
+    drop(root);
+    if created {
+        fs::remove_file(stream).unwrap();
+    }
+}

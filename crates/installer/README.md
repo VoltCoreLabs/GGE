@@ -132,9 +132,16 @@ with per-asset `path,bytes,sha256`; ordered paths, no case/prefix aliases, at mo
 strict Ed25519 against a separate fixed source-controlled release trust catalogue;
 key_id is the lowercase SHA-256 fingerprint, not a key supplied by the package.
 Pinned complete inventory, lengths and streamed SHA-256 are checked against the
-signed bytes; extra/missing/linked/changed payload refuses. The production key
-catalogue is intentionally empty, no fixture key or override ships. A verified
-package would still provide only read-only evidence, never authority to install.
+signed bytes; extra/missing/linked/changed payload refuses. The package inventory
+also requires bounded native by-handle [FileStreamInfo inspection](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex)
+of its root, directories, and files: named NTFS alternate data streams (including on metadata) and unavailable
+or malformed stream enumeration refuse, even if the unnamed payload bytes match the
+signed digest. This is a package-specific read-only snapshot; discovery/game root
+observations do not assert signed-package completeness. A later transaction must
+revalidate and copy only verified intended bytes, not propagate unverified streams.
+The production key catalogue is intentionally empty, no fixture key or override
+ships. A verified package would still provide only read-only evidence, never
+authority to install.
 
 The production selected-folder entry returns static storefront source hints separately
 from unverified storefront/edition/build status and typed file/space/lock/process/

@@ -7,13 +7,14 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::os::windows::io::AsRawHandle;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_FILES, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NO_MORE_FILES,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_CASE_SENSITIVE_INFO, FILE_ID_INFO, FILE_VER_GET_NEUTRAL,
-    FileCaseSensitiveInfo, FileIdInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileVersionInfoExW,
+    BY_HANDLE_FILE_INFORMATION, FILE_CASE_SENSITIVE_INFO, FILE_ID_INFO, FILE_STREAM_INFO,
+    FILE_VER_GET_NEUTRAL, FileCaseSensitiveInfo, FileIdInfo, FileStreamInfo, GetDiskFreeSpaceExW,
+    GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileVersionInfoExW,
     GetFileVersionInfoSizeExW, GetFinalPathNameByHandleW, VerQueryValueW,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -96,6 +97,93 @@ pub(super) fn case_insensitive_directory(file: &File) -> Result<bool, NativeErro
     // FILE_CS_FLAG_CASE_SENSITIVE_DIR is bit 0; unknown flags are also not permission.
     Ok(info.Flags == 0)
 }
+// Win32 FILE_STREAM_INFO records are aligned to 8 bytes. Only one ordinary unnamed
+// file record can pass, so a modest fixed query buffer is sufficient. Overflow is refusal,
+// never retry with an unbounded allocation or accept a prefix of the stream inventory.
+const STREAM_QUERY_WORDS: usize = 512;
+const STREAM_HEADER: usize = std::mem::offset_of!(FILE_STREAM_INFO, StreamName);
+const _: () = assert!(STREAM_HEADER == 24);
+const DEFAULT_STREAM_NAME: &[u8] = b":\0:\0$\0D\0A\0T\0A\0";
+
+fn single_default_stream(bytes: &[u8], expected_len: u64) -> Result<(), NativeError> {
+    let header = bytes.get(..STREAM_HEADER).ok_or(NativeError::Unusable)?;
+    let next = u32::from_le_bytes(header[..4].try_into().map_err(|_| NativeError::Unusable)?);
+    // Any further record (even malformed, unaligned or outside the buffer) refuses;
+    // no need to traverse attacker-controlled offsets to prove a single stream.
+    if next != 0 {
+        return Err(NativeError::LinkOrAlias);
+    }
+    let name_len =
+        u32::from_le_bytes(header[4..8].try_into().map_err(|_| NativeError::Unusable)?) as usize;
+    let stream_len = i64::from_le_bytes(
+        header[8..16]
+            .try_into()
+            .map_err(|_| NativeError::Unusable)?,
+    );
+    let allocation = i64::from_le_bytes(
+        header[16..24]
+            .try_into()
+            .map_err(|_| NativeError::Unusable)?,
+    );
+    if !name_len.is_multiple_of(2)
+        || u64::try_from(stream_len).ok() != Some(expected_len)
+        || allocation < 0
+    {
+        return Err(NativeError::Unusable);
+    }
+    let end = STREAM_HEADER
+        .checked_add(name_len)
+        .ok_or(NativeError::Unusable)?;
+    let name = bytes.get(STREAM_HEADER..end).ok_or(NativeError::Unusable)?;
+    if name != DEFAULT_STREAM_NAME {
+        return Err(NativeError::LinkOrAlias);
+    }
+    Ok(())
+}
+
+/// Query attached data streams through the already-open handle, not a second pathname.
+/// An ordinary package file must expose exactly one unnamed default data stream, with its
+/// length matching the previously observed handle. A directory has no default data stream;
+/// only the documented no-stream EOF is accepted for it. Unsupported filesystems, failed
+/// or oversized queries, malformed records and unknown stream names all fail closed.
+/// https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex
+/// https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-findfirststreamw
+/// https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_stream_info
+pub(super) fn verify_package_stream(
+    file: &File,
+    expected_file_len: Option<u64>,
+) -> Result<(), NativeError> {
+    let mut buffer = [u64::MAX; STREAM_QUERY_WORDS];
+    // SAFETY: File owns the live handle, the initialized u64 array has the documented
+    // 8-byte alignment and exact advertised writable size. FileStreamInfo only queries.
+    let status = unsafe {
+        GetFileInformationByHandleEx(
+            handle(file),
+            FileStreamInfo,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+        )
+    };
+    if status == 0 {
+        // SAFETY: read the thread-local error immediately after the failed call.
+        let error = unsafe { GetLastError() };
+        return match error {
+            ERROR_HANDLE_EOF if expected_file_len.is_none() => Ok(()),
+            ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA => Err(NativeError::Limit),
+            _ => Err(NativeError::from_io(&std::io::Error::from_raw_os_error(
+                error as i32,
+            ))),
+        };
+    }
+    // A directory returning a data stream has an attachment, not an ordinary default stream.
+    let expected_len = expected_file_len.ok_or(NativeError::LinkOrAlias)?;
+    // SAFETY: every byte in the array was initialized before the call; all u64 bit patterns
+    // are valid and the immutable byte view is bounded by the actual allocation size.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size_of_val(&buffer)) };
+    single_default_stream(bytes, expected_len)
+}
+
 pub(super) fn final_path(file: &File) -> Result<String, NativeError> {
     let mut path = [0u16; MAX_WIDE_PATH];
     // SAFETY: live file handle and writable array, count is its capacity in UTF-16 units.
@@ -286,4 +374,50 @@ pub(super) fn process_state(names: &[&str]) -> ProcessState {
         }
     }
     ProcessState::Unknown
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn record(name: &str, len: i64, allocation: i64, next: u32) -> Vec<u8> {
+        let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut bytes = Vec::new();
+        bytes.extend(next.to_le_bytes());
+        bytes.extend((name.len() as u32).to_le_bytes());
+        bytes.extend(len.to_le_bytes());
+        bytes.extend(allocation.to_le_bytes());
+        bytes.extend(name);
+        bytes
+    }
+    #[test]
+    fn stream_record_requires_exact_single_default_name_length_and_complete_header() {
+        let good = record("::$DATA", 4, 4096, 0);
+        assert_eq!(single_default_stream(&good, 4), Ok(()));
+        assert_eq!(
+            single_default_stream(&record("::$DATA", 0, 0, 0), 0),
+            Ok(())
+        );
+        for n in 0..good.len() {
+            assert!(single_default_stream(&good[..n], 4).is_err());
+        }
+        assert!(single_default_stream(&good, 5).is_err());
+        assert!(single_default_stream(&record("::$DATA", -1, 0, 0), 4).is_err());
+        assert!(single_default_stream(&record("::$DATA", 4, -1, 0), 4).is_err());
+        for name in [
+            ":hidden:$DATA",
+            ":$DATA:$DATA",
+            "::$INDEX_ALLOCATION",
+            "",
+            "::$data",
+        ] {
+            assert!(single_default_stream(&record(name, 4, 4096, 0), 4).is_err());
+        }
+        for next in [1, 40, u32::MAX] {
+            assert!(single_default_stream(&record("::$DATA", 4, 4096, next), 4).is_err());
+        }
+        let mut malformed = good;
+        malformed[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(single_default_stream(&malformed, 4).is_err());
+    }
 }

@@ -254,6 +254,14 @@ impl Pin {
         }
         Ok(())
     }
+    fn verify_package_stream(&self) -> Result<(), NativeError> {
+        self.verify()?;
+        win::verify_package_stream(
+            &self.file,
+            (self.kind == Kind::File).then_some(self.info.len),
+        )?;
+        self.verify()
+    }
     fn clone_pin(&self) -> Result<Self, NativeError> {
         self.verify()?;
         Ok(Self {
@@ -669,9 +677,11 @@ impl NativeRoot {
         directory.verify()?;
         Ok(Some(names))
     }
-    /// Whole bounded tree, no filtering. Empty descendant directories, aliases, nonregular
-    /// entries and unreadability refuse. Thus every accepted directory is a prefix of at least
-    /// one returned file; an unexpected empty directory cannot evade exact package inventory.
+    /// Whole bounded **package** tree, no filtering. Empty descendant directories, aliases,
+    /// nonregular entries, unreadability and attached named data streams refuse. Thus every
+    /// accepted directory is a prefix of an observed file; neither empty directories nor ADS
+    /// can evade exact package inventory. Ordinary discovery/target reads do not impose this
+    /// package-only stream rule.
     pub fn walk_regular(
         &self,
         relative: &str,
@@ -700,8 +710,14 @@ impl NativeRoot {
         if state.directories > MAX_TREE_DIRS {
             return Err(NativeError::Limit);
         }
-        let names = self
-            .enumerate(relative, MAX_ENUM_ENTRIES)?
+        // Keep the observed directory pinned throughout this traversal. Check the package
+        // root and package-relative ancestors, never unrelated volume/path ancestors.
+        let directory = self.open_subdir(relative)?.ok_or(NativeError::Unusable)?;
+        for pin in &directory.pins[self.pins.len() - 1..] {
+            pin.verify_package_stream()?;
+        }
+        let names = directory
+            .enumerate("", MAX_ENUM_ENTRIES)?
             .ok_or(NativeError::Unusable)?;
         if names.is_empty() && !top {
             return Err(NativeError::Unusable);
@@ -722,17 +738,22 @@ impl NativeRoot {
                     if state.files.len() >= state.limit {
                         return Err(NativeError::Limit);
                     }
-                    self.open_file(&child)?.ok_or(NativeError::Unusable)?;
+                    let file = self.open_file(&child)?.ok_or(NativeError::Unusable)?;
+                    file.verify_package_streams()?;
                     state.files.push(child);
                 }
                 Ok(None) => return Err(NativeError::Unusable),
                 Err(error) => return Err(error),
             }
         }
+        for pin in &directory.pins[self.pins.len() - 1..] {
+            pin.verify_package_stream()?;
+        }
         Ok(())
     }
     /// Hold all opened regular file handles and their ancestor pins while a caller verifies
-    /// bytes. Re-scan exact names while handles remain open to detect ordinary changes.
+    /// package bytes. Reject attached streams before returning the original pinned handles;
+    /// re-scan exact names/streams while handles remain open to detect ordinary changes.
     pub fn open_inventory(
         &self,
         relative: &str,
@@ -744,6 +765,7 @@ impl NativeRoot {
         let mut files = Vec::with_capacity(names.len());
         for name in &names {
             let file = self.open_file(name)?.ok_or(NativeError::Unusable)?;
+            file.verify_package_streams()?;
             if files
                 .iter()
                 .any(|(_, existing): &(String, PinnedFile<'_>)| {
@@ -758,7 +780,7 @@ impl NativeRoot {
             return Err(NativeError::Unusable);
         }
         for (_, file) in &files {
-            file.verify_stable()?;
+            file.verify_package_streams()?;
         }
         Ok(Some(files))
     }
@@ -806,6 +828,17 @@ impl PinnedFile<'_> {
             pin.verify()?;
         }
         self.file.verify()
+    }
+    /// Package-only final gate on the exact held file, every package-relative directory and
+    /// package root. The ordinary discovery/game file observations remain unchanged.
+    pub(crate) fn verify_package_streams(&self) -> Result<(), NativeError> {
+        self.verify_stable()?;
+        self.root.leaf().verify_package_stream()?;
+        for pin in &self.parents {
+            pin.verify_package_stream()?;
+        }
+        self.file.verify_package_stream()?;
+        self.verify_stable()
     }
 }
 impl Read for PinnedFile<'_> {

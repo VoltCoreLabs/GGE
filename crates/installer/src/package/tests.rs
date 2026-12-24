@@ -606,3 +606,78 @@ fn anchored_windows_package_checks_real_metadata_hashes_extra_empty_and_aliases(
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn signed_windows_package_refuses_unmanifested_ntfs_named_data_streams() {
+    use crate::native::{NativeRoot, tests::fixture_tempdir};
+    use std::{ffi::OsString, fs, path::Path};
+
+    let temp = fixture_tempdir();
+    let path = temp.path();
+    let asset = "gge/bin/signed.dll";
+    let default_bytes = b"signed default stream";
+    let (manifest, signature) = fixture::signed_manifest(&[(asset, default_bytes)]);
+    fs::create_dir_all(path.join("gge/bin")).unwrap();
+    fs::write(path.join(asset), default_bytes).unwrap();
+    fs::write(path.join(MANIFEST_FILE), &manifest).unwrap();
+    fs::write(path.join(SIGNATURE_FILE), signature).unwrap();
+
+    let assert_default_bytes = || {
+        assert_eq!(fs::read(path.join(asset)).unwrap(), default_bytes);
+        assert_eq!(fs::read(path.join(MANIFEST_FILE)).unwrap(), manifest);
+        assert_eq!(fs::read(path.join(SIGNATURE_FILE)).unwrap(), signature);
+    };
+    let assert_verified = || {
+        let root = NativeRoot::open(path).unwrap();
+        let package = fixture::verify_release(&root).unwrap();
+        assert_eq!(package.assets().len(), 1);
+        assert_eq!(package.assets()[0].path(), asset);
+        assert_eq!(package.total_bytes(), default_bytes.len() as u64);
+        assert_eq!(package.assets()[0].digest(), sha256(default_bytes));
+    };
+    let names = |dir: &Path| -> Vec<OsString> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let root_names = names(path);
+    let asset_names = names(&path.join("gge/bin"));
+    assert_verified();
+
+    // Real NTFS ADS are not entries in a normal directory enumeration. Creating
+    // them must not invalidate the *signed default bytes*: the package refusal
+    // must come from the bounded native stream verification, not a bad signature
+    // or a changed main-stream hash. Fixture mutations only, no CopyFile claims.
+    // https://learn.microsoft.com/en-us/windows/win32/fileio/file-streams
+    for target in [asset, MANIFEST_FILE, SIGNATURE_FILE] {
+        let stream = path.join(format!("{target}:gge_fixture_hidden:$DATA"));
+        let hidden = b"unsigned alternate data stream fixture";
+        fs::write(&stream, hidden).unwrap();
+        assert_default_bytes();
+        assert_eq!(fs::read(&stream).unwrap(), hidden);
+        assert_eq!(names(path), root_names);
+        assert_eq!(names(&path.join("gge/bin")), asset_names);
+        assert!(fixture::verify_manifest(&manifest, &signature).is_ok());
+
+        {
+            let root = NativeRoot::open(path).unwrap();
+            assert_eq!(
+                fixture::verify_release(&root).err(),
+                Some(PackageError::SourceUnavailable),
+                "package must refuse a real named stream on {target}"
+            );
+        }
+
+        // Refusal must not repair, truncate, strip or otherwise change the file.
+        assert_default_bytes();
+        assert_eq!(fs::read(&stream).unwrap(), hidden);
+        fs::remove_file(&stream).unwrap(); // only our test-owned named stream
+        assert!(fs::read(&stream).is_err());
+        assert_default_bytes();
+        assert_verified();
+    }
+}

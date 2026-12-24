@@ -469,9 +469,10 @@ fn verify_release_with(
     source: &crate::native::NativeRoot,
     trusted: &[[u8; 32]],
 ) -> Result<VerifiedPackage, PackageError> {
-    // Core's anchored inventory refuses nonregular/reparse/alias, duplicate-case,
-    // empty descendant directories and out-of-bounds enumeration. Each File keeps its
-    // directory ancestors and unique ordinary handle pinned without write/delete sharing.
+    // Core's anchored package inventory refuses nonregular/reparse/alias, duplicate-case,
+    // empty descendant directories, named alternate streams and unknown/bounded-out
+    // enumeration. Each file keeps its directory ancestors and unique ordinary handle
+    // pinned without write/delete sharing.
     let mut files = source
         .open_inventory("", MAX_ROOT_FILES)
         .map_err(|_| PackageError::SourceUnavailable)?
@@ -515,7 +516,9 @@ fn verify_release_with(
         return Err(PackageError::SourceChanged);
     }
     for (_, file) in &files {
-        file.verify_stable()
+        // Recheck the same held original handles after hashing, not only the paths
+        // returned by the final independent anchored inventory walk.
+        file.verify_package_streams()
             .map_err(|_| PackageError::SourceChanged)?;
     }
     Ok(package)

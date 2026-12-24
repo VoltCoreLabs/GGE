@@ -179,6 +179,9 @@ pub struct TransientPool {
     ticket: PoolTicket,
     logical_bytes: u64,
     last_submission: u64,
+    // Independent of the callback/Drop poison bit: safe mem::forget can
+    // suppress a frame's destructor. Only a successful finish clears this.
+    unfinished_frame: bool,
     poisoned: bool,
     _render_thread: PhantomData<Rc<()>>,
 }
@@ -257,6 +260,7 @@ impl TransientPool {
             ticket: PoolTicket { owner, generation },
             logical_bytes,
             last_submission: 0,
+            unfinished_frame: false,
             poisoned: false,
             _render_thread: PhantomData,
         })
@@ -298,7 +302,7 @@ impl TransientPool {
             return Err(PoolError::Inactive);
         }
         let owner_context = self.context.as_ref().ok_or(PoolError::Retired)?;
-        if self.poisoned {
+        if self.poisoned || self.unfinished_frame {
             return Err(PoolError::Poisoned);
         }
         if ticket.owner != self.ticket.owner {
@@ -326,12 +330,14 @@ impl TransientPool {
             return Err(PoolError::Native(error.code().0));
         }
         self.last_submission = key.submission.get();
+        self.unfinished_frame = true;
         Ok(PoolFrame {
             plan: &self.plan,
             slots: &self.slots,
             occupied: [None; MAX_RESOURCES],
             next: 0,
             finished: false,
+            unfinished_frame: &mut self.unfinished_frame,
             poisoned: &mut self.poisoned,
             _render_thread: PhantomData,
         })
@@ -405,6 +411,7 @@ pub struct PoolFrame<'a> {
     occupied: [Option<ResourceId>; MAX_RESOURCES],
     next: usize,
     finished: bool,
+    unfinished_frame: &'a mut bool,
     poisoned: &'a mut bool,
     _render_thread: PhantomData<Rc<()>>,
 }
@@ -506,6 +513,7 @@ impl PoolFrame<'_> {
         if self.next != self.plan.passes().len() {
             return Err(PoolError::Incomplete);
         }
+        *self.unfinished_frame = false;
         self.finished = true;
         Ok(())
     }

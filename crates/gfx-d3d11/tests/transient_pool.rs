@@ -516,3 +516,84 @@ fn warp_error_unwind_and_abandoned_frame_poison_until_recreation() {
         }
     }
 }
+
+#[test]
+fn warp_abandoned_or_forgotten_frame_cannot_readmit_the_generation() {
+    let (d, c) = device();
+    let resources = [
+        res(1, SDR, Storage::Transient),
+        res(2, SDR, Storage::Transient),
+    ];
+    let a = [port(1, SDR)];
+    let b = [port(2, SDR)];
+    let after = [PassId(0)];
+    let passes = [
+        pass(0, &[], &a),
+        Pass {
+            after: &after,
+            ..pass(1, &[], &b)
+        },
+    ];
+    let compiled = compile(&resources, &passes, &[], v(0)).unwrap();
+    let plan = CheckedTransientPlan::new(&resources, &passes, &[], v(0), &compiled).unwrap();
+    assert_eq!(plan.slot_shapes(), [SDR]);
+    let first = [access(1, SDR, AccessKind::Write)];
+    let second = [access(2, SDR, AccessKind::Write)];
+    let ambient = texture(&d, SDR);
+    let ambient_rtv = rtv(&d, &ambient);
+
+    // SAFETY: fresh serialized fixture. The successful writers below really
+    // initialize the whole resource and keep no binding or cloned view.
+    unsafe {
+        c.ClearRenderTargetView(&ambient_rtv, &[1., 1., 1., 1.]);
+        c.OMSetRenderTargets(
+            Some(&[Some(ambient_rtv.clone())]),
+            None::<&ID3D11DepthStencilView>,
+        );
+        let before = identity(&ambient_rtv);
+        for abandon in 0..4 {
+            let mut pool = TransientPool::new(&d, &c, nz(7), plan.clone(), nz(16)).unwrap();
+            let ticket = pool.ticket();
+            let mut frame = pool.begin(ticket, &c, key(7, 1), true).unwrap();
+            if abandon >= 2 {
+                frame
+                    .with_pass::<_, ()>(PassId(0), &first, |views| {
+                        let w = views.write(ResourceId(1)).unwrap();
+                        c.ClearRenderTargetView(w.rtv, &[1., 0., 1., 1.]);
+                        color(&d, &c, w.texture, [255, 0, 255, 255]);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            if abandon == 3 {
+                frame
+                    .with_pass::<_, ()>(PassId(1), &second, |views| {
+                        let w = views.write(ResourceId(2)).unwrap();
+                        c.ClearRenderTargetView(w.rtv, &[0., 1., 0., 1.]);
+                        color(&d, &c, w.texture, [0, 255, 0, 255]);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            // Direct abandon, forgotten before any pass, forgotten after a
+            // successful partial graph, forgotten after all callbacks but
+            // without finish. The latter three suppress Drop altogether.
+            if abandon == 0 {
+                drop(frame);
+            } else {
+                std::mem::forget(frame);
+            }
+            assert!(matches!(
+                pool.begin(ticket, &c, key(7, 2), true),
+                Err(PoolError::Poisoned)
+            ));
+            assert_eq!(pool.slot_count(), 1);
+            assert_eq!(pool.logical_bytes(), 16);
+            assert_eq!(om0(&c), before);
+            color(&d, &c, &ambient, [255, 255, 255, 255]);
+            pool.retire();
+            assert_eq!(pool.slot_count(), 0);
+        }
+        c.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+    }
+}

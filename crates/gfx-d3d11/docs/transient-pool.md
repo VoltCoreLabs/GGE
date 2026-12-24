@@ -54,7 +54,10 @@ no partial pool. Logical bytes are not driver allocation size or physical VRAM.
 5. Completion advances initialization for the declared writers. A callback
    error, unwind or abandoned/incomplete frame poisons this pool until the
    owner re-creates it; reusing the partially written generation is refused.
-   Completing a frame never exports a scratch view. Retirement releases only
+   Admission latches an unfinished frame until a successful full finish:
+   forgetting the frame with safe Rust `mem::forget` cannot evade refusal,
+   even when every pass callback has returned success. Completing a frame
+   never exports a scratch view. Retirement releases only
    the pool's references, not external references or pending native commands;
    it never clears or flushes a host context.
 
@@ -77,7 +80,7 @@ imports/history/external/retained test resources never equal a pool slot.
 The fixture overwrites different old poison colors with actual clears/copies
 and independently reads each observable output, including row pitch. Wrong
 pass/port/shape, foreign/stale admission, Off, budget/unsupported shape,
-callback error, unwind, abandonment and retirement are tested. The unrelated
+callback error, unwind, ordinary abandonment, forgotten frame loans and retirement are tested. The unrelated
 OM binding and sentinel pixels are checked; the pool does not bind or draw.
 Blocking staging copies in these tests are diagnostics only.
 

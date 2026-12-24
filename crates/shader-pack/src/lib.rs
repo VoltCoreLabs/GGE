@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
+pub mod cloud;
 mod contract;
 mod dxbc;
 pub mod exposure;
@@ -57,6 +58,7 @@ pub enum Layout {
     LitWater,
     PreviewSdr,
     AutoExposure,
+    CloudReference,
 }
 
 impl Layout {
@@ -68,6 +70,7 @@ impl Layout {
             Self::LitWater => "gge.d3d11.lit-water.v1",
             Self::PreviewSdr => "gge.d3d11.preview-sdr.v1",
             Self::AutoExposure => "gge.d3d11.auto-exposure.v1",
+            Self::CloudReference => "gge.d3d11.cloud-reference.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -91,6 +94,14 @@ impl Layout {
                     version: 0x0000_0050,
                 },
             ],
+            Self::CloudReference => &[ShaderSpec {
+                id: "cloud_volume_cs",
+                source: "cloud_volume_cs.hlsl",
+                entry: "CSCloudReference",
+                profile: "cs_5_0",
+                file: "cloud_volume_cs.dxbc",
+                version: 0x0005_0050,
+            }],
             Self::AutoExposure => &[
                 ShaderSpec {
                     id: "exposure_histogram_cs",

@@ -182,6 +182,78 @@ pub(super) fn expected(layout: Layout) -> Effect {
             0,
             0,
         ),
+        Layout::CloudReference => {
+            let program = "cloud_volume_cs";
+            let resource = |name, slot| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ShaderResource {
+                        stage: "compute".into(),
+                        slot,
+                    },
+                )
+            };
+            let mut inputs = vec![
+                resource("owned_scene_linear_rec709", 0),
+                resource("unit_world_ray_and_opaque_distance_m", 1),
+            ];
+            for (field, format, offset_bytes) in [
+                ("origin_time", "FLOAT4", 0),
+                ("box_min_extinction_per_meter", "FLOAT4", 16),
+                ("box_max_variation", "FLOAT4", 32),
+                ("wind_scale", "FLOAT4", 48),
+                ("sun_direction_g", "FLOAT4", 64),
+                ("sun_radiance", "FLOAT4", 80),
+                ("ambient", "FLOAT4", 96),
+                ("extent_steps_seed", "UINT4", 112),
+            ] {
+                inputs.push(port(
+                    field,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = [
+                ("cloud_composite_linear_rec709", 0),
+                ("premultiplied_scatter_and_transmittance", 1),
+            ]
+            .into_iter()
+            .map(|(name, slot)| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            })
+            .collect();
+            (
+                "gge.reference.cloud-volume",
+                inputs,
+                outputs,
+                vec![
+                    "owned_synthetic_same_frame_ray_and_linear_color",
+                    "finite_metres_and_opaque_distance_not_device_depth",
+                    "strictly_distinct_single_mip_equal_extent",
+                    "8x8_compute_group_4096_extent_per_axis",
+                    "at_most_64_midpoint_samples",
+                    "stateless_scripted_clock_and_world_seed",
+                    "no_temporal_feedback_or_game_inputs",
+                ],
+                "compute_no_viewport",
+                "opaque_ray_distance_clip",
+                0,
+                0,
+            )
+        }
         Layout::AutoExposure => {
             let resource = |name, fmt, stage: &str, program: &str, slot| {
                 port(
@@ -467,7 +539,9 @@ pub(super) fn expected(layout: Layout) -> Effect {
             min_feature_level: "11_0".into(),
             shader_model: "5_0".into(),
             capabilities: caps.into_iter().map(str::to_owned).collect(),
-            topology: if matches!(layout, Layout::AutoExposure) {
+            topology: if matches!(layout, Layout::CloudReference) {
+                "compute_only"
+            } else if matches!(layout, Layout::AutoExposure) {
                 "compute_then_triangle_list"
             } else {
                 "triangle_list"

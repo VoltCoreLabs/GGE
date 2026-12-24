@@ -1,0 +1,28 @@
+1 ICON "icon.ico"
+1 VERSIONINFO
+FILEVERSION GGE_NUMERIC_VERSION
+PRODUCTVERSION GGE_NUMERIC_VERSION
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0
+FILEOS 0x00040004L
+FILETYPE 1
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "VoltCoreLabs"
+            VALUE "FileDescription", "GGE native graphics manager"
+            VALUE "FileVersion", GGE_STRING_VERSION
+            VALUE "InternalName", "gge-manager"
+            VALUE "OriginalFilename", "gge-manager.exe"
+            VALUE "ProductName", "GGE Manager"
+            VALUE "ProductVersion", GGE_STRING_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

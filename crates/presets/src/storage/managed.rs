@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use uuid::Uuid;
 
-/// Fixed identifier matching Tauri's configured application identity, not user input.
+/// Stable Manager application identity, preserved across desktop backend migration; not user input.
 pub const MANAGER_APP_ID: &str = "io.voltcorelabs.gge.manager";
 const RECEIPT: &str = "gge-preset-owner-v1";
 const MAGIC: &str = "GGE managed preset owner 1\n";

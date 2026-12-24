@@ -1,0 +1,27 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
+mod diagnostics;
+#[cfg(windows)]
+mod editor;
+#[cfg(windows)]
+mod preset_store;
+#[cfg(windows)]
+mod runtime_live;
+#[cfg(windows)]
+mod semantics;
+#[cfg(windows)]
+mod state;
+
+#[cfg(windows)]
+fn main() {
+    desktop::run();
+}
+
+#[cfg(not(windows))]
+fn main() -> std::process::ExitCode {
+    eprintln!("GGE Manager requires Windows x64.");
+    std::process::ExitCode::FAILURE
+}

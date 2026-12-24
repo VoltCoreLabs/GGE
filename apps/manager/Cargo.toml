@@ -1,0 +1,28 @@
+[package]
+name = "gge-manager"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "Native Rust GPUI desktop manager for GGE Legacy"
+
+[target.'cfg(windows)'.dependencies]
+gge-presets = { path = "../../crates/presets" }
+gge-ipc = { path = "../../crates/ipc" }
+gge-installer = { path = "../../crates/installer" }
+uuid = { version = "=1.29.3", features = ["v4"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+# The native window constructor requires the official Windows D3D11 renderer.
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
+accesskit = "=0.24.1"
+unicode-segmentation = "=1.14.0"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_System_Com"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+serde_json = "=1.0.157"
+tempfile = "=3.27.0"
+windows = { version = "=0.62.2", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+
+[build-dependencies]
+embed-resource = "=3.0.12"

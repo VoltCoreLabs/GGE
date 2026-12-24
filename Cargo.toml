@@ -1,8 +1,8 @@
 [workspace]
-members = ["crates/*", "apps/manager/src-tauri"]
+members = ["crates/*", "apps/manager", "apps/setup"]
 resolver = "3"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"

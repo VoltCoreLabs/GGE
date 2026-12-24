@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ManagerExe,
-    [Parameter(Mandatory)][string]$HarnessExe
+    [Parameter(Mandatory)][string]$HarnessExe,
+    [switch]$InstalledManager
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -23,24 +24,34 @@ function Get-BuiltBinary([string]$path,[string]$expectedName) {
     }
     return $item
 }
-$managerBinary = Get-BuiltBinary $ManagerExe 'gge-manager.exe'
+$builtManager=Get-BuiltBinary (Join-Path $release.FullName 'gge-manager.exe') 'gge-manager.exe'
+if($InstalledManager){
+    $local=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    $expected=Join-Path $local 'VoltCoreLabs.GGE.NativeSetup/Manager/gge-manager.exe'
+    $managerBinary=Get-Item -LiteralPath $ManagerExe
+    if($managerBinary.PSIsContainer -or $managerBinary.FullName -ine [IO.Path]::GetFullPath($expected) -or ($managerBinary.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+       (Get-FileHash -LiteralPath $managerBinary.FullName -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $builtManager.FullName -Algorithm SHA256).Hash){throw 'Expected exact owned installed Manager with built executable hash.'}
+}else{$managerBinary = Get-BuiltBinary $ManagerExe 'gge-manager.exe'}
 $peerBinary = Get-BuiltBinary $HarnessExe 'gge-test-harness.exe'
 $managerHash = (Get-FileHash -LiteralPath $managerBinary.FullName -Algorithm SHA256).Hash
 $peerHash = (Get-FileHash -LiteralPath $peerBinary.FullName -Algorithm SHA256).Hash
-$version = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../package.json') | ConvertFrom-Json).version
+$versionMatch=[regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../Cargo.toml')),'(?m)^version = "(?<v>[0-9]+\.[0-9]+\.[0-9]+)"$')
+if(!$versionMatch.Success){throw 'Manager Cargo package version missing.'}
+$version=$versionMatch.Groups['v'].Value
+if($managerBinary.VersionInfo.ProductName -cne 'GGE Manager' -or $managerBinary.VersionInfo.ProductVersion -cne "$version.0"){throw 'Native Manager PE identity/version mismatch.'}
 $temp = Get-Item -LiteralPath $env:RUNNER_TEMP
 if (!$temp.PSIsContainer -or ($temp.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Expected an ordinary hosted temp directory.' }
 $work = [IO.Path]::GetFullPath((Join-Path $temp.FullName ('gge-live-smoke-' + [guid]::NewGuid().ToString('N'))))
 if ([IO.Path]::GetDirectoryName($work) -ine $temp.FullName.TrimEnd('\') -or (Test-Path -LiteralPath $work)) { throw 'Non-fresh smoke temp root.' }
 [void][IO.Directory]::CreateDirectory($work)
-$profile = Join-Path $work 'webview-profile'
-[void][IO.Directory]::CreateDirectory($profile)
 $peerOut = Join-Path $work 'peer.stdout.txt'
 $peerErr = Join-Path $work 'peer.stderr.txt'
-$previousProfile = $env:WEBVIEW2_USER_DATA_FOLDER
 $manager = $null
 $peer = $null
-$document = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Document)
+$document = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@(
+    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Document),
+    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'manager-main')
+))
 $group = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Group)
 $button = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)
 $children = [Windows.Automation.TreeScope]::Children
@@ -85,11 +96,16 @@ function Wait-PeerReady {
 function NameCondition([string]$name) {
     return [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$name)
 }
-function Has-Name($doc,[string]$name) {
-    return $null -ne $doc.FindFirst($desc,(NameCondition $name))
+function IdCondition([string]$id) {
+    return [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$id)
 }
-function Find-Button($doc,[string]$name) {
-    $condition = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@((NameCondition $name),$button))
+function Has-Name($doc,[string]$id,[string]$name) {
+    $matches=$doc.FindAll($desc,[Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@((IdCondition $id),(NameCondition $name))))
+    if($matches.Count -gt 1){throw "Ambiguous native GPUI label: $id"}
+    return $matches.Count -eq 1
+}
+function Find-Button($doc,[string]$id,[string]$name) {
+    $condition = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@((IdCondition $id),(NameCondition $name),$button))
     $matches = $doc.FindAll($desc,$condition)
     if ($matches.Count -gt 1) {throw "Ambiguous owned lab button: $name"}
     if ($matches.Count -eq 1) {return $matches[0]}
@@ -109,8 +125,8 @@ function Read-ReceiptGroups($doc,$locale) {
     foreach ($g in $groups) {
         $name = $g.Current.Name
         if ([string]::IsNullOrEmpty($name)) {continue}
-        if ($name.StartsWith($locale.Session + ': ',[StringComparison]::Ordinal)) {$current += $name}
-        if ($name.StartsWith($locale.Ack + ': ',[StringComparison]::Ordinal)) {$ack += $name}
+        if ($g.Current.AutomationId -ceq 'lab-session' -and $name.StartsWith($locale.Session + ': ',[StringComparison]::Ordinal)) {$current += $name}
+        if ($g.Current.AutomationId -ceq 'lab-ack' -and $name.StartsWith($locale.Ack + ': ',[StringComparison]::Ordinal)) {$ack += $name}
     }
     if ($current.Count -gt 1 -or $ack.Count -gt 1) {throw 'Ambiguous runtime receipts in one owned Document.'}
     return [pscustomobject]@{Current=$current; Ack=$ack}
@@ -132,15 +148,15 @@ function Find-PhaseView([string]$phase,[long]$windowId,[string]$localeTag,[strin
                 $diag.Document=$true
                 foreach ($locale in $locales) {
                     if ($localeTag -and $locale.Tag -cne $localeTag) {continue}
-                    if (!(Has-Name $doc $version) -or !(Has-Name $doc $locale.Offline) -or !(Has-Name $doc $locale.Title)) {continue}
+                    if (!(Has-Name $doc 'manager-version' $version) -or !(Has-Name $doc 'engine-status' $locale.Offline) -or !(Has-Name $doc 'lab-title' $locale.Title)) {continue}
                     $rows=Read-ReceiptGroups $doc $locale
                     $wantedStatus = switch ($phase) {'initial' {$locale.Disconnected} 'connected' {$locale.Connected} 'ack' {$locale.Acknowledged} 'disconnected' {$locale.Disconnected} default {throw 'Invalid smoke phase.'}}
-                    if (!(Has-Name $doc $wantedStatus)) {continue}
+                    if (!(Has-Name $doc 'lab-status' $wantedStatus)) {continue}
                     $sessionValue=''; $requestValue=''; $frameValue=''
                     if ($phase -eq 'initial' -or $phase -eq 'disconnected') {
                         if ($rows.Current.Count -ne 0 -or $rows.Ack.Count -ne 0) {continue}
-                        if ($phase -eq 'disconnected' -and $null -ne (Find-Button $doc $locale.Reset)) {continue}
-                        $next=Find-Button $doc $locale.Connect
+                        if ($phase -eq 'disconnected' -and $null -ne (Find-Button $doc 'lab-reset' $locale.Reset)) {continue}
+                        $next=Find-Button $doc 'lab-connect' $locale.Connect
                     } else {
                         if ($rows.Current.Count -ne 1) {continue}
                         $sessionPattern='^' + [regex]::Escape($locale.Session) + ': (?<session>[0-9a-f]{32}) · ' + [regex]::Escape($locale.Revision) + ': (?<revision>0|[1-9][0-9]{0,19})$'
@@ -149,7 +165,7 @@ function Find-PhaseView([string]$phase,[long]$windowId,[string]$localeTag,[strin
                         $sessionValue=$current.Groups['session'].Value
                         if ($phase -eq 'connected') {
                             if ($current.Groups['revision'].Value -cne '0' -or $rows.Ack.Count -ne 0) {continue}
-                            $next=Find-Button $doc $locale.Reset
+                            $next=Find-Button $doc 'lab-reset' $locale.Reset
                         } else {
                             if ($sessionValue -cne $epoch -or $current.Groups['revision'].Value -cne '1' -or $rows.Ack.Count -ne 1) {continue}
                             $ackPattern='^' + [regex]::Escape($locale.Ack + ': ' + $locale.Operation + ' · ' + $locale.Request + ': ') + '(?<request>[1-9][0-9]{0,19})' + [regex]::Escape(' · ' + $locale.Expected + ': 0 · ' + $locale.Revision + ': 1 · ' + $locale.Frame + ': ') + '(?<frame>[1-9][0-9]{0,19})' + [regex]::Escape(' · ' + $locale.Applied + ': ' + $locale.No) + '$'
@@ -157,7 +173,7 @@ function Find-PhaseView([string]$phase,[long]$windowId,[string]$localeTag,[strin
                             if (!$receipt.Success) {continue}
                             $requestValue=$receipt.Groups['request'].Value; $frameValue=$receipt.Groups['frame'].Value
                             if (!(Positive-U64 $requestValue) -or !(Positive-U64 $frameValue)) {continue}
-                            $next=Find-Button $doc $locale.Disconnect
+                            $next=Find-Button $doc 'lab-disconnect' $locale.Disconnect
                         }
                     }
                     if ($null -eq $next -or !$next.Current.IsEnabled) {continue}
@@ -194,8 +210,7 @@ function Invoke-Once($view,[string]$action) {
 try {
     $peer=Start-Process -FilePath $peerBinary.FullName -ArgumentList @('--ipc-owned','--warp') -PassThru -WindowStyle Hidden -RedirectStandardOutput $peerOut -RedirectStandardError $peerErr
     Wait-PeerReady
-    # No local preset commands are invoked. The unique profile isolates all WebView2 data.
-    $env:WEBVIEW2_USER_DATA_FOLDER=$profile
+    # No local preset commands or game discovery are invoked. Native GUI requires no browser profile.
     $manager=Start-Process -FilePath $managerBinary.FullName -PassThru -WindowStyle Normal
     $initial=Wait-Phase 'initial' 30
     Invoke-Once $initial 'Connect'
@@ -206,9 +221,8 @@ try {
     [void](Wait-Phase 'disconnected' 10 $initial.Hwnd $initial.Locale)
     if ((Get-FileHash -LiteralPath $managerBinary.FullName -Algorithm SHA256).Hash -cne $managerHash -or
         (Get-FileHash -LiteralPath $peerBinary.FullName -Algorithm SHA256).Hash -cne $peerHash) {throw 'Built executable changed during smoke.'}
-    Write-Output "PASS owned live native Manager UIA: driver=warp scope=owned_harness locale=$($initial.Locale) connect=1 reset=1 resetEffect=G01 disconnect=1 session=$($connected.Session) expectedRevision=0 runtimeRevision=1 requestId=$($acknowledged.Request) frameId=$($acknowledged.Frame) effectsApplied=false disconnected=true gameDisconnected=true localPresetInvokes=0 documentSeen=$($diag.Document) polls=$($diag.Polls) managerSha256=$managerHash harnessSha256=$peerHash"
+    Write-Output "PASS owned live native GPUI Manager UIA: driver=warp scope=owned_harness locale=$($initial.Locale) connect=1 reset=1 resetEffect=G01 disconnect=1 session=$($connected.Session) expectedRevision=0 runtimeRevision=1 requestId=$($acknowledged.Request) frameId=$($acknowledged.Frame) effectsApplied=false disconnected=true gameDisconnected=true localPresetInvokes=0 installedManager=$($InstalledManager.IsPresent) documentSeen=$($diag.Document) polls=$($diag.Polls) managerSha256=$managerHash harnessSha256=$peerHash"
 } finally {
-    $env:WEBVIEW2_USER_DATA_FOLDER=$previousProfile
     # Keep cleanup separate: even if one owned child fails to stop, try only the other
     # explicitly started child. Do not query or kill arbitrary processes/launcher names.
     try {Stop-OwnProcess $manager $managerBinary} finally {Stop-OwnProcess $peer $peerBinary}

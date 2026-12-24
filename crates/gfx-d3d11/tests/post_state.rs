@@ -612,3 +612,68 @@ fn private_output_requires_empty_om_and_restores_on_draw_and_unwind() {
         assert_eq!(pixels(&d, &c, &out), [255, 0, 0, 255].repeat(4).as_slice());
     }
 }
+
+#[test]
+fn private_output_refuses_om_uav_slot_zero_without_touching_binding() {
+    let (d, c) = dev(false, D3D_FEATURE_LEVEL_11_0, false);
+    let src = tex(
+        &d,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+        D3D11_BIND_SHADER_RESOURCE.0 as u32,
+    );
+    let input = srv(&d, &src);
+    let out = tex(
+        &d,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D11_BIND_RENDER_TARGET.0 as u32,
+    );
+    let output = rtv(&d, &out);
+    let uav_tex = tex(
+        &d,
+        DXGI_FORMAT_R32_UINT,
+        D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+    );
+
+    // SAFETY: this test owns and serializes the context; the UAV does not alias
+    // either preview resource and the private output has no input bindings.
+    unsafe {
+        let chart = [[4.0f32, 0., 0., 1.]; 4];
+        c.UpdateSubresource(&src, 0, None, chart.as_ptr().cast(), 32, 0);
+        c.ClearRenderTargetView(&output, &[1., 0., 1., 1.]);
+        let mut uav = None;
+        d.CreateUnorderedAccessView(&uav_tex, None, Some(&mut uav))
+            .unwrap();
+        let uav = uav.expect("fixture UAV");
+        let uavs = [Some(uav.clone())];
+        let mut scope = PostScope::attach(&c).unwrap();
+        // Unlike the prebound fixture, there is no RTV or DSV, so OM UAV 0 is legal.
+        c.OMSetRenderTargetsAndUnorderedAccessViews(
+            None,
+            None::<&ID3D11DepthStencilView>,
+            0,
+            1,
+            Some(uavs.as_ptr()),
+            None,
+        );
+        let bound_uav0 = || {
+            let mut seen = [None];
+            c.OMGetRenderTargetsAndUnorderedAccessViews(None, None, 0, Some(&mut seen));
+            ident(seen[0].as_ref())
+        };
+        let expected = ident(Some(&uav));
+        let before = snapshot(&c);
+        assert_eq!(before.output, 0);
+        assert_eq!(bound_uav0(), expected, "fixture did not bind OM UAV 0");
+        let rejected =
+            scope.with_private_output(Source::VerifiedOwnedLinear, &input, &output, |_| {
+                panic!("private draw attempted with occupied OM UAV 0")
+            });
+        assert_eq!(rejected, Err::<(), _>(PostError::UnqualifiedStages));
+        assert_eq!(bound_uav0(), expected, "refusal changed OM UAV 0");
+        assert_eq!(snapshot(&c), before);
+        assert_eq!(
+            pixels(&d, &c, &out),
+            [255, 0, 255, 255].repeat(4).as_slice()
+        );
+    }
+}

@@ -121,9 +121,10 @@ impl<'ctx> Pass<'ctx> {
         })
     }
 
-    /// The original or the newly drawn display result is delivered only inside the qualified
-    /// producer loan; no cached SDR receipt or borrowed source can escape. The fixture
-    /// consumer must not clone and retain the original view as proof of future content.
+    /// The consumer runs inside the qualified producer loan. The original view is borrowed
+    /// and must not be cloned and retained as evidence for another frame. An owned `Captured`
+    /// can leave the loan, but its bytes and metadata attest only to this validated capture;
+    /// they grant no access to the private target or evidence for future content.
     pub(super) fn with_export<R>(
         &mut self,
         ctx: &ID3D11DeviceContext,
@@ -310,8 +311,9 @@ impl<'ctx> Output<'ctx> {
             )
         }
         .map_err(|e| format!("preview graph pass refused: {e:?}"))?;
-        // Fullscreen triangle overwrites this one-sample viewport; no clear pretending to be output.
-        // Diagnostic readback is outside the scoped pass and never a timing measurement.
+        // The triangle covers this one-sample viewport, but the PS can discard invalid samples.
+        // Do not assume initialization or clear over missing writes: the readback oracle below
+        // rejects invalid HDR or mismatched pixels before returning Captured. It is not timing evidence.
         // SAFETY: scope restored the empty OM and the original PS t0; distinct private staging.
         unsafe {
             ctx.CopyResource(&self.readback, &self.target);

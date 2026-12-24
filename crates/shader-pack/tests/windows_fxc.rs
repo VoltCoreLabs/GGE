@@ -362,7 +362,13 @@ fn actual_neutral_preview_rebuilds_matches_shipped_and_uses_no_sampler() {
             .iter()
             .any(|v| v == "// SV_Target 0 xyzw 0 TARGET float xyzw")
     );
-    assert!(ops.iter().any(|op| op.starts_with("ld_indexable(")));
+    // FXC writes the optional precise modifier between an opcode and its operand type.
+    // Require the actual typed texture Load from t0 in either spelling (not a sampler).
+    assert!(ops.iter().any(|op| {
+        let op = op.replace(" [precise]", "");
+        op.starts_with("ld_indexable(texture2d)(float,float,float,float) ")
+            && op.ends_with(", t0.xyzw")
+    }));
     assert!(ops.iter().any(|op| op.starts_with("round_ne ")));
     assert!(
         !ops.iter()

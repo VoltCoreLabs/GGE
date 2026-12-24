@@ -71,8 +71,8 @@
       "entry": "PSPreviewSDR",
       "profile": "ps_5_0",
       "file": "preview_sdr_ps.dxbc",
-      "bytes": 1828,
-      "sha256": "0cad20b5d0bf1253defaadbb7f2bacd8ab9fdd02adcfaba80e08dee548a203c1"
+      "bytes": 1952,
+      "sha256": "ea10635ba5d187703a3c473acd78ff71882083ce09734e3c13abcbd09294c692"
     }
   ]
 }

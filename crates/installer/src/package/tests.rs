@@ -184,10 +184,26 @@ fn schema_requires_exact_canonical_bytes_and_closed_objects() {
         PackageError::NonCanonicalManifest,
     );
 
-    let reordered: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    let reordered = serde_json::to_string(&reordered).unwrap();
-    assert_ne!(original, reordered);
-    verify_bad(&reordered, PackageError::NonCanonicalManifest);
+    // Construct known noncanonical field permutations explicitly. A serde_json
+    // Value roundtrip can preserve the original order when another workspace
+    // crate enables preserve_order (e.g. the native desktop dependency graph).
+    for reordered in [
+        original.replacen(
+            r#""schema_version":1,"kind":"gge.legacy.release""#,
+            r#""kind":"gge.legacy.release","schema_version":1"#,
+            1,
+        ),
+        original.replacen(
+            r#""path":"gge/mod.dll","bytes":3"#,
+            r#""bytes":3,"path":"gge/mod.dll""#,
+            1,
+        ),
+    ] {
+        assert_ne!(original, reordered);
+        let same_manifest: WireManifest = serde_json::from_str(&reordered).unwrap();
+        assert_eq!(encode(&same_manifest), raw);
+        verify_bad(&reordered, PackageError::NonCanonicalManifest);
+    }
 
     for bad in [
         original.replace(

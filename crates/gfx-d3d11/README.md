@@ -2,7 +2,7 @@
 
 This crate provides one piece of a renderer state guard for an explicitly owned,
 single-render-thread D3D11 immediate context at feature level 11.0 or above.
-It has no game discovery, adapter loader, graphics hook or shader.
+The region helper has no game discovery, adapter loader or graphics hook.
 
 Attach a `RasterScope` to the controlled context once. For each pass, supply only
 the viewport and/or scissor-rectangle lists the pass needs to replace. `None`
@@ -29,3 +29,5 @@ requires a physical GPU. The fixture checks actual D3D11 getter results using an
 independent count-first read and exact component bits. No window is created.
 
 See [generation-checked owned color surfaces](docs/owned-color.md) for the separate resource-lifecycle increment.
+
+See [the fixed fullscreen post-state guard](docs/post-state.md) for a separate, bounded binding footprint and its native tests.

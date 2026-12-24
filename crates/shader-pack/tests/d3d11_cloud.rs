@@ -261,6 +261,8 @@ fn chart() -> (Image, Vec<Ray>) {
             3 => [0., 0., -1.],
             4 => [1., 0., 0.],
             5 => [0., 0.5, (1f32 - 0.25).sqrt()],
+            6 => UNIT_LENGTH_BOUNDARIES[0].0,
+            7 => UNIT_LENGTH_BOUNDARIES[1].0,
             _ => ray().direction,
         };
         let distance = match i / 8 {
@@ -333,7 +335,13 @@ fn verified_original_cloud_volume_warp_and_strict_fxc() -> R<()> {
     assert_eq!(lab.dispatches, 0);
 
     // Vary optical path length, ray angle, alpha, steps, and opaque-depth clipping.
-    lab.check(settings(), &colors, &rays)?;
+    let homogeneous = lab.check(settings(), &colors, &rays)?;
+    for i in [6, 7] {
+        assert!(
+            homogeneous[i][3] < 0.5,
+            "admitted boundary ray {i} must attenuate through the box"
+        );
+    }
     lab.check(
         Settings {
             steps: 1,
@@ -353,6 +361,7 @@ fn verified_original_cloud_volume_warp_and_strict_fxc() -> R<()> {
     lab.check(
         Settings {
             anisotropy: 0.8,
+            sun_direction: UNIT_LENGTH_BOUNDARIES[0].0,
             ..settings()
         },
         &colors,
@@ -386,18 +395,24 @@ fn verified_original_cloud_volume_warp_and_strict_fxc() -> R<()> {
     // Invalid GPU rays fail closed on their pixels even if a synthetic producer was wrong.
     let mut bad_rays = rays.clone();
     bad_rays[0].direction[0] = f32::NAN;
+    // One-bit neighbours of the admitted rays above must leave both outputs unchanged
+    // by the cloud effect, even though their geometric paths still cross the volume.
+    bad_rays[6].direction = UNIT_LENGTH_BOUNDARIES[0].1;
+    bad_rays[7].direction = UNIT_LENGTH_BOUNDARIES[1].1;
     let mut bad_colors = colors.clone();
     bad_colors[1][0] = f32::NAN;
     let mut malformed = Lab::new(&g, &blobs[0], &bad_colors, &bad_rays)?;
     malformed.submit(true, s)?;
     let (bad_out, bad_diag) = malformed.read()?;
-    assert_eq!(bad_out[0], colors[0]);
+    for i in [0, 6, 7] {
+        assert_eq!(bad_out[i].map(f32::to_bits), colors[i].map(f32::to_bits));
+        assert_eq!(bad_diag[i], [0., 0., 0., 1.]);
+    }
     assert_eq!(bad_out[1], [0.; 4]);
-    assert_eq!(bad_diag[0], [0., 0., 0., 1.]);
     assert_eq!(bad_diag[1], [0., 0., 0., 1.]);
 
     println!(
-        "cloud-volume laboratory WARP | adapter={} FL={:x} | {} full-pixel oracle dispatches of {} pixels, two invalid-input witnesses | no hardware/game timing",
+        "cloud-volume laboratory WARP | adapter={} FL={:x} | {} full-pixel oracle dispatches of {} pixels, four invalid-input witnesses incl. two unit boundaries | no hardware/game timing",
         g.name, g.fl, lab.dispatches, PIXELS
     );
     Ok(())

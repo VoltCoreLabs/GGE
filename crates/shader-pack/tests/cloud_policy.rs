@@ -249,6 +249,41 @@ fn anisotropic_phase_is_bounded_and_forward_scattering_witness() {
 }
 
 #[test]
+fn binary32_unit_gate_agrees_at_both_admission_boundaries() {
+    for (inside, outside) in UNIT_LENGTH_BOUNDARIES {
+        let s = cloud::Settings {
+            sun_direction: inside,
+            ..settings()
+        };
+        let through_volume = Ray {
+            direction: inside,
+            ..ray()
+        };
+        let sample = cloud::reference(s, through_volume, SOURCE).unwrap();
+        assert!(sample.transmittance < 0.5 && sample.scatter[0] > 0.);
+        assert_eq!(
+            cloud::reference(
+                s,
+                Ray {
+                    direction: outside,
+                    ..ray()
+                },
+                SOURCE,
+            ),
+            Err(Refusal::InvalidRay)
+        );
+        assert_eq!(
+            cloud::Settings {
+                sun_direction: outside,
+                ..s
+            }
+            .constants([8, 3]),
+            Err(Refusal::InvalidSettings)
+        );
+    }
+}
+
+#[test]
 fn invalid_settings_rays_and_color_fail_before_submission() {
     let base = settings();
     for invalid in [

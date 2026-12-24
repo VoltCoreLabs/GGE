@@ -19,6 +19,20 @@ pub fn settings() -> Settings {
     }
 }
 pub const SOURCE: [f32; 4] = [0.3, 0.5, 1.25, 0.625];
+
+const BOUNDARY_X: f32 = f32::from_bits(0x3dcc_dd94);
+/// (Admitted, rejected) at the upper and lower squared-length limits, with adjacent z bits.
+/// The old f64 gate accepted the upper rejected vector and rejected the lower admitted one.
+pub const UNIT_LENGTH_BOUNDARIES: [([f32; 3], [f32; 3]); 2] = [
+    (
+        [BOUNDARY_X, 0., f32::from_bits(0x3f7e_ba93)],
+        [BOUNDARY_X, 0., f32::from_bits(0x3f7e_ba94)],
+    ),
+    (
+        [BOUNDARY_X, 0., f32::from_bits(0x3f7e_b3fe)],
+        [BOUNDARY_X, 0., f32::from_bits(0x3f7e_b3fd)],
+    ),
+];
 pub fn ray() -> Ray {
     Ray {
         direction: [0., 0., 1.],

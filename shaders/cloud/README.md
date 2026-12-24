@@ -26,13 +26,16 @@ finished G08, or a measured performance result.
   invalid ray as no cloud and an invalid source as finite diagnostic zero,
   never a valid radiance observation. This is not a production substitute for
   trustworthy source validation; unknown real game inputs remain unavailable.
-  HLSL also refuses mismatched native dimensions by writing nothing.
-- Shader-pack uses a fixed schema and ABI, refusing altered bindings, size,
-  digest and wrong DXBC stage. The runtime consumes no cloud artifact on this
-  increment. No Win SDK on the authoring Linux machine, so the release DXBC
-  is deliberately **not** shipped or synthesized. Windows development builds
-  are created by the existing FXC offline compiler path and the test exercises
-  the exact verified bytes in a private WARP device.
+  HLSL also refuses mismatched native dimensions by writing nothing. Ray and
+  sun direction admission uses the same finite-component bounds `[-1, 1]`
+  and ordered binary32 `abs(((x*x + y*y) + z*z) - 1) <= 1e-4` on CPU and
+  GPU (no fused operations); the CPU radiometric oracle still uses f64.
+- Shader-pack checks the fixed schema and manifest-declared bindings, size
+  and digest consistency, and bounded DXBC stage. This is not bytecode
+  reflection or publisher authentication. No runtime consumes a cloud
+  artifact, and no release DXBC is shipped. Windows development builds are
+  created from the trusted source by the SDK FXC offline compiler path;
+  the test exercises those exact bytes on a private WARP device.
 
 From the repo root, portable:
 
@@ -55,7 +58,9 @@ GGE_FXC override), builds twice using /Ges /WX /O3, checks same manifest and
 DXBC, rejects tampering, then compares each pixel in an owned 8x3 fixture
 against a separately evaluated f64 reference. Declared tolerance: abs 0.0002
 plus 0.00015 times reference magnitude for RGB/scatter/T; alpha bits and the
-no-cloud bypass are exact. Separate witnesses cover replay, wind translation,
+no-cloud bypass are exact. Adjacent direction inputs test attenuation just
+inside both admission limits and exact bypass just outside them; a boundary
+sun direction is tested too. Other witnesses cover replay, wind translation,
 invalid data and untouched output resources on off. This is software correctness
 evidence, not physical-GPU speed. No timings are fabricated.
 

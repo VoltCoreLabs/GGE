@@ -21,8 +21,11 @@ static const float MinNormal = 1.17549435e-38;
 
 bool unitVector(float3 v)
 {
-    return all(isfinite(v)) && all(abs(v) <= 1.0) &&
-           abs(dot(v,v) - 1.0) <= 0.0001;
+    if (!all(isfinite(v)) || any(abs(v) > 1.0f)) return false;
+    // Match the Rust binary32 gate: separate products, left-associated adds and subtraction.
+    // Precise prevents FXC from contracting into MAD/dot or reassociating the boundary check.
+    precise float error = ((v.x * v.x + v.y * v.y) + v.z * v.z) - 1.0f;
+    return abs(error) <= 1e-4f;
 }
 bool validSettings()
 {

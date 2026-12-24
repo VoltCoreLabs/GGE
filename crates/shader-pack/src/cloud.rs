@@ -8,6 +8,7 @@ pub const CONSTANT_BYTES: usize = 128;
 const MAX_COORD: f32 = 100_000.;
 const MAX_RADIANCE: f32 = 10_000.;
 const MAX_EXTENT: u32 = 4096;
+const UNIT_LENGTH_SQUARED_TOLERANCE: f32 = 1e-4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -70,8 +71,13 @@ fn bounded<const N: usize>(xs: [f32; N], min: f32, max: f32) -> bool {
     xs.into_iter().all(|x| between(x, min, max))
 }
 fn unit(v: [f32; 3]) -> bool {
-    bounded(v, -1., 1.)
-        && (v.into_iter().map(|x| f64::from(x).powi(2)).sum::<f64>() - 1.).abs() <= 1e-4
+    if !bounded(v, -1., 1.) {
+        return false;
+    }
+    // Same ordered binary32 admission as precise SM5; the f64 oracle remains independent.
+    let [x, y, z] = v;
+    let length2 = (x * x + y * y) + z * z;
+    (length2 - 1.).abs() <= UNIT_LENGTH_SQUARED_TOLERANCE
 }
 fn color_valid(c: [f32; 4]) -> bool {
     bounded([c[0], c[1], c[2]], 0., MAX_RADIANCE) && between(c[3], 0., 1.)

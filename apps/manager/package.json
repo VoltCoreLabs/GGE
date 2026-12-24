@@ -8,7 +8,7 @@
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src tests --max-warnings 0",
-    "test": "vitest run tests/status.test.mjs",
+    "test": "vitest run tests/status.test.mjs tests/preset-local.test.mjs",
     "build": "bun run typecheck && vite build",
     "tauri": "tauri"
   },

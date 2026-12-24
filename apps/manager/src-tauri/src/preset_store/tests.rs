@@ -1,0 +1,391 @@
+use super::*;
+use std::fs;
+use tempfile::tempdir;
+
+fn request(current: &LocalSnapshot, operation: Operation) -> EditRequest {
+    EditRequest(EditRequestFields {
+        schema_version: 1,
+        store_id: current.store_id.clone(),
+        expected_revision: current.revision,
+        operation,
+    })
+}
+fn active(current: &LocalSnapshot) -> String {
+    current.active_profile.clone().unwrap()
+}
+const V1: &str = r#"{"schema_version":1,"preset_name":"Imported","look":"natural","master_enabled":true,"quality":{"tier":"balanced","mode":"adaptive","target_extra_gpu_ms":1.5,"max_vram_mib":400}}"#;
+
+#[test]
+fn actual_local_adapter_defaults_only_once_and_reopens() {
+    let t = tempdir().unwrap();
+    let first = open_local(t.path()).unwrap();
+    assert_eq!(first.mode, "catalog");
+    assert_eq!(first.persistence, "saved");
+    assert_eq!(first.revision, 1);
+    assert_eq!(active(&first), "builtin:natural");
+    assert_eq!(first.durability, Some("file_synced_and_visible"));
+    assert_eq!(first.runtime_link, "not_connected");
+    assert!(!first.applied);
+    assert_eq!(first.profiles.len(), 3);
+    assert_eq!(first.gates.len(), 11);
+    assert!(
+        first
+            .gates
+            .iter()
+            .all(|g| !g.applied && !g.requested && g.disposition == "off")
+    );
+    let second = open_local(t.path()).unwrap();
+    assert_eq!(second.persistence, "loaded");
+    assert_eq!(
+        (second.revision, second.store_id.as_str()),
+        (first.revision, first.store_id.as_str())
+    );
+    assert_eq!(second.current_json, first.current_json);
+}
+
+#[test]
+fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
+    let t = tempdir().unwrap();
+    let p = t.path();
+    let first = open_local(p).unwrap();
+    let built_in = active(&first);
+    let immutable = edit_local(
+        p,
+        request(
+            &first,
+            Operation::Rename {
+                profile: built_in.clone(),
+                name: "No".into(),
+            },
+        ),
+    );
+    assert_eq!(immutable.unwrap_err(), LocalError::ImmutableBuiltin);
+    let created = edit_local(
+        p,
+        request(
+            &first,
+            Operation::Create {
+                name: "Custom A".into(),
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(created.revision, 2);
+    assert_eq!(active(&created), built_in);
+    assert_eq!(created.profiles.len(), 4);
+    let custom = created
+        .profiles
+        .iter()
+        .find(|row| row.name == "Custom A")
+        .unwrap()
+        .id
+        .clone();
+    let selected = edit_local(
+        p,
+        request(
+            &created,
+            Operation::Select {
+                profile: custom.clone(),
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(active(&selected), custom);
+    let renamed = edit_local(
+        p,
+        request(
+            &selected,
+            Operation::Rename {
+                profile: custom.clone(),
+                name: "Renamed".into(),
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(active(&renamed), custom);
+    assert_eq!(
+        renamed
+            .profiles
+            .iter()
+            .find(|row| row.id == custom)
+            .unwrap()
+            .name,
+        "Renamed"
+    );
+    let edited = renamed
+        .current_json
+        .as_ref()
+        .unwrap()
+        .replace("\"intensity\":0.0", "\"intensity\":0.5");
+    let saved = edit_local(
+        p,
+        request(
+            &renamed,
+            Operation::Save {
+                profile: custom.clone(),
+                json: edited,
+            },
+        ),
+    )
+    .unwrap();
+    assert!(
+        saved
+            .current_json
+            .as_ref()
+            .unwrap()
+            .contains("\"intensity\":0.5")
+    );
+    assert!(
+        saved
+            .original_json
+            .as_ref()
+            .unwrap()
+            .contains("\"intensity\":0.0")
+    );
+    let reset = edit_local(
+        p,
+        request(
+            &saved,
+            Operation::ResetEffect {
+                profile: custom.clone(),
+                effect: "G02".into(),
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(reset.revision, saved.revision + 1);
+    assert!(
+        reset
+            .current_json
+            .as_ref()
+            .unwrap()
+            .contains("\"intensity\":0.0")
+    );
+    let duplicate = edit_local(
+        p,
+        request(
+            &reset,
+            Operation::Duplicate {
+                profile: custom.clone(),
+                name: "Copy".into(),
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(duplicate.profiles.len(), 5);
+    assert_eq!(active(&duplicate), custom);
+    let imported = edit_local(
+        p,
+        request(&duplicate, Operation::Import { json: V1.into() }),
+    )
+    .unwrap();
+    let imported_id = imported
+        .profiles
+        .iter()
+        .find(|row| row.name == "Imported")
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(
+        imported
+            .profiles
+            .iter()
+            .find(|row| row.id == imported_id)
+            .unwrap()
+            .schema_version,
+        1
+    );
+    let migrated = edit_local(
+        p,
+        request(
+            &imported,
+            Operation::Migrate {
+                profile: imported_id.clone(),
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        migrated
+            .profiles
+            .iter()
+            .find(|row| row.id == imported_id)
+            .unwrap()
+            .schema_version,
+        2
+    );
+    let selected_import = edit_local(
+        p,
+        request(
+            &migrated,
+            Operation::Select {
+                profile: imported_id,
+            },
+        ),
+    )
+    .unwrap();
+    assert!(
+        selected_import
+            .original_json
+            .as_ref()
+            .unwrap()
+            .contains("\"schema_version\":1")
+    );
+    assert!(
+        selected_import
+            .current_json
+            .as_ref()
+            .unwrap()
+            .contains("\"schema_version\":2")
+    );
+    assert!(
+        selected_import
+            .gates
+            .iter()
+            .all(|row| !row.applied && row.disposition == "off")
+    );
+    let rolled = edit_local(
+        p,
+        request(
+            &selected_import,
+            Operation::Rollback {
+                revision: selected.revision,
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(rolled.revision, selected_import.revision + 1);
+    assert_eq!(rolled.current_json, selected.current_json);
+    assert_eq!(active(&rolled), custom);
+    let restarted = open_local(p).unwrap();
+    assert_eq!(restarted.revision, rolled.revision);
+    assert_eq!(restarted.current_json, rolled.current_json);
+    // Stale command and invalid oversized data do not publish another revision.
+    let stale = edit_local(p, request(&first, Operation::Select { profile: built_in }));
+    assert_eq!(stale.unwrap_err(), LocalError::Conflict);
+    let mut wrong = request(
+        &restarted,
+        Operation::Import {
+            json: "x".repeat(MAX_DOCUMENT_BYTES + 1),
+        },
+    );
+    assert_eq!(
+        edit_local(
+            p,
+            request(
+                &restarted,
+                Operation::Import {
+                    json: "x".repeat(MAX_DOCUMENT_BYTES + 1)
+                }
+            )
+        )
+        .unwrap_err(),
+        LocalError::Invalid
+    );
+    wrong.0.store_id = "0".repeat(32);
+    assert_eq!(edit_local(p, wrong).unwrap_err(), LocalError::Conflict);
+    assert_eq!(open_local(p).unwrap().revision, restarted.revision);
+}
+
+#[test]
+fn legacy_active_is_not_overwritten_with_default_or_migrated_without_request() {
+    let t = tempdir().unwrap();
+    let p = t.path();
+    let store = Store::open_managed_in_app_data(p).unwrap();
+    let legacy = Preset::from_json(V1.as_bytes()).unwrap();
+    store
+        .save(store.current().unwrap().version, &legacy)
+        .unwrap();
+    drop(store);
+    let first = open_local(p).unwrap();
+    assert_eq!(first.mode, "legacy");
+    assert_eq!(first.revision, 1);
+    assert_eq!(first.current_json.as_deref(), Some(V1));
+    let migrated = edit_local(p, request(&first, Operation::InitializeCatalog)).unwrap();
+    assert_eq!(migrated.mode, "catalog");
+    assert_eq!(migrated.revision, 2);
+    assert!(
+        migrated
+            .current_json
+            .unwrap()
+            .contains("\"schema_version\":2")
+    );
+    assert_eq!(migrated.original_json.as_deref(), Some(V1));
+}
+
+#[test]
+fn recover_is_read_only_and_edit_never_recreates_missing_history() {
+    let t = tempdir().unwrap();
+    let p = t.path();
+    let first = open_local(p).unwrap();
+    let second = edit_local(
+        p,
+        request(
+            &first,
+            Operation::Create {
+                name: "Backup".into(),
+            },
+        ),
+    )
+    .unwrap();
+    let child = p
+        .join("io.voltcorelabs.gge.manager")
+        .join("gge-preset-history-v1");
+    let bad = child.join("rev-002.gge");
+    fs::write(&bad, b"corrupt").unwrap();
+    assert!(open_local(p).is_err());
+    let recovery = recover_local(p, None).unwrap();
+    assert!(recovery.read_only);
+    assert_eq!(recovery.revision, 1);
+    assert_eq!(recovery.current_json, first.current_json);
+    let another = recover_local(p, Some("builtin:cinematic")).unwrap();
+    assert_eq!(
+        another.selected_profile.as_deref(),
+        Some("builtin:cinematic")
+    );
+    assert_eq!(another.profiles.len(), 3);
+    assert_ne!(another.current_json, recovery.current_json);
+    assert_eq!(fs::read(&bad).unwrap(), b"corrupt");
+    let held = p.join("held-history");
+    fs::rename(&child, &held).unwrap();
+    assert!(
+        edit_local(
+            p,
+            request(
+                &second,
+                Operation::Create {
+                    name: "Do not recreate".into()
+                }
+            )
+        )
+        .is_err()
+    );
+    assert!(!child.exists());
+    assert_eq!(fs::read(held.join("rev-002.gge")).unwrap(), b"corrupt");
+}
+
+#[test]
+fn native_edit_command_accepts_only_closed_objects() {
+    use serde_json::from_str;
+    let valid = r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"select","profile":"builtin:natural"}}"#;
+    let decoded = from_str::<EditRequest>(valid).unwrap().0;
+    assert_eq!(decoded.schema_version, 1);
+    assert_eq!(decoded.expected_revision, 1);
+    assert!(
+        matches!(decoded.operation, Operation::Select { profile } if profile == "builtin:natural")
+    );
+    for malformed in [
+        r#"[1,"00000000000000000000000000000000",1,{"op":"select","profile":"builtin:natural"}]"#,
+        r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":["select","builtin:natural"]}"#,
+        r#"{"schemaVersion":1,"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"select","profile":"builtin:natural"}}"#,
+        r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"extra":false,"operation":{"op":"select","profile":"builtin:natural"}}"#,
+        r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"select","profile":"builtin:natural","profile":"builtin:performance"}}"#,
+        r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"select","profile":"builtin:natural","extra":false}}"#,
+        r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"unknown"}}"#,
+    ] {
+        assert!(
+            from_str::<EditRequest>(malformed).is_err(),
+            "accepted malformed command: {malformed}"
+        );
+    }
+}

@@ -4,6 +4,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { copy, type Language } from "./copy";
 import { readReport, type Report } from "./status";
 import "./manager.css";
+import { PresetPanel } from "./PresetPanel";
 
 function App() {
   const [language, setLanguage] = useState<Language>("ru");
@@ -41,6 +42,7 @@ function App() {
         <div><dt>{c.manager}</dt><dd>{report.kind === "native" ? report.status.managerVersion : c.noVersion}</dd></div>
       </dl>
       <div className="actions"><button type="button" disabled>{c.installing}</button><button type="button" disabled={report.kind === "checking" || report.kind === "preview"} onClick={() => { void refresh(); }}>{report.kind === "checking" ? c.checkingButton : c.refresh}</button></div>
+      <PresetPanel language={language} native={report.kind === "native"}/>
       <details id="check-details"><summary>{c.help}</summary><p>{c.explain}</p></details>
     </main>
   </div>;

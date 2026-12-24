@@ -980,9 +980,12 @@ dependencies = [
 name = "gge-manager"
 version = "0.1.0"
 dependencies = [
+ "gge-presets",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
+ "tempfile",
 ]
 
 [[package]]
@@ -992,6 +995,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "uuid",
 ]

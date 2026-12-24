@@ -1,11 +1,13 @@
-//! A bounded append-only local store for a single active preset and its history.
+//! A bounded append-only local store for legacy single presets and complete profile catalogs.
 //! The caller supplies its trusted application-data parent (not an arbitrary user input).
 //! The store itself creates a fixed private child and never replaces or removes a file.
 mod anchor;
 mod managed;
 
+use super::catalog::{Catalog, MAX_CATALOG_BYTES};
 use super::{MAX_DOCUMENT_BYTES, Preset};
 use anchor::Dir;
+pub use managed::MANAGER_APP_ID;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use uuid::Uuid;
@@ -13,7 +15,7 @@ use uuid::Uuid;
 const CHILD: &str = "gge-preset-history-v1";
 const ID: &str = "owner";
 const MAGIC: &str = "GGE local preset 1";
-const LIMIT: usize = MAX_DOCUMENT_BYTES + 128;
+const LIMIT: usize = MAX_CATALOG_BYTES + 128;
 pub const MAX_REVISIONS: u16 = 128;
 pub const MAX_STAGE_SLOTS: u16 = 256;
 
@@ -44,6 +46,18 @@ pub struct Snapshot {
     pub preset: Option<Preset>,
 }
 
+/// The exact record kind at one revision. Empty is revision zero, not a default preset.
+#[derive(Clone, PartialEq)]
+pub enum CatalogState {
+    Empty,
+    Legacy(Preset),
+    Catalog(Catalog),
+}
+pub struct CatalogSnapshot {
+    pub version: Version,
+    pub state: CatalogState,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Durability {
     /// Synced data plus directory after publication on Linux; subject to local filesystem guarantees.
@@ -62,6 +76,10 @@ pub enum Error {
     Corrupt,
     Conflict,
     Capacity,
+    /// A legacy operation cannot edit a complete catalogue, or a catalogue operation
+    /// was invoked before explicit initialization.
+    WrongRecord,
+    InvalidRevision,
     Io,
     /// Publication already happened. Reopen and inspect; never retry the write blindly.
     PublicationUncertain,
@@ -73,7 +91,7 @@ pub struct Store {
 }
 struct Payload {
     bytes: Vec<u8>,
-    preset: Preset,
+    state: CatalogState,
 }
 
 fn leaf(rev: u16) -> String {
@@ -112,8 +130,12 @@ fn parse(bytes: Vec<u8>, id: Identity, seq: u16) -> Result<Payload, Error> {
     let raw = bytes
         .strip_prefix(header(id, seq).as_bytes())
         .ok_or(Error::Corrupt)?;
-    let preset = Preset::from_json(raw).map_err(|_| Error::Corrupt)?;
-    Ok(Payload { bytes, preset })
+    let state = if Catalog::is_record(raw) {
+        CatalogState::Catalog(Catalog::decode_record(raw).map_err(|_| Error::Corrupt)?)
+    } else {
+        CatalogState::Legacy(Preset::from_json(raw).map_err(|_| Error::Corrupt)?)
+    };
+    Ok(Payload { bytes, state })
 }
 
 impl Store {
@@ -149,7 +171,7 @@ impl Store {
     fn open_at(root: &Dir, id: Identity) -> Result<Self, Error> {
         let directory = root.child(CHILD, false).map_err(|_| Error::Io)?;
         let mut f = directory.read(ID).map_err(|_| Error::WrongStore)?;
-        if bounded(&mut f)? != marker(id).as_bytes() {
+        if bounded_at(&mut f, MAX_DOCUMENT_BYTES + 128)? != marker(id).as_bytes() {
             return Err(Error::WrongStore);
         }
         Ok(Self { directory, id })
@@ -169,10 +191,11 @@ impl Store {
         parse(bounded(&mut f)?, self.id, seq).map(Some)
     }
     /// Reads only the bounded revision namespace; no unrelated filename is opened or enumerated.
-    pub fn current(&self) -> Result<Snapshot, Error> {
-        let mut current = Snapshot {
+    /// All published records must validate and form a contiguous prefix.
+    pub fn catalog_snapshot(&self) -> Result<CatalogSnapshot, Error> {
+        let mut current = CatalogSnapshot {
             version: self.version(0),
-            preset: None,
+            state: CatalogState::Empty,
         };
         let mut gap = None;
         for seq in 1..=MAX_REVISIONS {
@@ -188,42 +211,131 @@ impl Store {
                 }
                 return Err(Error::Corrupt);
             }
-            current = Snapshot {
+            current = CatalogSnapshot {
                 version: self.version(seq),
-                preset: Some(payload.preset),
+                state: payload.state,
             };
         }
         Ok(current)
     }
-    /// Explicit recovery/read of an earlier version. Does not mutate files or silently fall back.
+    /// Compatibility API: refuse a catalogue rather than exposing a lossy single-preset view.
+    pub fn current(&self) -> Result<Snapshot, Error> {
+        let current = self.catalog_snapshot()?;
+        let preset = match current.state {
+            CatalogState::Empty => None,
+            CatalogState::Legacy(preset) => Some(preset),
+            CatalogState::Catalog(_) => return Err(Error::WrongRecord),
+        };
+        Ok(Snapshot {
+            version: current.version,
+            preset,
+        })
+    }
+    /// Compatibility: explicit read of one individually valid legacy record. Does not mutate
+    /// files or silently fall back. Use RecoveryReader for contiguous catalogue recovery.
     pub fn at_revision(&self, seq: u16) -> Result<Option<Preset>, Error> {
         if seq == 0 || seq > MAX_REVISIONS {
             return Ok(None);
         }
-        Ok(self.payload(seq)?.map(|p| p.preset))
+        match self.payload(seq)?.map(|p| p.state) {
+            None => Ok(None),
+            Some(CatalogState::Legacy(preset)) => Ok(Some(preset)),
+            Some(_) => Err(Error::WrongRecord),
+        }
     }
     pub fn save(&self, expected: Version, preset: &Preset) -> Result<Receipt, Error> {
         self.save_inner(expected, preset, |_| {})
+    }
+    fn checked_snapshot(&self, expected: Version) -> Result<CatalogSnapshot, Error> {
+        if expected.id != self.id {
+            return Err(Error::WrongStore);
+        }
+        let current = self.catalog_snapshot()?;
+        if current.version != expected {
+            return Err(Error::Conflict);
+        }
+        Ok(current)
     }
     fn save_inner(
         &self,
         expected: Version,
         preset: &Preset,
+        point: impl FnMut(Phase),
+    ) -> Result<Receipt, Error> {
+        if matches!(
+            self.checked_snapshot(expected)?.state,
+            CatalogState::Catalog(_)
+        ) {
+            return Err(Error::WrongRecord);
+        }
+        let raw = preset.to_json().map_err(|_| Error::Corrupt)?;
+        self.append(expected, &raw, point)
+    }
+    /// Explicit initialization/migration. Verified defaults are used only at genuine revision
+    /// zero; a single-preset record becomes a selected custom profile and its history is retained.
+    pub fn initialize_catalog(&self, expected: Version) -> Result<Receipt, Error> {
+        let catalog = match self.checked_snapshot(expected)?.state {
+            CatalogState::Empty => Catalog::default_verified(),
+            CatalogState::Legacy(preset) => Catalog::from_legacy(&preset),
+            CatalogState::Catalog(_) => return Err(Error::WrongRecord),
+        }
+        .map_err(|_| Error::Corrupt)?;
+        let raw = catalog.encode_record().map_err(|_| Error::Corrupt)?;
+        self.append(expected, &raw, |_| {})
+    }
+    /// Atomic CAS publication of one complete validated catalogue (selection, current and original
+    /// profile intents together). Refuses absent/unmigrated storage; no implicit defaults.
+    pub fn save_catalog(&self, expected: Version, catalog: &Catalog) -> Result<Receipt, Error> {
+        self.save_catalog_inner(expected, catalog, |_| {})
+    }
+    fn save_catalog_inner(
+        &self,
+        expected: Version,
+        catalog: &Catalog,
+        point: impl FnMut(Phase),
+    ) -> Result<Receipt, Error> {
+        let CatalogState::Catalog(previous) = self.checked_snapshot(expected)?.state else {
+            return Err(Error::WrongRecord);
+        };
+        if !catalog.preserves_profiles(&previous) {
+            return Err(Error::WrongRecord);
+        }
+        let raw = catalog.encode_record().map_err(|_| Error::Corrupt)?;
+        self.append(expected, &raw, point)
+    }
+    /// Explicit rollback on a healthy contiguous history is a new revision, not a destructive
+    /// pointer change. The earlier record payload (including schema) is copied byte-for-byte.
+    /// Rev zero is not a record; damaged stores are read-only through RecoveryReader.
+    pub fn rollback(&self, expected: Version, seq: u16) -> Result<Receipt, Error> {
+        self.checked_snapshot(expected)?;
+        if seq == 0 || seq >= expected.seq {
+            return Err(Error::InvalidRevision);
+        }
+        let payload = self.payload(seq)?.ok_or(Error::Corrupt)?;
+        let raw = payload
+            .bytes
+            .strip_prefix(header(self.id, seq).as_bytes())
+            .ok_or(Error::Corrupt)?;
+        self.append(expected, raw, |_| {})
+    }
+    fn append(
+        &self,
+        expected: Version,
+        raw: &[u8],
         mut point: impl FnMut(Phase),
     ) -> Result<Receipt, Error> {
-        if expected.id != self.id {
-            return Err(Error::WrongStore);
-        }
-        if self.current()?.version != expected {
-            return Err(Error::Conflict);
-        }
+        // Every caller has validated the exact expected snapshot. Concurrent writers can still
+        // progress after that read; only the no-clobber filesystem publication arbitrates them.
         let seq = expected
             .seq
             .checked_add(1)
             .filter(|v| *v <= MAX_REVISIONS)
             .ok_or(Error::Capacity)?;
         let mut candidate = header(self.id, seq).into_bytes();
-        candidate.extend(preset.to_json().map_err(|_| Error::Corrupt)?);
+        if raw.len() > LIMIT - candidate.len() {
+            return Err(Error::Capacity);
+        }
+        candidate.extend(raw);
         let mut slot = None;
         for i in 1..=MAX_STAGE_SLOTS {
             let name = format!("stage-{i:03}.gge");
@@ -270,6 +382,60 @@ impl Store {
         })
     }
 }
+/// Existing-store, read-only recovery authority. Never creates, adopts, repairs, or writes.
+/// Access is restricted to the valid contiguous prefix, never a later isolated record.
+pub struct RecoveryReader {
+    store: Store,
+}
+impl RecoveryReader {
+    /// Explicit read with previously retained identity, even if current history is damaged.
+    pub fn open(app_parent: &Path, id: Identity) -> Result<Self, Error> {
+        Ok(Self {
+            store: Store::open(app_parent, id)?,
+        })
+    }
+    pub fn last_good(&self) -> Result<CatalogSnapshot, Error> {
+        let mut last = CatalogSnapshot {
+            version: self.store.version(0),
+            state: CatalogState::Empty,
+        };
+        for seq in 1..=MAX_REVISIONS {
+            match self.store.payload(seq) {
+                Ok(Some(payload)) => {
+                    last = CatalogSnapshot {
+                        version: self.store.version(seq),
+                        state: payload.state,
+                    }
+                }
+                Ok(None) if seq == 1 => {
+                    // A truly empty store has no records. A missing first record with later
+                    // payloads (or unreadable paths) has no recoverable history, not defaults.
+                    for later in 2..=MAX_REVISIONS {
+                        if !matches!(self.store.payload(later), Ok(None)) {
+                            return Err(Error::Corrupt);
+                        }
+                    }
+                    return Ok(last);
+                }
+                Ok(None) => break,
+                Err(_) if seq > 1 => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(last)
+    }
+    pub fn at_revision(&self, seq: u16) -> Result<Option<CatalogState>, Error> {
+        if seq == 0 || seq > self.last_good()?.version.revision() {
+            return Ok(None);
+        }
+        self.store
+            .payload(seq)?
+            .map(|payload| payload.state)
+            .ok_or(Error::Corrupt)
+            .map(Some)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CreatePhase {
     ChildCreated,
@@ -287,3 +453,6 @@ enum Phase {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod catalog_tests;

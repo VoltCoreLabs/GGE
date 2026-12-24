@@ -57,6 +57,18 @@ bool validWeather()
            WeatherShape.z >= 0.125f && WeatherShape.z <= 0.1875f &&
            WeatherShape.w >= 0.09375f && WeatherShape.w <= 0.25f;
 }
+// Explicit binary32 admission operations shared with the density field. Do not
+// reassociate the threshold or peak product past a mask/shape multiplier.
+float weatherThreshold()
+{
+    precise float threshold = 1.0f - WeatherShape.x;
+    return threshold;
+}
+float weatherPeak()
+{
+    precise float peak = BoxMinExtinction.w * WeatherShape.y;
+    return peak;
+}
 #endif
 bool clipRay(float3 d, float distance, out float entry, out float exit)
 {
@@ -114,12 +126,12 @@ float extinction(float3 p)
     // advected coordinate system. The fixed lattice plane keeps their roles separate without
     // introducing a weather-dependent seed, offset, or screen-space mask.
     float broad = noise3(float3(q.x * 0.25f, 11.0f, q.z * 0.25f));
-    float edge = saturate((broad - (1.0f - WeatherShape.x)) / WeatherShape.z);
+    float edge = saturate((broad - weatherThreshold()) / WeatherShape.z);
     float mask = edge * edge * (3.0f - 2.0f * edge);
     float vertical = smoothstep(0.0f, WeatherShape.w, height) *
                      smoothstep(0.0f, WeatherShape.w, 1.0f - height);
     float detail = lerp(1.0f, smoothstep(0.2f, 0.8f, noise3(q)), BoxMaxVariation.w);
-    return BoxMinExtinction.w * WeatherShape.y * mask * vertical * detail;
+    return weatherPeak() * mask * vertical * detail;
 #else
     float vertical = smoothstep(0.0, 0.15, height) * smoothstep(0.0, 0.15, 1.0 - height);
     float field = vertical * smoothstep(0.2, 0.8, noise3(q));
@@ -161,8 +173,9 @@ void GGE_CLOUD_ENTRY(uint3 id : SV_DispatchThreadID)
     if (!validSettings() || !unitVector(ray.xyz) || !isfinite(ray.w) ||
         ray.w < 0.0 || ray.w > MaxDistance || BoxMinExtinction.w == 0.0) return;
 #ifdef GGE_CLOUD_WEATHER_REFERENCE
-    // Host bypasses zero weather before dispatch; defensive native witness for malformed b0.
-    if (!validWeather() || WeatherShape.x == 0.0f || WeatherShape.y == 0.0f) return;
+    // Host bypasses globally empty weather before dispatch. Defend against malformed
+    // or precision-empty b0 from a caller which did not use the admission contract.
+    if (!validWeather() || weatherThreshold() == 1.0f || weatherPeak() < MinNormal) return;
 #endif
 
     float entry, exit;

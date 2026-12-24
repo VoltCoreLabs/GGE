@@ -13,7 +13,7 @@ use gge_shader_pack::{
     preview::{View, ViewFormat},
 };
 use std::num::NonZeroU64;
-use weather_support::parameters;
+use weather_support::{parameters, precision_cutoffs, tiny_normal_blend};
 
 fn blend(params: Parameters, from: Profile, to: Profile, fraction: f32) -> Parameters {
     Parameters {
@@ -204,6 +204,53 @@ fn view(id: u64) -> View {
         samples: 1,
         mip_level: 0,
         array_slice: 0,
+    }
+}
+
+#[test]
+fn precision_empty_mask_and_peak_bypass_before_dispatch() {
+    let [src, rays, output, diag] = [view(1), view(2), view(3), view(4)];
+    let bad = View {
+        extent: [0, 0],
+        ..src
+    };
+    let [(tie, above), (subnormal_peak, normal_peak)] = precision_cutoffs();
+    let controls = |p: Parameters| p.weather.controls().unwrap();
+    let threshold = |p| 1.0_f32 - controls(p)[0];
+    let peak = |p: Parameters| p.cloud.extinction_per_meter * controls(p)[1];
+
+    // Both mask inputs are normal with normal peak products. Only 1-coverage
+    // rounds to 1 at the tie (round-to-nearest-even); the adjacent input opens it.
+    assert!(controls(tie)[0].is_normal());
+    assert!(peak(tie).is_normal() && peak(above).is_normal());
+    assert_eq!(threshold(tie), 1.);
+    assert_eq!(threshold(above).to_bits(), 1.0_f32.to_bits() - 1);
+
+    // Independent peak-product underflow with normal inputs and an open mask.
+    assert_eq!(threshold(subnormal_peak), 0.5);
+    assert_eq!(threshold(normal_peak), 0.5);
+    assert!(subnormal_peak.cloud.extinction_per_meter.is_normal());
+    assert!(controls(subnormal_peak)[1].is_normal());
+    assert!(peak(subnormal_peak).is_subnormal());
+    assert_eq!(peak(normal_peak), f32::MIN_POSITIVE);
+
+    let tiny = tiny_normal_blend();
+    assert!(controls(tiny)[0].is_normal() && controls(tiny)[1].is_normal());
+    assert_eq!(threshold(tiny), 1.);
+    assert!(peak(tiny).is_subnormal());
+    let clear = weather::reference(parameters(Profile::Clear), ray(), SOURCE).unwrap();
+    for p in [tie, subnormal_peak, tiny] {
+        assert_eq!(
+            weather::select(true, p, bad, bad, bad, bad),
+            Ok(Action::Original)
+        );
+        assert_eq!(weather::reference(p, ray(), SOURCE).unwrap(), clear);
+    }
+    for p in [above, normal_peak] {
+        assert_eq!(
+            weather::select(true, p, src, rays, output, diag),
+            Ok(Action::Dispatch { groups: [1, 1, 1] })
+        );
     }
 }
 

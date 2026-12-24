@@ -78,9 +78,12 @@ impl Parameters {
     }
 
     fn empty(self, controls: [f32; 4]) -> bool {
-        self.cloud.extinction_per_meter < f32::MIN_POSITIVE
-            || controls[0] == 0.
-            || controls[1] == 0.
+        // Match the explicit SM5 binary32 operations, including the subtraction's
+        // rounding to 1 and flush-to-zero of a subnormal peak extinction. All remaining
+        // shape multipliers are in [0, 1]; a globally zero mask/peak needs no dispatch.
+        let threshold = 1.0_f32 - controls[0];
+        let peak = self.cloud.extinction_per_meter * controls[1];
+        threshold == 1. || peak < f32::MIN_POSITIVE
     }
 
     /// New CloudWeatherReference b0: the unchanged 128-byte base followed by four
@@ -102,8 +105,9 @@ impl Parameters {
 }
 
 /// Off ignores optional input descriptors and invalid optional settings. For enabled weather,
-/// validate all settings before bypass; zero effective coverage/extinction needs no cloud
-/// resources, allocation, dispatch or copy. As for v1, the native caller must own the source
+/// validate all settings before bypass; a globally empty binary32 coverage/peak extinction
+/// needs no cloud resources, allocation, dispatch or copy. Individual rays may still be empty
+/// in an admitted dispatch. As for v1, the native caller must own the source
 /// object and construct real view descriptions, not infer game resources.
 pub fn select(
     enabled: bool,

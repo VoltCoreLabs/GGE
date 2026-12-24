@@ -499,7 +499,7 @@ fn weather_chart() -> (Image, Vec<Ray>) {
 
 #[test]
 fn verified_weather_shaped_cloud_volume_warp_and_strict_fxc() -> R<()> {
-    use weather_support::parameters;
+    use weather_support::{parameters, precision_cutoffs, tiny_normal_blend};
     let scratch = tempdir()?;
     let first = scratch.path().join("weather-first");
     let second = scratch.path().join("weather-second");
@@ -541,6 +541,8 @@ fn verified_weather_shaped_cloud_volume_warp_and_strict_fxc() -> R<()> {
     let storm_params = parameters(Profile::Storm);
     let mut invalid = storm_params;
     invalid.weather.fraction = f32::NAN;
+    let [(tie, above), (subnormal_peak, normal_peak)] = precision_cutoffs();
+    let precision_empty = [tie, subnormal_peak, tiny_normal_blend()];
     lab.sentinel();
     for (enabled, params) in [
         (true, clear),
@@ -555,6 +557,9 @@ fn verified_weather_shaped_cloud_volume_warp_and_strict_fxc() -> R<()> {
                 ..storm_params
             },
         ),
+        (true, precision_empty[0]),
+        (true, precision_empty[1]),
+        (true, precision_empty[2]),
         (false, invalid),
     ] {
         let source = lab.submit_weather(enabled, params)?;
@@ -567,6 +572,13 @@ fn verified_weather_shaped_cloud_volume_warp_and_strict_fxc() -> R<()> {
     assert!(out.iter().all(|v| *v == [7., 8., 9., 0.5]));
     assert!(diag.iter().all(|v| *v == [11., 12., 13., 0.25]));
 
+    // Values on the admitted side must still schedule the original bounded pass.
+    // Their optical effect can be below the pixel precision; this is an admission test.
+    for p in [above, normal_peak] {
+        let before = lab.dispatches;
+        lab.check_weather(p, &colors, &rays)?;
+        assert_eq!(lab.dispatches, before + 1);
+    }
     let cumulus_params = parameters(Profile::Cumulus);
     let cumulus = lab.check_weather(cumulus_params, &colors, &rays)?;
     let overcast = lab.check_weather(parameters(Profile::Overcast), &colors, &rays)?;
@@ -637,8 +649,21 @@ fn verified_weather_shaped_cloud_volume_warp_and_strict_fxc() -> R<()> {
         }
         assert!(diagnostics.iter().all(|v| *v == [0., 0., 0., 1.]));
     }
+    // Also submit valid-but-precision-empty rows directly. They must preserve
+    // the source and diagnostic exactly even without the host's no-dispatch gate.
+    for p in precision_empty {
+        let wire = p
+            .constants([W, H])
+            .map_err(|e| format!("weather b0: {e:?}"))?;
+        lab.dispatch_wire([1, 1, 1], &wire)?;
+        let (out, diagnostics) = lab.read()?;
+        for (observed, expected) in out.iter().zip(&colors) {
+            assert_eq!(observed.map(f32::to_bits), expected.map(f32::to_bits));
+        }
+        assert!(diagnostics.iter().all(|v| *v == [0., 0., 0., 1.]));
+    }
     println!(
-        "weather cloud lab WARP | adapter={} FL={:x} | {} full-pixel oracle dispatches of {} pixels, two-sided profile blends, zero/off no dispatch, four invalid b0 witnesses | no hardware/game timing",
+        "weather cloud lab WARP | adapter={} FL={:x} | {} full-pixel oracle dispatches of {} pixels, two-sided profile blends, zero/off no dispatch, three precision-empty no-dispatch/direct-b0 and two admitted witnesses, four invalid b0 witnesses | no hardware/game timing",
         g.name, g.fl, checked_dispatches, PIXELS
     );
     Ok(())

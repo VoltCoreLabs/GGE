@@ -98,15 +98,19 @@ Each ray still uses at most 64 midpoint samples, with two bounded lattice
 fields per sample. No physical GPU cost has been measured.
 
 Master off bypasses all optional inputs as before. Enabled requests validate
-base settings and blend before selecting; zero effective coverage, gain or
-extinction returns the actual upstream texture without allocation, binding,
-dispatch or copy. Subnormal effective coverage/gain or base extinction is
-also zero for the SM5 admission policy, so the first infinitesimal blend
-steps cannot schedule cloud work which the GPU would flush away. No optional
-cloud resources are needed on that path.
+base settings and blend before selecting. Globally empty weather returns
+the actual upstream texture without allocation, binding, dispatch or copy.
+The binary32 mask threshold `1 - coverage` rounding to 1 gives no coverage;
+the binary32 peak product `base extinction * gain` below the minimum normal
+float is treated as zero by the SM5 flush-to-zero policy. This includes
+zero/subnormal coverage or extinction, even when individual controls are
+normal but their computed threshold or product is empty. No optional cloud
+resources are needed on that path. These are global admission gates, not a
+prediction that every ray or pixel in an admitted pass contains visible cloud.
 For active weather, the same native ownership/view contract applies.
-The shader defensively returns no cloud for malformed constant rows or
-invalid rays; invalid source color retains the finite diagnostic behavior.
+The shader defensively returns no cloud for malformed or precision-empty
+constant rows or invalid rays; invalid source color retains the finite
+diagnostic behavior.
 
 Portable tests:
 
@@ -128,12 +132,14 @@ Portable witnesses compare different horizontal columns with equal path lengths:
 a clear hole in Cumulus becomes attenuated under Overcast/Storm while another
 column already has Cumulus extinction. They also cover endpoint exactness,
 adjacent blend fractions, deterministic replay, world-wind translation,
-opaque clipping, alpha and malformed/bypass admission. The native weather test
+opaque clipping, alpha and malformed/bypass admission, including independent
+rounded-threshold and peak-product cutoffs on both sides. The native weather test
 builds the real SDK program twice, checks the separate manifest and tamper
 rejection, compares every active 8x3 output pixel to the f64 oracle at fixed
 endpoints/mid-transition/wind, and verifies exact upstream identity with
-untouched target sentinels for clear/off. Explicitly malformed weather b0 rows
-exercise defensive shader rejection in a separate native test path. The
+untouched target sentinels for clear/off and precision-empty inputs.
+Explicitly malformed and precision-empty weather b0 rows exercise defensive
+shader rejection in a separate native test path. The
 existing absolute/relative pixel tolerance is unchanged; there is no runtime
 shader pack, weather feed hook, temporal upsampling, shipped cloud bytecode,
 or claim about the final GGE grade.

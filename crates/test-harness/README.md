@@ -107,3 +107,11 @@ dispatch and (on Windows x64) native admission and the exact CLI PNG oracle.
 empty-OM guard. The diagnostic readback is not a GPU benchmark. There is no
 physical transient pool, general native graph scheduler, resize adapter, game
 integration or supported game build implied by this one-pass fixture.
+
+### Separate owned transient-pool fixture (P02.1c)
+
+The one-pass SDR export above remains a separate dedicated target. The
+[gge-gfx-d3d11 transient-pool laboratory](../gfx-d3d11/docs/transient-pool.md)
+tests real scratch allocation/reuse on an owned WARP context using
+`cargo test --locked -p gge-gfx-d3d11 --test transient_pool`. It is not
+wired into ordinary scene execution or a game-frame render loop.

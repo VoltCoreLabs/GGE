@@ -963,6 +963,7 @@ version = "0.1.0"
 name = "gge-gfx-d3d11"
 version = "0.1.0"
 dependencies = [
+ "gge-core",
  "windows",
 ]
 

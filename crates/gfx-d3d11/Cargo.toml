@@ -7,6 +7,7 @@ publish = false
 description = "Scoped D3D11 renderer helpers for an explicitly owned host"
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+gge-core = { path = "../core" }
 windows = { version = "=0.62.2", default-features = false, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

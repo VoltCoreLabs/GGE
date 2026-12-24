@@ -3,3 +3,5 @@
 
 pub mod compatibility;
 pub mod frame_graph;
+
+pub mod transient_plan;

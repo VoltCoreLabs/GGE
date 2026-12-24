@@ -101,9 +101,11 @@ fn snapshot(c: &ID3D11DeviceContext) -> Snapshot {
         let mut va = vec![None; vn as usize];
         let mut pa = vec![None; pn as usize];
         if vn > 0 {
+            drop(vs.take());
             c.VSGetShader(&mut vs, Some(va.as_mut_ptr()), Some(&mut vn));
         }
         if pn > 0 {
+            drop(ps.take());
             c.PSGetShader(&mut ps, Some(pa.as_mut_ptr()), Some(&mut pn));
         }
         let mut n = 0;

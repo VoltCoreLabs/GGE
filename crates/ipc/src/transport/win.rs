@@ -274,10 +274,15 @@ pub(super) fn create_pipe(
         )
     };
     if pipe == INVALID_HANDLE_VALUE {
-        return Err(if error_code() == ERROR_ACCESS_DENIED {
-            TransportError::EndpointBusy
-        } else {
-            TransportError::Io
+        let code = error_code();
+        #[cfg(test)]
+        eprintln!("CreateNamedPipeW failed with Win32 status {code}");
+        // FIRST_PIPE_INSTANCE documents ACCESS_DENIED; the one-instance quota can
+        // also refuse creation with PIPE_BUSY. Both are failed creates (no handle).
+        // Do not retry without FIRST_PIPE_INSTANCE or reinterpret unrelated errors.
+        return Err(match code {
+            ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY => TransportError::EndpointBusy,
+            _ => TransportError::Io,
         });
     }
     owned(pipe)

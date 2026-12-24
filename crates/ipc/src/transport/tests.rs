@@ -183,15 +183,24 @@ fn first_native_pipe_instance_refuses_duplicate_and_fresh_epoch_refuses_stale() 
     let nonce = nonce();
     let endpoint = Endpoint::fixture(nonce).unwrap();
     let pipe = win::create_pipe(&endpoint, PIPE_BUFFER).unwrap();
-    assert!(matches!(
-        win::create_pipe(&endpoint, PIPE_BUFFER),
-        Err(TransportError::EndpointBusy)
-    ));
+    assert_eq!(
+        win::create_pipe(&endpoint, PIPE_BUFFER).unwrap_err(),
+        TransportError::EndpointBusy
+    );
     drop(pipe);
     let old = Fixture::start(nonce);
-    let epoch = call(nonce, &req(1, None, Command::GetStatus))
-        .unwrap()
-        .session();
+    let before = call(nonce, &req(1, None, Command::GetStatus)).unwrap();
+    let epoch = before.session();
+    // Bypass only the process-local server admission guard to exercise the kernel
+    // first-instance gate while the real owner worker is serving this endpoint.
+    assert_eq!(
+        win::create_pipe(&endpoint, PIPE_BUFFER).unwrap_err(),
+        TransportError::EndpointBusy
+    );
+    let after = call(nonce, &req(2, Some(epoch), Command::GetStatus)).unwrap();
+    assert!(matches!(after.reply(), Reply::Status { .. }));
+    assert_eq!(after.session(), epoch);
+    assert_eq!(after.runtime_revision(), before.runtime_revision());
     drop(old);
     let fresh = Fixture::start(nonce);
     let new_epoch = call(nonce, &req(1, None, Command::GetStatus))

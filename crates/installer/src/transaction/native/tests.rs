@@ -110,6 +110,84 @@ fn closed_scope_refuses_invalid_paths_and_unapproved_root() {
 }
 
 #[test]
+fn destination_namespace_pins_allow_native_cross_directory_publication_without_delete_sharing() {
+    let tmp = fixture_tempdir();
+    let fs = root(tmp.path());
+    // Independent read-only root and transaction pins coexist through the first
+    // native directory publication into this exact root.
+    let outer = NativeRoot::open(tmp.path()).unwrap();
+    let lock = fs.bootstrap_state().unwrap();
+    lock.create_dir(&state("t0001")).unwrap();
+    lock.write_record(&state("t0001/intent.json"), b"fixture durable intent")
+        .unwrap();
+    lock.create_dir(&state("t0001/dirs")).unwrap();
+    lock.create_dir(&state("t0001/stage")).unwrap();
+    lock.create_dir(&state("t0001/stage/gge")).unwrap();
+    let pool = fs
+        .find(&state("t0001/dirs"), true, Access::Directory)
+        .unwrap()
+        .unwrap();
+    let stage_parent = fs
+        .find(&state("t0001/stage/gge"), true, Access::Directory)
+        .unwrap()
+        .unwrap();
+    let mut live_pins = Vec::new();
+    for (index, destination) in ["gge", "gge/generations", "gge/generations/g0001"]
+        .iter()
+        .enumerate()
+    {
+        let source = state(&format!("t0001/dirs/d{index:04}"));
+        let destination = live(destination);
+        let identity = lock.create_dir(&source).unwrap();
+        assert_eq!(
+            lock.move_empty_dir(&source, &destination, identity),
+            Ok(identity)
+        );
+        assert_eq!(fs.observe_dir(&source).unwrap(), None);
+        let pin = fs
+            .find(&destination, true, Access::Directory)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin.id(), identity);
+        // DELETE is still denied on the retained exact empty destination directory;
+        // this must not be a metadata-only observation or a share-delete fallback.
+        assert!(fs::rename(&pin.path, pin.path.with_file_name("moved-dir")).is_err());
+        assert!(fs::remove_dir(&pin.path).is_err());
+        pin.verify().unwrap();
+        live_pins.push(pin);
+    }
+    let stage = put_stage(&lock, &staged(), b"exact cross-directory fixture bytes");
+    assert_eq!(lock.move_leaf(&staged(), &installed(), &stage), Ok(stage));
+    assert_eq!(fs.observe(&staged()), Ok(None));
+    assert_eq!(fs.observe(&installed()), Ok(Some(stage)));
+    pool.verify().unwrap();
+    stage_parent.verify().unwrap();
+    for pin in &live_pins {
+        pin.verify().unwrap();
+    }
+    assert_eq!(outer.identity().scope_id().0, fs.identity());
+
+    let guard = lock.pin_live_inventory().unwrap();
+    let file = physical(&fs, &installed());
+    assert!(fs::write(&file, b"refuse alteration").is_err());
+    assert!(fs::remove_file(&file).is_err());
+    guard.verify().unwrap();
+    // A named directory stream is an actual write-sharing change; re-observation
+    // must detect it rather than claim directory metadata was frozen. Preserve it.
+    let ads = live_pins.last().unwrap().path.with_file_name("g0001:extra");
+    fs::write(&ads, b"foreign directory stream").unwrap();
+    assert!(guard.verify().is_err());
+    assert_eq!(fs::read(&ads).unwrap(), b"foreign directory stream");
+    assert_eq!(hash(&file), stage.digest);
+    drop(guard);
+    // All protection and retained foreign-stream assertions have completed.
+    // Release the fixture-only duplicate directory pins before removing its ADS.
+    drop(live_pins);
+    fs::remove_file(ads).unwrap();
+    lock.pin_live_inventory().unwrap().verify().unwrap();
+}
+
+#[test]
 fn real_pinned_bytes_sync_readback_atomic_move_and_exact_cleanup() {
     let temp = fixture_tempdir();
     let path = temp.path().join("Тест GGE");

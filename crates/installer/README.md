@@ -207,8 +207,11 @@ is deliberately generation-based, not a mutable DLL overlay:
 - The three immutable phase records (Published, Verified, Cleaned) are not a
   receipt. A separate exact receipt is appended only after actual complete
   managed inventory verification, empty staging cleanup, and another process
-  snapshot. Existing file/directory handles are held without write/delete sharing
-  through append/readback and exact postcheck; the canonical owner marker and its observed native seal plus the complete prior receipt/journal are rechecked before append and on readback. Any drift after potential receipt
+  snapshot. Existing payload files are pinned without write/delete sharing;
+  directory identity pins deny delete sharing but permit the kernel destination
+  write reopen required for cross-directory publication. Exact directory identity,
+  attributes, entries and file seals are rechecked through append/readback and
+  postcheck; the canonical owner marker and its observed native seal plus the complete prior receipt/journal are rechecked before append and on readback. Any drift after potential receipt
   publication reports uncertainty, not success. User sibling data is not read
   or removed by the managed inventory.
 

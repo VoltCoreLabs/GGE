@@ -1618,8 +1618,9 @@ fn commit_work(
     // this is an explicitly CAS-authorized uninstall. No active pointer is overwritten.
     hooks.at("pre-commit");
     check_owner(lock, &prior.owner, owner_seal, policy)?;
-    // Hold actual no-write/no-delete generation pins through the receipt append
-    // and exact readback. A later name/content drift is uncertainty, not success.
+    // Hold actual no-write/no-delete payload file pins and no-delete directory
+    // identity pins through receipt append/readback. Directory child/metadata
+    // changes are still possible; exact re-observation detects drift as uncertainty.
     process_clear()?;
     let guard = lock.pin_live_inventory().map_err(native_error)?;
     if guard.inventory().is_none() {

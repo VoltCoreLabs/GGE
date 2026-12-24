@@ -1,6 +1,7 @@
-//! Finite live-generation snapshot held through final receipt append/readback. Ordinary
-//! data writes and rename/deletion are excluded by sharing on every retained exact handle;
-//! additions are still possible, so exact post-publication re-enumeration is mandatory.
+//! Finite live-generation snapshot held through final receipt append/readback. Retained
+//! file handles deny write/delete sharing; directory namespace pins deny DELETE sharing
+//! but permit write sharing for native destination-parent opens. Directory child/attribute/
+//! stream changes remain possible; exact post-publication re-observation is mandatory.
 //! Never traverse user profile/cache siblings of the reserved generations subtree.
 use super::*;
 

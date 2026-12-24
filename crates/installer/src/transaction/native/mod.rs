@@ -29,7 +29,7 @@ use std::rc::Rc;
 use win::{Access, Identity};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
 };
 
 const STATE: &str = "gge-install-state";
@@ -593,11 +593,14 @@ impl NativeFs {
             return Err(NativeError::Conflict);
         }
         win::reject_system_root(anchored.path())?;
-        // Directory listing/traverse/read only, no write/delete share. The already
-        // pinned NativeRoot prevents ancestor rename/reparse traversal.
+        // Read-only directory listing/traverse/attributes. Deny DELETE sharing to
+        // keep the root namespace pinned, but allow write sharing for the kernel's
+        // internal destination-parent open during cross-directory rename. Directory
+        // contents/attributes/streams are rechecked, not frozen. The already pinned
+        // NativeRoot retains ancestor identities and refuses reparse traversal.
         let file = OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(anchored.path())
             .map_err(NativeError::io)?;

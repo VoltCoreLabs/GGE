@@ -24,11 +24,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_CASE_SENSITIVE_INFO,
     FILE_DISPOSITION_INFO, FILE_ID_BOTH_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_STREAM_INFO, FILE_TRAVERSE, FileCaseSensitiveInfo,
-    FileDispositionInfo, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileIdInfo,
-    FileStreamInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, SYNCHRONIZE,
-    SetFileInformationByHandle,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STREAM_INFO, FILE_TRAVERSE,
+    FileCaseSensitiveInfo, FileDispositionInfo, FileIdBothDirectoryInfo,
+    FileIdBothDirectoryRestartInfo, FileIdInfo, FileStreamInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+    SYNCHRONIZE, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
@@ -432,8 +432,16 @@ pub(super) fn child(parent: &File, component: &str, access: Access) -> Result<Op
         ..Default::default()
     };
     let dir = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
+    // FileRenameInformation with a non-null RootDirectory internally opens the
+    // destination directory for FILE_ADD_FILE / FILE_ADD_SUBDIRECTORY. Permit that
+    // write sharing on namespace pins, but never DELETE sharing: retain the exact
+    // directory identity while checking attributes, streams and names before/after.
+    // Leaf data handles and mutation sources keep their restrictive sharing masks.
+    // See Microsoft's FILE_RENAME_INFORMATION and MS-FSA FileRenameInformation
+    // destination open semantics.
+    let directory_sharing = FILE_SHARE_READ | FILE_SHARE_WRITE;
     let (desired, sharing, options) = match access {
-        Access::Directory => (dir, FILE_SHARE_READ, FILE_OPEN_REPARSE_POINT),
+        Access::Directory => (dir, directory_sharing, FILE_OPEN_REPARSE_POINT),
         Access::ReadFile => (GENERIC_READ, FILE_SHARE_READ, FILE_OPEN_REPARSE_POINT),
         Access::ExclusiveFile => (GENERIC_READ, 0, FILE_OPEN_REPARSE_POINT),
         Access::MoveFile => (GENERIC_READ | DELETE, 0, FILE_OPEN_REPARSE_POINT),
@@ -442,7 +450,7 @@ pub(super) fn child(parent: &File, component: &str, access: Access) -> Result<Op
             0,
             FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
         ),
-        Access::NewDirectory => (dir, FILE_SHARE_READ, FILE_DIRECTORY_FILE),
+        Access::NewDirectory => (dir, directory_sharing, FILE_DIRECTORY_FILE),
         Access::RemoveDirectory => (dir | DELETE, 0, FILE_OPEN_REPARSE_POINT),
     };
     let mut raw = std::ptr::null_mut();

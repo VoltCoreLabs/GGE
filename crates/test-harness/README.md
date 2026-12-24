@@ -88,3 +88,22 @@ interval. Do not select a shared or concurrently modified parent. All three imag
 rendered, verified and encoded before writing files. Each fixed filename is opened for
 exclusive creation, not replacement; an I/O failure can leave a new incomplete folder.
 If that happens, choose another new folder for the retry.
+
+### Owned graph preview (P02.1b)
+
+The wet fixture compiles the two logical graph variants once for its fixed source
+generation and extent. The disabled plan exports the original borrowed linear
+HDR SRV; the enabled export plan executes the sole neutral SDR pass with PS t0
+and a separate private RGBA8_UNORM RTV0, then reads it back for the existing PNG
+oracle. The native bridge rejects a stale submission, unknown source backing,
+foreign device/context, incompatible view/format/extent or nonempty OM before
+drawing. The scoped pass restores the previously empty OM and affected bindings;
+it does not clear the host pipeline. Off does not create any preview GPU objects
+or submit additional draws or copies. The baseline scene still renders normally.
+
+`cargo test --locked -p gge-test-harness` covers the portable variant compiler
+dispatch and (on Windows x64) native admission and the exact CLI PNG oracle.
+`cargo test --locked -p gge-gfx-d3d11 --test post_state` exercises the owned
+empty-OM guard. The diagnostic readback is not a GPU benchmark. There is no
+physical transient pool, general native graph scheduler, resize adapter, game
+integration or supported game build implied by this one-pass fixture.

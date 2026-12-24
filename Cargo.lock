@@ -1017,6 +1017,8 @@ dependencies = [
 name = "gge-test-harness"
 version = "0.1.0"
 dependencies = [
+ "gge-core",
+ "gge-gfx-d3d11",
  "gge-shader-pack",
  "png",
  "windows",

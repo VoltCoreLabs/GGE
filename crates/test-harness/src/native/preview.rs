@@ -1,19 +1,17 @@
 //! Opt-in display pass for the owned wet scene. No desktop or game surface is available here.
 use super::surface::lit::inputs::{FrameInputs, QualifiedHdr};
-use super::{ReadMap, checked, descriptor, output, scene::Reset, texture, view};
+use super::{ReadMap, checked, descriptor, texture, view};
 use crate::{
     export_scene::Captured,
     frame_model::{FrameSpace, Request},
+    owned_preview_plan::{Execution, Plan},
     scene_model::SIZE,
 };
+use gge_gfx_d3d11::post_state::{PostScope, Source};
 use gge_shader_pack::preview::{self, Action, Evidence, FrameKey, ProducerStage, View, ViewFormat};
 use std::num::NonZeroU64;
 use windows::{
-    Win32::Graphics::{
-        Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D},
-        Direct3D11::*,
-        Dxgi::Common::*,
-    },
+    Win32::Graphics::{Direct3D::D3D_SRV_DIMENSION_TEXTURE2D, Direct3D11::*, Dxgi::Common::*},
     core::{IUnknown, Interface},
 };
 
@@ -24,34 +22,56 @@ const SDR_META: &[u8] = include_bytes!("../../../../shaders/post/preview-sdr-sm5
 const SDR_PS: &[u8] =
     include_bytes!("../../../../shaders/post/preview-sdr-sm5/preview_sdr_ps.dxbc");
 
-pub(super) struct Pass {
-    vs: ID3D11VertexShader,
-    ps: ID3D11PixelShader,
-    raster: ID3D11RasterizerState,
+/// The output is private to this owner: there is no SRV exposure or other binding path.
+struct Output<'ctx> {
+    scope: PostScope<'ctx>,
     target: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
     readback: ID3D11Texture2D,
     hdr_reference: ID3D11Texture2D,
 }
 
+pub(super) struct Pass<'ctx> {
+    context: &'ctx ID3D11DeviceContext,
+    source: ID3D11Texture2D,
+    generation: NonZeroU64,
+    off: Plan,
+    on: Plan,
+    output: Option<Output<'ctx>>,
+}
+
+pub(super) enum Export<'a> {
+    Original(&'a ID3D11ShaderResourceView),
+    Display(Captured),
+}
+
+fn identity<T: Interface>(value: &T) -> Result<IUnknown, String> {
+    checked("preview COM identity", value.cast())
+}
+
 fn describe(texture: &ID3D11Texture2D, format: DXGI_FORMAT, level: u32) -> Result<View, String> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: this live resource owns its immutable descriptor and QueryInterface identity.
     unsafe { texture.GetDesc(&mut desc) };
-    if desc.ArraySize != 1 || desc.MipLevels != 1 || desc.Format != format {
-        return Err("unsupported export texture/view pairing".into());
+    if desc.ArraySize != 1
+        || desc.MipLevels != 1
+        || desc.Format != format
+        || desc.SampleDesc.Count != 1
+        || desc.SampleDesc.Quality != 0
+        || level != 0
+        || (desc.Width, desc.Height) != SIZE
+    {
+        return Err("unsupported export texture/view pairing or extent".into());
     }
-    let identity: IUnknown = checked("preview resource identity", texture.cast())?;
-    // Only ephemeral identity for the call while both COM objects are held. Never serialize or log pointers.
-    let resource =
-        NonZeroU64::new(identity.as_raw() as usize as u64).ok_or("null export resource")?;
+    let id = identity(texture)?;
+    // Ephemeral identity while both COM objects are held, not a persistent ID or log value.
+    let resource = NonZeroU64::new(id.as_raw() as usize as u64).ok_or("null export resource")?;
     Ok(View {
         resource,
         format: match format {
             DXGI_FORMAT_R32G32B32A32_FLOAT => ViewFormat::Rgba32Float,
             DXGI_FORMAT_R8G8B8A8_UNORM => ViewFormat::Rgba8Unorm,
-            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => ViewFormat::Rgba8Srgb,
-            _ => ViewFormat::Other,
+            _ => return Err("unsupported graph color format".into()),
         },
         extent: [desc.Width, desc.Height],
         samples: desc.SampleDesc.Count,
@@ -59,34 +79,145 @@ fn describe(texture: &ID3D11Texture2D, format: DXGI_FORMAT, level: u32) -> Resul
         array_slice: 0,
     })
 }
-impl Pass {
-    pub(super) fn new(device: &ID3D11Device) -> Result<Self, String> {
-        let vs_blob = gge_shader_pack::verify_fullscreen_slices(COPY_META, FULL_VS, COPY_PS)
-            .map_err(|e| format!("embedded fullscreen: {e}"))?;
-        let ps_blob = gge_shader_pack::verify_preview_sdr_slices(SDR_META, SDR_PS)
-            .map_err(|e| format!("embedded SDR: {e}"))?;
-        let (mut vs, mut ps, mut rs) = (None, None, None);
-        let rd = D3D11_RASTERIZER_DESC {
-            FillMode: D3D11_FILL_SOLID,
-            CullMode: D3D11_CULL_NONE,
-            DepthClipEnable: true.into(),
-            ..Default::default()
+
+impl<'ctx> Pass<'ctx> {
+    /// Plan both variants once for the producer's fixed generation and source backing.
+    /// Disabled construction creates no preview shader/target/staging objects.
+    pub(super) fn new(
+        device: &ID3D11Device,
+        context: &'ctx ID3D11DeviceContext,
+        generation: NonZeroU64,
+        source: &ID3D11Texture2D,
+        allocate_output: bool,
+    ) -> Result<Self, String> {
+        // SAFETY: owned, live D3D11 objects; read-only ownership checks.
+        let (ctx_device, src_device, immediate) = unsafe {
+            (
+                checked("preview context device", context.GetDevice())?,
+                checked("preview source device", source.GetDevice())?,
+                checked("preview immediate context", device.GetImmediateContext())?,
+            )
         };
-        // SAFETY: synchronous creation on our own device, verified immutable SM5 programs.
-        unsafe {
-            checked(
-                "export VS",
-                device.CreateVertexShader(vs_blob, None::<&ID3D11ClassLinkage>, Some(&mut vs)),
-            )?;
-            checked(
-                "export PS",
-                device.CreatePixelShader(ps_blob, None::<&ID3D11ClassLinkage>, Some(&mut ps)),
-            )?;
-            checked(
-                "export rasterizer",
-                device.CreateRasterizerState(&rd, Some(&mut rs)),
-            )?;
+        if identity(device)? != identity(&ctx_device)?
+            || identity(device)? != identity(&src_device)?
+            || identity(context)? != identity(&immediate)?
+            || unsafe { context.GetType() } != D3D11_DEVICE_CONTEXT_IMMEDIATE
+        {
+            return Err("preview requires the producer's owned immediate device".into());
         }
+        describe(source, DXGI_FORMAT_R32G32B32A32_FLOAT, 0)?;
+        let on = Plan::new(SIZE, true).map_err(|e| format!("preview on plan: {e:?}"))?;
+        let off = Plan::new(SIZE, false).map_err(|e| format!("preview off plan: {e:?}"))?;
+        let output = allocate_output
+            .then(|| Output::new(device, context))
+            .transpose()?;
+        Ok(Self {
+            context,
+            source: source.clone(),
+            generation,
+            off,
+            on,
+            output,
+        })
+    }
+
+    /// The original or the newly drawn display result is delivered only inside the qualified
+    /// producer loan; no cached SDR receipt or borrowed source can escape. The fixture
+    /// consumer must not clone and retain the original view as proof of future content.
+    pub(super) fn with_export<R>(
+        &mut self,
+        ctx: &ID3D11DeviceContext,
+        frame: &FrameInputs<'_>,
+        req: Request,
+        enabled: bool,
+        consume: impl for<'loan> FnOnce(Export<'loan>) -> Result<R, String>,
+    ) -> Result<R, String> {
+        // Reject a same-number frame from a different producer/context before any binding.
+        if identity(self.context)? != identity(ctx)? {
+            return Err("export target belongs to another device or context".into());
+        }
+        frame.with_current_hdr(ctx, req, |hdr| {
+            let execution = if enabled { &self.on } else { &self.off }.execution()?;
+            let meta = hdr.meta;
+            if meta.key.generation != self.generation || meta.extent != SIZE {
+                return Err("preview plan generation or extent mismatch".into());
+            }
+            let mut sd = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
+            // SAFETY: live source borrowed through the current producer packet. Query only.
+            let src_obj = unsafe {
+                hdr.srv.GetDesc(&mut sd);
+                checked("export SRV resource", hdr.srv.GetResource())?
+            };
+            if sd.ViewDimension != D3D_SRV_DIMENSION_TEXTURE2D
+                || sd.Format != DXGI_FORMAT_R32G32B32A32_FLOAT
+            {
+                return Err("export requires the exact HDR 2D view".into());
+            }
+            // SAFETY: view dimension just checked.
+            let sub = unsafe { sd.Anonymous.Texture2D };
+            if sub.MostDetailedMip != 0
+                || sub.MipLevels != 1
+                || identity(&src_obj)? != identity(&self.source)?
+            {
+                return Err("export requires the plan's exact HDR backing/base mip".into());
+            }
+            let src = describe(&self.source, sd.Format, sub.MostDetailedMip)?;
+            match execution {
+                Execution::Original => consume(Export::Original(hdr.srv)),
+                Execution::NeutralSdr => {
+                    let output = self
+                        .output
+                        .as_mut()
+                        .ok_or("preview output not configured")?;
+                    consume(Export::Display(output.draw_verified(
+                        ctx,
+                        &self.source,
+                        src,
+                        hdr,
+                    )?))
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+impl Pass<'_> {
+    /// Independent test setup/readback, never reached on a production off or refusal path.
+    pub(super) fn poison_output(&self) {
+        let target = &self.output.as_ref().expect("test configured target").rtv;
+        // SAFETY: private fixture target, no concurrent context calls.
+        unsafe {
+            self.context
+                .ClearRenderTargetView(target, &[1., 0., 1., 1.]);
+        }
+    }
+    pub(super) fn output_bytes(&self) -> Vec<u8> {
+        let out = self.output.as_ref().expect("test configured target");
+        unsafe {
+            self.context.CopyResource(&out.readback, &out.target);
+        }
+        let mut bytes = Vec::new();
+        ReadMap::new(self.context, &out.readback)
+            .unwrap()
+            .rows(SIZE, |_, row| {
+                bytes.extend_from_slice(row);
+                Ok(())
+            })
+            .unwrap();
+        bytes
+    }
+}
+
+impl<'ctx> Output<'ctx> {
+    fn new(device: &ID3D11Device, context: &'ctx ID3D11DeviceContext) -> Result<Self, String> {
+        gge_shader_pack::verify_fullscreen_slices(COPY_META, FULL_VS, COPY_PS)
+            .map_err(|e| format!("embedded fullscreen: {e}"))?;
+        gge_shader_pack::verify_preview_sdr_slices(SDR_META, SDR_PS)
+            .map_err(|e| format!("embedded SDR: {e}"))?;
+        // SAFETY: this is the fixture-created immediate device and all calls are serialized.
+        let scope =
+            unsafe { PostScope::attach(context) }.map_err(|e| format!("preview scope: {e:?}"))?;
         let d = descriptor(SIZE.0, SIZE.1);
         let target = texture(device, &d)?;
         let rtv = view(device, &target)?;
@@ -110,75 +241,38 @@ impl Pass {
             },
         )?;
         Ok(Self {
-            vs: output(vs, "export VS")?,
-            ps: output(ps, "export PS")?,
-            raster: output(rs, "export raster")?,
+            scope,
             target,
             rtv,
             readback,
             hdr_reference,
         })
     }
-    pub(super) fn capture(
-        &self,
-        ctx: &ID3D11DeviceContext,
-        frame: &FrameInputs<'_>,
-        req: Request,
-    ) -> Result<Captured, String> {
-        frame.with_current_hdr(ctx, req, |hdr| self.draw_verified(ctx, hdr))
-    }
+
     fn draw_verified(
-        &self,
+        &mut self,
         ctx: &ID3D11DeviceContext,
+        src_tex: &ID3D11Texture2D,
+        src: View,
         hdr: QualifiedHdr<'_>,
     ) -> Result<Captured, String> {
         let meta = hdr.meta;
-        // A packet attests its own device/context, not the device that created this particular output pass.
-        // SAFETY: both immutable D3D11 views are live; compare their canonical COM owner identities.
-        let (source_owner, target_owner) = unsafe {
-            (
-                checked("source export device", hdr.srv.GetDevice())?,
-                checked("target export device", self.rtv.GetDevice())?,
-            )
-        };
-        let source_owner: IUnknown = checked("source export device identity", source_owner.cast())?;
-        let target_owner: IUnknown = checked("target export device identity", target_owner.cast())?;
-        if source_owner != target_owner {
-            return Err("export target belongs to another device".into());
-        }
-        let mut sd = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
         let mut td = D3D11_RENDER_TARGET_VIEW_DESC::default();
-        // SAFETY: views belong to the still-borrowed source packet and this pass's fixed output.
-        let (src_obj, dst_obj) = unsafe {
-            hdr.srv.GetDesc(&mut sd);
+        // SAFETY: private output is alive; query before any GPU mutation.
+        let dst_obj = unsafe {
             self.rtv.GetDesc(&mut td);
-            (
-                checked("export SRV resource", hdr.srv.GetResource())?,
-                checked("export RTV resource", self.rtv.GetResource())?,
-            )
+            checked("export RTV resource", self.rtv.GetResource())?
         };
-        if sd.ViewDimension != D3D_SRV_DIMENSION_TEXTURE2D
-            || td.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D
+        if td.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D
+            || td.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+            || identity(&dst_obj)? != identity(&self.target)?
         {
-            return Err("export requires plain 2D views".into());
+            return Err("export RTV does not match plan output backing/format".into());
         }
-        let src_tex: ID3D11Texture2D = checked("export SRV texture", src_obj.cast())?;
-        let dst_tex: ID3D11Texture2D = checked("export RTV texture", dst_obj.cast())?;
-        // SAFETY: dimensions verified above before reading the matching union arm.
-        let (s_mip, t_mip) = unsafe {
-            (
-                sd.Anonymous.Texture2D.MostDetailedMip,
-                td.Anonymous.Texture2D.MipSlice,
-            )
-        };
-        let src = describe(&src_tex, sd.Format, s_mip)?;
-        let dst = describe(&dst_tex, td.Format, t_mip)?;
-        if self.target != dst_tex
-            || src.extent != [meta.extent.0, meta.extent.1]
-            || meta.extent != SIZE
-        {
-            return Err("export output or extent mismatch".into());
-        }
+        // SAFETY: checked union discriminant.
+        let dst = describe(&self.target, td.Format, unsafe {
+            td.Anonymous.Texture2D.MipSlice
+        })?;
         let key = FrameKey {
             device_generation: meta.key.generation,
             frame_id: NonZeroU64::new(meta.key.frame).ok_or("zero source frame")?,
@@ -203,32 +297,25 @@ impl Pass {
         if action != Action::DrawNeutralSdr {
             return Err("preview did not authorize a new SDR render".into());
         }
-        let _clean = Reset(ctx);
-        // SAFETY: standalone immediate context only. Source and target are distinct validated
-        // resources. ClearState is not intended for a foreign game pipeline.
+
+        // SAFETY: output has no SRV exposure and all uses here are serialized. The only write is
+        // this scope's sole RTV0 and the only other use a later readback copy. The scope validates
+        // input/output device, whole-resource aliasing, views and empty OM before any bindings.
         unsafe {
-            ctx.ClearState();
-            ctx.RSSetState(&self.raster);
-            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: meta.extent.0 as f32,
-                Height: meta.extent.1 as f32,
-                MaxDepth: 1.,
-                ..Default::default()
-            }]));
-            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            ctx.VSSetShader(&self.vs, None);
-            ctx.PSSetShader(&self.ps, None);
-            ctx.PSSetShaderResources(0, Some(&[Some(hdr.srv.clone())]));
-            ctx.OMSetRenderTargets(
-                Some(&[Some(self.rtv.clone())]),
-                None::<&ID3D11DepthStencilView>,
-            );
-            ctx.ClearRenderTargetView(&self.rtv, &[1., 0., 1., 1.]);
-            ctx.Draw(3, 0);
-            ctx.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
-            ctx.PSSetShaderResources(0, Some(&[None]));
+            self.scope.with_private_output(
+                Source::VerifiedOwnedLinear,
+                hdr.srv,
+                &self.rtv,
+                |triangle| triangle.draw(),
+            )
+        }
+        .map_err(|e| format!("preview graph pass refused: {e:?}"))?;
+        // Fullscreen triangle overwrites this one-sample viewport; no clear pretending to be output.
+        // Diagnostic readback is outside the scoped pass and never a timing measurement.
+        // SAFETY: scope restored the empty OM and the original PS t0; distinct private staging.
+        unsafe {
             ctx.CopyResource(&self.readback, &self.target);
-            ctx.CopyResource(&self.hdr_reference, &src_tex);
+            ctx.CopyResource(&self.hdr_reference, src_tex);
         }
         let mut rgba = Vec::with_capacity(SIZE.0 as usize * SIZE.1 as usize * 4);
         ReadMap::new(ctx, &self.readback)?.rows(meta.extent, |_, row| {

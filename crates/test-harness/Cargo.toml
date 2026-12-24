@@ -6,7 +6,11 @@ license = "MIT"
 publish = false
 description = "Standalone GTA Graphics Engine D3D11 fixture; does not load or access the game"
 
+[dependencies]
+gge-core = { path = "../core" }
+
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+gge-gfx-d3d11 = { path = "../gfx-d3d11" }
 gge-shader-pack = { path = "../shader-pack" }
 png = "=0.18.1"
 windows = { version = "=0.62.2", default-features = false, features = [

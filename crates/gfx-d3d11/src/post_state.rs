@@ -1,4 +1,4 @@
-//! Scoped bindings for just the known GGE fullscreen #25 pass on a prebound output.
+//! Scoped bindings for just the known GGE fullscreen SDR pass on an owned output.
 use std::{marker::PhantomData, rc::Rc};
 use windows::{
     Win32::Graphics::{Direct3D::*, Direct3D11::*, Dxgi::Common::*},
@@ -109,7 +109,7 @@ impl<'a> Saved<'a> {
 }
 impl Drop for Saved<'_> {
     fn drop(&mut self) {
-        // SAFETY: bounded, live AddRef'd originals. OM/other stages never changed; preflight
+        // SAFETY: bounded, live AddRef'd originals. OM is unchanged or already restored; preflight
         // excludes output hazards, and the trusted callback cannot independently change them.
         unsafe {
             self.ctx.PSSetShaderResources(0, Some(&self.t0));
@@ -268,7 +268,7 @@ impl<'a> PostScope<'a> {
         }
     }
 
-    fn allowed_state(&self, dst: &ID3D11RenderTargetView) -> Result<(), PostError> {
+    fn allowed_state(&self, dst: Option<&ID3D11RenderTargetView>) -> Result<(), PostError> {
         let c = self.ctx;
         // SAFETY: read-only native getters over bounded arrays sized for FL11.0 or FL11.1.
         // Query bound RTVs first; when exactly slot zero is populated, pixel UAVs begin at 1.
@@ -278,17 +278,21 @@ impl<'a> PostScope<'a> {
             c.OMGetRenderTargets(Some(&mut rtvs), Some(&mut depth));
             if depth.is_some()
                 || rtvs[1..].iter().any(Option::is_some)
-                || !rtvs[0].as_ref().is_some_and(|v| same(v, dst) == Ok(true))
+                || match dst {
+                    Some(dst) => !rtvs[0].as_ref().is_some_and(|v| same(v, dst) == Ok(true)),
+                    None => rtvs[0].is_some(),
+                }
             {
                 return Err(PostError::OutputBinding);
             }
             let mut om: [Option<ID3D11UnorderedAccessView>; MAX_UAV] =
                 std::array::from_fn(|_| None);
+            let first_uav = usize::from(dst.is_some());
             c.OMGetRenderTargetsAndUnorderedAccessViews(
                 None,
                 None,
-                1,
-                Some(&mut om[1..self.uav_slots]),
+                first_uav as u32,
+                Some(&mut om[first_uav..self.uav_slots]),
             );
             let mut cs: [Option<ID3D11UnorderedAccessView>; MAX_UAV] =
                 std::array::from_fn(|_| None);
@@ -335,8 +339,60 @@ impl<'a> PostScope<'a> {
             return Err(PostError::UnknownSource);
         }
         let (w, h) = self.views(input, output)?;
-        self.allowed_state(output)?;
+        self.allowed_state(Some(output))?;
         let _restore = Saved::capture(self.ctx)?;
+        Ok(self.bound_triangle(input, w, h, callback))
+    }
+
+    /// The same fixed pass, but the owned graph starts with an entirely empty OM.
+    /// All refusal checks and the snapshot precede the first binding. The previous empty OM
+    /// is restored on return/unwind. It does not make a target safe to bind by inspecting pixels.
+    ///
+    /// # Safety
+    /// In addition to the attach lease, the caller owns output's backing resource exclusively:
+    /// no view of it may be bound as an input in *any* stage, and no alias may bind it during
+    /// the operation. This prevents implicit D3D11 hazard-unbinding of unrelated state.
+    pub unsafe fn with_private_output<T>(
+        &mut self,
+        source: Source,
+        input: &ID3D11ShaderResourceView,
+        output: &ID3D11RenderTargetView,
+        callback: impl for<'scope> FnOnce(Triangle<'scope>) -> T,
+    ) -> Result<T, PostError> {
+        if source != Source::VerifiedOwnedLinear {
+            return Err(PostError::UnknownSource);
+        }
+        let (w, h) = self.views(input, output)?;
+        self.allowed_state(None)?;
+        let _restore = Saved::capture(self.ctx)?;
+        struct EmptyOm<'a>(&'a ID3D11DeviceContext);
+        impl Drop for EmptyOm<'_> {
+            fn drop(&mut self) {
+                // SAFETY: this scope changed the previously empty OM, no other aliases use it.
+                unsafe {
+                    self.0
+                        .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+                }
+            }
+        }
+        let _empty = EmptyOm(self.ctx);
+        // SAFETY: validated empty OM, exclusive private non-aliasing target from the lease.
+        unsafe {
+            self.ctx.OMSetRenderTargets(
+                Some(&[Some(output.clone())]),
+                None::<&ID3D11DepthStencilView>,
+            );
+        }
+        Ok(self.bound_triangle(input, w, h, callback))
+    }
+
+    fn bound_triangle<T>(
+        &self,
+        input: &ID3D11ShaderResourceView,
+        w: u32,
+        h: u32,
+        callback: impl for<'scope> FnOnce(Triangle<'scope>) -> T,
+    ) -> T {
         // SAFETY: all failures above predate any state mutation; these fixed inputs form
         // the known post footprint. The guard owns every prior reference until callback exit.
         unsafe {
@@ -356,9 +412,9 @@ impl<'a> PostScope<'a> {
                 ..Default::default()
             }]));
         }
-        Ok(callback(Triangle {
+        callback(Triangle {
             ctx: self.ctx,
             _one_thread: PhantomData,
-        }))
+        })
     }
 }

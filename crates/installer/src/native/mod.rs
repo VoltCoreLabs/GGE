@@ -343,6 +343,89 @@ fn open_child(parent: &Pin, name: &str, kind: Kind) -> Result<Option<Pin>, Nativ
     }
 }
 
+fn consider_hint_name(
+    found: &mut Option<String>,
+    actual: &str,
+    wanted: &str,
+) -> Result<(), NativeError> {
+    if win::same_case_insensitive(actual, wanted)? {
+        if found.is_some() {
+            return Err(NativeError::LinkOrAlias);
+        }
+        component(actual)?;
+        *found = Some(actual.to_owned());
+    }
+    Ok(())
+}
+fn unique_hint_name(parent: &Pin, wanted: &str) -> Result<Option<String>, NativeError> {
+    parent.verify()?;
+    let mut found = None;
+    for (index, row) in std::fs::read_dir(&parent.path)
+        .map_err(|error| NativeError::from_io(&error))?
+        .enumerate()
+    {
+        if index >= MAX_ENUM_ENTRIES {
+            return Err(NativeError::Limit);
+        }
+        let name = row
+            .map_err(|error| NativeError::from_io(&error))?
+            .file_name();
+        if let Some(name) = name.to_str() {
+            consider_hint_name(&mut found, name, wanted)?;
+        }
+    }
+    parent.verify()?;
+    Ok(found)
+}
+/// Discovery-only root resolution. A distinct spelling is accepted only when the parent is
+/// explicitly case-insensitive, both spellings open the same ordinary directory identity,
+/// and its exact preserved name/identity remain pinned. This is not a generic canonicalizer.
+fn open_hint_child(parent: &Pin, wanted: &str, kind: Kind) -> Result<Option<Pin>, NativeError> {
+    let Some(actual) = unique_hint_name(parent, wanted)? else {
+        // Strict open detects a DOS/other alias resolving without a matching preserved name.
+        return open_child(parent, wanted, kind);
+    };
+    if actual == wanted {
+        return open_child(parent, wanted, kind);
+    }
+    if kind != Kind::Directory || !win::case_insensitive_directory(&parent.file)? {
+        return Err(NativeError::LinkOrAlias);
+    }
+    let canonical = open_child(parent, &actual, Kind::Directory)?.ok_or(NativeError::Unusable)?;
+    let original = parent.path.join(wanted);
+    extended(&original)?;
+    let original_file = open_options(&original, Kind::Directory).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            NativeError::LinkOrAlias
+        } else {
+            NativeError::from_io(&error)
+        }
+    })?;
+    // Some Windows path-name queries retain opened spelling; only allow case differences
+    // in the original handle's normalized final path. The canonical handle independently
+    // proved exact preserved spelling. Identity, not that string comparison, binds the two.
+    let original_info = win::info(&original_file)?;
+    check_kind(original_info, Kind::Directory)?;
+    let canonical_name = extended(&canonical.path)?;
+    if original_info.identity != canonical.info.identity
+        || !win::same_case_insensitive(&win::final_path(&original_file)?, &canonical_name)?
+        || !win::case_insensitive_directory(&parent.file)?
+        || unique_hint_name(parent, wanted)?.as_deref() != Some(actual.as_str())
+    {
+        return Err(NativeError::LinkOrAlias);
+    }
+    let current = win::info(&original_file)?;
+    check_kind(current, Kind::Directory)?;
+    if current.identity != canonical.info.identity
+        || !win::same_case_insensitive(&win::final_path(&original_file)?, &canonical_name)?
+    {
+        return Err(NativeError::LinkOrAlias);
+    }
+    canonical.verify()?;
+    parent.verify()?;
+    Ok(Some(canonical))
+}
+
 pub struct NativeRoot {
     pins: Vec<Pin>,
 }
@@ -350,6 +433,19 @@ impl NativeRoot {
     /// Open an exact existing local fixed-disk root (including a drive root for a narrowly
     /// selected library). No UNC/device/ADS, traversal, DOS aliases, reparses or case aliases.
     pub fn open(path: &Path) -> Result<Self, NativeError> {
+        Self::open_using(path, open_child)
+    }
+    /// Resolve a fixed metadata-derived discovery root/launcher library hint with ordinary
+    /// case-insensitive spellings. Returns only the pinned preserved path after dual-handle
+    /// identity proof. Manual selection, package/target roots and relative paths must use the
+    /// exact `open`/`open_subdir`/`open_file` interfaces instead. Not an install authorization.
+    pub(crate) fn open_discovery_hint(path: &Path) -> Result<Self, NativeError> {
+        Self::open_using(path, open_hint_child)
+    }
+    fn open_using(
+        path: &Path,
+        resolve: fn(&Pin, &str, Kind) -> Result<Option<Pin>, NativeError>,
+    ) -> Result<Self, NativeError> {
         let (drive, parts) = absolute_parts(path)?;
         if !win::fixed_drive(&drive) {
             return Err(NativeError::NotLocal);
@@ -358,7 +454,7 @@ impl NativeRoot {
         let file = open_options(&drive, Kind::Directory).map_err(|e| NativeError::from_io(&e))?;
         let mut pins = vec![Pin::new(drive, file, Kind::Directory)?];
         for part in parts {
-            let pin = open_child(pins.last().expect("drive pin"), part, Kind::Directory)?
+            let pin = resolve(pins.last().expect("drive pin"), part, Kind::Directory)?
                 .ok_or(NativeError::Unavailable)?;
             // Ancestor identity cannot cycle or cross mount/reparse volumes.
             if pins.iter().any(|p| p.info.identity == pin.info.identity) {

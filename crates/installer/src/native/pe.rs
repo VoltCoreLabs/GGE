@@ -179,8 +179,9 @@ pub(super) fn inspect(file: &mut PinnedFile<'_>) -> Result<PeMetadata, NativeErr
     }
     file.verify_stable()?;
     pe_header(file)?;
-    // Exact pinned regular file, all ancestors pinned/no delete share. The neutral native
-    // API observes its version resource; verify the same handle/path before and after.
+    // Exact pinned regular file and ancestors/no delete share. Neutral fixed version data
+    // is queried; associated MUI files may supply localized, untrusted strings. Recheck
+    // the selected binary's handle/path before and after, without treating strings as identity.
     let block = win::VersionBlock::read(&extended(&file.file.path)?)?;
     file.verify_stable()?;
     let fixed = block.query("\\", 1)?.ok_or(NativeError::MalformedPe)?;

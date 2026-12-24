@@ -408,3 +408,118 @@ fn process_snapshot_observes_own_real_executable_without_opening_processes() {
     // The production call is a bounded name-only snapshot and does not claim a game session.
     let _ = game_process_state();
 }
+
+#[test]
+fn discovery_hint_accepts_only_unique_ordinary_case_and_retains_exact_identity() {
+    let t = fixture_tempdir();
+    let p = t.path();
+    fs::create_dir_all(p.join("Launcher Library").join("Exact Game")).unwrap();
+    fs::write(
+        p.join("Launcher Library/Exact Game/Metadata.bin"),
+        b"hint only",
+    )
+    .unwrap();
+    let exact = p.join("Launcher Library").join("Exact Game");
+    let differently_cased = p.join("launcher library").join("EXACT GAME");
+    let strict = NativeRoot::open(&exact).unwrap();
+    assert!(matches!(
+        NativeRoot::open(&differently_cased),
+        Err(NativeError::LinkOrAlias)
+    ));
+    let hint = NativeRoot::open_discovery_hint(&differently_cased).unwrap();
+    assert_eq!(hint.path().to_str(), exact.to_str());
+    assert_eq!(hint.identity(), strict.identity());
+    assert_eq!(
+        hint.read_relative("Metadata.bin", 32)
+            .unwrap()
+            .unwrap()
+            .bytes,
+        b"hint only"
+    );
+    // A discovery root does not give relative paths case-folding semantics or write authority.
+    assert!(matches!(
+        hint.read_relative("metadata.bin", 32),
+        Err(NativeError::LinkOrAlias)
+    ));
+    assert!(NativeRoot::open_discovery_hint(&p.join("Missing")).is_err());
+    assert!(matches!(
+        NativeRoot::open_discovery_hint(&p.join("LAUNCH~1")),
+        Err(NativeError::InvalidPath)
+    ));
+    assert_eq!(fs::read(exact.join("Metadata.bin")).unwrap(), b"hint only");
+}
+
+#[test]
+fn discovery_hint_refuses_ambiguous_names_including_exact_match() {
+    // Always exercise the same ordinal matching branch even on filesystems where enabling
+    // per-directory case sensitivity is unavailable to the CI account.
+    let mut found = None;
+    consider_hint_name(&mut found, "Other", "Game").unwrap();
+    assert!(found.is_none());
+    consider_hint_name(&mut found, "Game", "Game").unwrap();
+    assert_eq!(found.as_deref(), Some("Game"));
+    assert_eq!(
+        consider_hint_name(&mut found, "GAME", "Game"),
+        Err(NativeError::LinkOrAlias)
+    );
+
+    let t = fixture_tempdir();
+    let parent = t.path().join("Sensitive");
+    fs::create_dir(&parent).unwrap();
+    let capability = Command::new("fsutil")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(&parent)
+        .arg("enable")
+        .output();
+    if !capability.is_ok_and(|output| output.status.success()) {
+        eprintln!(
+            "case-sensitive directory capability unavailable; ordinal ambiguity branch tested"
+        );
+        return;
+    }
+    fs::create_dir(parent.join("Game")).unwrap();
+    assert!(matches!(
+        NativeRoot::open_discovery_hint(&parent.join("GAME")),
+        Err(NativeError::LinkOrAlias)
+    ));
+    fs::create_dir(parent.join("GAME")).unwrap();
+    // Both names are actual distinct dirs, so even requesting one exact spelling is ambiguous.
+    assert!(matches!(
+        NativeRoot::open_discovery_hint(&parent.join("Game")),
+        Err(NativeError::LinkOrAlias)
+    ));
+    assert!(matches!(
+        NativeRoot::open(&parent.join("GAME")),
+        Err(NativeError::LinkOrAlias)
+    ));
+}
+
+#[test]
+fn discovery_hint_never_follows_a_differently_cased_junction() {
+    let t = fixture_tempdir();
+    let p = t.path();
+    let target = p.join("Outside");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("sentinel"), b"untouched").unwrap();
+    let status = Command::new("cmd")
+        .current_dir(p)
+        .args(["/d", "/c", "mklink", "/J", "PreservedLink"])
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "junction fixture unavailable");
+    assert_eq!(
+        fs::read(p.join("PreservedLink/sentinel")).unwrap(),
+        b"untouched"
+    );
+    assert!(matches!(
+        NativeRoot::open_discovery_hint(&p.join("preservedlink")),
+        Err(NativeError::LinkOrAlias)
+    ));
+    assert!(matches!(
+        NativeRoot::open_discovery_hint(&p.join("PreservedLink")),
+        Err(NativeError::LinkOrAlias)
+    ));
+    assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"untouched");
+    fs::remove_dir(p.join("PreservedLink")).unwrap();
+}

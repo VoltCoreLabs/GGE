@@ -207,7 +207,9 @@ fn observe_game(
         || candidate
             .sources()
             .contains(&CandidateSource::SteamEnhancedAppIdHint)
-        || candidate.sources().contains(&CandidateSource::EpicEnhancedExecutableNameHint)
+        || candidate
+            .sources()
+            .contains(&CandidateSource::EpicEnhancedExecutableNameHint)
         || enhanced_state != ObservedState::Missing
     {
         report.edition_hint = EditionHint::EnhancedSourceOrFile;

@@ -109,9 +109,9 @@ spelling via bounded actual names and equivalent path identities; duplicate,
 case-sensitive mismatch, reparse and short aliases still refuse. The resulting
 canonical path is reopened strictly for selection and all payload/target checks.
 The version observation reads actual bounded x64 PE32+ header/resource and native
-fixed version data (four-part build, not a filename/manifest buildid). Windows may
-return localized version strings from corresponding MUI resources; these untrusted
-strings never establish commercial executable identity. A possible
+fixed version data (four-part build, not a filename/manifest buildid). [Windows' version API](https://learn.microsoft.com/en-us/windows/win32/api/winver/nf-winver-getfileversioninfoexw)
+may return localized version strings from corresponding MUI resources; these
+untrusted strings never establish commercial executable identity. A possible
 Enhanced source/file is a refusal; a Legacy-shaped executable is not proof of a
 reviewed edition/build. Fixed game-file presence checks (`update/update.rpf`,
 `x64a.rpf`) are conservative checks, not a complete commercial build file list.

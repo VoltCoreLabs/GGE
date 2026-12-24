@@ -199,7 +199,12 @@ fn scan_steam(report: &mut ScanReport, roots: &[PathBuf], apps: &[(u32, Candidat
                     continue;
                 }
             };
-            let Some(relative) = hinted.path().strip_prefix(library.path()).ok().and_then(Path::to_str) else {
+            let Some(relative) = hinted
+                .path()
+                .strip_prefix(library.path())
+                .ok()
+                .and_then(Path::to_str)
+            else {
                 report.issue(source, ScanIssue::CandidateUnavailable);
                 continue;
             };
@@ -272,8 +277,11 @@ struct EpicHint {
     #[serde(rename = "LaunchExecutable")]
     launch_executable: Option<String>,
 }
-#[derive(Debug,PartialEq,Eq)]
-struct EpicPathHint {path:PathBuf,enhanced_name:bool}
+#[derive(Debug, PartialEq, Eq)]
+struct EpicPathHint {
+    path: PathBuf,
+    enhanced_name: bool,
+}
 fn epic_path(
     bytes: &[u8],
     expected: Option<(&str, &str, &str)>,
@@ -288,7 +296,10 @@ fn epic_path(
     {
         return Err(ScanIssue::MalformedMetadata);
     }
-    let enhanced_name=h.launch_executable.as_deref().is_some_and(|s|s.eq_ignore_ascii_case("GTA5_Enhanced.exe"));
+    let enhanced_name = h
+        .launch_executable
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("GTA5_Enhanced.exe"));
     let relevant = if let Some(expected) = expected {
         (h.namespace.as_str(), h.catalog_id.as_str(), h.app.as_str()) == expected
     } else {
@@ -304,7 +315,10 @@ fn epic_path(
     if h.incomplete || location_key(&h.location).is_none() {
         return Err(ScanIssue::MalformedMetadata);
     }
-    Ok(Some(EpicPathHint{path:PathBuf::from(h.location),enhanced_name}))
+    Ok(Some(EpicPathHint {
+        path: PathBuf::from(h.location),
+        enhanced_name,
+    }))
 }
 fn scan_epic(
     report: &mut ScanReport,
@@ -343,7 +357,14 @@ fn scan_epic(
             }
         };
         match epic_path(&raw.bytes, expected) {
-            Ok(Some(p)) => report.path_hint(if p.enhanced_name {CandidateSource::EpicEnhancedExecutableNameHint}else{source}, &p.path),
+            Ok(Some(p)) => report.path_hint(
+                if p.enhanced_name {
+                    CandidateSource::EpicEnhancedExecutableNameHint
+                } else {
+                    source
+                },
+                &p.path,
+            ),
             Ok(None) => {}
             Err(why) => report.issue(source, why),
         }
@@ -446,8 +467,8 @@ pub(crate) mod fixture {
     // Only the explicit unique test key and temp metadata root. Production queries
     // cannot be supplied a fixture policy/key or fixture storefront identifier.
     pub(crate) fn discover_epic_hint(epic: &Path) -> ScanReport {
-        let mut report=ScanReport::default();
-        scan_epic(&mut report,epic,CandidateSource::EpicMetadataHint,None);
+        let mut report = ScanReport::default();
+        scan_epic(&mut report, epic, CandidateSource::EpicMetadataHint, None);
         report
     }
     pub(crate) fn discover(key: &str, epic: &Path) -> ScanReport {
@@ -498,7 +519,10 @@ mod tests {
         let item=br#"{"InstallLocation":"C:\\Fixture","bIsIncompleteInstall":false,"CatalogNamespace":"gge.fixture","CatalogItemId":"legacy","AppName":"fixture_app","LaunchExecutable":"GTA5.exe","DisplayName":"not identity"}"#;
         assert_eq!(
             epic_path(item, Some(("gge.fixture", "legacy", "fixture_app"))).unwrap(),
-            Some(EpicPathHint{path:PathBuf::from(r"C:\Fixture"),enhanced_name:false})
+            Some(EpicPathHint {
+                path: PathBuf::from(r"C:\Fixture"),
+                enhanced_name: false
+            })
         );
         assert_eq!(
             epic_path(item, Some(("different", "legacy", "fixture_app"))).unwrap(),
@@ -507,7 +531,10 @@ mod tests {
         // Production policy identifies only a path hint for this relevant name.
         assert_eq!(
             epic_path(item, None).unwrap(),
-            Some(EpicPathHint{path:PathBuf::from(r"C:\Fixture"),enhanced_name:false})
+            Some(EpicPathHint {
+                path: PathBuf::from(r"C:\Fixture"),
+                enhanced_name: false
+            })
         );
         for malformed in [
             br#"["C:\\Fixture",false,"gge.fixture","legacy","fixture_app","GTA5.exe"]"#.as_slice(),

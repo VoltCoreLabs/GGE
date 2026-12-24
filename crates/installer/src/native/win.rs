@@ -11,9 +11,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FILE_VER_GET_NEUTRAL, FileIdInfo,
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFileVersionInfoExW, GetFileVersionInfoSizeExW, GetFinalPathNameByHandleW, VerQueryValueW,
+    BY_HANDLE_FILE_INFORMATION, FILE_CASE_SENSITIVE_INFO, FILE_ID_INFO, FILE_VER_GET_NEUTRAL,
+    FileCaseSensitiveInfo, FileIdInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileVersionInfoExW,
+    GetFileVersionInfoSizeExW, GetFinalPathNameByHandleW, VerQueryValueW,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -76,6 +77,25 @@ pub(super) fn info(file: &File) -> Result<Info, NativeError> {
             | u64::from(standard.ftLastWriteTime.dwLowDateTime),
     })
 }
+/// Only an explicitly verified case-insensitive parent may resolve a differently cased
+/// discovery hint. Unsupported/unknown flags fail closed; an exact path does not need this.
+pub(super) fn case_insensitive_directory(file: &File) -> Result<bool, NativeError> {
+    let mut info = FILE_CASE_SENSITIVE_INFO::default();
+    // SAFETY: live directory File handle and exact writable repr(C) buffer for this query.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle(file),
+            FileCaseSensitiveInfo,
+            (&mut info as *mut FILE_CASE_SENSITIVE_INFO).cast(),
+            size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+    // FILE_CS_FLAG_CASE_SENSITIVE_DIR is bit 0; unknown flags are also not permission.
+    Ok(info.Flags == 0)
+}
 pub(super) fn final_path(file: &File) -> Result<String, NativeError> {
     let mut path = [0u16; MAX_WIDE_PATH];
     // SAFETY: live file handle and writable array, count is its capacity in UTF-16 units.
@@ -131,8 +151,11 @@ pub(super) fn free_space(path: &str) -> Result<u64, NativeError> {
     Ok(available)
 }
 
-/// Natively read a bounded version resource from the exact pathname whose ordinary file handle
-/// and ancestor handles the caller pins. Neutral flags avoid merging MUI from other files.
+/// Natively read bounded version metadata using the exact pathname whose ordinary file handle
+/// and ancestors the caller pins. FILE_VER_GET_NEUTRAL requests fixed numeric information
+/// from the language-neutral binary; Windows may still use associated MUI resources for
+/// localized strings. These strings are untrusted observations, not pinned identity evidence.
+/// https://learn.microsoft.com/en-us/windows/win32/api/winver/nf-winver-getfileversioninfoexw
 pub(super) struct VersionBlock {
     // A DWORD-aligned buffer; only the indicated byte prefix is passed/inspected.
     words: Vec<u32>,

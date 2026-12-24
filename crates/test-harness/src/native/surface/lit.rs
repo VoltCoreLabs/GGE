@@ -346,17 +346,22 @@ pub(in crate::native) fn exercise(
     let gpu = Gpu::for_scene(device, NonZeroU64::new(2).unwrap(), SceneSet::WithWater)?;
     let (first, next) = (DepthSlot::new(device)?, DepthSlot::new(device)?);
     let _reset = Reset(ctx);
-    let pass = export
-        .then(|| crate::native::preview::Pass::new(device))
-        .transpose()?;
+    let source = &gpu.lit.as_ref().ok_or("wet HDR unavailable")?.hdr;
+    let mut pass =
+        crate::native::preview::Pass::new(device, ctx, gpu.generation, &source.gpu, export)?;
     let mut captures = Vec::new();
     let mut capture = |pose, slot: &DepthSlot, case: Case| -> Result<(), String> {
-        if let Some(pass) = &pass {
-            let req = inputs::request(&gpu, pose);
-            let packet = inputs::FrameInputs::acquire(&gpu, slot, pose, case, req)?;
-            captures.push(pass.capture(ctx, &packet, req)?);
-        }
-        Ok(())
+        use crate::native::preview::Export;
+        let req = inputs::request(&gpu, pose);
+        let packet = inputs::FrameInputs::acquire(&gpu, slot, pose, case, req)?;
+        pass.with_export(ctx, &packet, req, export, |result| match result {
+            Export::Display(pixels) if export => {
+                captures.push(pixels);
+                Ok(())
+            }
+            Export::Original(srv) if !export && srv == &source.sample => Ok(()),
+            _ => Err("owned graph returned the wrong export".into()),
+        })
     };
     gpu.draw_inner(ctx, 0, &first, None, Some(Case::Key))?;
     let a = qualify(ctx, &gpu, &first, POSES[0], Case::Key)?;
@@ -437,7 +442,10 @@ mod tests {
         .unwrap();
         let gpu = Gpu::for_scene(&device, NonZeroU64::MIN, SceneSet::WithWater).unwrap();
         let slot = DepthSlot::new(&device).unwrap();
-        let pass = crate::native::preview::Pass::new(&device).unwrap();
+        let source = &gpu.lit.as_ref().unwrap().hdr;
+        let mut pass =
+            crate::native::preview::Pass::new(&device, &ctx, gpu.generation, &source.gpu, true)
+                .unwrap();
         let req = inputs::request(&gpu, POSES[0]);
         let draw = || {
             gpu.draw_inner(&ctx, 0, &slot, None, Some(Case::Key))
@@ -447,19 +455,92 @@ mod tests {
             || inputs::FrameInputs::acquire(&gpu, &slot, POSES[0], Case::Key, req).unwrap();
         draw();
         let first = packet();
-        let (other_device, _, _) = create_device(&Options {
+        use crate::native::preview::Export;
+        fn display(result: Export<'_>) -> Result<crate::export_scene::Captured, String> {
+            match result {
+                Export::Display(pixels) => Ok(pixels),
+                Export::Original(_) => Err("expected display output".into()),
+            }
+        }
+        let (other_device, other_ctx, _) = create_device(&Options {
             warp: true,
             ..Default::default()
         })
         .unwrap();
-        let other_pass = crate::native::preview::Pass::new(&other_device).unwrap();
+        let other_gpu = Gpu::for_scene(&other_device, gpu.generation, SceneSet::WithWater).unwrap();
+        let other_source = &other_gpu.lit.as_ref().unwrap().hdr.gpu;
+        let mut other_pass = crate::native::preview::Pass::new(
+            &other_device,
+            &other_ctx,
+            gpu.generation,
+            other_source,
+            true,
+        )
+        .unwrap();
         assert!(
-            matches!(other_pass.capture(&ctx,&first,req),Err(e) if e.contains("another device"))
+            matches!(other_pass.with_export(&ctx,&first,req,true,display),Err(e) if e.contains("another device"))
         );
-        let a = pass.capture(&ctx, &first, req).unwrap();
+        let hdr_bytes = || {
+            // Test-only independent witness; the source is initialized and not an OM output.
+            unsafe {
+                ctx.CopyResource(&source.read, &source.gpu);
+            }
+            let mut bytes = Vec::new();
+            ReadMap::new(&ctx, &source.read)
+                .unwrap()
+                .rows_for_format(SIZE, DXGI_FORMAT_R32G32B32A32_FLOAT, |_, row| {
+                    bytes.extend_from_slice(row);
+                    Ok(())
+                })
+                .unwrap();
+            bytes
+        };
+        let input_before = hdr_bytes();
+        pass.poison_output();
+        let a = pass.with_export(&ctx, &first, req, true, display).unwrap();
+        assert_eq!(hdr_bytes(), input_before);
+        pass.poison_output();
+        let poisoned = pass.output_bytes();
+        assert_eq!(poisoned.len(), SIZE.0 as usize * SIZE.1 as usize * 4);
+        assert!(
+            poisoned
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [255, 0, 255, 255])
+        );
+        pass.with_export(&ctx, &first, req, false, |result| match result {
+            Export::Original(srv) if srv == &source.sample => Ok(()),
+            _ => Err("off did not return the original HDR view".into()),
+        })
+        .unwrap();
+        assert_eq!(pass.output_bytes(), poisoned);
+        assert_eq!(hdr_bytes(), input_before);
+        // Another producer on the same native device and with the same numeric generation is
+        // not an import of the plan's authorized source backing.
+        let alternate = Gpu::for_scene(&device, gpu.generation, SceneSet::WithWater).unwrap();
+        let alternate_depth = DepthSlot::new(&device).unwrap();
+        alternate
+            .draw_inner(&ctx, 0, &alternate_depth, None, Some(Case::Key))
+            .unwrap();
+        let foreign_packet =
+            inputs::FrameInputs::acquire(&alternate, &alternate_depth, POSES[0], Case::Key, req)
+                .unwrap();
+        assert!(
+            matches!(pass.with_export(&ctx,&foreign_packet,req,true,display),Err(e) if e.contains("exact HDR backing"))
+        );
+        assert_eq!(pass.output_bytes(), poisoned);
         draw(); // Same camera, logical frame, lamp and physical textures. New content ticket.
-        assert!(matches!(pass.capture(&ctx,&first,req),Err(e) if e.contains("stale frame")));
-        let b = pass.capture(&ctx, &packet(), req).unwrap();
+        assert!(
+            matches!(pass.with_export(&ctx,&first,req,true,display),Err(e) if e.contains("stale frame"))
+        );
+        assert!(
+            matches!(pass.with_export(&ctx,&first,req,false,display),Err(e) if e.contains("stale frame"))
+        );
+        assert_eq!(pass.output_bytes(), poisoned);
+        let b = pass
+            .with_export(&ctx, &packet(), req, true, display)
+            .unwrap();
         assert_eq!(b.submission, a.submission + 1);
         assert_eq!(b.rgba, a.rgba);
     }

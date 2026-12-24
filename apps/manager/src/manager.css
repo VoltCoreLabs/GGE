@@ -240,3 +240,12 @@ details p {
     outline:1px solid Highlight;
   }
 }
+
+.preset-panel { margin-top:1.75rem; border-top:1px solid var(--line); padding-top:1.25rem; display:grid; gap:.65rem; }
+.preset-panel label { display:grid; gap:.3rem; max-width:100%; }
+.preset-panel input,.preset-panel select,.preset-panel textarea { width:100%; min-width:0; color:var(--paper); background:var(--room); border:1px solid var(--line); border-radius:.3rem; padding:.45rem; font:inherit; }
+.preset-panel textarea { resize:vertical; font-family:ui-monospace,Consolas,monospace; font-size:.85rem; }
+.preset-panel details { margin-top:.3rem; }
+.preset-panel details label { margin-top:.5rem; }
+.preset-panel p,.preset-gates li { color:var(--muted); }
+.preset-gates { margin:.6rem 0; padding-inline-start:1.3rem; }

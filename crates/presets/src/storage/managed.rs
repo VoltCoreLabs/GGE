@@ -1,10 +1,12 @@
 //! Persistent identity for a caller-owned application-data parent, not an authenticator.
 use super::anchor::Dir;
-use super::{CHILD, CreatePhase, Error, Identity, Store, bounded_at};
+use super::{CHILD, CreatePhase, Error, Identity, RecoveryReader, Store, bounded_at};
 use std::io::{self, Write};
 use std::path::Path;
 use uuid::Uuid;
 
+/// Fixed identifier matching Tauri's configured application identity, not user input.
+pub const MANAGER_APP_ID: &str = "io.voltcorelabs.gge.manager";
 const RECEIPT: &str = "gge-preset-owner-v1";
 const MAGIC: &str = "GGE managed preset owner 1\n";
 const RECEIPT_LEN: usize = MAGIC.len() + 32 + 1;
@@ -59,7 +61,7 @@ fn reopen(root: &Dir, id: Identity) -> Result<Store, Error> {
         other => other,
     })?;
     // The marker alone does not establish a contiguous, valid revision history.
-    store.current()?;
+    store.catalog_snapshot()?;
     Ok(store)
 }
 
@@ -77,16 +79,31 @@ impl Store {
         Self::open_managed_inner(app_parent, |_| {})
     }
 
-    fn open_managed_inner(app_parent: &Path, mut point: impl FnMut(Phase)) -> Result<Self, Error> {
+    /// Explicit managed open/init under the fixed application child of a trusted OS-local
+    /// data directory. Unlike reopen, this may create a genuinely absent app directory.
+    pub fn open_managed_in_app_data(os_local_data_dir: &Path) -> Result<Self, Error> {
+        let root = app_root(os_local_data_dir, true)?;
+        Self::open_managed_at(&root, |_| {})
+    }
+    /// Existing-only authority for edits: even if an old UI sends a stale token after the
+    /// directory disappeared, never create a new application directory, receipt or history.
+    pub fn reopen_managed_in_app_data(os_local_data_dir: &Path) -> Result<Self, Error> {
+        let root = app_root(os_local_data_dir, false)?;
+        reopen(&root, read_owner(&root)?.ok_or(Error::WrongStore)?)
+    }
+    fn open_managed_inner(app_parent: &Path, point: impl FnMut(Phase)) -> Result<Self, Error> {
         let root = Dir::parent(app_parent).map_err(|_| Error::Io)?;
-        if let Some(id) = read_owner(&root)? {
-            return reopen(&root, id);
+        Self::open_managed_at(&root, point)
+    }
+    fn open_managed_at(root: &Dir, mut point: impl FnMut(Phase)) -> Result<Self, Error> {
+        if let Some(id) = read_owner(root)? {
+            return reopen(root, id);
         }
         match root.child(CHILD, false) {
             Ok(_) => {
                 // A competing managed creator might have published in the meantime.
-                return match read_owner(&root)? {
-                    Some(id) => reopen(&root, id),
+                return match read_owner(root)? {
+                    Some(id) => reopen(root, id),
                     None => Err(Error::AlreadyExists),
                 };
             }
@@ -125,7 +142,7 @@ impl Store {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 // Never initialize as a loser, regardless of the state of the child.
-                return reopen(&root, read_owner(&root)?.ok_or(Error::WrongStore)?);
+                return reopen(root, read_owner(root)?.ok_or(Error::WrongStore)?);
             }
             Err(_) => return Err(Error::Io),
         }
@@ -133,13 +150,45 @@ impl Store {
         root.sync().map_err(|_| Error::PublicationUncertain)?;
         // Both receipt and child use the same anchored parent. Exclusive mkdir and the
         // private marker protect against collisions; failures leave existing data untouched.
-        Self::create_at(&root, id, |p| {
+        Self::create_at(root, id, |p| {
             point(match p {
                 CreatePhase::ChildCreated => Phase::ChildCreated,
                 CreatePhase::MarkerFlushed => Phase::MarkerFlushed,
             });
         })
         .map_err(|_| Error::PublicationUncertain)
+    }
+}
+
+fn app_root(os_local_data_dir: &Path, create: bool) -> Result<Dir, Error> {
+    let root = Dir::parent(os_local_data_dir).map_err(|_| Error::Io)?;
+    match root.child(MANAGER_APP_ID, false) {
+        Ok(app) => Ok(app),
+        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+            match root.child(MANAGER_APP_ID, true) {
+                Ok(app) => Ok(app),
+                // A concurrent creator may already have established the fixed directory.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => root
+                    .child(MANAGER_APP_ID, false)
+                    .map_err(|_| Error::WrongStore),
+                Err(_) => Err(Error::WrongStore),
+            }
+        }
+        Err(_) => Err(Error::WrongStore),
+    }
+}
+
+impl RecoveryReader {
+    /// Existing managed identity only. Unlike normal reopen, a corrupt revision does not
+    /// prevent read-only prefix inspection. The owner receipt and private marker must validate.
+    pub fn open_managed_in_app_data(os_local_data_dir: &Path) -> Result<Self, Error> {
+        let root = app_root(os_local_data_dir, false)?;
+        let id = read_owner(&root)?.ok_or(Error::WrongStore)?;
+        let store = Store::open_at(&root, id).map_err(|error| match error {
+            Error::Io => Error::WrongStore,
+            other => other,
+        })?;
+        Ok(Self { store })
     }
 }
 

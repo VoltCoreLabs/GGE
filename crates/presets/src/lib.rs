@@ -1,13 +1,25 @@
 //! Offline preset codec for GTA V Legacy. A preset describes intent, not runtime state.
-//! This crate never opens files, connects to a runtime, executes a preset, or applies it.
+//! The codec never opens files, executes a preset, connects to a runtime, or applies it.
+//! The separate storage module operates only inside the caller-owned application-data parent.
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+mod builtin;
+mod effects;
+pub use builtin::BuiltinProfile;
+pub use effects::{
+    AoIntent, CloudIntent, DayPhase, EffectId, EffectQuality, Effects, PostIntent, QualityIntent,
+    ToggleIntent, ToneMapping, WeatherIntent, WeatherKind,
+};
+pub mod capability;
+pub mod catalog;
+
 pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
 pub const MAX_NAME_BYTES: usize = 96;
-pub const SCHEMA_VERSION: u32 = 1;
+pub const LEGACY_SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,14 +58,34 @@ struct Quality {
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+struct DocumentV1 {
     schema_version: u32,
     preset_name: String,
     #[serde(deserialize_with = "enum_string")]
     look: Look,
     master_enabled: bool,
-    #[serde(deserialize_with = "quality_map")]
+    #[serde(deserialize_with = "map_only")]
     quality: Quality,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentV2 {
+    schema_version: u32,
+    preset_name: String,
+    #[serde(deserialize_with = "enum_string")]
+    look: Look,
+    master_enabled: bool,
+    #[serde(deserialize_with = "map_only")]
+    quality: Quality,
+    #[serde(deserialize_with = "map_only")]
+    effects: Effects,
+}
+
+#[derive(Clone, PartialEq)]
+enum Document {
+    V1(DocumentV1),
+    V2(DocumentV2),
 }
 
 // Do not accept the externally tagged object form (e.g. {"balanced": null}).
@@ -67,18 +99,22 @@ where
 }
 
 // Serde structs also accept positional arrays by default. The preset's schema does not.
-fn quality_map<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Quality, D::Error> {
-    struct MapOnly;
-    impl<'de> serde::de::Visitor<'de> for MapOnly {
-        type Value = Quality;
+fn map_only<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct MapOnly<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for MapOnly<T> {
+        type Value = T;
         fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-            out.write_str("a quality settings object")
+            out.write_str("a settings object")
         }
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Quality, A::Error> {
-            Quality::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
         }
     }
-    d.deserialize_map(MapOnly)
+    d.deserialize_map(MapOnly(std::marker::PhantomData))
 }
 
 #[derive(Deserialize)]
@@ -99,6 +135,8 @@ pub enum Error {
     InvalidName,
     InvalidBudget,
     InvalidMemoryLimit,
+    InvalidEffectParameter,
+    BundledProfile,
     Encode,
 }
 
@@ -111,6 +149,8 @@ impl fmt::Display for Error {
             Self::InvalidName => "invalid preset display name",
             Self::InvalidBudget => "GPU budget is outside the supported range",
             Self::InvalidMemoryLimit => "VRAM limit must be positive",
+            Self::InvalidEffectParameter => "effect parameter outside the supported range",
+            Self::BundledProfile => "bundled preset could not be verified",
             Self::Encode => "could not encode preset",
         })
     }
@@ -126,9 +166,23 @@ fn valid_name(s: &str) -> bool {
         })
 }
 
+fn validate_common(name: &str, quality: &Quality) -> Result<(), Error> {
+    if !valid_name(name) {
+        return Err(Error::InvalidName);
+    }
+    // Codec envelope only, never a measured frame-time or an automatic budget.
+    let target = quality.target_extra_gpu_ms;
+    if !target.is_finite() || target <= 0.0 || target > 1_000.0 {
+        return Err(Error::InvalidBudget);
+    }
+    if quality.max_vram_mib == 0 {
+        return Err(Error::InvalidMemoryLimit);
+    }
+    Ok(())
+}
+
 impl Preset {
-    /// Reject excessive bytes before decoding any JSON. Version is checked before decoding
-    /// v1-specific settings, so a newer schema is not silently downgraded.
+    /// Reject excessive bytes before decoding any JSON. Loading old data never migrates it.
     pub fn from_json(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() > MAX_DOCUMENT_BYTES {
             return Err(Error::TooLarge);
@@ -137,49 +191,124 @@ impl Preset {
             return Err(Error::InvalidDocument);
         }
         let header: Header = serde_json::from_slice(bytes).map_err(|_| Error::InvalidDocument)?;
-        if header.schema_version != SCHEMA_VERSION {
-            return Err(Error::UnsupportedVersion);
+        match header.schema_version {
+            LEGACY_SCHEMA_VERSION => {
+                let doc: DocumentV1 =
+                    serde_json::from_slice(bytes).map_err(|_| Error::InvalidDocument)?;
+                validate_common(&doc.preset_name, &doc.quality)?;
+                Ok(Self(Document::V1(doc)))
+            }
+            SCHEMA_VERSION => {
+                let doc: DocumentV2 =
+                    serde_json::from_slice(bytes).map_err(|_| Error::InvalidDocument)?;
+                validate_common(&doc.preset_name, &doc.quality)?;
+                doc.effects.validate()?;
+                Ok(Self(Document::V2(doc)))
+            }
+            _ => Err(Error::UnsupportedVersion),
         }
-        let doc: Document = serde_json::from_slice(bytes).map_err(|_| Error::InvalidDocument)?;
-        if !valid_name(&doc.preset_name) {
+    }
+    /// Compact deterministic encoding of the actual loaded version, not a signing format.
+    pub fn to_json(&self) -> Result<Vec<u8>, Error> {
+        let bytes = match &self.0 {
+            Document::V1(v) => serde_json::to_vec(v),
+            Document::V2(v) => serde_json::to_vec(v),
+        }
+        .map_err(|_| Error::Encode)?;
+        if bytes.len() > MAX_DOCUMENT_BYTES {
+            return Err(Error::TooLarge);
+        }
+        Ok(bytes)
+    }
+    pub fn schema_version(&self) -> u32 {
+        match &self.0 {
+            Document::V1(_) => LEGACY_SCHEMA_VERSION,
+            Document::V2(_) => SCHEMA_VERSION,
+        }
+    }
+    /// Explicit pure N−1→N migration, preserving all old typed fields. Persist as a new copy.
+    /// All newly introduced effect requests are disabled, regardless of the old master flag.
+    pub fn migrate_v2(&self) -> Self {
+        match &self.0 {
+            Document::V1(v) => Self(Document::V2(DocumentV2 {
+                schema_version: SCHEMA_VERSION,
+                preset_name: v.preset_name.clone(),
+                look: v.look,
+                master_enabled: v.master_enabled,
+                quality: v.quality.clone(),
+                effects: Effects::disabled(),
+            })),
+            Document::V2(_) => self.clone(),
+        }
+    }
+    pub fn with_name(&self, name: &str) -> Result<Self, Error> {
+        if !valid_name(name) {
             return Err(Error::InvalidName);
         }
-        // Format envelope in milliseconds, not a measured frame-time or an automatic budget.
-        let target = doc.quality.target_extra_gpu_ms;
-        if !target.is_finite() || target <= 0.0 || target > 1_000.0 {
-            return Err(Error::InvalidBudget);
+        let mut copy = self.clone();
+        match &mut copy.0 {
+            Document::V1(v) => v.preset_name = name.to_owned(),
+            Document::V2(v) => v.preset_name = name.to_owned(),
         }
-        if doc.quality.max_vram_mib == 0 {
-            return Err(Error::InvalidMemoryLimit);
+        Ok(copy)
+    }
+    pub fn builtin(profile: BuiltinProfile) -> Result<Self, Error> {
+        builtin::load(profile)
+    }
+    pub fn effects(&self) -> Option<&Effects> {
+        match &self.0 {
+            Document::V1(_) => None,
+            Document::V2(v) => Some(&v.effects),
         }
-        Ok(Self(doc))
     }
-
-    /// Compact, deterministic for a validated v1 preset. This is not a signing format.
-    pub fn to_json(&self) -> Result<Vec<u8>, Error> {
-        serde_json::to_vec(&self.0).map_err(|_| Error::Encode)
+    /// Raw request independent of the master switch and runtime availability.
+    pub fn effect_intent(&self, effect: EffectId) -> bool {
+        self.effects().is_some_and(|e| e.requested(effect))
     }
-
+    /// Copy one effect's settings from the baseline without affecting other requested fields.
+    pub fn reset_effect(&self, effect: EffectId, original: &Preset) -> Self {
+        let mut current = self.migrate_v2();
+        let baseline = original.migrate_v2();
+        if let (Document::V2(current), Document::V2(baseline)) = (&mut current.0, &baseline.0) {
+            current.effects.reset_from(effect, &baseline.effects);
+        }
+        current
+    }
     pub fn name(&self) -> &str {
-        &self.0.preset_name
+        match &self.0 {
+            Document::V1(v) => &v.preset_name,
+            Document::V2(v) => &v.preset_name,
+        }
     }
     pub fn look(&self) -> Look {
-        self.0.look
+        match &self.0 {
+            Document::V1(v) => v.look,
+            Document::V2(v) => v.look,
+        }
     }
     pub fn master_requested(&self) -> bool {
-        self.0.master_enabled
+        match &self.0 {
+            Document::V1(v) => v.master_enabled,
+            Document::V2(v) => v.master_enabled,
+        }
+    }
+    fn quality(&self) -> &Quality {
+        match &self.0 {
+            Document::V1(v) => &v.quality,
+            Document::V2(v) => &v.quality,
+        }
     }
     pub fn tier(&self) -> QualityTier {
-        self.0.quality.tier
+        self.quality().tier
     }
     pub fn budget_mode(&self) -> BudgetMode {
-        self.0.quality.mode
+        self.quality().mode
     }
     pub fn target_extra_gpu_ms(&self) -> f64 {
-        self.0.quality.target_extra_gpu_ms
+        self.quality().target_extra_gpu_ms
     }
     pub fn max_vram_mib(&self) -> u32 {
-        self.0.quality.max_vram_mib
+        self.quality().max_vram_mib
     }
 }
 

@@ -1,7 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod preset_store;
+
+#[cfg(windows)]
 mod native {
+    use super::preset_store::{self, EditRequest, LocalError, LocalSnapshot, RecoveryExport};
+    use tauri::Manager;
     /// This describes the local manager process, never a scan or test of a running game.
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -22,9 +27,47 @@ mod native {
         }
     }
 
+    // Resolve only the OS local-data root. The storage library creates/reopens a fixed
+    // app identifier with anchored checks. No frontend path, process or game command.
+    #[tauri::command]
+    fn preset_local_open(app: tauri::AppHandle) -> Result<LocalSnapshot, LocalError> {
+        let root = app
+            .path()
+            .local_data_dir()
+            .map_err(|_| LocalError::Unavailable)?;
+        preset_store::open_local(&root)
+    }
+    #[tauri::command]
+    fn preset_local_change(
+        app: tauri::AppHandle,
+        request: EditRequest,
+    ) -> Result<LocalSnapshot, LocalError> {
+        let root = app
+            .path()
+            .local_data_dir()
+            .map_err(|_| LocalError::Unavailable)?;
+        preset_store::edit_local(&root, request)
+    }
+    #[tauri::command]
+    fn preset_local_recover(
+        app: tauri::AppHandle,
+        profile: Option<String>,
+    ) -> Result<RecoveryExport, LocalError> {
+        let root = app
+            .path()
+            .local_data_dir()
+            .map_err(|_| LocalError::Unavailable)?;
+        preset_store::recover_local(&root, profile.as_deref())
+    }
+
     pub fn run() {
         tauri::Builder::default()
-            .invoke_handler(tauri::generate_handler![manager_status])
+            .invoke_handler(tauri::generate_handler![
+                manager_status,
+                preset_local_open,
+                preset_local_change,
+                preset_local_recover
+            ])
             .run(tauri::generate_context!())
             .expect("GGE Manager could not start its native window");
     }

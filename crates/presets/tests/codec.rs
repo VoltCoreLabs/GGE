@@ -100,7 +100,7 @@ fn invalid_names_do_not_escape_to_errors() {
 #[test]
 fn versions_and_shape_are_closed() {
     rejects(
-        br#"{"schema_version":2,"future_payload":[]}"#,
+        br#"{"schema_version":3,"future_payload":[]}"#,
         Error::UnsupportedVersion,
     );
     for input in [

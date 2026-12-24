@@ -182,8 +182,13 @@ pub(super) fn expected(layout: Layout) -> Effect {
             0,
             0,
         ),
-        Layout::CloudReference => {
-            let program = "cloud_volume_cs";
+        Layout::CloudReference | Layout::CloudWeatherReference => {
+            let weather = matches!(layout, Layout::CloudWeatherReference);
+            let program = if weather {
+                "cloud_weather_cs"
+            } else {
+                "cloud_volume_cs"
+            };
             let resource = |name, slot| {
                 port(
                     name,
@@ -219,6 +224,18 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     },
                 ));
             }
+            if weather {
+                inputs.push(port(
+                    "coverage_extinction_gain_feather_vertical_taper",
+                    "FLOAT4",
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes: 128,
+                    },
+                ));
+            }
             let outputs = [
                 ("cloud_composite_linear_rec709", 0),
                 ("premultiplied_scatter_and_transmittance", 1),
@@ -235,19 +252,31 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 )
             })
             .collect();
+            let mut caps = vec![
+                "owned_synthetic_same_frame_ray_and_linear_color",
+                "finite_metres_and_opaque_distance_not_device_depth",
+                "strictly_distinct_single_mip_equal_extent",
+                "8x8_compute_group_4096_extent_per_axis",
+                "at_most_64_midpoint_samples",
+                "stateless_scripted_clock_and_world_seed",
+                "no_temporal_feedback_or_game_inputs",
+            ];
+            if weather {
+                caps.extend([
+                    "compute_b0_144_bytes",
+                    "bounded_weather_coverage_density_and_shape",
+                    "same_world_wind_and_seed_through_profile_blend",
+                ]);
+            }
             (
-                "gge.reference.cloud-volume",
+                if weather {
+                    "gge.reference.cloud-weather-volume"
+                } else {
+                    "gge.reference.cloud-volume"
+                },
                 inputs,
                 outputs,
-                vec![
-                    "owned_synthetic_same_frame_ray_and_linear_color",
-                    "finite_metres_and_opaque_distance_not_device_depth",
-                    "strictly_distinct_single_mip_equal_extent",
-                    "8x8_compute_group_4096_extent_per_axis",
-                    "at_most_64_midpoint_samples",
-                    "stateless_scripted_clock_and_world_seed",
-                    "no_temporal_feedback_or_game_inputs",
-                ],
+                caps,
                 "compute_no_viewport",
                 "opaque_ray_distance_clip",
                 0,
@@ -539,7 +568,10 @@ pub(super) fn expected(layout: Layout) -> Effect {
             min_feature_level: "11_0".into(),
             shader_model: "5_0".into(),
             capabilities: caps.into_iter().map(str::to_owned).collect(),
-            topology: if matches!(layout, Layout::CloudReference) {
+            topology: if matches!(
+                layout,
+                Layout::CloudReference | Layout::CloudWeatherReference
+            ) {
                 "compute_only"
             } else if matches!(layout, Layout::AutoExposure) {
                 "compute_then_triangle_list"

@@ -10,7 +10,7 @@ use std::process::{Command, ExitCode};
 use tempfile::Builder;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const USAGE: &str = "usage: gge-shader-pack <build|build-scene-depth|build-surface-motion|build-lit-water|build-preview-sdr|build-exposure|build-cloud-reference> --fxc <absolute SDK fxc.exe> --shaders <source dir> --out <NEW directory> | <verify|verify-scene-depth|verify-surface-motion|verify-lit-water|verify-preview-sdr|verify-exposure|verify-cloud-reference> --bundle <directory>";
+const USAGE: &str = "usage: gge-shader-pack <build|build-scene-depth|build-surface-motion|build-lit-water|build-preview-sdr|build-exposure|build-cloud-reference|build-cloud-weather-reference> --fxc <absolute SDK fxc.exe> --shaders <source dir> --out <NEW directory> | <verify|verify-scene-depth|verify-surface-motion|verify-lit-water|verify-preview-sdr|verify-exposure|verify-cloud-reference|verify-cloud-weather-reference> --bundle <directory>";
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     File::create_new(path)?.write_all(bytes)?;
@@ -78,6 +78,8 @@ fn command(name: &OsString) -> Option<(bool, Layout)> {
         "verify-scene-depth" => Some((false, Layout::SceneDepth)),
         "build-cloud-reference" => Some((true, Layout::CloudReference)),
         "verify-cloud-reference" => Some((false, Layout::CloudReference)),
+        "build-cloud-weather-reference" => Some((true, Layout::CloudWeatherReference)),
+        "verify-cloud-weather-reference" => Some((false, Layout::CloudWeatherReference)),
         "build-exposure" => Some((true, Layout::AutoExposure)),
         "verify-exposure" => Some((false, Layout::AutoExposure)),
         "build-preview-sdr" => Some((true, Layout::PreviewSdr)),

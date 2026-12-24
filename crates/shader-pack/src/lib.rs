@@ -59,6 +59,7 @@ pub enum Layout {
     PreviewSdr,
     AutoExposure,
     CloudReference,
+    CloudWeatherReference,
 }
 
 impl Layout {
@@ -71,6 +72,7 @@ impl Layout {
             Self::PreviewSdr => "gge.d3d11.preview-sdr.v1",
             Self::AutoExposure => "gge.d3d11.auto-exposure.v1",
             Self::CloudReference => "gge.d3d11.cloud-reference.v1",
+            Self::CloudWeatherReference => "gge.d3d11.cloud-weather-reference.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -100,6 +102,14 @@ impl Layout {
                 entry: "CSCloudReference",
                 profile: "cs_5_0",
                 file: "cloud_volume_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::CloudWeatherReference => &[ShaderSpec {
+                id: "cloud_weather_cs",
+                source: "cloud_weather_cs.hlsl",
+                entry: "CSCloudWeatherReference",
+                profile: "cs_5_0",
+                file: "cloud_weather_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::AutoExposure => &[

@@ -2,6 +2,8 @@
 //! Inputs are world-space rays and an explicitly supplied opaque distance, not game depth.
 use crate::preview::{View, ViewFormat};
 
+pub mod weather;
+
 pub const MAX_STEPS: u32 = 64;
 pub const MAX_DISTANCE: f32 = 100_000.;
 pub const CONSTANT_BYTES: usize = 128;
@@ -260,14 +262,13 @@ fn hash(cell: [i32; 3], seed: u32) -> f64 {
     h ^= h >> 16;
     f64::from(h >> 8) / 16_777_215.
 }
-fn density(settings: Settings, p: [f64; 3]) -> f64 {
-    if settings.variation == 0. {
-        return f64::from(settings.extinction_per_meter);
-    }
-    let mut q = p;
-    q[0] -= f64::from(settings.wind[0]) * f64::from(settings.time_seconds);
-    q[2] -= f64::from(settings.wind[1]) * f64::from(settings.time_seconds);
-    q = q.map(|v| v * f64::from(settings.noise_scale));
+fn advected_position(settings: Settings, mut p: [f64; 3]) -> [f64; 3] {
+    p[0] -= f64::from(settings.wind[0]) * f64::from(settings.time_seconds);
+    p[2] -= f64::from(settings.wind[1]) * f64::from(settings.time_seconds);
+    p.map(|v| v * f64::from(settings.noise_scale))
+}
+
+fn lattice_noise(q: [f64; 3], seed: u32) -> f64 {
     let cell = q.map(|v| v.floor() as i32);
     let frac = std::array::from_fn::<_, 3, _>(|i| smooth(q[i] - f64::from(cell[i])));
     // Explicit eight-corner weighted sum rather than the shader's nested interpolation.
@@ -283,11 +284,23 @@ fn density(settings: Settings, p: [f64; 3]) -> f64 {
                 }
             })
             .product::<f64>();
-        value += weight * hash(c, settings.seed);
+        value += weight * hash(c, seed);
     }
+    value
+}
+
+fn vertical_weight(settings: Settings, p: [f64; 3], width: f64) -> f64 {
     let height = (p[1] - f64::from(settings.box_min[1]))
         / (f64::from(settings.box_max[1]) - f64::from(settings.box_min[1]));
-    let vertical = smooth(height / 0.15) * smooth((1. - height) / 0.15);
+    smooth(height / width) * smooth((1. - height) / width)
+}
+
+fn density(settings: Settings, p: [f64; 3]) -> f64 {
+    if settings.variation == 0. {
+        return f64::from(settings.extinction_per_meter);
+    }
+    let value = lattice_noise(advected_position(settings, p), settings.seed);
+    let vertical = vertical_weight(settings, p, 0.15);
     let field = vertical * smooth((value - 0.2) / 0.6);
     let variation = f64::from(settings.variation);
     f64::from(settings.extinction_per_meter) * ((1. - variation) + variation * field)
@@ -306,6 +319,18 @@ fn unchanged(source: [f32; 4]) -> Sample {
 /// reference is constant along a ray (no light shadow march), so integration reduces to Beer–
 /// Lambert transmittance and its exact complementary weight.
 pub fn reference(settings: Settings, ray: Ray, source: [f32; 4]) -> Result<Sample, Refusal> {
+    let homogeneous =
+        (settings.variation == 0.).then_some(f64::from(settings.extinction_per_meter));
+    integrate(settings, ray, source, homogeneous, |p| density(settings, p))
+}
+
+fn integrate(
+    settings: Settings,
+    ray: Ray,
+    source: [f32; 4],
+    homogeneous: Option<f64>,
+    extinction: impl Fn([f64; 3]) -> f64,
+) -> Result<Sample, Refusal> {
     settings.validate()?;
     ray.validate()?;
     if !color_valid(source) {
@@ -314,12 +339,12 @@ pub fn reference(settings: Settings, ray: Ray, source: [f32; 4]) -> Result<Sampl
     let Some((entry, exit)) = segment(settings, ray) else {
         return Ok(unchanged(source));
     };
-    if settings.extinction_per_meter == 0. {
+    if settings.extinction_per_meter == 0. || homogeneous == Some(0.) {
         return Ok(unchanged(source));
     }
     let length = exit - entry;
-    let tau = if settings.variation == 0. {
-        length * f64::from(settings.extinction_per_meter)
+    let tau = if let Some(extinction) = homogeneous {
+        length * extinction
     } else {
         let step = length / f64::from(settings.steps);
         (0..settings.steps)
@@ -328,7 +353,7 @@ pub fn reference(settings: Settings, ray: Ray, source: [f32; 4]) -> Result<Sampl
                 let p = std::array::from_fn(|i| {
                     f64::from(settings.origin[i]) + t * f64::from(ray.direction[i])
                 });
-                density(settings, p) * step
+                extinction(p) * step
             })
             .sum()
     };

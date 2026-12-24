@@ -10,6 +10,9 @@ cbuffer CloudReference : register(b0)
     float4 SunRadiance;      // linear RGB incident radiance, reserved w=0
     float4 Ambient;          // linear RGB isotropic effective source radiance, reserved w=0
     uint4 ExtentStepsSeed;   // xy non-MSAA texel dimensions, z [1,64], w lattice seed
+#ifdef GGE_CLOUD_WEATHER_REFERENCE
+    float4 WeatherShape;    // coverage, extinction gain, edge feather, vertical taper
+#endif
 };
 Texture2D<float4> Background : register(t0); // same-frame owned, linear Rec.709 + alpha
 Texture2D<float4> RayDepth : register(t1);   // unit world-space ray xyz + first opaque distance in metres
@@ -46,6 +49,15 @@ bool validSettings()
            all(ExtentStepsSeed.xy >= 1u) && all(ExtentStepsSeed.xy <= 4096u) &&
            ExtentStepsSeed.z >= 1u && ExtentStepsSeed.z <= 64u;
 }
+#ifdef GGE_CLOUD_WEATHER_REFERENCE
+bool validWeather()
+{
+    return all(isfinite(WeatherShape)) &&
+           all(WeatherShape.xy >= 0.0f) && all(WeatherShape.xy <= 1.0f) &&
+           WeatherShape.z >= 0.125f && WeatherShape.z <= 0.1875f &&
+           WeatherShape.w >= 0.09375f && WeatherShape.w <= 0.25f;
+}
+#endif
 bool clipRay(float3 d, float distance, out float entry, out float exit)
 {
     entry = 0.0;
@@ -97,12 +109,30 @@ float extinction(float3 p)
 {
     float3 q = (p - WindScale.xyz * OriginTime.w) * WindScale.w;
     float height = saturate((p.y - BoxMinExtinction.y) / (BoxMaxVariation.y - BoxMinExtinction.y));
+#ifdef GGE_CLOUD_WEATHER_REFERENCE
+    // A broad horizontal coverage field and a finer 3D detail field travel in the same
+    // advected coordinate system. The fixed lattice plane keeps their roles separate without
+    // introducing a weather-dependent seed, offset, or screen-space mask.
+    float broad = noise3(float3(q.x * 0.25f, 11.0f, q.z * 0.25f));
+    float edge = saturate((broad - (1.0f - WeatherShape.x)) / WeatherShape.z);
+    float mask = edge * edge * (3.0f - 2.0f * edge);
+    float vertical = smoothstep(0.0f, WeatherShape.w, height) *
+                     smoothstep(0.0f, WeatherShape.w, 1.0f - height);
+    float detail = lerp(1.0f, smoothstep(0.2f, 0.8f, noise3(q)), BoxMaxVariation.w);
+    return BoxMinExtinction.w * WeatherShape.y * mask * vertical * detail;
+#else
     float vertical = smoothstep(0.0, 0.15, height) * smoothstep(0.0, 0.15, 1.0 - height);
     float field = vertical * smoothstep(0.2, 0.8, noise3(q));
     return BoxMinExtinction.w * lerp(1.0, field, BoxMaxVariation.w);
+#endif
 }
+#ifdef GGE_CLOUD_WEATHER_REFERENCE
+#define GGE_CLOUD_ENTRY CSCloudWeatherReference
+#else
+#define GGE_CLOUD_ENTRY CSCloudReference
+#endif
 [numthreads(8,8,1)]
-void CSCloudReference(uint3 id : SV_DispatchThreadID)
+void GGE_CLOUD_ENTRY(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= ExtentStepsSeed.xy)) return;
     uint w, h;
@@ -130,6 +160,10 @@ void CSCloudReference(uint3 id : SV_DispatchThreadID)
     ScatterT[id.xy] = float4(0,0,0,1);
     if (!validSettings() || !unitVector(ray.xyz) || !isfinite(ray.w) ||
         ray.w < 0.0 || ray.w > MaxDistance || BoxMinExtinction.w == 0.0) return;
+#ifdef GGE_CLOUD_WEATHER_REFERENCE
+    // Host bypasses zero weather before dispatch; defensive native witness for malformed b0.
+    if (!validWeather() || WeatherShape.x == 0.0f || WeatherShape.y == 0.0f) return;
+#endif
 
     float entry, exit;
     if (!clipRay(ray.xyz, ray.w, entry, exit)) return;
@@ -137,8 +171,10 @@ void CSCloudReference(uint3 id : SV_DispatchThreadID)
     // Constant effective source radiance along the ray lets us integrate extinction first
     // and use its exact complementary weight rather than repeatedly rounding radiance.
     float tau = 0.0;
+#ifndef GGE_CLOUD_WEATHER_REFERENCE
     [branch] if (BoxMaxVariation.w == 0.0) tau = interval * BoxMinExtinction.w;
     else
+#endif
     {
         const float step = interval / float(ExtentStepsSeed.z);
         [loop] for (uint n = 0u; n < 64u; ++n)

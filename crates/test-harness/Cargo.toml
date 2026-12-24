@@ -8,6 +8,7 @@ description = "Standalone GTA Graphics Engine D3D11 fixture; does not load or ac
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 gge-shader-pack = { path = "../shader-pack" }
+png = "=0.18.1"
 windows = { version = "=0.62.2", default-features = false, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -15,4 +16,5 @@ windows = { version = "=0.62.2", default-features = false, features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_FileSystem",
 ] }

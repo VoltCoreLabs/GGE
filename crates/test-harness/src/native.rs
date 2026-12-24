@@ -1,4 +1,5 @@
 mod debug;
+mod preview;
 mod scene;
 mod surface;
 mod swapchain;
@@ -198,6 +199,11 @@ fn create_device(
 }
 
 pub(super) fn run(options: Options) -> Result<(), String> {
+    let destination = options
+        .export_scene
+        .as_deref()
+        .map(crate::export_scene::Destination::new)
+        .transpose()?;
     let (device, context, level) = create_device(&options)?;
     let label = if options.warp { "warp" } else { "hardware" };
     let audit = options
@@ -249,7 +255,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     };
     let scene_frames = scene::exercise(&device, &context)?;
     let surface_frames = surface::exercise(&device, &context)?;
-    let wet_frames = surface::lit::exercise(&device, &context)?;
+    let (wet_frames, captures) = surface::lit::exercise(&device, &context, destination.is_some())?;
     let queue_status = if let Some(audit) = audit {
         let before = audit.verify()?;
         format!("clean pre_scope_storage_denied={before}")
@@ -314,6 +320,12 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     }
     for r in wet_frames {
         r.print(label);
+    }
+    if let Some(target) = destination {
+        target.write(&captures)?;
+        println!(
+            "PASS synthetic-scene-export frames=3 size=64x64 format=PNG-RGBA8-sRGB orientation=top-left alpha=straight"
+        );
     }
     Ok(())
 }

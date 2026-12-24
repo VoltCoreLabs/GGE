@@ -369,3 +369,57 @@ fn actual_neutral_preview_rebuilds_matches_shipped_and_uses_no_sampler() {
             .any(|op| op.starts_with("dcl_sampler") || op.starts_with("dcl_constantbuffer"))
     );
 }
+
+#[test]
+fn original_exposure_programs_match_pack_and_distinct_gpu_bindings() {
+    use gge_shader_pack::Layout;
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/post");
+    let sdk = sdk_fxc();
+    let scratch = tempdir().unwrap();
+    let out = scratch.path().join("exposure");
+    let build = build_layout("build-exposure", &sdk, &src, &out);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    for (i, s) in Layout::AutoExposure.specs().iter().enumerate() {
+        let fresh = dump_normalized(&sdk, &out.join(s.file));
+        let shipped = dump_normalized(&sdk, &src.join("exposure-sm5").join(s.file));
+        let ops = shader_ops(&fresh, s.profile);
+        assert!(ops.len() > 1);
+        assert_eq!(ops, shader_ops(&shipped, s.profile), "{}", s.id);
+        let has = |value: &str| fresh.iter().any(|op| op == value);
+        let starts = |value: &str| ops.iter().any(|op| op.starts_with(value));
+        assert!(!starts("dcl_sampler"));
+        match i {
+            0 => {
+                assert!(has("dcl_thread_group 16, 16, 1") && has("dcl_tgsm_structured g0, 4, 256"));
+                assert!(starts("atomic_iadd g0") && starts("atomic_iadd u0"));
+                assert_eq!(ops.iter().filter(|l| **l == "sync_g_t").count(), 2);
+            }
+            1 | 2 => {
+                assert!(
+                    has("dcl_thread_group 1, 1, 1")
+                        && has("dcl_resource_buffer (uint,uint,uint,uint) t0")
+                );
+                assert!(has("dcl_uav_typed_texture2d (float,float,float,float) u0"));
+                assert!(has("dcl_constantbuffer CB0[2], immediateIndexed"));
+                assert_eq!(
+                    has("dcl_resource_texture2d (float,float,float,float) t1"),
+                    i == 2,
+                    "reset must not bind history"
+                );
+            }
+            3 => {
+                assert!(
+                    has("// SceneLinear texture float4 2d t0 1")
+                        && has("// ResolvedExposure texture float4 2d t1 1")
+                );
+                assert!(has("// SV_Target 0 xyzw 0 TARGET float xyzw"));
+                assert!(starts("round_ne ") && starts("discard_"));
+            }
+            _ => unreachable!(),
+        }
+    }
+}

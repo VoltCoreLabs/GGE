@@ -13,6 +13,20 @@ fn post() -> PathBuf {
 fn reference() -> PathBuf {
     post().join("reference-sm5")
 }
+#[test]
+fn embedded_fullscreen_returns_verified_original_and_checks_its_companion() {
+    use gge_shader_pack::verify_fullscreen_slices;
+    let dir = reference();
+    let m = fs::read(dir.join("manifest.json")).unwrap();
+    let vs = fs::read(dir.join("fullscreen_vs.dxbc")).unwrap();
+    let ps = fs::read(dir.join("copy_ps.dxbc")).unwrap();
+    let selected = verify_fullscreen_slices(&m, &vs, &ps).unwrap();
+    assert!(std::ptr::eq(selected, vs.as_slice()));
+    let mut wrong = ps;
+    wrong[4] ^= 1;
+    assert!(verify_fullscreen_slices(&m, &vs, &wrong).is_err());
+    assert!(verify_fullscreen_slices(b"{}", &vs, &wrong).is_err());
+}
 fn copy_bundle() -> TempDir {
     let dir = tempdir().unwrap();
     for file in ["fullscreen_vs.dxbc", "copy_ps.dxbc", "manifest.json"] {

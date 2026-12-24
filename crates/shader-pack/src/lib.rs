@@ -11,6 +11,7 @@ use std::path::Path;
 
 mod contract;
 mod dxbc;
+pub mod exposure;
 pub mod preview;
 
 pub const MAX_SHADER_BYTES: usize = 1024 * 1024;
@@ -55,6 +56,7 @@ pub enum Layout {
     SurfaceMotion,
     LitWater,
     PreviewSdr,
+    AutoExposure,
 }
 
 impl Layout {
@@ -65,6 +67,7 @@ impl Layout {
             Self::SurfaceMotion => "gge.d3d11.surface-motion.v1",
             Self::LitWater => "gge.d3d11.lit-water.v1",
             Self::PreviewSdr => "gge.d3d11.preview-sdr.v1",
+            Self::AutoExposure => "gge.d3d11.auto-exposure.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -86,6 +89,40 @@ impl Layout {
                     profile: "ps_5_0",
                     file: "scene_color_ps.dxbc",
                     version: 0x0000_0050,
+                },
+            ],
+            Self::AutoExposure => &[
+                ShaderSpec {
+                    id: "exposure_histogram_cs",
+                    source: "exposure_histogram_cs.hlsl",
+                    entry: "CSHistogram",
+                    profile: "cs_5_0",
+                    file: "exposure_histogram_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "exposure_reset_cs",
+                    source: "exposure_resolve_cs.hlsl",
+                    entry: "CSReset",
+                    profile: "cs_5_0",
+                    file: "exposure_reset_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "exposure_adapt_cs",
+                    source: "exposure_resolve_cs.hlsl",
+                    entry: "CSAdapt",
+                    profile: "cs_5_0",
+                    file: "exposure_adapt_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "exposure_preview_ps",
+                    source: "exposure_preview_ps.hlsl",
+                    entry: "PSExposedSDR",
+                    profile: "ps_5_0",
+                    file: "exposure_preview_ps.dxbc",
+                    version: 0x50,
                 },
             ],
             Self::PreviewSdr => &[ShaderSpec {
@@ -383,6 +420,17 @@ pub fn verify_bundle(dir: &Path) -> Result<VerifiedPack, PackError> {
     })
 }
 
+/// Return the actual verified borrowed fullscreen vertex program for other owned passes.
+/// Both shipped programs and the complete copy contract must match one embedded bundle.
+pub fn verify_fullscreen_slices<'a>(
+    manifest: &[u8],
+    fullscreen_vs: &'a [u8],
+    copy_ps: &[u8],
+) -> Result<&'a [u8], PackError> {
+    check_embedded(Layout::Copy, manifest, &[fullscreen_vs, copy_ps])?;
+    Ok(fullscreen_vs)
+}
+
 /// Verify the scene bundle; the separate copy ABI is rejected.
 pub fn verify_scene_depth_bundle(dir: &Path) -> Result<SceneDepthPack, PackError> {
     let [scene_vs, scene_color_ps] = read_fixed(dir, Layout::SceneDepth)?;
@@ -472,4 +520,41 @@ pub fn verify_preview_sdr_slices<'a>(
 ) -> Result<&'a [u8], PackError> {
     check_embedded(Layout::PreviewSdr, manifest, &[preview_sdr_ps])?;
     Ok(preview_sdr_ps)
+}
+
+#[derive(Debug)]
+pub struct ExposurePack<T = Box<[u8]>> {
+    pub histogram_cs: T,
+    pub reset_cs: T,
+    pub adapt_cs: T,
+    pub preview_ps: T,
+}
+/// Verified GPU programs in phase order. Reset never needs a dummy previous image.
+pub fn verify_exposure_bundle(dir: &Path) -> Result<ExposurePack, PackError> {
+    let [histogram_cs, reset_cs, adapt_cs, preview_ps] = read_fixed(dir, Layout::AutoExposure)?;
+    Ok(ExposurePack {
+        histogram_cs,
+        reset_cs,
+        adapt_cs,
+        preview_ps,
+    })
+}
+pub fn verify_exposure_slices<'a>(
+    manifest: &[u8],
+    histogram_cs: &'a [u8],
+    reset_cs: &'a [u8],
+    adapt_cs: &'a [u8],
+    preview_ps: &'a [u8],
+) -> Result<ExposurePack<&'a [u8]>, PackError> {
+    check_embedded(
+        Layout::AutoExposure,
+        manifest,
+        &[histogram_cs, reset_cs, adapt_cs, preview_ps],
+    )?;
+    Ok(ExposurePack {
+        histogram_cs,
+        reset_cs,
+        adapt_cs,
+        preview_ps,
+    })
 }

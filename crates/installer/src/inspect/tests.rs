@@ -140,22 +140,27 @@ fn actual_three_sources_signed_package_and_manual_fallback() {
     }
     let lib_vdf = format!(
         r#""libraryfolders" {{ "1" {{ "path" "{}" "apps" {{ "900001" "1" }} }} }}"#,
-        lib.to_str().unwrap().replace('\\', "\\\\")
+        root.join("steam LIBRARY").to_str().unwrap().replace('\\', "\\\\")
     );
     put(&steam, "steamapps/libraryfolders.vdf", lib_vdf.as_bytes());
     put(
         &lib,
         "steamapps/appmanifest_900001.acf",
-        br#""AppState" { "appid" "900001" "StateFlags" "4" "installdir" "Fixture Game" }"#,
+        br#""AppState" { "appid" "900001" "StateFlags" "4" "installdir" "fixture GAME" }"#,
     );
     let epic = root.join("Manifests");
-    put(&epic,"fixture.item",serde_json::to_string(&serde_json::json!({"InstallLocation":epic_game.to_str().unwrap(),"bIsIncompleteInstall":false,"CatalogNamespace":"gge.fixture","CatalogItemId":"legacy","AppName":"fixture_app","LaunchExecutable":"no command used"})).unwrap().as_bytes());
+    put(&epic,"fixture.item",serde_json::to_string(&serde_json::json!({"InstallLocation":root.join("epic FIXTURE").to_str().unwrap(),"bIsIncompleteInstall":false,"CatalogNamespace":"gge.fixture","CatalogItemId":"legacy","AppName":"fixture_app","LaunchExecutable":"no command used"})).unwrap().as_bytes());
     put(&epic,"unrelated.item",serde_json::to_string(&serde_json::json!({"InstallLocation":root.join("do not read").to_str().unwrap(),"bIsIncompleteInstall":false,"CatalogNamespace":"unrelated","CatalogItemId":"other","AppName":"else","LaunchExecutable":"cmd.exe"})).unwrap().as_bytes());
     let pack = root.join("package");
     package(&pack);
     let registry = RegistryFixture::new(root);
-    registry.set_path("SteamPath", &steam);
-    registry.set_path("InstallFolder", &rock_game);
+    registry.set_path("SteamPath", &root.join("steam ROOT"));
+    registry.set_path("InstallFolder", &root.join("rockstar FIXTURE"));
+    // Ordinary source casing can be resolved only by the discovery hint API;
+    // the actual selected root and all payload/target paths remain strict.
+    assert!(NativeRoot::open(&root.join("steam ROOT")).is_err());
+    let enhanced_meta=root.join("Enhanced hints");
+    put(&enhanced_meta,"hint.item",serde_json::to_string(&serde_json::json!({"InstallLocation":root.join("epic FIXTURE").to_str().unwrap(),"bIsIncompleteInstall":false,"CatalogNamespace":"unverified","CatalogItemId":"unknown","AppName":"unknown_app","LaunchExecutable":"GTA5_Enhanced.exe"})).unwrap().as_bytes());
     let before = inventory(root);
     let discovered = discovery::fixture::discover(&registry.key, &epic);
     assert!(discovered.issues().is_empty(), "{:?}", discovered.issues());
@@ -175,12 +180,14 @@ fn actual_three_sources_signed_package_and_manual_fallback() {
         assert!(!actual.refused(), "{actual:?}");
         assert_eq!(actual.build, Some(GameBuild([1, 2, 3, 4])));
         assert_eq!(actual.package, PackageStatus::Verified);
+        assert_eq!(actual.source_hints, [source]);
         assert_eq!(
             actual.fixture_plan().unwrap().decisions(),
             [preflight::Decision::New, preflight::Decision::New]
         );
         let production = preflight_selected(candidate, Some(&pack));
         assert!(production.refused());
+        assert_eq!(production.source_hints, [source]);
         assert!(production.fixture_plan().is_none());
         assert!(production.blockers.contains(&Blocker::NoReviewedAdapter));
         assert!(production.blockers.contains(&Blocker::OwnershipUnavailable));
@@ -189,6 +196,19 @@ fn actual_three_sources_signed_package_and_manual_fallback() {
             PackageStatus::Refused(PackageError::NoTrustedKey)
         );
     }
+    // A name hint for possible Enhanced remains a separate refusal even when
+    // the selected native binary is Legacy-shaped. No commercial ID or edition proof.
+    let enhanced=discovery::fixture::discover_epic_hint(&enhanced_meta);
+    assert!(enhanced.issues().is_empty());
+    assert_eq!(enhanced.candidates().len(),1);
+    let hinted=&enhanced.candidates()[0];
+    assert_eq!(hinted.local_path(),&epic_game);
+    let contradiction=preflight_selected(hinted,Some(&pack));
+    assert_eq!(contradiction.source_hints,[CandidateSource::EpicEnhancedExecutableNameHint]);
+    assert_eq!(contradiction.edition_hint,EditionHint::EnhancedSourceOrFile);
+    assert!(contradiction.blockers.contains(&Blocker::EnhancedUnsupported));
+    assert!(contradiction.files.iter().any(|f| f.fixed_name==LEGACY_EXE&&f.state==ObservedState::Present));
+    assert!(contradiction.refused());
     let manual = manual_candidate(&steam_game).unwrap();
     assert_eq!(manual.sources(), [CandidateSource::Manual]);
     let refused = fixture_preflight(&manual, &pack, MIN_FREE_RESERVE);

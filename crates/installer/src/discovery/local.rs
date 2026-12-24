@@ -17,6 +17,7 @@ pub enum CandidateSource {
     SteamLegacyAppIdHint,
     SteamEnhancedAppIdHint,
     EpicMetadataHint,
+    EpicEnhancedExecutableNameHint,
     RockstarLocationHint,
     Manual,
     #[cfg(test)]
@@ -104,7 +105,7 @@ impl ScanReport {
             self.issue(source, ScanIssue::MalformedMetadata);
             return;
         }
-        match NativeRoot::open(path) {
+        match NativeRoot::open_discovery_hint(path) {
             Ok(root) => self.add(source, root),
             Err(_) => self.issue(source, ScanIssue::CandidateUnavailable),
         }
@@ -130,7 +131,7 @@ fn scan_steam(report: &mut ScanReport, roots: &[PathBuf], apps: &[(u32, Candidat
     // named library roots, never a sweep of the drive or arbitrary launcher commands.
     let mut libraries = Vec::new();
     for path in roots {
-        let root = match NativeRoot::open(path) {
+        let root = match NativeRoot::open_discovery_hint(path) {
             Ok(root) => root,
             Err(_) => {
                 for &(_, s) in apps {
@@ -186,21 +187,25 @@ fn scan_steam(report: &mut ScanReport, roots: &[PathBuf], apps: &[(u32, Candidat
                     continue;
                 }
             };
-            let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
-                report.issue(source, ScanIssue::MalformedMetadata);
+            // Launcher metadata may spell an ordinary Windows directory with a
+            // different case. Resolve the unique actual spelling only for this
+            // narrowly derived source hint, then reopen strictly beneath the already
+            // pinned library and require identical directory identity. Payload and
+            // selected-root access never uses this discovery-only operation.
+            let hinted = match NativeRoot::open_discovery_hint(&candidate) {
+                Ok(root) => root,
+                Err(_) => {
+                    report.issue(source, ScanIssue::CandidateUnavailable);
+                    continue;
+                }
+            };
+            let Some(relative) = hinted.path().strip_prefix(library.path()).ok().and_then(Path::to_str) else {
+                report.issue(source, ScanIssue::CandidateUnavailable);
                 continue;
             };
-            let relative = format!("steamapps/common/{name}");
+            let relative = relative.replace('\\', "/");
             match library.open_subdir(&relative) {
-                Ok(Some(root)) => {
-                    // The pinned library path, not matching string case, establishes
-                    // containment; root identity must agree with the exact path hint.
-                    if NativeRoot::open(&candidate).is_ok_and(|r| r.identity() == root.identity()) {
-                        report.add(source, root);
-                    } else {
-                        report.issue(source, ScanIssue::CandidateUnavailable);
-                    }
-                }
+                Ok(Some(root)) if root.identity() == hinted.identity() => report.add(source, root),
                 _ => report.issue(source, ScanIssue::CandidateUnavailable),
             }
         }
@@ -238,7 +243,7 @@ fn read_libraries(
             }
             break;
         }
-        match NativeRoot::open(Path::new(&path)) {
+        match NativeRoot::open_discovery_hint(Path::new(&path)) {
             Ok(root) if !libraries.iter().any(|r| r.identity() == root.identity()) => {
                 libraries.push(root)
             }
@@ -267,10 +272,12 @@ struct EpicHint {
     #[serde(rename = "LaunchExecutable")]
     launch_executable: Option<String>,
 }
+#[derive(Debug,PartialEq,Eq)]
+struct EpicPathHint {path:PathBuf,enhanced_name:bool}
 fn epic_path(
     bytes: &[u8],
     expected: Option<(&str, &str, &str)>,
-) -> Result<Option<PathBuf>, ScanIssue> {
+) -> Result<Option<EpicPathHint>, ScanIssue> {
     if bytes.len() > MAX_MANIFEST_BYTES || !bytes.trim_ascii_start().starts_with(b"{") {
         return Err(ScanIssue::MalformedMetadata);
     }
@@ -281,6 +288,7 @@ fn epic_path(
     {
         return Err(ScanIssue::MalformedMetadata);
     }
+    let enhanced_name=h.launch_executable.as_deref().is_some_and(|s|s.eq_ignore_ascii_case("GTA5_Enhanced.exe"));
     let relevant = if let Some(expected) = expected {
         (h.namespace.as_str(), h.catalog_id.as_str(), h.app.as_str()) == expected
     } else {
@@ -296,7 +304,7 @@ fn epic_path(
     if h.incomplete || location_key(&h.location).is_none() {
         return Err(ScanIssue::MalformedMetadata);
     }
-    Ok(Some(PathBuf::from(h.location)))
+    Ok(Some(EpicPathHint{path:PathBuf::from(h.location),enhanced_name}))
 }
 fn scan_epic(
     report: &mut ScanReport,
@@ -304,7 +312,7 @@ fn scan_epic(
     source: CandidateSource,
     expected: Option<(&str, &str, &str)>,
 ) {
-    let root = match NativeRoot::open(metadata) {
+    let root = match NativeRoot::open_discovery_hint(metadata) {
         Ok(root) => root,
         Err(_) => {
             report.issue(source, ScanIssue::SourceUnavailable);
@@ -335,7 +343,7 @@ fn scan_epic(
             }
         };
         match epic_path(&raw.bytes, expected) {
-            Ok(Some(p)) => report.path_hint(source, &p),
+            Ok(Some(p)) => report.path_hint(if p.enhanced_name {CandidateSource::EpicEnhancedExecutableNameHint}else{source}, &p.path),
             Ok(None) => {}
             Err(why) => report.issue(source, why),
         }
@@ -437,6 +445,11 @@ pub(crate) mod fixture {
     use super::*;
     // Only the explicit unique test key and temp metadata root. Production queries
     // cannot be supplied a fixture policy/key or fixture storefront identifier.
+    pub(crate) fn discover_epic_hint(epic: &Path) -> ScanReport {
+        let mut report=ScanReport::default();
+        scan_epic(&mut report,epic,CandidateSource::EpicMetadataHint,None);
+        report
+    }
     pub(crate) fn discover(key: &str, epic: &Path) -> ScanReport {
         let mut report = ScanReport::default();
         let mut steam = Vec::new();
@@ -485,7 +498,7 @@ mod tests {
         let item=br#"{"InstallLocation":"C:\\Fixture","bIsIncompleteInstall":false,"CatalogNamespace":"gge.fixture","CatalogItemId":"legacy","AppName":"fixture_app","LaunchExecutable":"GTA5.exe","DisplayName":"not identity"}"#;
         assert_eq!(
             epic_path(item, Some(("gge.fixture", "legacy", "fixture_app"))).unwrap(),
-            Some(PathBuf::from(r"C:\Fixture"))
+            Some(EpicPathHint{path:PathBuf::from(r"C:\Fixture"),enhanced_name:false})
         );
         assert_eq!(
             epic_path(item, Some(("different", "legacy", "fixture_app"))).unwrap(),
@@ -494,7 +507,7 @@ mod tests {
         // Production policy identifies only a path hint for this relevant name.
         assert_eq!(
             epic_path(item, None).unwrap(),
-            Some(PathBuf::from(r"C:\Fixture"))
+            Some(EpicPathHint{path:PathBuf::from(r"C:\Fixture"),enhanced_name:false})
         );
         for malformed in [
             br#"["C:\\Fixture",false,"gge.fixture","legacy","fixture_app","GTA5.exe"]"#.as_slice(),

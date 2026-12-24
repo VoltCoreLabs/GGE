@@ -85,7 +85,9 @@ Source evidence:
   directory; at most 128 entries, 64 KiB per item. No official verified GTA
   product-ID triple is configured. A fixed executable *name* narrows relevant
   location hints; neither that field nor the display name is executable
-  identity, and nothing is executed. The existing supplied-byte exact tuple
+  identity, and nothing is executed. An Enhanced executable-name hint is preserved
+  separately and conservatively refused even if the actual file is Legacy-shaped.
+  The existing supplied-byte exact tuple
   parser remains independently available for a verified contract. Unrelated or
   incomplete/invalid items cannot establish a trusted storefront.
 - Rockstar: narrow fixed local registry `InstallFolder` hints (32-/64-bit views)
@@ -102,8 +104,14 @@ Source evidence:
 Native observation pins a fixed local drive path's exact existing directory
 components, rejects reparse points, case/short-name aliases, nonregular objects,
 extra hard links and changing identity; checked file handles never imply ownership.
+Only fixed discovery directory hints may resolve unique ordinary Windows case
+spelling via bounded actual names and equivalent path identities; duplicate,
+case-sensitive mismatch, reparse and short aliases still refuse. The resulting
+canonical path is reopened strictly for selection and all payload/target checks.
 The version observation reads actual bounded x64 PE32+ header/resource and native
-fixed version data (four-part build, not a filename/manifest buildid). A possible
+fixed version data (four-part build, not a filename/manifest buildid). Windows may
+return localized version strings from corresponding MUI resources; these untrusted
+strings never establish commercial executable identity. A possible
 Enhanced source/file is a refusal; a Legacy-shaped executable is not proof of a
 reviewed edition/build. Fixed game-file presence checks (`update/update.rpf`,
 `x64a.rpf`) are conservative checks, not a complete commercial build file list.
@@ -128,8 +136,9 @@ signed bytes; extra/missing/linked/changed payload refuses. The production key
 catalogue is intentionally empty, no fixture key or override ships. A verified
 package would still provide only read-only evidence, never authority to install.
 
-The production selected-folder entry returns separate edition/build/storefront,
-file/space/lock/process/foreign-marker/package/ownership observations and refusals.
+The production selected-folder entry returns static storefront source hints separately
+from unverified storefront/edition/build status and typed file/space/lock/process/
+foreign-marker/package/ownership observations and refusals.
 There is no approved commercial build/storefront/adapter or release key, no trusted
 ownership receipt, and therefore no production eligibility/installation token.
 `preflight::plan` retains its existing pure supplied-evidence API. A compile-time

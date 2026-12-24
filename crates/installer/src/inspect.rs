@@ -92,6 +92,7 @@ pub enum Blocker {
 /// process IDs/names, resource strings or imported metadata in this report.
 #[derive(Debug)]
 pub struct Inspection {
+    pub source_hints: Vec<CandidateSource>,
     pub edition_hint: EditionHint,
     pub build: Option<GameBuild>,
     pub files: Vec<FileCheck>,
@@ -107,8 +108,9 @@ pub struct Inspection {
     plan: Option<preflight::Report>,
 }
 impl Inspection {
-    fn new() -> Self {
+    fn new(source_hints: &[CandidateSource]) -> Self {
         Self {
+            source_hints: source_hints.to_vec(),
             edition_hint: EditionHint::Unidentified,
             build: None,
             files: Vec::new(),
@@ -205,6 +207,7 @@ fn observe_game(
         || candidate
             .sources()
             .contains(&CandidateSource::SteamEnhancedAppIdHint)
+        || candidate.sources().contains(&CandidateSource::EpicEnhancedExecutableNameHint)
         || enhanced_state != ObservedState::Missing
     {
         report.edition_hint = EditionHint::EnhancedSourceOrFile;
@@ -440,7 +443,7 @@ fn inspect_with(
     package_root: Option<&Path>,
     policy: InspectPolicy,
 ) -> Inspection {
-    let mut report = Inspection::new();
+    let mut report = Inspection::new(candidate.sources());
     let root = match candidate.reopen() {
         Ok(root) => root,
         Err(_) => {

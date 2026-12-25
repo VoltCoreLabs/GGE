@@ -72,12 +72,12 @@ pub struct Parameters {
 }
 
 impl Parameters {
-    fn controls(self) -> Result<[f32; 4], Refusal> {
+    pub(super) fn controls(self) -> Result<[f32; 4], Refusal> {
         self.cloud.validate()?;
         self.weather.controls()
     }
 
-    fn empty(self, controls: [f32; 4]) -> bool {
+    pub(super) fn empty(self, controls: [f32; 4]) -> bool {
         // Match the explicit SM5 binary32 operations, including the subtraction's
         // rounding to 1 and flush-to-zero of a subnormal peak extinction. All remaining
         // shape multipliers are in [0, 1]; a globally zero mask/peak needs no dispatch.
@@ -127,7 +127,7 @@ pub fn select(
     super::select(true, params.cloud, source, rays, output, scatter_t)
 }
 
-fn density(settings: Settings, controls: [f32; 4], p: [f64; 3]) -> f64 {
+pub(super) fn density(settings: Settings, controls: [f32; 4], p: [f64; 3]) -> f64 {
     let [coverage, gain, feather, taper] = controls.map(f64::from);
     let q = super::advected_position(settings, p);
     // A broad, continuous horizontal lattice shapes the silhouette. Fixed lattice plane

@@ -32,6 +32,132 @@ pub enum Domain {
     DeviceDepthLess,
     DeviceDepthReversed,
     VisibleWaterMask,
+    /// Exact internal typed R32_UINT Buffer[256], not a texture/array.
+    LuminanceHistogram,
+    /// Exact 1x1 float4 [adapted EV, target EV, mean log luminance, population].
+    ExposureMeter,
+    /// Current G01 pre-HUD display result from its exact checked HDR/meter.
+    G01SceneDisplay,
+    /// Independent explicitly qualified current display-referred HUD source.
+    G01HudDisplay,
+    /// Explicit nonnegative diffuse ambient component RGB, reserved W zero.
+    DiffuseAmbient,
+    /// Visibility, accepted support, validity, reserved; never scene color.
+    AmbientOcclusionFactor,
+    /// Reconstructed metric view-space XYZ and validity for owned forward depth.
+    MetricViewPosition,
+    /// AO history weight, prior pixel X/Y and closed rejection reason.
+    AmbientOcclusionDiagnostic,
+    /// Explicit owned roughness, reflectivity, validity and reserved zero.
+    ReflectionMaterial,
+    /// Internal HDR reflected radiance and current confidence, never scene color.
+    ReflectionSignal,
+    /// Discrete reflected hit texel XY, metric depth and validity.
+    ReflectionHit,
+    /// SSR history weight, prior receiver pixel XY and rejection reason.
+    ReflectionDiagnostic,
+    /// Explicit nonnegative direct-only HDR source, W=1 validity.
+    DirectDiffuseRadiance,
+    /// Owned diffuse albedo RGB and W=1 validity, paired with geometry.
+    DiffuseAlbedo,
+    /// Explicit known visible-sky radiance, W=1 validity.
+    VisibleSkyRadiance,
+    /// Separate internal bounced RGB and integer support count.
+    DiffuseBounceSignal,
+    /// Separate internal visible skylight RGB and integer support count.
+    DiffuseSkySignal,
+    /// Independent bounce/sky support and blocked-candidate counts.
+    DiffuseGatherDiagnostic,
+    /// Previous receiver pixel XY and independent lane rejection reasons.
+    DiffuseTemporalDiagnostic,
+    /// Explicit same-frame background radiance for the owned fog producer.
+    FogBackground,
+    /// Distinct ordinary opaque/known-sky D32 source (forward depth).
+    FogBackDepth,
+    /// Authored straight RGB/coverage layer, not inferred transparency.
+    FogFrontLayer,
+    /// Separate authored front-layer D32 source.
+    FogFrontDepth,
+    /// Explicit geometry/known-sky, front-present, validity and reserved bits.
+    FogSurfaceMask,
+    /// Fog metric distance/transmission diagnostics, never exported scene color.
+    FogOpticalDiagnostic,
+    /// Fog sample count, front coverage and validity diagnostics.
+    FogSampleDiagnostic,
+    /// Explicit nonnegative direct component of the same original, W=0.
+    ContactDirectComponent,
+    /// Owned receiver/caster bits, validity and reserved zero.
+    ContactMask,
+    /// Internal directional visibility, metric path, validity and reserved zero.
+    ContactShadowSignal,
+    /// Discrete blocker texel XY, metric depth and validity.
+    ContactBlocker,
+    /// Actual coarse/refinement counts and blocker witness.
+    ContactTraceDiagnostic,
+    /// History weight, prior receiver pixel XY and rejection reason.
+    ContactTemporalDiagnostic,
+    /// Explicit separately authored direct-light contribution for G11.
+    WeatherDirect,
+    /// Explicit separately authored ambient-light contribution for G11.
+    WeatherAmbient,
+    /// Explicit separately authored sky-light contribution for G11.
+    WeatherSky,
+    /// Exactly one authorized geometry/sky lane, validity and reserved bits.
+    WeatherSurfaceMask,
+    /// Explicit same-frame forward D32 depth, not a clear-depth sky guess.
+    WeatherDeviceDepth,
+    /// Component qualification/change diagnostic, never exported scene color.
+    WeatherDiagnostic,
+    /// Explicit separately owned native water surface depth and normal.
+    WaterSurfaceDepth,
+    WaterSurfaceNormal,
+    /// Exact owned dry/wettable/water mask and known diffuse component.
+    WaterMaterial,
+    WaterDiffuseComponent,
+    /// Separate qualified opaque background native inputs, not inferred sky.
+    WaterBackgroundDepth,
+    WaterBackgroundNormal,
+    WaterBackgroundColor,
+    /// Internal actual discrete reflected/transmitted hit and lane diagnostics.
+    WaterReflectionHit,
+    WaterTransmissionHit,
+    WaterDiagnostic,
+    /// Explicit owned material receiver forward depth, never inferred.
+    MaterialDeviceDepth,
+    /// Explicit qualified native normal of the same material receiver.
+    MaterialWorldNormal,
+    /// Explicit class/roughness/metallic/validity, no image-derived class.
+    MaterialClassMask,
+    MaterialAlbedo,
+    MaterialOldDirect,
+    MaterialOldAmbient,
+    MaterialSkinProfile,
+    /// Separate internal target direct/ambient contributions and diagnostic.
+    MaterialDirectTarget,
+    MaterialAmbientTarget,
+    MaterialDiagnostic,
+    /// Explicit separately authored direct sun contribution at current receiver.
+    CloudShadowDirect,
+    /// Exact actual same-frame forward D32 ground receiver depth.
+    CloudShadowDepth,
+    /// Exact actual same-frame unit world normal and validity for ground receiver.
+    CloudShadowNormal,
+    /// Explicit authorized ground mask; never inferred from clear depth.
+    CloudShadowReceiverMask,
+    /// Actual cloud entry/exit/transmittance/step diagnostic, internal only.
+    CloudShadowOptical,
+    /// Receiver-qualified/ray-hit/changed/reserved diagnostic, internal only.
+    CloudShadowDiagnostic,
+    /// Explicit owned unit world ray XYZ and first opaque distance in metres.
+    CloudRayDepth,
+    /// Internal premultiplied cloud radiance RGB + transmittance.
+    CloudScatterT,
+    /// Optical centroid, entry, exit and opaque distance in metres.
+    CloudGeometry,
+    /// Internal fresh march color, never generic scene or export authority.
+    CloudMarchColor,
+    /// Temporal weight, prior pixel XY and rejection reason.
+    CloudTemporalDiagnostic,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Shape {
@@ -43,7 +169,245 @@ pub struct Shape {
 }
 
 impl Shape {
+    pub const fn is_histogram(self) -> bool {
+        matches!(self.domain, Domain::LuminanceHistogram)
+    }
+    pub const fn is_exposure_meter(self) -> bool {
+        matches!(self.domain, Domain::ExposureMeter)
+    }
+    pub const fn is_g01_display_domain(self) -> bool {
+        matches!(self.domain, Domain::G01SceneDisplay | Domain::G01HudDisplay)
+    }
+    pub const fn is_ao_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::DiffuseAmbient
+                | Domain::AmbientOcclusionFactor
+                | Domain::MetricViewPosition
+                | Domain::AmbientOcclusionDiagnostic
+        )
+    }
+    pub const fn is_ssr_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::ReflectionMaterial
+                | Domain::ReflectionSignal
+                | Domain::ReflectionHit
+                | Domain::ReflectionDiagnostic
+        )
+    }
+    pub const fn is_gi_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::DirectDiffuseRadiance
+                | Domain::DiffuseAlbedo
+                | Domain::VisibleSkyRadiance
+                | Domain::DiffuseBounceSignal
+                | Domain::DiffuseSkySignal
+                | Domain::DiffuseGatherDiagnostic
+                | Domain::DiffuseTemporalDiagnostic
+        )
+    }
+    pub const fn is_fog_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::FogBackground
+                | Domain::FogBackDepth
+                | Domain::FogFrontLayer
+                | Domain::FogFrontDepth
+                | Domain::FogSurfaceMask
+                | Domain::FogOpticalDiagnostic
+                | Domain::FogSampleDiagnostic
+        )
+    }
+    pub const fn is_contact_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::ContactDirectComponent
+                | Domain::ContactMask
+                | Domain::ContactShadowSignal
+                | Domain::ContactBlocker
+                | Domain::ContactTraceDiagnostic
+                | Domain::ContactTemporalDiagnostic
+        )
+    }
+    pub const fn is_weather_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::WeatherDirect
+                | Domain::WeatherAmbient
+                | Domain::WeatherSky
+                | Domain::WeatherSurfaceMask
+                | Domain::WeatherDeviceDepth
+                | Domain::WeatherDiagnostic
+        )
+    }
+    pub const fn is_water_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::WaterSurfaceDepth
+                | Domain::WaterSurfaceNormal
+                | Domain::WaterMaterial
+                | Domain::WaterDiffuseComponent
+                | Domain::WaterBackgroundDepth
+                | Domain::WaterBackgroundNormal
+                | Domain::WaterBackgroundColor
+                | Domain::WaterReflectionHit
+                | Domain::WaterTransmissionHit
+                | Domain::WaterDiagnostic
+        )
+    }
+    pub const fn is_material_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::MaterialDeviceDepth
+                | Domain::MaterialWorldNormal
+                | Domain::MaterialClassMask
+                | Domain::MaterialAlbedo
+                | Domain::MaterialOldDirect
+                | Domain::MaterialOldAmbient
+                | Domain::MaterialSkinProfile
+                | Domain::MaterialDirectTarget
+                | Domain::MaterialAmbientTarget
+                | Domain::MaterialDiagnostic
+        )
+    }
+    pub const fn is_cloud_shadow_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::CloudShadowDirect
+                | Domain::CloudShadowDepth
+                | Domain::CloudShadowNormal
+                | Domain::CloudShadowReceiverMask
+                | Domain::CloudShadowOptical
+                | Domain::CloudShadowDiagnostic
+        )
+    }
+    pub const fn is_cloud_temporal_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::CloudRayDepth
+                | Domain::CloudScatterT
+                | Domain::CloudGeometry
+                | Domain::CloudMarchColor
+                | Domain::CloudTemporalDiagnostic
+        )
+    }
     fn valid(self) -> bool {
+        if self.is_g01_display_domain() {
+            return self.samples == 1
+                && self.format == Format::Rgba8Unorm
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height);
+        }
+        // Closed native G08 ground-to-sun component authority.
+        if self.is_cloud_shadow_domain() {
+            let expected = if self.domain == Domain::CloudShadowDepth {
+                Format::R32DepthFamily
+            } else {
+                Format::Rgba32Float
+            };
+            return self.samples == 1
+                && self.format == expected
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 262144);
+        }
+        // Closed native G11 component authority and separate real depth.
+        if self.is_weather_domain() {
+            let expected = if self.domain == Domain::WeatherDeviceDepth {
+                Format::R32DepthFamily
+            } else {
+                Format::Rgba32Float
+            };
+            return self.samples == 1
+                && self.format == expected
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 262144);
+        }
+        // Closed native G07 source/diagnostic vocabulary, distinct back/front depth.
+        if self.is_fog_domain() {
+            let expected = if matches!(self.domain, Domain::FogBackDepth | Domain::FogFrontDepth) {
+                Format::R32DepthFamily
+            } else {
+                Format::Rgba32Float
+            };
+            return self.samples == 1
+                && self.format == expected
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 262144);
+        }
+        if self.is_water_domain() {
+            let format = if matches!(
+                self.domain,
+                Domain::WaterSurfaceDepth | Domain::WaterBackgroundDepth
+            ) {
+                Format::R32DepthFamily
+            } else {
+                Format::Rgba32Float
+            };
+            return self.samples == 1
+                && self.format == format
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|p| p <= 262144);
+        }
+        if self.is_material_domain() {
+            return self.samples == 1
+                && self.format
+                    == if self.domain == Domain::MaterialDeviceDepth {
+                        Format::R32DepthFamily
+                    } else {
+                        Format::Rgba32Float
+                    }
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 262144);
+        }
+        if self.is_ao_domain()
+            || self.is_ssr_domain()
+            || self.is_gi_domain()
+            || self.is_contact_domain()
+            || self.is_cloud_temporal_domain()
+        {
+            return self.samples == 1
+                && self.format == Format::Rgba32Float
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 262144);
+        }
+        if self.is_histogram() {
+            return self.width == 256
+                && self.height == 1
+                && self.samples == 1
+                && matches!(self.format, Format::R32Uint);
+        }
+        if self.is_exposure_meter() {
+            return self.width == 1
+                && self.height == 1
+                && self.samples == 1
+                && matches!(self.format, Format::Rgba32Float);
+        }
         (1..=16384).contains(&self.width)
             && (1..=16384).contains(&self.height)
             && matches!(self.samples, 1 | 2 | 4 | 8)
@@ -162,6 +526,7 @@ pub enum PlanError {
     Limit,
     DuplicateResource(ResourceId),
     InvalidShape(ResourceId),
+    InternalOnly(ResourceId),
     InvalidBacking(ResourceId),
     AmbiguousBacking(ResourceId, ResourceId),
     DuplicatePass(PassId),
@@ -208,6 +573,237 @@ pub fn compile(
         if !r.shape.valid() {
             return Err(PlanError::InvalidShape(r.id));
         }
+        // Histogram is a dedicated per-frame overwritten arena resource, not
+        // a transient texture slot, external loan, or previous/next history.
+        if r.shape.is_histogram() && r.storage != Storage::Retained {
+            return Err(PlanError::InternalOnly(r.id));
+        }
+        // Exposure meter authority is a paired explicit history role only;
+        // neither an arbitrary external float4 nor a scratch texture may be
+        // relabeled as the previous resolved native meter.
+        if r.shape.is_exposure_meter()
+            && !matches!(
+                r.storage,
+                Storage::PreviousHistory { .. } | Storage::NextHistory
+            )
+        {
+            return Err(PlanError::InternalOnly(r.id));
+        }
+        if r.shape.is_g01_display_domain() {
+            let allowed = match r.shape.domain {
+                Domain::G01SceneDisplay => {
+                    matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                Domain::G01HudDisplay => matches!(r.storage, Storage::Input { .. }),
+                _ => false,
+            };
+            if !allowed {
+                return Err(PlanError::InternalOnly(r.id));
+            }
+        }
+        if r.shape.is_ao_domain() {
+            let allowed = match r.shape.domain {
+                Domain::DiffuseAmbient => matches!(r.storage, Storage::Input { .. }),
+                Domain::AmbientOcclusionFactor => matches!(
+                    r.storage,
+                    Storage::Transient
+                        | Storage::Retained
+                        | Storage::PreviousHistory { .. }
+                        | Storage::NextHistory
+                ),
+                Domain::MetricViewPosition | Domain::AmbientOcclusionDiagnostic => {
+                    matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(PlanError::InternalOnly(r.id));
+            }
+        }
+        if r.shape.is_ssr_domain() {
+            let allowed = match r.shape.domain {
+                Domain::ReflectionMaterial | Domain::ReflectionHit => matches!(
+                    r.storage,
+                    Storage::PreviousHistory { .. } | Storage::NextHistory
+                ),
+                Domain::ReflectionSignal => matches!(
+                    r.storage,
+                    Storage::Transient
+                        | Storage::Retained
+                        | Storage::PreviousHistory { .. }
+                        | Storage::NextHistory
+                ),
+                Domain::ReflectionDiagnostic => {
+                    matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(PlanError::InternalOnly(r.id));
+            }
+        }
+        if r.shape.is_gi_domain() {
+            let allowed = match r.shape.domain {
+                Domain::DirectDiffuseRadiance | Domain::VisibleSkyRadiance => {
+                    matches!(r.storage, Storage::Input { .. })
+                }
+                Domain::DiffuseAlbedo => matches!(
+                    r.storage,
+                    Storage::PreviousHistory { .. } | Storage::NextHistory
+                ),
+                Domain::DiffuseBounceSignal | Domain::DiffuseSkySignal => matches!(
+                    r.storage,
+                    Storage::Transient
+                        | Storage::Retained
+                        | Storage::PreviousHistory { .. }
+                        | Storage::NextHistory
+                ),
+                Domain::DiffuseGatherDiagnostic | Domain::DiffuseTemporalDiagnostic => {
+                    matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(PlanError::InternalOnly(r.id));
+            }
+        }
+        // G07 semantic inputs must be explicit current owned producer loans;
+        // diagnostic outputs are internal scratch/retained only, not history/imports.
+        if r.shape.is_fog_domain() {
+            let allowed = match r.shape.domain {
+                Domain::FogBackground
+                | Domain::FogBackDepth
+                | Domain::FogFrontLayer
+                | Domain::FogFrontDepth
+                | Domain::FogSurfaceMask => matches!(r.storage, Storage::Input { .. }),
+                Domain::FogOpticalDiagnostic | Domain::FogSampleDiagnostic => {
+                    matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(PlanError::InternalOnly(r.id));
+            }
+        }
+        if r.shape.is_contact_domain() {
+            let allowed = match r.shape.domain {
+                Domain::ContactDirectComponent => matches!(r.storage, Storage::Input { .. }),
+                Domain::ContactMask | Domain::ContactBlocker => matches!(
+                    r.storage,
+                    Storage::PreviousHistory { .. } | Storage::NextHistory
+                ),
+                Domain::ContactShadowSignal => matches!(
+                    r.storage,
+                    Storage::Transient
+                        | Storage::Retained
+                        | Storage::PreviousHistory { .. }
+                        | Storage::NextHistory
+                ),
+                Domain::ContactTraceDiagnostic | Domain::ContactTemporalDiagnostic => {
+                    matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(PlanError::InternalOnly(r.id));
+            }
+        }
+        // G11 explicit current source only, internal diagnostics only.
+        if r.shape.is_weather_domain() {
+            let allowed = match r.shape.domain {
+                Domain::WeatherDirect
+                | Domain::WeatherAmbient
+                | Domain::WeatherSky
+                | Domain::WeatherSurfaceMask
+                | Domain::WeatherDeviceDepth => matches!(r.storage, Storage::Input { .. }),
+                Domain::WeatherDiagnostic => {
+                    matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(PlanError::InternalOnly(r.id));
+            }
+        }
+        if r.shape.is_water_domain() {
+            let allowed = match r.shape.domain {
+                Domain::WaterSurfaceDepth
+                | Domain::WaterSurfaceNormal
+                | Domain::WaterMaterial
+                | Domain::WaterDiffuseComponent
+                | Domain::WaterBackgroundDepth
+                | Domain::WaterBackgroundNormal
+                | Domain::WaterBackgroundColor => matches!(r.storage, Storage::Input { .. }),
+                Domain::WaterReflectionHit
+                | Domain::WaterTransmissionHit
+                | Domain::WaterDiagnostic => {
+                    matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(PlanError::InternalOnly(r.id));
+            }
+        }
+        if r.shape.is_material_domain() {
+            let allowed = match r.shape.domain {
+                Domain::MaterialDeviceDepth
+                | Domain::MaterialWorldNormal
+                | Domain::MaterialClassMask
+                | Domain::MaterialAlbedo
+                | Domain::MaterialOldDirect
+                | Domain::MaterialOldAmbient
+                | Domain::MaterialSkinProfile => matches!(r.storage, Storage::Input { .. }),
+                Domain::MaterialDirectTarget
+                | Domain::MaterialAmbientTarget
+                | Domain::MaterialDiagnostic => {
+                    matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(PlanError::InternalOnly(r.id));
+            }
+        }
+        // G08 source authority is current explicit input, no history/export.
+        if r.shape.is_cloud_shadow_domain() {
+            let allowed = match r.shape.domain {
+                Domain::CloudShadowDirect
+                | Domain::CloudShadowDepth
+                | Domain::CloudShadowNormal
+                | Domain::CloudShadowReceiverMask => matches!(r.storage, Storage::Input { .. }),
+                Domain::CloudShadowOptical | Domain::CloudShadowDiagnostic => {
+                    matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(PlanError::InternalOnly(r.id));
+            }
+        }
+        if r.shape.is_cloud_temporal_domain() {
+            let allowed = match r.shape.domain {
+                Domain::CloudRayDepth => matches!(r.storage, Storage::Input { .. }),
+                Domain::CloudScatterT => matches!(
+                    r.storage,
+                    Storage::Transient
+                        | Storage::Retained
+                        | Storage::PreviousHistory { .. }
+                        | Storage::NextHistory
+                ),
+                Domain::CloudGeometry => matches!(
+                    r.storage,
+                    Storage::PreviousHistory { .. } | Storage::NextHistory
+                ),
+                Domain::CloudMarchColor | Domain::CloudTemporalDiagnostic => {
+                    matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(PlanError::InternalOnly(r.id));
+            }
+        }
         if let Some(b) = r.storage.backing() {
             if b == 0 {
                 return Err(PlanError::InvalidBacking(r.id));
@@ -244,6 +840,21 @@ pub fn compile(
                 pass: None,
                 resource: id,
             });
+        }
+        if res[&id].shape.is_histogram()
+            || res[&id].shape.domain == Domain::G01HudDisplay
+            || res[&id].shape.is_ao_domain()
+            || res[&id].shape.is_ssr_domain()
+            || res[&id].shape.is_gi_domain()
+            || res[&id].shape.is_fog_domain()
+            || res[&id].shape.is_contact_domain()
+            || res[&id].shape.is_weather_domain()
+            || res[&id].shape.is_water_domain()
+            || res[&id].shape.is_material_domain()
+            || res[&id].shape.is_cloud_shadow_domain()
+            || res[&id].shape.is_cloud_temporal_domain()
+        {
+            return Err(PlanError::InternalOnly(id));
         }
         if !output_set.insert(id) {
             return Err(PlanError::DuplicateExport(id));

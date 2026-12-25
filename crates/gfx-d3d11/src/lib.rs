@@ -14,7 +14,25 @@ pub mod raster;
 pub mod color_target;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+mod hazards;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod post_state;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod pass_state;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod resources;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod overlay_renderer;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod transient_pool;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod graph_executor;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod owned_lifecycle;

@@ -1,4 +1,8 @@
-use gge_profiler::{Poll, d3d11::TimestampRing};
+use gge_profiler::{
+    Poll,
+    d3d11::{TimestampRing, describe_adapter},
+    report::{AdapterEvidence, Backend},
+};
 use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::HMODULE,
@@ -11,6 +15,7 @@ use windows::Win32::{
 
 /// An isolated windowless host. No handles to other apps, display or game resources.
 pub struct Fixture {
+    pub adapter: AdapterEvidence,
     pub device: ID3D11Device,
     pub ctx: ID3D11DeviceContext,
     pub target: ID3D11RenderTargetView,
@@ -40,6 +45,13 @@ impl Fixture {
         .map_err(|e| format!("CreateDevice: {e}"))?;
         let device = dev.ok_or("no device")?;
         let ctx = ctx.ok_or("no immediate context")?;
+        let backend = if warp {
+            Backend::Warp
+        } else {
+            Backend::Hardware
+        };
+        let adapter = describe_adapter(&device, backend)
+            .map_err(|e| format!("actual adapter observation refused: {e:?}"))?;
         let mut texture = None;
         let description = D3D11_TEXTURE2D_DESC {
             Width: 512,
@@ -62,6 +74,7 @@ impl Fixture {
         unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut target)) }
             .map_err(|e| format!("CreateRTV: {e}"))?;
         Ok(Self {
+            adapter,
             device,
             ctx,
             target: target.ok_or("no target view")?,

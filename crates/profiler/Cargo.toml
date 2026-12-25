@@ -7,6 +7,7 @@ publish = false
 description = "Bounded asynchronous D3D11 timestamp intervals for an owned renderer"
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+gge-core = { path = "../core" }
 windows = { version = "=0.62.2", default-features = false, features = [
     "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",

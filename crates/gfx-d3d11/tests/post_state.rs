@@ -677,3 +677,53 @@ fn private_output_refuses_om_uav_slot_zero_without_touching_binding() {
         );
     }
 }
+
+#[test]
+fn private_output_refuses_the_actual_high_srv_alias_in_every_shader_stage() {
+    let (d, c) = dev(false, D3D_FEATURE_LEVEL_11_0, false);
+    let bind = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
+    let input_tex = tex(&d, DXGI_FORMAT_R32G32B32A32_FLOAT, bind);
+    let input = srv(&d, &input_tex);
+    let destination = tex(&d, DXGI_FORMAT_R8G8B8A8_UNORM, bind);
+    let output = rtv(&d, &destination);
+    let alias = srv(&d, &destination);
+    let mut scope = unsafe { PostScope::attach(&c) }.unwrap();
+    // SAFETY: single owned WARP context, exact actual texture views. The guard must
+    // refuse this deliberate current-binding hazard before changing any binding.
+    unsafe {
+        c.ClearRenderTargetView(&output, &[0.25, 0.5, 0.75, 1.0]);
+        c.ClearRenderTargetView(&rtv(&d, &input_tex), &[1.0, 0.5, 0.25, 1.0]);
+        let baseline = pixels(&d, &c, &destination);
+        macro_rules! stage {
+            ($set:ident, $get:ident) => {{
+                c.$set(127, Some(&[Some(alias.clone())]));
+                let mut before = [None];
+                c.$get(127, Some(&mut before));
+                assert_eq!(ident(before[0].as_ref()), ident(Some(&alias)));
+                assert_eq!(
+                    scope.with_private_output(
+                        Source::VerifiedOwnedLinear,
+                        &input,
+                        &output,
+                        |_| panic!("alias admitted")
+                    ),
+                    Err::<(), _>(PostError::Aliased)
+                );
+                let mut after = [None];
+                c.$get(127, Some(&mut after));
+                assert_eq!(ident(after[0].as_ref()), ident(Some(&alias)));
+                let mut bound = [None];
+                c.OMGetRenderTargets(Some(&mut bound), None);
+                assert!(bound[0].is_none());
+                c.$set(127, Some(&[None]));
+                assert_eq!(pixels(&d, &c, &destination), baseline);
+            }};
+        }
+        stage!(VSSetShaderResources, VSGetShaderResources);
+        stage!(PSSetShaderResources, PSGetShaderResources);
+        stage!(GSSetShaderResources, GSGetShaderResources);
+        stage!(HSSetShaderResources, HSGetShaderResources);
+        stage!(DSSetShaderResources, DSGetShaderResources);
+        stage!(CSSetShaderResources, CSGetShaderResources);
+    }
+}

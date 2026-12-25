@@ -1,0 +1,78 @@
+# G07 owned participating-medium fog lab (P05.4, provisional)
+
+This original SM5 compute reference is an independent owned fixture, not a game hook,
+production fog, measured graphics budget, or acceptance of the full card. No GTA V
+Legacy source, atmospheric measurements, physical GPU timings, screenshots/video or
+gameplay results are claimed. P04.1/P04.3 and the game admission/physical gates remain
+separate. No existing shader bundles, compatibility ABI, or release DXBC are replaced.
+
+## Authority and color
+
+An actual single-sample forward D32 opaque scene is composed with an explicit known
+sky lane (depth clear alone is insufficient). The producer also authors separate
+straight linear front RGB, coverage, and a distinct forward depth resource. This is
+a controlled transparent layer fixture, not inferred raster/game transparency. The
+complete linear pre-fog original must exactly match the specified source-over RGB
+coverage decomposition; alpha remains original source metadata. Unknown sky,
+unqualified decomposition, malformed depth/mask, nonfinite source, or unsupported
+projection cannot invent fog. Valid original color is preserved on rejection;
+invalid original itself produces a diagnostic zero. Actual depth outside the declared
+single-sample fixed-axis perspective model is not supported.
+
+FogOwnedLab gge.d3d11.fog-owned-lab.v1: 128 bytes at b0, six read-only
+views t0–t5 (distinct underlying resources), three separate float4 UAVs u0–u2.
+Float4 rows: projection (near, far, tan half-FOV x/y), camera xyz and finite maximum
+distance, effective density/height falloff/base height/anisotropy, explicit unit
+sun direction, adjusted direct sun and ambient radiance, medium tint. Last uint4:
+width, height, quality steps (16/32/64), reserved zero. Every light row's w is zero.
+Inputs: Original, Background, BackDepth, FrontLayer, FrontDepth, SurfaceMask.
+Mask x=1 geometry /2 known sky, y=0 absent /1 explicit front, z=1 valid, w=0.
+For an absent front layer its depth must be 1 and float4 all zero. A zero-coverage
+explicit layer does not affect the result. Nonzero front coverage requires a valid
+closer depth; mixed coverage uses explicitly canonical SM5 binary32 FTZ arithmetic
+and disallows nonzero subnormal RGB inputs/coverage. Coverage endpoints preserve
+the exact original source bit semantics; alpha is never recomputed.
+
+The clock and six closed weather modes are owner supplied; the solar profile is
+from the separate G11 contract. The medium shape is a bounded engineering reference
+profile, *not* weather inferred from image pixels. Interrupted interpolation begins
+from the exact sampled current profile, repeats do not restart it, and cut/new
+generation/unknown or invalid newer input clears previous authority. Explicit off,
+zero/FTZ effective density returns the same qualified original resource with zero
+optional allocation and no dispatch. Source production and read-only identity
+validation are not optional fog work.
+
+## Integration and limits
+
+Metric normalized perspective ray traverses up to the actual opaque point or
+explicit known-sky horizon, clipped to 5–512 m configured maximum. Height density
+is sigma times an exponential above the declared base height. Bounded midpoint
+Beer–Lambert transmittance and single-scattered known ambient plus normalized
+Henyey–Greenstein directional phase are accumulated front to back. At most one
+additional segment splits exactly at the explicit front layer; background and
+front are integrated independently to their depths and then coverage-composed.
+No offscreen geometry, unbounded shadow ray, volumetric light from unknown sources,
+temporal image feedback, or partial inference from source alpha. Interpolation is
+in parameters, not cached image pixels.
+
+u0 is bounded linear RGB and original alpha; u1 is back/front metric path length
+and transmittance; u2 is actual segment count, front coverage, valid flag, reserved.
+Diagnostics and the bound of 16/32/64 + at most one segment are work semantics, not
+GPU duration/FPS. WARP is software adapter, never physical timing. Wrong extents
+are refused before writes. Defensive per-pixel malformed inputs produce the valid
+original with neutral diagnostic; no promise of valid image for malformed base.
+
+Offline developer build:
+cargo run -p gge-shader-pack -- build-fog-owned-lab --fxc <absolute SDK x64 fxc.exe> --shaders shaders/fog --out <new-directory>
+and verify-fog-owned-lab --bundle <directory>. The manifest describes exact ABI
+and byte identity, not a trusted signature nor substitute for actual reflection.
+Portable independent oracle: cargo test -p gge-shader-pack --test fog_policy.
+The Windows-only native fixture (cargo test -p gge-shader-pack --test d3d11_fog_owned)
+independently builds twice with actual SDK FXC, verifies manifest byte identity
+and exact native D3DReflect SM5 bindings, then executes actual WARP. Authored
+tests check all quality tiers against the independent f64 oracle per readback
+pixel, exact raw alpha and source qualification, known sky/opaque/front
+coverage/split/changed witnesses, analytical homogeneous medium, malformed
+wire/inputs/sentinel, two native devices and stale owner receipts, camera
+movement, weather continuity, OFF/effective zero, cut and resize. Native execution
+is pending Windows CI; no native result inferred from cross-compilation.

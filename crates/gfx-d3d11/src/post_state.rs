@@ -1,4 +1,5 @@
 //! Scoped bindings for just the known GGE fullscreen SDR pass on an owned output.
+use crate::hazards::{self, Ids};
 use std::{marker::PhantomData, rc::Rc};
 use windows::{
     Win32::Graphics::{Direct3D::*, Direct3D11::*, Dxgi::Common::*},
@@ -161,7 +162,9 @@ impl<'a> PostScope<'a> {
     /// # Safety
     /// The caller owns a real immediate context, confines it to the owner render thread
     /// for the entire lease, and does not issue interleaved calls through a second alias
-    /// (including from the callback). This is *not* an API to acquire another process.
+    /// (including from the callback). All relevant resources must be ordinary owned native
+    /// D3D11 allocations, not imported/shared/tiled/wrapped or otherwise aliased backing.
+    /// This is *not* an API to acquire another process.
     pub unsafe fn attach(ctx: &'a ID3D11DeviceContext) -> Result<Self, PostError> {
         // SAFETY: leased live native context, setup creates only owned fixed shader objects;
         // it does not bind or overwrite any state. Only FL11.0/11.1 are qualified here.
@@ -221,6 +224,8 @@ impl<'a> PostScope<'a> {
             }
             let src = input.GetResource().map_err(|_| PostError::WrongView)?;
             let dst = output.GetResource().map_err(|_| PostError::WrongView)?;
+            hazards::ordinary_resource(&src).map_err(|_| PostError::UnqualifiedOutputState)?;
+            hazards::ordinary_resource(&dst).map_err(|_| PostError::UnqualifiedOutputState)?;
             if same(&src, &dst)? {
                 return Err(PostError::Aliased);
             }
@@ -350,8 +355,9 @@ impl<'a> PostScope<'a> {
     ///
     /// # Safety
     /// In addition to the attach lease, the caller owns output's backing resource exclusively:
-    /// no view of it may be bound as an input in *any* stage, and no alias may bind it during
-    /// the operation. This prevents implicit D3D11 hazard-unbinding of unrelated state.
+    /// no alias may bind or otherwise use it during the operation. Native admission now
+    /// inspects all shader stages and other readable bindings for backing-resource aliases;
+    /// whole-resource conflicts refuse before any mutation.
     pub unsafe fn with_private_output<T>(
         &mut self,
         source: Source,
@@ -364,6 +370,15 @@ impl<'a> PostScope<'a> {
         }
         let (w, h) = self.views(input, output)?;
         self.allowed_state(None)?;
+        let mut writes = Ids::default();
+        writes
+            .push_unique(hazards::resource(output).map_err(|_| PostError::Device)?)
+            .map_err(|_| PostError::Aliased)?;
+        hazards::reject_bound_reads(self.ctx, &writes).map_err(|error| match error {
+            hazards::Hazard::Conflict => PostError::Aliased,
+            hazards::Hazard::UnsupportedBacking => PostError::UnqualifiedOutputState,
+            _ => PostError::Device,
+        })?;
         let _restore = Saved::capture(self.ctx)?;
         struct EmptyOm<'a>(&'a ID3D11DeviceContext);
         impl Drop for EmptyOm<'_> {

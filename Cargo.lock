@@ -858,6 +858,10 @@ name = "gge-gfx-d3d11"
 version = "0.1.0"
 dependencies = [
  "gge-core",
+ "gge-presets",
+ "gge-profiler",
+ "gge-shader-pack",
+ "serde_json",
  "windows",
 ]
 
@@ -924,6 +928,7 @@ dependencies = [
 name = "gge-profiler"
 version = "0.1.0"
 dependencies = [
+ "gge-core",
  "windows",
 ]
 
@@ -963,8 +968,11 @@ dependencies = [
  "gge-core",
  "gge-gfx-d3d11",
  "gge-ipc",
+ "gge-presets",
+ "gge-profiler",
  "gge-shader-pack",
  "png",
+ "serde_json",
  "tempfile",
  "windows",
 ]

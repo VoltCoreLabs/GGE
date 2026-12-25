@@ -13,6 +13,8 @@ gge-core = { path = "../core" }
 gge-gfx-d3d11 = { path = "../gfx-d3d11" }
 gge-ipc = { path = "../ipc" }
 gge-shader-pack = { path = "../shader-pack" }
+gge-profiler = { path = "../profiler" }
+gge-presets = { path = "../presets" }
 png = "=0.18.1"
 windows = { version = "=0.62.2", default-features = false, features = [
     "Win32_Foundation",
@@ -24,5 +26,13 @@ windows = { version = "=0.62.2", default-features = false, features = [
     "Win32_Storage_FileSystem",
 ] }
 
+[dev-dependencies]
+gge-shader-pack = { path = "../shader-pack" }
+gge-ipc = { path = "../ipc" }
+gge-profiler = { path = "../profiler" }
+gge-presets = { path = "../presets" }
+serde_json = "=1.0.157"
+
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dev-dependencies]
 tempfile = "=3.27.0"
+windows = { version = "=0.62.2", default-features = false, features = ["Win32_Graphics_Direct3D_Fxc", "Win32_UI_HiDpi"] }

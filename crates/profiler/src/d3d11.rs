@@ -1,8 +1,67 @@
 //! Three persistent queries per slot: one DISJOINT interval and two end-only timestamps.
 //! No polls in a loop, flush, map, wait, allocation or worker thread in the hot path.
+use crate::report::{AdapterEvidence, AdapterMetadata, Backend, FeatureLevel, ReportError};
 use crate::{Discard, Poll, Submission, classify};
 use std::{marker::PhantomData, rc::Rc};
-use windows::{Win32::Graphics::Direct3D11::*, core::Interface};
+use windows::{
+    Win32::Graphics::{
+        Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
+        Direct3D11::*,
+        Dxgi::{DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice},
+    },
+    core::Interface,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdapterError {
+    Native(i32),
+    InvalidName,
+    UnsupportedLevel,
+    Evidence(ReportError),
+}
+
+/// Observe the adapter actually used by this owned D3D11 device. No adapter
+/// enumeration, driver fallback, or assumption based only on the requested mode.
+/// This is a setup/reporting operation, never a render hot-path action.
+pub fn describe_adapter(
+    device: &ID3D11Device,
+    requested: Backend,
+) -> Result<AdapterEvidence, AdapterError> {
+    let dxgi: IDXGIDevice = device
+        .cast()
+        .map_err(|e| AdapterError::Native(e.code().0))?;
+    // SAFETY: this live COM device is the caller's resource; the APIs only read
+    // its actual adapter and feature level. No native state is mutated.
+    let adapter: IDXGIAdapter1 = unsafe { dxgi.GetAdapter() }
+        .and_then(|a| a.cast())
+        .map_err(|e| AdapterError::Native(e.code().0))?;
+    let desc = unsafe { adapter.GetDesc1() }.map_err(|e| AdapterError::Native(e.code().0))?;
+    let feature_level = match unsafe { device.GetFeatureLevel() } {
+        D3D_FEATURE_LEVEL_11_0 => FeatureLevel::L11_0,
+        D3D_FEATURE_LEVEL_11_1 => FeatureLevel::L11_1,
+        _ => return Err(AdapterError::UnsupportedLevel),
+    };
+    let len = desc
+        .Description
+        .iter()
+        .position(|&u| u == 0)
+        .unwrap_or(desc.Description.len());
+    let name =
+        String::from_utf16(&desc.Description[..len]).map_err(|_| AdapterError::InvalidName)?;
+    AdapterEvidence::checked(
+        requested,
+        AdapterMetadata {
+            name,
+            vendor_id: desc.VendorId,
+            device_id: desc.DeviceId,
+            subsys_id: desc.SubSysId,
+            revision: desc.Revision,
+            software: desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
+            feature_level,
+        },
+    )
+    .map_err(AdapterError::Evidence)
+}
 
 pub const MAX_SLOTS: usize = 32;
 

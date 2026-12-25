@@ -1,0 +1,77 @@
+# G09 owned water/wetness lab (P06.4, provisional)
+
+This original compute reference deliberately leaves the existing gge.d3d11.lit-water.v1
+opaque tagged MRT fixture intact. That older ABI proves an owned material-mask
+producer, not optics. This additive lab is not a GTA V Legacy water hook, not
+calibrated real rain/material data, not a physical GPU budget, and not full card
+acceptance. P05.1/P04.3 are provisional independent predecessors and P01.5 actual
+Legacy stage/source acceptance and real visual/timing gates remain separate.
+
+## Authoritative inputs and bounds
+
+Separate native owned Original, SurfaceDepth, SurfaceNormal, OwnedMaterial,
+OwnedDiffuse, BackgroundDepth, BackgroundNormal, BackgroundColor at t0–t7.
+All resources have distinct backing and typed exact views. Surface depth and
+normal are explicit: for wettable earth they must exactly match the actual
+background's native depth/normal and original radiance. Water is an explicit
+authored visible plane/patch above the actual separately rendered opaque
+background (test-only native D32 upload, not inferred from source alpha or RGB).
+Class float4 x=1 dry /2 wettable /3 water (unknown otherwise); y=wettable response,
+z=roughness, w=1 valid. Water must have y=z=0, zero diffuse component and a
+closer valid known surface than opaque background. Wettable requires nonzero
+normal response up to one, roughness .1–1 and exact known nonnegative diffuse
+component within original RGB; raw bit ordering refuses negative subnormals or
+out-of-base channels. No guessed emissive/diffuse/background/sky.
+
+WaterOwnedLab gge.d3d11.water-owned-lab.v1: 96 bytes at b0, five float4 rows and
+one uint4: perspective projection, metric max ray distance/residual thickness/
+water strength/wetness, RGB absorption (reserved0), unit sun (reserved0),
+known adjusted linear sun RGB (reserved0), extent/coarse steps/fixed 5 refinement.
+8x8 groups up to 262144 pixels, dimensions <=4096, single sample, native fixed
+axis forward perspective. Distinct float4 UAVs: u0 output color original alpha,
+u1 and u2 actual reflection and transmission hit texel xy, sampled metric z and
+ray path, u3 lane (2 wettable /3 water), effective wetness or Fresnel factor,
+actual native ray sample count and valid flag. Failed/unclassified/dry paths
+leave exact original and neutral diagnostics; malformed original diagnostic
+zero, wrong dimensions no writes.
+
+## Model and limitations
+
+A bounded reflection ray and Snell transmitted ray start from a small explicit
+normal offset around the actual water surface. Both trace the separate actual
+opaque depth screen with 16/32/64 fixed coarse steps and at most five crossing
+refinements each, plus initial and final samples. View exit, unknown/clear
+depth, unqualified hit normal/source, excessive residual, or missing either
+hit returns original; no offscreen fabricated fallback, environment lighting,
+or inferred sky. The same background texel may be a valid transmission hit
+because it is *distinct* geometry under the water, not the current front surface.
+Use fixed air/water IOR 1.333 and Schlick Fresnel, bounded RGB Beer–Lambert optical
+attenuation over the actually traced transmitted path, then blend with explicit
+original by water strength. This is a conservative two-hit screen-space
+engineering reference, not multi-bounce radiative transport or a wave solver.
+
+Wettable materials darken just known diffuse and add bounded explicit
+directional specular lobe (known sun, native normal/view and roughness), no
+inferred environment or unqualified light. Unchanged channels and alpha retain
+raw source bits. Weather wetness is a closed engineering profile, explicit
+owner time/weather and solar authority, smooth interrupted transitions from
+exact sampled current coefficient and no image history or reseeding. A known
+zero-wetness dry endpoint or initial ramp retains only parameter authority
+without optional allocation/dispatch. Explicit OFF/zero controls, invalid
+newer attempts and generation/cut invalidate prior authority; stale/foreign
+cannot consume or retag it. No GPU receipt from parameter-only ramp.
+
+Offline developer build:
+cargo run -p gge-shader-pack -- build-water-owned-lab --fxc <absolute SDK x64 fxc.exe> --shaders shaders/water --out <new-directory>
+and verify-water-owned-lab --bundle <directory>. Manifest describes byte identity
+and exact ABI but not release trust or substitute for native reflection.
+Independent portable oracle: cargo test -p gge-shader-pack --test water_policy.
+The Windows-only native fixture (cargo test -p gge-shader-pack --test d3d11_water_owned)
+builds twice with actual SDK FXC, checks exact DXBC/manifest and native D3DReflect
+bindings, then executes actual WARP: all quality tiers/every readback pixel with
+independent f64 optics, actual dual hits and misses, matched rain/shore/dry exact
+same source, known dry-only wetness ramp without allocation, movement/resize/cut,
+all six wetness profiles and solar wrap, two native devices/foreign view/stale
+receipt, positive-conditioned malformed source/controls, raw alpha and exact
+dry/unknown fallback. Native execution is pending Windows CI; software adapter
+is not physical timing/FPS/Legacy, sample count is bounded work not GPU milliseconds.

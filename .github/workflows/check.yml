@@ -57,7 +57,8 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo build --locked --release --workspace --exclude gge-manager --exclude gge-setup --target x86_64-pc-windows-msvc
       - name: Build native x64 Manager with the locked workspace
-        run: cargo build --locked --release -p gge-manager --target x86_64-pc-windows-msvc
+        shell: pwsh
+        run: ./scripts/build-native-manager.ps1
       - name: Build unsigned single-file native Manager-only Setup
         shell: pwsh
         run: ./scripts/build-manager-setup.ps1 -ManagerAlreadyBuilt

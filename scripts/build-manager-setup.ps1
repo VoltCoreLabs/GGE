@@ -75,11 +75,12 @@ Push-Location -LiteralPath $root
 try {
     [Environment]::SetEnvironmentVariable('GPUI_FXC_PATH',$fxc.FullName,'Process')
     if (!$ManagerAlreadyBuilt) {
-        & cargo build --locked --release -p gge-manager --target x86_64-pc-windows-msvc --target-dir $target
-        if ($LASTEXITCODE -ne 0) { throw 'Manager release build failed.' }
+        $managerEvidence = Invoke-GgeNativeReleaseBuild -Package 'gge-manager' -TargetDirectory $target -Fxc $fxc
+        Write-GgeManagerEvidence $managerEvidence $release $fxc
     }
     $manager = Get-ExactBinary 'gge-manager.exe'
     $managerHash = (Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $managerEvidence = Read-GgeManagerEvidence $release $managerHash $fxc
     $metadataText = & cargo metadata --locked --no-deps --format-version 1
     if ($LASTEXITCODE -ne 0) { throw 'Cargo package metadata failed.' }
     $metadata = $metadataText | ConvertFrom-Json
@@ -92,8 +93,7 @@ try {
     [Environment]::SetEnvironmentVariable('GGE_SETUP_MANAGER_VERSION',$managerPackage[0].version,'Process')
     # build.rs rejects an absent, wrong-machine, wrong-version or hash-mismatched
     # payload and pins the actual Manager bytes while embedding; no placeholder.
-    & cargo build --locked --release -p gge-setup --bin gge-setup --features bundle-manager --target x86_64-pc-windows-msvc --target-dir $target
-    if ($LASTEXITCODE -ne 0) { throw 'Native Setup release build failed.' }
+    $setupEvidence = Invoke-GgeNativeReleaseBuild -Package 'gge-setup' -TargetDirectory $target -Fxc $fxc -BundleManager
     $native = Get-ExactBinary 'gge-setup.exe'
     $setupHash = (Get-FileHash -LiteralPath $native.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     if ((Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $managerHash) { throw 'Built Manager changed during Setup build.' }
@@ -105,7 +105,8 @@ try {
     }
     Assert-ExactVersion $setup $setupPackage[0].version 'GGE Manager Setup' 'Setup.exe'
     Assert-SetupManifest $setup
-    Assert-GgeRendererObjects $release
+    Confirm-GgeNativeReleaseEvidence -Receipt $managerEvidence -Package 'gge-manager' -ReleaseDirectory $release -Fxc $fxc
+    Confirm-GgeNativeReleaseEvidence -Receipt $setupEvidence -Package 'gge-setup' -ReleaseDirectory $release -Fxc $fxc
     if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $setupHash) { throw 'Setup changed during read-only verification.' }
     Write-Output "PASS native Manager-only package: version=$($managerPackage[0].version) managerSha256=$managerHash setupSha256=$setupHash setupBytes=$($setup.Length)"
     Write-Output "Manager: $($manager.FullName)"

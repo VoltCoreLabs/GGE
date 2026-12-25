@@ -98,8 +98,7 @@ function Show-OwnedUiaFailure($process,[string]$path,[long]$expectedHwnd,[string
                     $name='<omitted>'
                     # Only own status and fixed role/label controls; actual
                     # location, package data and arbitrary text are not emitted.
-                    if($id -cin @('setup-root','setup-main','setup-status','setup-install','setup-refresh','manager-main','manager-version','engine-status','lab-status','preset-status','language','lab-title','game-install') -or
-                       $node.Current.ControlType -eq [Windows.Automation.ControlType]::StatusBar){
+                    if($id -cin @('setup-root','setup-main','setup-status','setup-install','setup-refresh','manager-main','manager-version','engine-status','lab-status','preset-status','language','lab-title','game-install')){
                         $name=[string]$node.Current.Name
                         $name=$name -replace '[\r\n\t]',' '
                         if($name.Length -gt 256){$name=$name.Substring(0,256)}

@@ -53,6 +53,7 @@ function Find-Id($root,[string]$id,[string]$name='',$role=$null){
     return $null
 }
 $process=$null
+$startupLog=$null
 $diag=@{MaxRoots=0;Polls=0;Stale=0}
 function Assert-OwnProcess {
     $process.Refresh()
@@ -90,7 +91,8 @@ function Wait-Receipt([bool]$english,[int]$seconds,[long]$expectedHwnd=0){
     throw "Native GPUI same-window receipt not established; polls=$($diag.Polls) maxOwnedRoots=$($diag.MaxRoots) stale=$($diag.Stale). No fallback."
 }
 try{
-    $process=Start-Process -FilePath $binary.FullName -PassThru -WindowStyle Normal
+    $startupLog=New-GgeUiaStartupLog ([IO.Path]::GetTempPath())
+    $process=Start-Process -FilePath $binary.FullName -PassThru -WindowStyle Normal -RedirectStandardError $startupLog.Stderr
     $initial=Wait-Receipt $false 35
     if($ExerciseLanguage){
         Assert-OwnProcess
@@ -105,6 +107,9 @@ try{
     }
     if((Get-FileHash -LiteralPath $binary.FullName -Algorithm SHA256).Hash -cne $sha){throw 'Manager EXE changed during smoke.'}
     Write-Output "PASS native GPUI Manager launch; exact version=$version; disconnected=true gameInstallDisabled=true localPresetInvokes=0 polls=$($diag.Polls) maxOwnedRoots=$($diag.MaxRoots) sha256=$sha"
+}catch{
+    Show-GgeUiaStartupLog $startupLog
+    throw
 }finally{
     if($null -ne $process){
         try{
@@ -115,4 +120,5 @@ try{
             }
         }finally{$process.Dispose()}
     }
+    Remove-GgeUiaStartupLog $startupLog
 }

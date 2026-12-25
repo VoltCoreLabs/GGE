@@ -118,3 +118,54 @@ function Show-OwnedUiaFailure($process,[string]$path,[long]$expectedHwnd,[string
         Write-Host "UIA_DIAG totalOwnedNodes=$observed elapsedMs=$($clock.ElapsedMilliseconds)"
     }catch{Write-Host "UIA_DIAG unavailable=$($_.Exception.GetType().FullName)"}
 }
+
+# Only launch-owned, fresh stderr files; never echo raw child output or paths.
+function New-GgeUiaStartupLog([string]$parent){
+    $base=Get-Item -LiteralPath $parent
+    if(!$base.PSIsContainer -or ($base.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Expected ordinary diagnostic temp directory.'}
+    $parentPath=[IO.Path]::TrimEndingDirectorySeparator($base.FullName)
+    $dir=[IO.Path]::GetFullPath((Join-Path $parentPath ('gge-uia-startup-'+[guid]::NewGuid().ToString('N'))))
+    if(Test-Path -LiteralPath $dir){throw 'Diagnostic temp directory collision.'}
+    [void][IO.Directory]::CreateDirectory($dir)
+    return [pscustomobject]@{Parent=$parentPath;Directory=$dir;Stderr=(Join-Path $dir 'child.stderr.txt')}
+}
+function Show-GgeUiaStartupLog($log){
+    if($null -eq $log){return}
+    try{
+        $file=Get-Item -LiteralPath $log.Stderr -ErrorAction SilentlyContinue
+        if($null -eq $file){Write-Host 'UIA_DIAG startupStderr=absent';return}
+        if($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $file.Length -gt 16384){
+            Write-Host 'UIA_DIAG startupStderr=unexpected';return
+        }
+        $stream=[IO.File]::Open($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite))
+        try{
+            $bytes=[byte[]]::new(16385);$read=0
+            while($read -lt $bytes.Length){
+                $n=$stream.Read($bytes,$read,$bytes.Length-$read)
+                if($n -eq 0){break};$read+=$n
+            }
+        }finally{$stream.Dispose()}
+        if($read -gt 16384){Write-Host 'UIA_DIAG startupStderr=oversized';return}
+        $value=[Text.Encoding]::UTF8.GetString($bytes,0,$read)
+        $lines=@($value -split '\r?\n' | Where-Object {$_ -cmatch '^GGE_STARTUP role=(setup|manager) stage=[a-z0-9_-]{1,48} result=(ok|error)( code=[a-z0-9_-]{1,48})?$'} | Select-Object -First 24)
+        Write-Host "UIA_DIAG startupStderrBytes=$read structuredLines=$($lines.Count)"
+        foreach($line in $lines){Write-Host $line}
+    }catch{Write-Host "UIA_DIAG startupStderrUnavailable=$($_.Exception.GetType().FullName)"}
+}
+function Remove-GgeUiaStartupLog($log){
+    if($null -eq $log){return}
+    # The caller has stopped its exact child before disposing the log.
+    $dir=Get-Item -LiteralPath $log.Directory -ErrorAction SilentlyContinue
+    if($null -eq $dir){return}
+    if(!$dir.PSIsContainer -or $dir.FullName -ine $log.Directory -or [IO.Path]::TrimEndingDirectorySeparator($dir.Parent.FullName) -ine $log.Parent -or
+       ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Diagnostic root changed; refusing cleanup.'}
+    $items=@(Get-ChildItem -LiteralPath $dir.FullName -Force)
+    if($items.Count -gt 1){throw 'Unexpected diagnostic files; refusing cleanup.'}
+    if($items.Count -eq 1){
+        $item=$items[0]
+        if($item.FullName -ine $log.Stderr -or $item.PSIsContainer -or
+           ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Unexpected diagnostic file; refusing cleanup.'}
+        Remove-Item -LiteralPath $item.FullName
+    }
+    [IO.Directory]::Delete($dir.FullName,$false)
+}

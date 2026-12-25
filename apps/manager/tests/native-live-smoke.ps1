@@ -49,6 +49,7 @@ $peerOut = Join-Path $work 'peer.stdout.txt'
 $peerErr = Join-Path $work 'peer.stderr.txt'
 $manager = $null
 $peer = $null
+$startupLog=$null
 $group = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Group)
 $button = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)
 $desc = [Windows.Automation.TreeScope]::Descendants
@@ -206,7 +207,8 @@ try {
     $peer=Start-Process -FilePath $peerBinary.FullName -ArgumentList @('--ipc-owned','--warp') -PassThru -WindowStyle Hidden -RedirectStandardOutput $peerOut -RedirectStandardError $peerErr
     Wait-PeerReady
     # No local preset commands or game discovery are invoked. Native GUI requires no browser profile.
-    $manager=Start-Process -FilePath $managerBinary.FullName -PassThru -WindowStyle Normal
+    $startupLog=New-GgeUiaStartupLog $work
+    $manager=Start-Process -FilePath $managerBinary.FullName -PassThru -WindowStyle Normal -RedirectStandardError $startupLog.Stderr
     $initial=Wait-Phase 'initial' 30
     Invoke-Once $initial 'Connect'
     $connected=Wait-Phase 'connected' 35 $initial.Hwnd $initial.Locale
@@ -217,10 +219,14 @@ try {
     if ((Get-FileHash -LiteralPath $managerBinary.FullName -Algorithm SHA256).Hash -cne $managerHash -or
         (Get-FileHash -LiteralPath $peerBinary.FullName -Algorithm SHA256).Hash -cne $peerHash) {throw 'Built executable changed during smoke.'}
     Write-Output "PASS owned live native GPUI Manager UIA: driver=warp scope=owned_harness locale=$($initial.Locale) connect=1 reset=1 resetEffect=G01 disconnect=1 session=$($connected.Session) expectedRevision=0 runtimeRevision=1 requestId=$($acknowledged.Request) frameId=$($acknowledged.Frame) effectsApplied=false disconnected=true gameDisconnected=true localPresetInvokes=0 installedManager=$($InstalledManager.IsPresent) documentSeen=$($diag.Document) polls=$($diag.Polls) managerSha256=$managerHash harnessSha256=$peerHash"
+} catch {
+    Show-GgeUiaStartupLog $startupLog
+    throw
 } finally {
     # Keep cleanup separate: even if one owned child fails to stop, try only the other
     # explicitly started child. Do not query or kill arbitrary processes/launcher names.
     try {Stop-OwnProcess $manager $managerBinary} finally {Stop-OwnProcess $peer $peerBinary}
+    Remove-GgeUiaStartupLog $startupLog
     $actual=Get-Item -LiteralPath $work -ErrorAction SilentlyContinue
     if ($null -ne $actual -and $actual.PSIsContainer -and $actual.FullName -ceq $work -and $actual.Parent.FullName -ieq $temp.FullName.TrimEnd('\') -and ($actual.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
         for ($i=0; $i -lt 6; $i++) {

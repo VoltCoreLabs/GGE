@@ -118,6 +118,7 @@ $script:profileCreated=$false
 $desc=[Windows.Automation.TreeScope]::Descendants
 $script:setupProcess=$null
 $script:setupPath=$null
+$script:setupStartupLog=$null
 $script:setupHwnd=[long]0
 $script:managerProcess=$null
 $timer=[Diagnostics.Stopwatch]::StartNew()
@@ -234,11 +235,14 @@ function Stop-Owned($process,[string]$path){
 }
 function Start-Setup([string]$path,[switch]$Uninstall){
     if($null -ne $script:setupProcess){Stop-Owned $script:setupProcess $script:setupPath;$script:setupProcess=$null}
+    Remove-GgeUiaStartupLog $script:setupStartupLog;$script:setupStartupLog=$null
     ExactHash $path $setupHash
     $script:setupPath=$path
     $script:setupHwnd=[long]0
-    if($Uninstall){$script:setupProcess=Start-Process -FilePath $path -ArgumentList '--uninstall' -PassThru}
-    else{$script:setupProcess=Start-Process -FilePath $path -PassThru}
+    Write-Host "UIA_DIAG arpParentPresent=$(Test-Path -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall')"
+    $script:setupStartupLog=New-GgeUiaStartupLog $temp.FullName
+    if($Uninstall){$script:setupProcess=Start-Process -FilePath $path -ArgumentList '--uninstall' -PassThru -RedirectStandardError $script:setupStartupLog.Stderr}
+    else{$script:setupProcess=Start-Process -FilePath $path -PassThru -RedirectStandardError $script:setupStartupLog.Stderr}
 }
 function IdCondition([string]$id){
     return [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$id)
@@ -459,9 +463,13 @@ try{
     }else{
         Remove-FixtureSentinels
     }
+}catch{
+    Show-GgeUiaStartupLog $script:setupStartupLog
+    throw
 }finally{
     if($null -ne $script:managerProcess){Stop-Owned $script:managerProcess $installedManager}
     if($null -ne $script:setupProcess){Stop-Owned $script:setupProcess $script:setupPath}
+    Remove-GgeUiaStartupLog $script:setupStartupLog
     # If verification fails, preserve incomplete journal/payload/registry data for diagnosis.
     # No force-delete of arbitrary or partially owned artifacts; hosted runner is disposable.
 }

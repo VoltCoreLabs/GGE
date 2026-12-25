@@ -9,6 +9,7 @@ use gpui::{
     Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::os::windows::ffi::OsStringExt as _;
 use std::path::PathBuf;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -1006,19 +1007,34 @@ impl Render for Desktop {
                 .when(self.show_details,|el|el.child(self.label("Локальный статус менеджера не означает подключение к игре. Менеджер не меняет файлы игры. Отдельно можно явно подключиться к собственному стенду; это не подтверждает FPS или активные игровые эффекты.","Local Manager status does not mean a game connection. The Manager does not change game files. A separate owned lab connection can be requested explicitly; this does not establish game FPS or active game effects."))))
     }
 }
-pub(crate) fn run() {
-    gpui::Application::with_platform(std::rc::Rc::new(
-        gpui_platform_windows::WindowsPlatform::new(false)
-            .expect("GGE Manager native Windows platform"),
-    ))
-    .run(|cx: &mut App| {
+pub(crate) fn run() -> std::process::ExitCode {
+    let Ok(platform) = gpui_platform_windows::WindowsPlatform::new(false) else {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "GGE_STARTUP role=manager stage=platform result=error"
+        );
+        return std::process::ExitCode::FAILURE;
+    };
+    let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+    let completed = opened.clone();
+    gpui::Application::with_platform(std::rc::Rc::new(platform)).run(move |cx: &mut App| {
+        // GPUI may start headless if the current window station is not
+        // interactive; Manager requires a genuinely connected native window.
+        if cx.graphical_environment().is_none() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "GGE_STARTUP role=manager stage=windowing result=error"
+            );
+            cx.quit();
+            return;
+        }
         editor::bind(cx);
         cx.bind_keys([
             KeyBinding::new("tab", TabNext, None),
             KeyBinding::new("shift-tab", TabPrevious, None),
         ]);
         let bounds = Bounds::centered(None, size(px(1080.), px(780.)), cx);
-        cx.open_window(
+        let open = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(440.), px(380.))),
@@ -1029,8 +1045,31 @@ pub(crate) fn run() {
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| Desktop::new(window, cx)),
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
+        );
+        // The returned task completes only after native creation and initial
+        // draw. Its error must not leave the application running invisibly.
+        cx.spawn(async move |cx| match open.await {
+            Ok(_) => {
+                completed.set(true);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "GGE_STARTUP role=manager stage=window result=ok"
+                );
+                cx.update(|app| app.activate(true));
+            }
+            Err(_) => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "GGE_STARTUP role=manager stage=window result=error"
+                );
+                cx.update(|app| app.quit());
+            }
+        })
+        .detach();
     });
+    if opened.get() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
 }

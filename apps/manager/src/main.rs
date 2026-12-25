@@ -16,8 +16,8 @@ mod semantics;
 mod state;
 
 #[cfg(windows)]
-fn main() {
-    desktop::run();
+fn main() -> std::process::ExitCode {
+    desktop::run()
 }
 
 #[cfg(not(windows))]

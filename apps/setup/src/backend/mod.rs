@@ -6,12 +6,15 @@ mod known;
 mod native;
 mod registration;
 mod shortcut;
+mod startup;
 use crate::bundle::{Bundle, MAX_EXE_BYTES};
 pub use native::NativeError as Error;
 use native::{Directory, DiskId, MAX_RECORD, MAX_SHORTCUT, Pin, Result, Root, Seal, SelfSource};
 use registration::{Registration, Values};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+use startup::StartupResult;
+pub use startup::{StartupFailure, StartupStage};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::path::Path;
@@ -64,6 +67,21 @@ pub struct Status {
     pub can_launch: bool,
 }
 impl Status {
+    /// A successful inspection is distinct from permission to install/repair.
+    /// This closed diagnostic token contains no personal or filesystem data.
+    pub fn startup_code(&self) -> &'static str {
+        if self.package_version.is_none() {
+            "no_bundle"
+        } else if self.repair_needed {
+            "repair_needed"
+        } else if self.installed_version.is_some() {
+            "installed"
+        } else if self.can_install {
+            "ready"
+        } else {
+            "inactive"
+        }
+    }
     pub fn allows(&self, action: Action) -> bool {
         match action {
             Action::Install => self.can_install,
@@ -84,6 +102,14 @@ impl Session {
             bundle: crate::bundle::compiled(),
             source: SelfSource::current()?,
         })
+    }
+    /// Same exact existing read-only current-source and inspection operations,
+    /// preserving refusal policy and attaching only a closed failure stage.
+    pub fn startup() -> std::result::Result<(Self, Status), StartupFailure> {
+        let session = StartupStage::SelfSource.check(Self::current())?;
+        let roots = Roots::current_diagnostic()?;
+        let status = session.inspect_diagnostic(&roots)?;
+        Ok((session, status))
     }
     pub fn inspect(&self) -> Result<Status> {
         let roots = Roots::current()?;
@@ -139,9 +165,14 @@ struct Roots {
 }
 impl Roots {
     fn current() -> Result<Self> {
-        let local = Root::open(&known::local_data()?)?;
-        let programs = Root::open(&known::programs()?)?;
-        Self::verify_scope(&local, &programs)?;
+        Self::current_diagnostic().map_err(StartupFailure::error)
+    }
+    fn current_diagnostic() -> StartupResult<Self> {
+        let local_path = StartupStage::LocalKnownFolder.check(known::local_data())?;
+        let local = StartupStage::LocalRoot.check(Root::open(&local_path))?;
+        let programs_path = StartupStage::ProgramsKnownFolder.check(known::programs())?;
+        let programs = StartupStage::ProgramsRoot.check(Root::open(&programs_path))?;
+        StartupStage::FolderScope.check(Self::verify_scope(&local, &programs))?;
         Ok(Self {
             local,
             programs,
@@ -190,11 +221,16 @@ impl Roots {
         }
         let _ = point;
     }
-    fn legacy(&self) -> Result<()> {
+    fn legacy_diagnostic(&self) -> StartupResult<()> {
         // Defined known old NSIS current-user hints only; no assertion that all arbitrary
         // old selected destinations can be discovered. Never auto-adopt or uninstall them.
-        if self.local.dir.exact("GGE Manager")? || self.registration.legacy_present()? {
-            return Err(Error::Legacy);
+        // Same short-circuit order as the original legacy refusal: if the
+        // filesystem hint exists, never inspect a later registry location.
+        if StartupStage::LegacyFilesystem.check(self.local.dir.exact("GGE Manager"))? {
+            return Err(StartupStage::LegacyFilesystem.failure(Error::Legacy));
+        }
+        if self.registration.legacy_present_diagnostic()? {
+            return Err(StartupStage::LegacyRegistration.failure(Error::Legacy));
         }
         Ok(())
     }
@@ -206,18 +242,33 @@ impl Roots {
         )
     }
     fn absent_view(&self) -> Result<()> {
-        self.legacy()?;
-        if self.programs.dir.exact(SHORTCUT)? || self.registration.observe()?.is_some() {
-            return Err(Error::Conflict);
+        self.absent_diagnostic().map_err(StartupFailure::error)
+    }
+    fn absent_diagnostic(&self) -> StartupResult<()> {
+        self.legacy_diagnostic()?;
+        if StartupStage::ShortcutCollision.check(self.programs.dir.exact(SHORTCUT))? {
+            return Err(StartupStage::ShortcutCollision.failure(Error::Conflict));
+        }
+        if self.registration.observe_diagnostic()?.is_some() {
+            return Err(StartupStage::RegistryObservation.failure(Error::Conflict));
         }
         Ok(())
     }
     fn open(&self) -> Result<Option<Owned>> {
-        self.legacy()?;
-        let Some(root) = self.local.dir.open_dir(INSTALL_ROOT)? else {
-            self.absent_view()?;
+        self.open_diagnostic().map_err(StartupFailure::error)
+    }
+    fn open_diagnostic(&self) -> StartupResult<Option<Owned>> {
+        self.legacy_diagnostic()?;
+        let Some(root) = StartupStage::InstallRoot.check(self.local.dir.open_dir(INSTALL_ROOT))?
+        else {
+            self.absent_diagnostic()?;
             return Ok(None);
         };
+        StartupStage::OwnedJournal
+            .check(self.open_owned(root))
+            .map(Some)
+    }
+    fn open_owned(&self, root: Directory) -> Result<Owned> {
         let control = root.open_dir(CONTROL)?.ok_or(Error::Incomplete)?;
         let manager = root.open_dir(MANAGER)?.ok_or(Error::Incomplete)?;
         let maintenance = root.open_dir(MAINTENANCE)?.ok_or(Error::Incomplete)?;
@@ -247,7 +298,7 @@ impl Roots {
             digest,
         };
         result.verify(self)?;
-        Ok(Some(result))
+        Ok(result)
     }
     fn bootstrap(&self) -> Result<Owned> {
         self.absent_view()?;
@@ -794,11 +845,15 @@ impl Owned {
 }
 impl Session {
     fn inspect_with(&self, roots: &Roots) -> Result<Status> {
-        match roots.open()? {
-            None => self.status(roots, None),
+        self.inspect_diagnostic(roots)
+            .map_err(StartupFailure::error)
+    }
+    fn inspect_diagnostic(&self, roots: &Roots) -> StartupResult<Status> {
+        match roots.open_diagnostic()? {
+            None => StartupStage::Status.check(self.status(roots, None)),
             Some(owned) => {
-                let observed = owned.observe(roots)?;
-                self.status(roots, Some((&owned, &observed)))
+                let observed = StartupStage::OwnedObservation.check(owned.observe(roots))?;
+                StartupStage::Status.check(self.status(roots, Some((&owned, &observed))))
             }
         }
     }

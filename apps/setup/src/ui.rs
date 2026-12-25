@@ -5,9 +5,10 @@ use gpui::{
     A11ySubtreeBuilder, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId, Pixels,
 };
 use gpui::{
-    AccessibleAction, App, Bounds, Context, FocusHandle, KeyBinding, Role, SharedString, TaskExt,
-    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
+    AccessibleAction, App, Bounds, Context, FocusHandle, KeyBinding, Role, SharedString, Window,
+    WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
+use std::io::Write as _;
 struct Semantic<E> {
     element: E,
     disabled: bool,
@@ -238,9 +239,25 @@ impl Setup {
         self.notice = None;
         self.confirmation = None;
         let work = cx.background_executor().spawn(async move {
-            let session = Session::current()?;
-            let status = session.inspect()?;
-            Ok::<_, Error>((session, status))
+            match Session::startup() {
+                Ok((session, status)) => {
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "GGE_STARTUP role=setup stage=inspect result=ok code={}",
+                        status.startup_code()
+                    );
+                    Ok((session, status))
+                }
+                Err(failure) => {
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "GGE_STARTUP role=setup stage={} result=error code={}",
+                        failure.stage().code(),
+                        failure.code()
+                    );
+                    Err(failure.error())
+                }
+            }
         });
         cx.spawn(async move |entity, cx| {
             let result = work.await;
@@ -522,16 +539,32 @@ pub fn run() -> std::process::ExitCode {
         [arg] if arg == "--uninstall" => true,
         _ => return std::process::ExitCode::FAILURE,
     };
-    gpui::Application::with_platform(std::rc::Rc::new(
-        gpui_platform_windows::WindowsPlatform::new(false).expect("GPUI Windows platform"),
-    ))
-    .run(move |cx: &mut App| {
+    let Ok(platform) = gpui_platform_windows::WindowsPlatform::new(false) else {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "GGE_STARTUP role=setup stage=platform result=error"
+        );
+        return std::process::ExitCode::FAILURE;
+    };
+    let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+    let completed = opened.clone();
+    gpui::Application::with_platform(std::rc::Rc::new(platform)).run(move |cx: &mut App| {
+        // GPUI may start headless when its process window station is not
+        // interactive. A visible Setup must not report successful startup.
+        if cx.graphical_environment().is_none() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "GGE_STARTUP role=setup stage=windowing result=error"
+            );
+            cx.quit();
+            return;
+        }
         cx.bind_keys([
             KeyBinding::new("tab", TabNext, None),
             KeyBinding::new("shift-tab", TabPrevious, None),
         ]);
         let bounds = Bounds::centered(None, size(px(720.), px(670.)), cx);
-        cx.open_window(
+        let open = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(540.), px(480.))),
@@ -542,11 +575,33 @@ pub fn run() -> std::process::ExitCode {
                 ..Default::default()
             },
             move |window, cx| cx.new(|cx| Setup::new(window, cx, uninstall_requested)),
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
+        );
+        // The returned task finishes only after Window::new and the initial
+        // draw. Keep it alive, observe actual failure, and quit fail-closed.
+        cx.spawn(async move |cx| match open.await {
+            Ok(_) => {
+                completed.set(true);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "GGE_STARTUP role=setup stage=window result=ok"
+                );
+                cx.update(|app| app.activate(true));
+            }
+            Err(_) => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "GGE_STARTUP role=setup stage=window result=error"
+                );
+                cx.update(|app| app.quit());
+            }
+        })
+        .detach();
     });
-    std::process::ExitCode::SUCCESS
+    if opened.get() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
 }
 
 #[cfg(test)]

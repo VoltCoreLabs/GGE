@@ -5,6 +5,7 @@
 //! an isolation boundary; exact own values and parent names are re-observed pre/post.
 #![allow(unsafe_code)]
 use super::native::{NativeError, Result};
+use super::startup::{StartupFailure, StartupResult, StartupStage};
 use std::collections::BTreeMap;
 use std::path::Path;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -450,11 +451,14 @@ impl Registration {
     fn parent(&self, access: u32) -> Result<Parent> {
         Parent::open(&self.parents, access)
     }
-    pub fn legacy_present(&self) -> Result<bool> {
+    pub fn legacy_present_diagnostic(&self) -> StartupResult<bool> {
         if self.production {
-            let parent = self.parent(KEY_READ)?;
+            let parent = StartupStage::RegistryParent.check(self.parent(KEY_READ))?;
             for key in LEGACY {
-                if parent.open_leaf(key, KEY_READ)?.is_some() {
+                if StartupStage::LegacyRegistration
+                    .check(parent.open_leaf(key, KEY_READ))?
+                    .is_some()
+                {
                     return Ok(true);
                 }
             }
@@ -462,15 +466,21 @@ impl Registration {
         Ok(false)
     }
     pub fn observe(&self) -> Result<Option<Values>> {
-        let parent = self.parent(KEY_READ)?;
-        parent
-            .open_leaf(&self.leaf, KEY_READ)?
-            .map(|key| {
-                let values = key.observe()?;
-                parent.verify_leaf(&key, &self.leaf)?;
-                Ok(values)
-            })
-            .transpose()
+        self.observe_diagnostic().map_err(StartupFailure::error)
+    }
+    pub fn observe_diagnostic(&self) -> StartupResult<Option<Values>> {
+        let parent = StartupStage::RegistryParent.check(self.parent(KEY_READ))?;
+        let existing =
+            StartupStage::RegistryObservation.check(parent.open_leaf(&self.leaf, KEY_READ))?;
+        StartupStage::RegistryObservation.check(
+            existing
+                .map(|key| {
+                    let values = key.observe()?;
+                    parent.verify_leaf(&key, &self.leaf)?;
+                    Ok(values)
+                })
+                .transpose(),
+        )
     }
     /// Existing fixed parent and required leaf access before any Setup writes.
     /// Opening a parent for permission checks does not create or change a key.
@@ -642,6 +652,14 @@ mod tests {
             registration.observe(),
             Err(NativeError::Unavailable)
         ));
+        let diagnostic = match registration.observe_diagnostic() {
+            Err(failure) => failure,
+            Ok(_) => panic!("missing registry parent was not refused"),
+        };
+        assert_eq!(diagnostic.stage(), StartupStage::RegistryParent);
+        assert_eq!(diagnostic.code(), "unavailable");
+        assert_eq!(diagnostic.error(), NativeError::Unavailable);
+        assert!(parent.open_leaf(&missing, KEY_READ).unwrap().is_none());
         assert!(matches!(
             registration.check_mutation(false),
             Err(NativeError::Unavailable)

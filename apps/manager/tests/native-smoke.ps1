@@ -54,10 +54,10 @@ function Find-Id($root,[string]$id,[string]$name='',$role=$null){
 }
 $process=$null
 $startupLog=$null
+$smokeFailed=$false
 $diag=@{MaxRoots=0;Polls=0;Stale=0}
 function Assert-OwnProcess {
-    $process.Refresh()
-    if($process.HasExited -or $process.MainModule.FileName -ine $binary.FullName){throw 'Owned native Manager process exited or identity changed.'}
+    Assert-GgeUiaProcess $process $binary.FullName
 }
 function Wait-Receipt([bool]$english,[int]$seconds,[long]$expectedHwnd=0){
     $timer=[Diagnostics.Stopwatch]::StartNew()
@@ -93,6 +93,7 @@ function Wait-Receipt([bool]$english,[int]$seconds,[long]$expectedHwnd=0){
 try{
     $startupLog=New-GgeUiaStartupLog ([IO.Path]::GetTempPath())
     $process=Start-Process -FilePath $binary.FullName -PassThru -WindowStyle Normal -RedirectStandardError $startupLog.Stderr
+    Assert-OwnProcess
     $initial=Wait-Receipt $false 35
     if($ExerciseLanguage){
         Assert-OwnProcess
@@ -108,17 +109,15 @@ try{
     if((Get-FileHash -LiteralPath $binary.FullName -Algorithm SHA256).Hash -cne $sha){throw 'Manager EXE changed during smoke.'}
     Write-Output "PASS native GPUI Manager launch; exact version=$version; disconnected=true gameInstallDisabled=true localPresetInvokes=0 polls=$($diag.Polls) maxOwnedRoots=$($diag.MaxRoots) sha256=$sha"
 }catch{
+    $smokeFailed=$true
     Show-GgeUiaStartupLog $startupLog
     throw
 }finally{
-    if($null -ne $process){
-        try{
-            $process.Refresh()
-            if(!$process.HasExited){
-                if($process.MainModule.FileName -ine $binary.FullName){throw 'Owned process identity changed; refusing termination.'}
-                $process.Kill();if(!$process.WaitForExit(5000)){throw 'Owned Manager did not exit.'}
-            }
-        }finally{$process.Dispose()}
+    try{
+        Stop-GgeUiaProcess $process $binary.FullName
+        Remove-GgeUiaStartupLog $startupLog
+    }catch{
+        if(!$smokeFailed){throw}
+        Write-Warning "Owned Manager cleanup refused: $($_.Exception.GetType().FullName). Original proof failure retained."
     }
-    Remove-GgeUiaStartupLog $startupLog
 }

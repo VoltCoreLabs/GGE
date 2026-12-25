@@ -142,6 +142,7 @@ $script:setupPath=$null
 $script:setupStartupLog=$null
 $script:setupHwnd=[long]0
 $script:managerProcess=$null
+$script:smokeFailed=$false
 $timer=[Diagnostics.Stopwatch]::StartNew()
 function Budget {if($timer.Elapsed.TotalSeconds -gt 420){throw 'Native Setup fixture exceeded its bounded hosted time.'}}
 function ExactHash([string]$Path,[string]$Expected){
@@ -391,24 +392,10 @@ function SameProfile($before){
     if($before.Count -ne $after.Count -or [string]::Join([Environment]::NewLine,$before) -cne [string]::Join([Environment]::NewLine,$after)){throw 'Setup changed existing profile/cache data.'}
 }
 function Assert-Process($process,[string]$path){
-    $process.Refresh()
-    if($process.HasExited){throw "Owned process exited prematurely ($($process.ExitCode))."}
-    if($process.MainModule.FileName -ine $path){throw 'Owned process identity mismatch.'}
+    Assert-GgeUiaProcess $process $path
 }
 function Stop-Owned($process,[string]$path){
-    if($null -eq $process){return}
-    try{
-        $process.Refresh()
-        if(!$process.HasExited){
-            if($process.MainModule.FileName -ine $path){throw 'Refuse termination of substituted PID.'}
-            [void]$process.CloseMainWindow()
-            if(!$process.WaitForExit(5000)){
-                if($process.MainModule.FileName -ine $path){throw 'Refuse termination of substituted PID.'}
-                $process.Kill()
-                if(!$process.WaitForExit(5000)){throw 'Owned process failed to exit.'}
-            }
-        }
-    }finally{$process.Dispose()}
+    Stop-GgeUiaProcess $process $path -Graceful
 }
 function Start-Setup([string]$path,[switch]$Uninstall){
     if($null -ne $script:setupProcess){Stop-Owned $script:setupProcess $script:setupPath;$script:setupProcess=$null}
@@ -420,6 +407,10 @@ function Start-Setup([string]$path,[switch]$Uninstall){
     $script:setupStartupLog=New-GgeUiaStartupLog $temp.FullName
     if($Uninstall){$script:setupProcess=Start-Process -FilePath $path -ArgumentList '--uninstall' -PassThru -RedirectStandardError $script:setupStartupLog.Stderr}
     else{$script:setupProcess=Start-Process -FilePath $path -PassThru -RedirectStandardError $script:setupStartupLog.Stderr}
+    # Actual fresh Setup/Maintenance process, not loader module enumeration.
+    # Compare against a different real release image and require exact native
+    # path mismatch as well as renewed positive same-handle observation.
+    Assert-GgeUiaImageWitness $script:setupProcess $path $manager.FullName
 }
 function IdCondition([string]$id){
     return [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$id)
@@ -534,7 +525,24 @@ function Launch-Installed{
         Budget;Assert-Process $script:setupProcess $script:setupPath
         $matches=@(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($script:setupProcess.Id)" | Where-Object { $_.ExecutablePath -ieq $installedManager })
         if($matches.Count -gt 1){throw 'Ambiguous installed Manager child.'}
-        if($matches.Count -eq 1){$script:managerProcess=Get-Process -Id $matches[0].ProcessId;break}
+        if($matches.Count -eq 1){
+            # Bind the direct child to its retained native process object
+            # immediately, and re-observe the same parent/PID/exe/creation
+            # while held before allowing UIA or any cleanup authority.
+            $observed=$matches[0]
+            $candidate=Get-Process -Id $observed.ProcessId -ErrorAction Stop
+            try{
+                Assert-GgeUiaProcess $candidate $installedManager
+                Assert-Process $script:setupProcess $script:setupPath
+                $again=@(Get-CimInstance Win32_Process -Filter "ProcessId=$($candidate.Id)" |
+                    Where-Object { $_.ParentProcessId -eq $script:setupProcess.Id -and $_.ExecutablePath -ieq $installedManager -and
+                        $null -ne $_.CreationDate -and $_.CreationDate -eq $observed.CreationDate })
+                if($again.Count -ne 1){throw 'Exact Setup-launched child identity changed while binding.'}
+                Assert-GgeUiaProcess $candidate $installedManager
+                $script:managerProcess=$candidate;$candidate=$null
+            }finally{if($null -ne $candidate){$candidate.Dispose()}}
+            break
+        }
         Start-Sleep -Milliseconds 200
     }while($deadline.Elapsed.TotalSeconds -lt 30)
     if($null -eq $script:managerProcess){throw 'Setup Launch Manager did not create its exact installed child.'}
@@ -655,12 +663,23 @@ try{
         Remove-ArpWitness;Remove-FixtureSentinels
     }
 }catch{
+    $script:smokeFailed=$true
     Show-GgeUiaStartupLog $script:setupStartupLog
     throw
 }finally{
-    if($null -ne $script:managerProcess){Stop-Owned $script:managerProcess $installedManager}
-    if($null -ne $script:setupProcess){Stop-Owned $script:setupProcess $script:setupPath}
-    Remove-GgeUiaStartupLog $script:setupStartupLog
+    try{
+        try{
+            if($null -ne $script:managerProcess){Stop-Owned $script:managerProcess $installedManager}
+        }finally{
+            if($null -ne $script:setupProcess){Stop-Owned $script:setupProcess $script:setupPath}
+        }
+        Remove-GgeUiaStartupLog $script:setupStartupLog
+    }catch{
+        # Never mask an existing proof failure or kill an uncertain process.
+        # Preserve its bounded startup log and fixture data for diagnosis.
+        if(!$script:smokeFailed){throw}
+        Write-Warning "Owned Setup cleanup refused: $($_.Exception.GetType().FullName). Original proof failure retained."
+    }
     # If verification fails, preserve incomplete journal/payload/registry data for diagnosis.
     # No force-delete of arbitrary or partially owned artifacts; hosted runner is disposable.
 }

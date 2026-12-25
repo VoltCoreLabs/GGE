@@ -5,8 +5,142 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+public sealed class GgeProcessImageMismatchException : InvalidOperationException {
+    public GgeProcessImageMismatchException() : base("Owned process image identity mismatch.") {}
+}
 public static class GgeOwnedNativeWindows {
+    // Process.MainModule enumerates loader modules and can be null immediately
+    // after CreateProcess. Query the actual retained process object instead.
+    private sealed class ProcessBinding {
+        internal readonly SafeProcessHandle Handle;
+        internal readonly uint Pid;
+        internal ProcessBinding(Process process) {
+            Handle = process.SafeHandle;
+            Pid = checked((uint)process.Id);
+            if (Handle.IsClosed || Handle.IsInvalid || Pid == 0)
+                throw new InvalidOperationException("Invalid retained process object.");
+        }
+    }
+    private static readonly ConditionalWeakTable<Process, ProcessBinding> Bindings =
+        new ConditionalWeakTable<Process, ProcessBinding>();
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern uint GetProcessId(SafeProcessHandle process);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern uint WaitForSingleObject(SafeProcessHandle handle, uint milliseconds);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags,
+        StringBuilder image, ref uint length);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetExitCodeProcess(SafeProcessHandle process, out uint exitCode);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TerminateProcess(SafeProcessHandle process, uint exitCode);
+    [DllImport("user32.dll", ExactSpelling=true, SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessageW(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
+    private static ProcessBinding Bind(Process process) {
+        if (process == null) throw new ArgumentNullException("process");
+        return Bindings.GetValue(process, p => new ProcessBinding(p));
+    }
+    private static bool WaitExited(ProcessBinding binding, uint milliseconds) {
+        uint result = WaitForSingleObject(binding.Handle, milliseconds);
+        if (result == 0) return true;             // WAIT_OBJECT_0, actual exit
+        if (result == 258) return false;          // WAIT_TIMEOUT, still alive
+        throw new Win32Exception(Marshal.GetLastWin32Error(), "Retained process wait failed.");
+    }
+    private static void VerifyPid(ProcessBinding binding) {
+        uint actual = GetProcessId(binding.Handle);
+        if (actual == 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "Retained process PID unavailable.");
+        if (actual != binding.Pid) throw new InvalidOperationException("Retained process PID changed.");
+    }
+    // False means the actual retained process has exited. It is not a
+    // successful identity receipt. A mismatch/denial is never pending.
+    public static bool ObserveOwnedProcess(Process process, string expectedPath) {
+        if (String.IsNullOrEmpty(expectedPath) || expectedPath.Length >= 32768 || !System.IO.Path.IsPathFullyQualified(expectedPath))
+            throw new ArgumentException("Expected full process image path.");
+        ProcessBinding binding = Bind(process);
+        Stopwatch clock = Stopwatch.StartNew();
+        while (true) {
+            if (WaitExited(binding, 0)) return false;
+            VerifyPid(binding);
+            StringBuilder image = new StringBuilder(32768);
+            uint length = (uint)image.Capacity;
+            bool available = QueryFullProcessImageNameW(binding.Handle, 0, image, ref length);
+            int error = available ? 0 : Marshal.GetLastWin32Error();
+            if (WaitExited(binding, 0)) return false;
+            if (available) {
+                if (length == 0 || length >= image.Capacity || image.Length != length)
+                    throw new InvalidOperationException("Malformed native process image path.");
+                if (!String.Equals(image.ToString(), expectedPath, StringComparison.OrdinalIgnoreCase))
+                    throw new GgeProcessImageMismatchException();
+                VerifyPid(binding);
+                return true;
+            }
+            // Only explicit temporary native errors get a short bounded
+            // observation within the existing smoke deadline. Access denied,
+            // invalid handle, path mismatch and every other result fail closed.
+            if ((error == 21 || error == 299 || error == 1237) && clock.ElapsedMilliseconds < 475) {
+                Thread.Sleep(25);
+                continue;
+            }
+            throw new Win32Exception(error, "Exact native process image query refused.");
+        }
+    }
+    public static uint RetainedExitCode(Process process) {
+        ProcessBinding binding = Bind(process);
+        if (!WaitExited(binding, 0))
+            throw new InvalidOperationException("Retained process has not exited.");
+        uint code;
+        if (!GetExitCodeProcess(binding.Handle, out code))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Retained process exit code unavailable.");
+        return code;
+    }
+    public static bool WaitOwnedExit(Process process, string expectedPath, uint milliseconds) {
+        ProcessBinding binding = Bind(process);
+        if (!ObserveOwnedProcess(process, expectedPath)) return true;
+        return WaitExited(binding, milliseconds);
+    }
+    // Graceful close only for a unique actual visible owned top-level HWND.
+    // No focus, input synthesis, process-name search or foreign window action.
+    public static void RequestOwnedClose(Process process, string expectedPath) {
+        if (!ObserveOwnedProcess(process, expectedPath)) return;
+        ProcessBinding binding = Bind(process);
+        IntPtr selected = IntPtr.Zero;
+        foreach (IntPtr hwnd in Exact(binding.Pid)) {
+            if (!IsWindowVisible(hwnd)) continue;
+            if (selected != IntPtr.Zero) return; // ambiguous; exact handle cleanup below
+            selected = hwnd;
+        }
+        if (selected == IntPtr.Zero || !Owns(selected, binding.Pid) ||
+            !ObserveOwnedProcess(process, expectedPath)) return;
+        if (!Owns(selected, binding.Pid) || !IsWindowVisible(selected)) return;
+        if (!PostMessageW(selected, 0x0010, IntPtr.Zero, IntPtr.Zero)) {
+            int error = Marshal.GetLastWin32Error();
+            if (WaitExited(binding, 0) || !Owns(selected, binding.Pid)) return;
+            throw new Win32Exception(error, "Owned window close request failed.");
+        }
+    }
+    // Terminate only the same verified retained native handle, never reopen
+    // a process by PID/name or act on an unverified image.
+    public static void TerminateOwnedProcess(Process process, string expectedPath) {
+        if (!ObserveOwnedProcess(process, expectedPath)) return;
+        ProcessBinding binding = Bind(process);
+        if (!TerminateProcess(binding.Handle, 1)) {
+            int error = Marshal.GetLastWin32Error();
+            if (WaitExited(binding, 0)) return;
+            throw new Win32Exception(error, "Exact owned process termination failed.");
+        }
+        if (!WaitExited(binding, 5000))
+            throw new InvalidOperationException("Owned process failed to exit after exact handle termination.");
+    }
     private delegate bool EnumProc(IntPtr hwnd, IntPtr param);
     [DllImport("user32.dll", SetLastError=true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -35,9 +169,33 @@ public static class GgeOwnedNativeWindows {
 '@
 # Shared only by the genuine owned Setup/Manager smoke tests.
 function Assert-GgeUiaProcess($process,[string]$path){
-    $process.Refresh()
-    if($process.HasExited){throw "Owned process exited prematurely ($($process.ExitCode))."}
-    if($process.MainModule.FileName -ine $path){throw 'Owned process identity mismatch.'}
+    if(![GgeOwnedNativeWindows]::ObserveOwnedProcess($process,$path)){
+        throw "Owned retained native process exited prematurely (exit $([GgeOwnedNativeWindows]::RetainedExitCode($process)))."
+    }
+}
+function Assert-GgeUiaImageWitness($process,[string]$path,[string]$wrongPath){
+    Assert-GgeUiaProcess $process $path
+    $refused=$false
+    try{[void][GgeOwnedNativeWindows]::ObserveOwnedProcess($process,$wrongPath)}
+    catch{
+        if($_.Exception.InnerException -isnot [GgeProcessImageMismatchException]){throw}
+        $refused=$true
+    }
+    if(!$refused){throw 'Actual retained process image wrong-path refusal not proven.'}
+    Assert-GgeUiaProcess $process $path
+    Write-Host 'PASS actual retained native process image identity and wrong-path refusal.'
+}
+function Stop-GgeUiaProcess($process,[string]$path,[switch]$Graceful){
+    if($null -eq $process){return}
+    try{
+        if(![GgeOwnedNativeWindows]::ObserveOwnedProcess($process,$path)){return}
+        if($Graceful){
+            [GgeOwnedNativeWindows]::RequestOwnedClose($process,$path)
+            if([GgeOwnedNativeWindows]::WaitOwnedExit($process,$path,5000)){return}
+        }
+        [GgeOwnedNativeWindows]::TerminateOwnedProcess($process,$path)
+        if([GgeOwnedNativeWindows]::ObserveOwnedProcess($process,$path)){throw 'Owned retained process is still alive after cleanup.'}
+    }finally{$process.Dispose()}
 }
 # Exact already-owned visible top-level window, no inferred candidate.
 function Get-OwnedUiaRoots($process,[string]$path,[long]$expectedHwnd=0){

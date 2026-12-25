@@ -50,6 +50,7 @@ $peerErr = Join-Path $work 'peer.stderr.txt'
 $manager = $null
 $peer = $null
 $startupLog=$null
+$smokeFailed=$false
 $group = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Group)
 $button = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)
 $desc = [Windows.Automation.TreeScope]::Descendants
@@ -59,21 +60,10 @@ $locales = @(
 )
 $diag = @{Polls=0; Document=$false; MaxRoots=0; Stale=0}
 function Assert-OwnProcess($process,$binary) {
-    $process.Refresh()
-    if ($process.HasExited) { throw "Owned $($binary.Name) exited before proof (exit $($process.ExitCode))." }
-    if ($process.MainModule.FileName -ine $binary.FullName) { throw "Owned process identity mismatch for $($binary.Name)." }
+    Assert-GgeUiaProcess $process $binary.FullName
 }
 function Stop-OwnProcess($process,$binary) {
-    if ($null -eq $process) {return}
-    try {
-        $process.Refresh()
-        if (!$process.HasExited) {
-            if ($process.MainModule.FileName -ine $binary.FullName) {throw 'Process identity changed; refusing termination.'}
-            # The Process object belongs to the exact child launched below, not a name/PID search.
-            $process.Kill()
-            if (!$process.WaitForExit(5000)) {throw 'Owned process did not exit after bounded termination.'}
-        }
-    } finally { $process.Dispose() }
+    Stop-GgeUiaProcess $process $binary.FullName
 }
 function Wait-PeerReady {
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -205,10 +195,12 @@ function Invoke-Once($view,[string]$action) {
 }
 try {
     $peer=Start-Process -FilePath $peerBinary.FullName -ArgumentList @('--ipc-owned','--warp') -PassThru -WindowStyle Hidden -RedirectStandardOutput $peerOut -RedirectStandardError $peerErr
+    Assert-OwnProcess $peer $peerBinary
     Wait-PeerReady
     # No local preset commands or game discovery are invoked. Native GUI requires no browser profile.
     $startupLog=New-GgeUiaStartupLog $work
     $manager=Start-Process -FilePath $managerBinary.FullName -PassThru -WindowStyle Normal -RedirectStandardError $startupLog.Stderr
+    Assert-OwnProcess $manager $managerBinary
     $initial=Wait-Phase 'initial' 30
     Invoke-Once $initial 'Connect'
     $connected=Wait-Phase 'connected' 35 $initial.Hwnd $initial.Locale
@@ -220,18 +212,24 @@ try {
         (Get-FileHash -LiteralPath $peerBinary.FullName -Algorithm SHA256).Hash -cne $peerHash) {throw 'Built executable changed during smoke.'}
     Write-Output "PASS owned live native GPUI Manager UIA: driver=warp scope=owned_harness locale=$($initial.Locale) connect=1 reset=1 resetEffect=G01 disconnect=1 session=$($connected.Session) expectedRevision=0 runtimeRevision=1 requestId=$($acknowledged.Request) frameId=$($acknowledged.Frame) effectsApplied=false disconnected=true gameDisconnected=true localPresetInvokes=0 installedManager=$($InstalledManager.IsPresent) documentSeen=$($diag.Document) polls=$($diag.Polls) managerSha256=$managerHash harnessSha256=$peerHash"
 } catch {
+    $smokeFailed=$true
     Show-GgeUiaStartupLog $startupLog
     throw
 } finally {
-    # Keep cleanup separate: even if one owned child fails to stop, try only the other
-    # explicitly started child. Do not query or kill arbitrary processes/launcher names.
-    try {Stop-OwnProcess $manager $managerBinary} finally {Stop-OwnProcess $peer $peerBinary}
-    Remove-GgeUiaStartupLog $startupLog
-    $actual=Get-Item -LiteralPath $work -ErrorAction SilentlyContinue
-    if ($null -ne $actual -and $actual.PSIsContainer -and $actual.FullName -ceq $work -and $actual.Parent.FullName -ieq $temp.FullName.TrimEnd('\') -and ($actual.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
-        for ($i=0; $i -lt 6; $i++) {
-            try {Remove-Item -LiteralPath $actual.FullName -Recurse -Force -ErrorAction Stop;break}
-            catch {if ($i -eq 5) {Write-Warning 'Only the unique live smoke temp root was busy and left in place.'};Start-Sleep -Milliseconds 300}
+    try{
+        # Keep cleanup separate: even if one owned child fails to stop, try only the other
+        # explicitly started child. Do not query or kill arbitrary processes/launcher names.
+        try {Stop-OwnProcess $manager $managerBinary} finally {Stop-OwnProcess $peer $peerBinary}
+        Remove-GgeUiaStartupLog $startupLog
+        $actual=Get-Item -LiteralPath $work -ErrorAction SilentlyContinue
+        if ($null -ne $actual -and $actual.PSIsContainer -and $actual.FullName -ceq $work -and $actual.Parent.FullName -ieq $temp.FullName.TrimEnd('\') -and ($actual.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+            for ($i=0; $i -lt 6; $i++) {
+                try {Remove-Item -LiteralPath $actual.FullName -Recurse -Force -ErrorAction Stop;break}
+                catch {if ($i -eq 5) {Write-Warning 'Only the unique live smoke temp root was busy and left in place.'};Start-Sleep -Milliseconds 300}
+            }
         }
+    }catch{
+        if(!$smokeFailed){throw}
+        Write-Warning "Owned live smoke cleanup refused: $($_.Exception.GetType().FullName). Original proof failure retained."
     }
 }

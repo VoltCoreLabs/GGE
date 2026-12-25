@@ -1,0 +1,2556 @@
+//! Provisional native executor for explicitly owned D3D11 compute/fullscreen graphs.
+//! It bridges the checked CPU all-port session to actual typed views and the
+//! scoped P01.4 guard. No external process, game, runtime shader compilation,
+//! implicit resolve, arbitrary subresource alias, or GPU-completion claim.
+use crate::{
+    pass_state::{Bindings, Compute, Graphics, PassError, PassOutcome, PassScope, Range, Shader},
+    resources::{ArenaError, NativeView, OwnedResources, ResourceSet, Ticket},
+};
+use gge_core::{
+    execution_plan::{
+        BackingId, CheckedExecutionPlan, Content, ExecutionError, ExecutionSession, ExportReceipt,
+        FrameBinding, FrameReceipt, GraphEpoch, HistoryLink, PlanId, PlannedPass, PlannedPort,
+        PortRole, RunError,
+    },
+    frame_graph::{
+        Domain, Format, MAX_PASSES, MAX_PORTS_PER_PASS, MAX_RESOURCES, PassId, ResourceId, Shape,
+        Storage,
+    },
+};
+use windows::{
+    Win32::{
+        Foundation::RECT,
+        Graphics::{
+            Direct3D::{D3D_SRV_DIMENSION_BUFFER, D3D_SRV_DIMENSION_TEXTURE2D},
+            Direct3D11::*,
+            Dxgi::Common::*,
+        },
+    },
+    core::{IUnknown, Interface},
+};
+
+mod cloud_temporal;
+mod contact;
+mod fog;
+mod g01_display;
+mod profiling;
+pub use cloud_temporal::{
+    CLOUD_RESOLVE_BYTES, CLOUD_VOLUME_BYTES, CloudCamera, CloudControlError, CloudRecipe,
+    CloudTemporalConstants,
+};
+pub use profiling::{
+    GraphProfiler, JointDiffusePoll, JointDiffuseProfiler, JointDiffuseReceipt, JointDiffuseStage,
+    ProfileError, ProfileSubmission, ProfiledFrame, SelectedCoverage, SelectedEffect,
+    SelectedGraphProfiler, SelectedProfiledFrame,
+};
+mod gi;
+pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe};
+mod weather;
+pub use weather::{WEATHER_CONSTANT_BYTES, WeatherConstants, WeatherControlError, WeatherRecipe};
+mod water;
+pub use water::{WATER_CONSTANT_BYTES, WaterConstants, WaterControlError, WaterRecipe};
+mod material;
+pub use material::{
+    MATERIAL_CONSTANT_BYTES, MaterialConstants, MaterialControlError, MaterialRecipe,
+};
+mod cloud_shadow;
+pub use cloud_shadow::{
+    CLOUD_SHADOW_RECEIVER_BYTES, CLOUD_SHADOW_VOLUME_BYTES, CloudShadowConstants,
+    CloudShadowControlError, CloudShadowRecipe,
+};
+
+// Qualified for both FL11.0 and FL11.1. More than eight simultaneous UAVs,
+// additional UAV slots and MSAA need distinct reviewed native recipes.
+const COMPUTE_OUTPUTS: usize = D3D11_PS_CS_UAV_REGISTER_COUNT as usize;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GraphError {
+    Logical(ExecutionError),
+    Guard(PassError),
+    Arena(ArenaError),
+    Native(i32),
+    InvalidRecipe(PlanId, PassId),
+    InvalidWaterControls(PlanId, PassId),
+    RecipeCount,
+    BindingCount,
+    BindingRole(ResourceId),
+    ForeignEpoch(ResourceId),
+    ForeignDevice(ResourceId),
+    NativeView(ResourceId),
+    UnsupportedShape(ResourceId),
+    MissingArena,
+    ForeignArena,
+    DispatchOverflow,
+    DrawOverflow,
+    UnexpectedBypass,
+    /// The exact owned G07 controls were not uploaded for this submission.
+    InvalidFogControls(PlanId, PassId),
+    /// Exact owned G11 controls were not uploaded for this submission.
+    InvalidWeatherControls(PlanId, PassId),
+    StaleMaterialControls(PlanId),
+    /// Exact owned G08 volume and receiver controls not uploaded for this submission.
+    InvalidCloudShadowControls(PlanId, PassId),
+    StaleCloudTemporalControls(PlanId),
+    CombinedCloudMismatch(PlanId, PassId),
+    ProfilingSchedule,
+}
+impl From<ExecutionError> for GraphError {
+    fn from(e: ExecutionError) -> Self {
+        Self::Logical(e)
+    }
+}
+impl From<PassError> for GraphError {
+    fn from(e: PassError) -> Self {
+        Self::Guard(e)
+    }
+}
+impl From<ArenaError> for GraphError {
+    fn from(e: ArenaError) -> Self {
+        Self::Arena(e)
+    }
+}
+fn native<T>(result: windows::core::Result<T>) -> Result<T, GraphError> {
+    result.map_err(|e| GraphError::Native(e.code().0))
+}
+fn identity<T: Interface>(value: &T) -> Result<IUnknown, GraphError> {
+    native(value.cast())
+}
+fn same<A: Interface, B: Interface>(a: &A, b: &B) -> Result<bool, GraphError> {
+    Ok(identity(a)?.as_raw() == identity(b)?.as_raw())
+}
+
+/// One pre-registered trusted SM5 compute recipe, with ordered graph reads in
+/// t0.. and writes in u0... The supplied shader/linkage/CB/sampler data must
+/// correspond exactly to that plan/pass and cover every declared output pixel.
+/// The owned adapter attests this separately; a COM shader object is not proof
+/// of trusted bytecode, group shape, complete writes or resource semantics.
+#[derive(Clone, Copy)]
+pub struct ComputeRecipe<'a> {
+    pub plan: PlanId,
+    pub pass: PassId,
+    pub shader: &'a ID3D11ComputeShader,
+    pub classes: &'a [Option<ID3D11ClassInstance>],
+    pub constants: &'a [Option<ID3D11Buffer>],
+    pub samplers: &'a [Option<ID3D11SamplerState>],
+    pub threads: [u32; 2],
+}
+/// Trusted fullscreen writer. The first `vertex_reads` declared graph read
+/// ports bind to VS t0..; the rest bind to PS t0... Color writes bind ordered
+/// RTVs, with an optional last D32 depth-family write. All outputs are full
+/// overwrite (fixed no blend, full viewport/scissor, always-write D32 depth).
+/// Composition must be in the shader using separate declared SRVs; no in-place
+/// blend/load of a logically uninitialized graph target, discard, geometry or MSAA.
+#[derive(Clone, Copy)]
+pub struct GraphicsRecipe<'a> {
+    pub plan: PlanId,
+    pub pass: PassId,
+    pub vertex: &'a ID3D11VertexShader,
+    pub vertex_classes: &'a [Option<ID3D11ClassInstance>],
+    pub vertex_constants: &'a [Option<ID3D11Buffer>],
+    pub vertex_samplers: &'a [Option<ID3D11SamplerState>],
+    pub vertex_reads: usize,
+    pub pixel: &'a ID3D11PixelShader,
+    pub pixel_classes: &'a [Option<ID3D11ClassInstance>],
+    pub pixel_constants: &'a [Option<ID3D11Buffer>],
+    pub pixel_samplers: &'a [Option<ID3D11SamplerState>],
+}
+#[derive(Clone, Copy)]
+pub enum PassRecipe<'a> {
+    Compute(ComputeRecipe<'a>),
+    /// Existing verified histogram: t0 qualified HDR, u0 exact private typed
+    /// bins. Guard clears the whole admitted buffer before the actual dispatch.
+    LuminanceHistogram(ComputeRecipe<'a>),
+    /// Existing reset/adapt meter: typed bins t0, optional prior meter t1,
+    /// exact 1x1 new meter u0. One verified 1x1 dispatch.
+    ExposureResolve(ComputeRecipe<'a>),
+    /// Exact current pre-HUD preview from its actual qualified HDR and next meter.
+    ExposurePreview(GraphicsRecipe<'a>),
+    /// Explicit separately encoded HUD over that exact current pre-HUD preview.
+    HudComposite(GraphicsRecipe<'a>),
+    /// Exact owned G02 metric reconstruction/gather, depth+normal -> factor+position.
+    AmbientOcclusionGather(ComputeRecipe<'a>),
+    /// Exact cold/warm G02 temporal resolve, including explicit null optional tail.
+    AmbientOcclusionResolve(ComputeRecipe<'a>),
+    /// Explicit owned HDR and diffuse ambient contribution, resolved AO only.
+    AmbientOcclusionComposite(ComputeRecipe<'a>),
+    /// Exact owned SSR geometry: normal/motion/material MRT and final D32.
+    ReflectionGeometry(GraphicsRecipe<'a>),
+    /// Explicit current geometry/material/base to fresh reflection + hit history.
+    ReflectionTrace(ComputeRecipe<'a>),
+    /// Cold/warm dual receiver+hit, paired history with fixed optional slots.
+    ReflectionResolve(ComputeRecipe<'a>),
+    /// Same explicit original base/material and actual resolved reflection only.
+    ReflectionComposite(ComputeRecipe<'a>),
+    /// Exact owned diffuse geometry: normal/motion/albedo MRT and final D32.
+    DiffuseGeometry(GraphicsRecipe<'a>),
+    /// Exact bounded direct-only bounce and separate visible sky gathering.
+    DiffuseGather(ComputeRecipe<'a>),
+    /// Independent cold/warm bounce and sky lane history with exact shared geometry.
+    DiffuseResolve(ComputeRecipe<'a>),
+    /// Explicit original base plus both resolved lanes from the same resolve.
+    DiffuseComposite(ComputeRecipe<'a>),
+    /// Exact owned G07 fog with privately uploaded submission-stamped controls.
+    FogVolume(FogRecipe<'a>),
+    /// Exact owned receiver/caster D32/normal/motion/mask MRT geometry.
+    ContactGeometry(GraphicsRecipe<'a>),
+    /// Exact directional contact shadow trace using known direct component.
+    ContactTrace(ComputeRecipe<'a>),
+    /// Exact dual receiver/blocker cold/warm temporal resolve.
+    ContactResolve(ComputeRecipe<'a>),
+    /// Direct-only attenuation, same original, direct/mask and resolved shadow.
+    ContactComposite(ComputeRecipe<'a>),
+    /// Exact owned G11 separated component light with private stamped controls.
+    WeatherLight(WeatherRecipe<'a>),
+    /// Exact owned water/wetness dual optical rays and known diffuse.
+    WaterWetness(WaterRecipe<'a>),
+    /// Exact material lighting with private validated native b0 per submission.
+    MaterialLighting(MaterialRecipe<'a>),
+    /// Exact G08 ground-to-sun cloud field; actual sparse t2..6/u2..4 only.
+    CloudShadow(CloudShadowRecipe<'a>),
+    /// Exact owned current cloud volume march (scatter and optical geometry).
+    CloudTemporalMarch(CloudRecipe<'a>),
+    /// Exact same current volume, qualified cold/warm ray-cloud history resolve.
+    CloudTemporalResolve(CloudRecipe<'a>),
+    Fullscreen(GraphicsRecipe<'a>),
+}
+impl PassRecipe<'_> {
+    fn key(self) -> (PlanId, PassId) {
+        match self {
+            Self::MaterialLighting(r) => (r.plan, r.pass),
+            Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
+            Self::Compute(r)
+            | Self::LuminanceHistogram(r)
+            | Self::ExposureResolve(r)
+            | Self::AmbientOcclusionGather(r)
+            | Self::AmbientOcclusionResolve(r)
+            | Self::AmbientOcclusionComposite(r)
+            | Self::ReflectionTrace(r)
+            | Self::ReflectionResolve(r)
+            | Self::ReflectionComposite(r)
+            | Self::DiffuseGather(r)
+            | Self::DiffuseResolve(r)
+            | Self::DiffuseComposite(r)
+            | Self::ContactTrace(r)
+            | Self::ContactResolve(r)
+            | Self::ContactComposite(r) => (r.plan, r.pass),
+            Self::WaterWetness(r) => (r.plan, r.pass),
+            Self::Fullscreen(r)
+            | Self::ExposurePreview(r)
+            | Self::HudComposite(r)
+            | Self::ReflectionGeometry(r)
+            | Self::DiffuseGeometry(r)
+            | Self::ContactGeometry(r) => (r.plan, r.pass),
+            Self::FogVolume(r) => (r.plan, r.pass),
+            Self::WeatherLight(r) => (r.plan, r.pass),
+            Self::CloudShadow(r) => (r.plan, r.pass),
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum Recipe<'a> {
+    Compute {
+        recipe: ComputeRecipe<'a>,
+        groups: [u32; 3],
+        clear_histogram: bool,
+        null_read_tail: usize,
+    },
+    Fullscreen {
+        recipe: GraphicsRecipe<'a>,
+        extent: [u32; 2],
+        color_writes: usize,
+        depth_write: bool,
+    },
+}
+impl Recipe<'_> {
+    fn key(self) -> (PlanId, PassId) {
+        match self {
+            Self::Compute { recipe, .. } => (recipe.plan, recipe.pass),
+            Self::Fullscreen { recipe, .. } => (recipe.plan, recipe.pass),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RequiredView {
+    Read,
+    Uav,
+    Rtv,
+    Dsv,
+}
+const COLOR_OUTPUTS: usize = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT as usize;
+/// Ordinary, private same-device textures only. Input and ExternalOutput
+/// are explicit producer/consumer loans, not shared-handle imports. Arena
+/// resources use the actual generation-checked P01.4 ticket.
+#[derive(Clone, Copy)]
+pub enum Source<'a> {
+    Input {
+        texture: &'a ID3D11Texture2D,
+        srv: &'a ID3D11ShaderResourceView,
+        producer_epoch: GraphEpoch,
+        producer_submission: u64,
+    },
+    Arena {
+        ticket: Ticket,
+    },
+    ExternalOutput {
+        texture: &'a ID3D11Texture2D,
+        srv: &'a ID3D11ShaderResourceView,
+        uav: &'a ID3D11UnorderedAccessView,
+        epoch: GraphEpoch,
+    },
+    ExternalColor {
+        texture: &'a ID3D11Texture2D,
+        srv: &'a ID3D11ShaderResourceView,
+        rtv: &'a ID3D11RenderTargetView,
+        epoch: GraphEpoch,
+    },
+    ExternalDepth {
+        texture: &'a ID3D11Texture2D,
+        srv: &'a ID3D11ShaderResourceView,
+        dsv: &'a ID3D11DepthStencilView,
+        epoch: GraphEpoch,
+    },
+}
+#[derive(Clone, Copy)]
+pub struct NativeBinding<'a> {
+    pub id: ResourceId,
+    pub declared_backing: Option<u64>,
+    pub source: Source<'a>,
+}
+#[derive(Clone, Copy)]
+struct ResourceViews<'a> {
+    texture: Option<&'a ID3D11Texture2D>,
+    histogram: Option<&'a ID3D11Buffer>,
+    srv: &'a ID3D11ShaderResourceView,
+    uav: Option<&'a ID3D11UnorderedAccessView>,
+    rtv: Option<&'a ID3D11RenderTargetView>,
+    dsv: Option<&'a ID3D11DepthStencilView>,
+}
+#[derive(Clone, Copy)]
+struct Actual<'a> {
+    id: ResourceId,
+    backing: BackingId,
+    views: ResourceViews<'a>,
+}
+#[derive(Clone, Copy)]
+pub struct NativeExport<'a> {
+    receipt: ExportReceipt,
+    texture: &'a ID3D11Texture2D,
+    srv: &'a ID3D11ShaderResourceView,
+}
+impl<'a> NativeExport<'a> {
+    pub fn receipt(self) -> ExportReceipt {
+        self.receipt
+    }
+    pub fn texture(self) -> &'a ID3D11Texture2D {
+        self.texture
+    }
+    pub fn srv(self) -> &'a ID3D11ShaderResourceView {
+        self.srv
+    }
+}
+/// Borrowed qualified export views and logical receipts, not completion fences.
+/// The frame's borrow prevents another executor submission while the view is
+/// in use; the owner still must not keep independent COM clones or assume a
+/// receipt proves pixels/GPU completion or a native owner ACK. Scratch views
+/// never escape. The qualified logical and native labels are immutable.
+/// ```compile_fail
+/// use gge_gfx_d3d11::graph_executor::NativeFrameReceipt;
+/// use gge_core::execution_plan::FrameReceipt;
+/// fn forge<'a>(r: &mut NativeFrameReceipt<'a>, other: FrameReceipt) { r.logical = other; }
+/// ```
+pub struct NativeFrameReceipt<'a> {
+    logical: FrameReceipt,
+    exports: [Option<NativeExport<'a>>; MAX_RESOURCES],
+    count: usize,
+}
+impl NativeFrameReceipt<'_> {
+    pub fn logical(&self) -> &FrameReceipt {
+        &self.logical
+    }
+    pub fn exports(&self) -> impl ExactSizeIterator<Item = NativeExport<'_>> + '_ {
+        self.exports[..self.count]
+            .iter()
+            .map(|e| e.expect("checked native export"))
+    }
+}
+fn formats(shape: Shape, required: RequiredView) -> Option<(DXGI_FORMAT, DXGI_FORMAT)> {
+    if shape.samples != 1 || shape.is_histogram() {
+        return None;
+    }
+    let format = match shape.format {
+        Format::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Format::Rgba32Float => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        Format::R32Uint => DXGI_FORMAT_R32_UINT,
+        Format::R32DepthFamily if matches!(required, RequiredView::Read | RequiredView::Dsv) => {
+            return Some((DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT));
+        }
+        Format::R32DepthFamily => return None,
+    };
+    if required == RequiredView::Dsv {
+        return None;
+    }
+    Some((format, format))
+}
+fn qualify<'a>(
+    device: &ID3D11Device,
+    id: ResourceId,
+    shape: Shape,
+    required: RequiredView,
+    views: ResourceViews<'a>,
+) -> Result<Actual<'a>, GraphError> {
+    if shape.is_histogram() {
+        return qualify_histogram(device, id, shape, required, views);
+    }
+    let texture = views.texture.ok_or(GraphError::BindingRole(id))?;
+    if views.histogram.is_some() {
+        return Err(GraphError::BindingRole(id));
+    }
+    let (texture_format, srv_format) =
+        formats(shape, required).ok_or(GraphError::UnsupportedShape(id))?;
+    // SAFETY: all supplied objects are live native COM views of the explicit
+    // owner. Read-only device, resource identity and descriptor queries.
+    unsafe {
+        if !same(device, &native(texture.GetDevice())?)?
+            || !same(device, &native(views.srv.GetDevice())?)?
+        {
+            return Err(GraphError::ForeignDevice(id));
+        }
+        let owner = identity(texture)?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        if (
+            desc.Width,
+            desc.Height,
+            desc.Format,
+            desc.MipLevels,
+            desc.ArraySize,
+            desc.SampleDesc.Count,
+            desc.SampleDesc.Quality,
+            desc.Usage,
+            desc.CPUAccessFlags,
+            desc.MiscFlags,
+        ) != (
+            shape.width,
+            shape.height,
+            texture_format,
+            1,
+            1,
+            1,
+            0,
+            D3D11_USAGE_DEFAULT,
+            0,
+            0,
+        ) || desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0
+        {
+            return Err(GraphError::NativeView(id));
+        }
+        let mut srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
+        views.srv.GetDesc(&mut srv_desc);
+        if !same(&native(views.srv.GetResource())?, texture)?
+            || srv_desc.ViewDimension != D3D_SRV_DIMENSION_TEXTURE2D
+            || srv_desc.Format != srv_format
+        {
+            return Err(GraphError::NativeView(id));
+        }
+        let base = srv_desc.Anonymous.Texture2D;
+        if base.MostDetailedMip != 0 || base.MipLevels != 1 {
+            return Err(GraphError::NativeView(id));
+        }
+        if match required {
+            RequiredView::Read => false,
+            RequiredView::Uav => views.uav.is_none(),
+            RequiredView::Rtv => views.rtv.is_none(),
+            RequiredView::Dsv => views.dsv.is_none(),
+        } {
+            return Err(GraphError::BindingRole(id));
+        }
+        if let Some(uav) = views.uav {
+            if !same(device, &native(uav.GetDevice())?)? {
+                return Err(GraphError::ForeignDevice(id));
+            }
+            let mut uav_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC::default();
+            uav.GetDesc(&mut uav_desc);
+            if !same(&native(uav.GetResource())?, texture)?
+                || uav_desc.ViewDimension != D3D11_UAV_DIMENSION_TEXTURE2D
+                || uav_desc.Format != texture_format
+                || desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS.0 as u32 == 0
+            {
+                return Err(GraphError::NativeView(id));
+            }
+            if uav_desc.Anonymous.Texture2D.MipSlice != 0 {
+                return Err(GraphError::NativeView(id));
+            }
+        }
+        if let Some(rtv) = views.rtv {
+            if !same(device, &native(rtv.GetDevice())?)? {
+                return Err(GraphError::ForeignDevice(id));
+            }
+            let mut view = D3D11_RENDER_TARGET_VIEW_DESC::default();
+            rtv.GetDesc(&mut view);
+            if shape.format == Format::R32DepthFamily
+                || !same(&native(rtv.GetResource())?, texture)?
+                || view.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D
+                || view.Format != texture_format
+                || desc.BindFlags & D3D11_BIND_RENDER_TARGET.0 as u32 == 0
+            {
+                return Err(GraphError::NativeView(id));
+            }
+            if view.Anonymous.Texture2D.MipSlice != 0 {
+                return Err(GraphError::NativeView(id));
+            }
+        }
+        if let Some(dsv) = views.dsv {
+            if !same(device, &native(dsv.GetDevice())?)? {
+                return Err(GraphError::ForeignDevice(id));
+            }
+            let mut view = D3D11_DEPTH_STENCIL_VIEW_DESC::default();
+            dsv.GetDesc(&mut view);
+            if shape.format != Format::R32DepthFamily
+                || !same(&native(dsv.GetResource())?, texture)?
+                || view.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D
+                || view.Format != DXGI_FORMAT_D32_FLOAT
+                || view.Flags != 0
+                || desc.BindFlags & D3D11_BIND_DEPTH_STENCIL.0 as u32 == 0
+            {
+                return Err(GraphError::NativeView(id));
+            }
+            if view.Anonymous.Texture2D.MipSlice != 0 {
+                return Err(GraphError::NativeView(id));
+            }
+        }
+        let backing =
+            BackingId::new(owner.as_raw() as usize as u64).ok_or(GraphError::NativeView(id))?;
+        Ok(Actual { id, backing, views })
+    }
+}
+fn qualify_histogram<'a>(
+    device: &ID3D11Device,
+    id: ResourceId,
+    shape: Shape,
+    required: RequiredView,
+    views: ResourceViews<'a>,
+) -> Result<Actual<'a>, GraphError> {
+    if shape.width != 256
+        || shape.height != 1
+        || shape.samples != 1
+        || shape.format != Format::R32Uint
+        || !matches!(required, RequiredView::Read | RequiredView::Uav)
+    {
+        return Err(GraphError::UnsupportedShape(id));
+    }
+    if views.texture.is_some() || views.rtv.is_some() || views.dsv.is_some() {
+        return Err(GraphError::BindingRole(id));
+    }
+    let buffer = views.histogram.ok_or(GraphError::BindingRole(id))?;
+    let uav = views.uav.ok_or(GraphError::BindingRole(id))?;
+    unsafe {
+        if !same(device, &native(buffer.GetDevice())?)?
+            || !same(device, &native(views.srv.GetDevice())?)?
+            || !same(device, &native(uav.GetDevice())?)?
+        {
+            return Err(GraphError::ForeignDevice(id));
+        }
+        let owner = identity(buffer)?;
+        let mut b = D3D11_BUFFER_DESC::default();
+        let mut r = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
+        let mut w = D3D11_UNORDERED_ACCESS_VIEW_DESC::default();
+        buffer.GetDesc(&mut b);
+        views.srv.GetDesc(&mut r);
+        uav.GetDesc(&mut w);
+        if b.ByteWidth != 1024
+            || b.Usage != D3D11_USAGE_DEFAULT
+            || b.BindFlags != (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_UNORDERED_ACCESS.0) as u32
+            || b.CPUAccessFlags != 0
+            || b.MiscFlags != 0
+            || b.StructureByteStride != 0
+            || !same(&native(views.srv.GetResource())?, buffer)?
+            || !same(&native(uav.GetResource())?, buffer)?
+            || r.Format != DXGI_FORMAT_R32_UINT
+            || r.ViewDimension != D3D_SRV_DIMENSION_BUFFER
+            || r.Anonymous.Buffer.Anonymous1.FirstElement != 0
+            || r.Anonymous.Buffer.Anonymous2.NumElements != 256
+            || w.Format != DXGI_FORMAT_R32_UINT
+            || w.ViewDimension != D3D11_UAV_DIMENSION_BUFFER
+            || w.Anonymous.Buffer.FirstElement != 0
+            || w.Anonymous.Buffer.NumElements != 256
+            || w.Anonymous.Buffer.Flags != 0
+        {
+            return Err(GraphError::NativeView(id));
+        }
+        let backing =
+            BackingId::new(owner.as_raw() as usize as u64).ok_or(GraphError::NativeView(id))?;
+        Ok(Actual { id, backing, views })
+    }
+}
+fn borrowed_arena<'a>(
+    arena: &'a OwnedResources,
+    ticket: Ticket,
+    id: ResourceId,
+) -> Result<ResourceViews<'a>, GraphError> {
+    Ok(match arena.view(ticket)?.native {
+        NativeView::Texture {
+            texture,
+            srv,
+            uav,
+            rtv,
+        } => ResourceViews {
+            texture: Some(texture),
+            histogram: None,
+            srv,
+            uav,
+            rtv,
+            dsv: None,
+        },
+        NativeView::Depth { texture, srv, dsv } => ResourceViews {
+            texture: Some(texture),
+            histogram: None,
+            srv,
+            uav: None,
+            rtv: None,
+            dsv: Some(dsv),
+        },
+        NativeView::LuminanceHistogram { buffer, srv, uav } => ResourceViews {
+            texture: None,
+            histogram: Some(buffer),
+            srv,
+            uav: Some(uav),
+            rtv: None,
+            dsv: None,
+        },
+        _ => return Err(GraphError::BindingRole(id)),
+    })
+}
+struct FullscreenStates {
+    rasterizer: ID3D11RasterizerState,
+    depth_on: ID3D11DepthStencilState,
+    depth_off: ID3D11DepthStencilState,
+}
+impl FullscreenStates {
+    fn new(device: &ID3D11Device) -> Result<Self, GraphError> {
+        let mut rasterizer = None;
+        let raster = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            DepthClipEnable: true.into(),
+            ScissorEnable: true.into(),
+            ..Default::default()
+        };
+        native(unsafe { device.CreateRasterizerState(&raster, Some(&mut rasterizer)) })?;
+        let rasterizer = rasterizer.ok_or(GraphError::Guard(PassError::InvalidRaster))?;
+        let depth = |enabled: bool| -> Result<ID3D11DepthStencilState, GraphError> {
+            let mut state = None;
+            let face = D3D11_DEPTH_STENCILOP_DESC {
+                StencilFailOp: D3D11_STENCIL_OP_KEEP,
+                StencilDepthFailOp: D3D11_STENCIL_OP_KEEP,
+                StencilPassOp: D3D11_STENCIL_OP_KEEP,
+                StencilFunc: D3D11_COMPARISON_ALWAYS,
+            };
+            let desc = D3D11_DEPTH_STENCIL_DESC {
+                DepthEnable: enabled.into(),
+                DepthWriteMask: if enabled {
+                    D3D11_DEPTH_WRITE_MASK_ALL
+                } else {
+                    D3D11_DEPTH_WRITE_MASK_ZERO
+                },
+                DepthFunc: D3D11_COMPARISON_ALWAYS,
+                StencilEnable: false.into(),
+                StencilReadMask: u8::MAX,
+                StencilWriteMask: u8::MAX,
+                FrontFace: face,
+                BackFace: face,
+            };
+            native(unsafe { device.CreateDepthStencilState(&desc, Some(&mut state)) })?;
+            state.ok_or(GraphError::Guard(PassError::InvalidOutputState))
+        };
+        Ok(Self {
+            rasterizer,
+            depth_on: depth(true)?,
+            depth_off: depth(false)?,
+        })
+    }
+}
+/// One cooperating owner/context, one immutable registered plan family, one
+/// current arena ResourceSet. The CPU admission buffer is preallocated; all
+/// per-frame native view arrays are bounded stack values, no graph compilation,
+/// resource allocation, Flush, Map, copy or wait in the execution path.
+pub struct GraphExecutor<'a> {
+    device: ID3D11Device,
+    context: &'a ID3D11DeviceContext,
+    epoch: GraphEpoch,
+    session: ExecutionSession,
+    recipes: Vec<Recipe<'a>>,
+    profile_keys: Vec<(PlanId, PassId, profiling::Kind)>,
+    // G07 exact current controls are checked before any active-frame admission.
+    fog_controls: Vec<(PlanId, PassId, &'a FogConstants)>,
+    // G11 exact current controls are checked before any active-frame admission.
+    weather_controls: Vec<(PlanId, PassId, &'a WeatherConstants)>,
+    water_controls: Vec<(PlanId, PassId, &'a WaterConstants)>,
+    material_controls: Vec<(PlanId, &'a MaterialConstants)>,
+    // G08 closed sparse recipe and exact dual-CB upload proof.
+    cloud_shadow_controls: Vec<(PlanId, PassId, &'a CloudShadowConstants)>,
+    cloud_temporal_controls: Vec<cloud_temporal::Registration<'a>>,
+    fullscreen: Option<FullscreenStates>,
+    binding_buffer: Vec<FrameBinding>,
+    arena_set: Option<ResourceSet>,
+    issued_dispatches: u64,
+    issued_draws: u64,
+}
+// Exact closed native G02 recipe shape/role/lineage check at setup. The owner
+// still attests the actual verified shader source, complete qualified inputs,
+// fixed ABI and b0 values; a COM shader object is not bytecode authentication.
+fn check_ao_recipe(
+    device: &ID3D11Device,
+    plan: &CheckedExecutionPlan,
+    pass: &PlannedPass,
+    selected: PassRecipe<'_>,
+    r: ComputeRecipe<'_>,
+    registered: &[PassRecipe<'_>],
+    ao_lineages: &mut Vec<[HistoryLink; 3]>,
+) -> Result<([u32; 3], usize), GraphError> {
+    let error = GraphError::InvalidRecipe(plan.id(), pass.id());
+    let p = pass.ports();
+    let extent = [p[0].shape.width, p[0].shape.height];
+    if !(1..=4096).contains(&extent[0])
+        || !(1..=4096).contains(&extent[1])
+        || extent[0].checked_mul(extent[1]).is_none_or(|n| n > 262144)
+        || p.iter()
+            .any(|port| [port.shape.width, port.shape.height] != extent || port.shape.samples != 1)
+        || r.threads != [8, 8]
+        || !r.classes.is_empty()
+        || !r.samplers.is_empty()
+        || !same(device, &native(unsafe { r.shader.GetDevice() })?)?
+    {
+        return Err(error);
+    }
+    let is = |port: &PlannedPort, role, domain| {
+        port.role == role
+            && port.shape.domain == domain
+            && port.shape.format
+                == if domain == Domain::DeviceDepthLess {
+                    Format::R32DepthFamily
+                } else {
+                    Format::Rgba32Float
+                }
+    };
+    let read = |port: &PlannedPort, domain| is(port, PortRole::Read, domain);
+    let write = |port: &PlannedPort, domain| is(port, PortRole::Write, domain);
+    let storage = |id| {
+        plan.resources()
+            .iter()
+            .find(|x| x.resource.id == id)
+            .map(|x| x.resource.storage)
+    };
+    let scratch = |id| matches!(storage(id), Some(Storage::Transient | Storage::Retained));
+    let next = |id| storage(id) == Some(Storage::NextHistory);
+    let prior = |id| matches!(storage(id), Some(Storage::PreviousHistory { .. }));
+    let writer = |id| {
+        plan.passes().iter().find(|x| {
+            x.ports()
+                .iter()
+                .any(|p| p.role == PortRole::Write && p.id == id)
+        })
+    };
+    let registered_for = |id| {
+        registered
+            .iter()
+            .find(|recipe| recipe.key() == (plan.id(), id))
+            .copied()
+    };
+    let linked = |previous, next_id| {
+        plan.history()
+            .iter()
+            .any(|h| h.link.previous == previous && h.link.next == next_id)
+    };
+    let (constant_bytes, tail) = match selected {
+        PassRecipe::AmbientOcclusionGather(_) => {
+            let [depth, normal, fresh, pos] = p else {
+                return Err(error);
+            };
+            if !read(depth, Domain::DeviceDepthLess)
+                || !read(normal, Domain::WorldNormalAndValid)
+                || !write(fresh, Domain::AmbientOcclusionFactor)
+                || !write(pos, Domain::MetricViewPosition)
+                || !next(depth.id)
+                || !next(normal.id)
+                || !scratch(fresh.id)
+                || !scratch(pos.id)
+            {
+                return Err(error);
+            }
+            let producer = writer(depth.id).ok_or(error)?;
+            if writer(normal.id).map(|p| p.id()) != Some(producer.id())
+                || !matches!(
+                    registered_for(producer.id()),
+                    Some(PassRecipe::Fullscreen(_))
+                )
+            {
+                return Err(error);
+            }
+            (48, 0)
+        }
+        PassRecipe::AmbientOcclusionResolve(_) => {
+            let (fresh, pos, normal, motion, previous, resolved, diag, tail) = match p {
+                [f, v, n, o, d] => (f, v, n, None, None, o, d, 4),
+                [f, v, n, m, old, old_depth, old_normal, o, d] => (
+                    f,
+                    v,
+                    n,
+                    Some(m),
+                    Some((old, old_depth, old_normal)),
+                    o,
+                    d,
+                    0,
+                ),
+                _ => return Err(error),
+            };
+            if !read(fresh, Domain::AmbientOcclusionFactor)
+                || !read(pos, Domain::MetricViewPosition)
+                || !read(normal, Domain::WorldNormalAndValid)
+                || !write(resolved, Domain::AmbientOcclusionFactor)
+                || !write(diag, Domain::AmbientOcclusionDiagnostic)
+                || !scratch(fresh.id)
+                || !scratch(pos.id)
+                || !next(normal.id)
+                || !next(resolved.id)
+                || !scratch(diag.id)
+            {
+                return Err(error);
+            };
+            let gather = writer(fresh.id).ok_or(error)?;
+            if writer(pos.id).map(|p| p.id()) != Some(gather.id())
+                || !matches!(
+                    registered_for(gather.id()),
+                    Some(PassRecipe::AmbientOcclusionGather(_))
+                )
+            {
+                return Err(error);
+            };
+            let [depth, gather_normal, _, _] = gather.ports() else {
+                return Err(error);
+            };
+            if gather_normal.id != normal.id {
+                return Err(error);
+            }
+            // The common history schema alone is insufficient: each factor's
+            // producer must remain paired with the same exact geometry links
+            // across every registered cold/warm variant. Otherwise a cold
+            // A-derived factor and independently committed B geometry could
+            // be read together by a warm B-derived factor. The tuple is
+            // checked even when the previous ports are intentionally absent.
+            let history_for = |id| {
+                plan.history()
+                    .iter()
+                    .find(|h| h.link.next == id)
+                    .map(|h| h.link)
+                    .ok_or(error)
+            };
+            let lineage = [
+                history_for(resolved.id)?,
+                history_for(depth.id)?,
+                history_for(normal.id)?,
+            ];
+            if let Some(old) = ao_lineages.iter().find(|old| old[0].key == lineage[0].key) {
+                if *old != lineage {
+                    return Err(error);
+                }
+            } else {
+                ao_lineages.push(lineage);
+            }
+            if let (Some(motion), Some((old, old_depth, old_normal))) = (motion, previous)
+                && (!read(motion, Domain::UvMotionStatus)
+                    || !read(old, Domain::AmbientOcclusionFactor)
+                    || !read(old_depth, Domain::DeviceDepthLess)
+                    || !read(old_normal, Domain::WorldNormalAndValid)
+                    || !prior(old.id)
+                    || !prior(old_depth.id)
+                    || !prior(old_normal.id)
+                    || !linked(old.id, resolved.id)
+                    || !linked(old_depth.id, depth.id)
+                    || !linked(old_normal.id, normal.id)
+                    || writer(motion.id).map(|p| p.id()) != writer(depth.id).map(|p| p.id()))
+            {
+                return Err(error);
+            }
+            (64, tail)
+        }
+        PassRecipe::AmbientOcclusionComposite(_) => {
+            let [base, ambient, resolved, out] = p else {
+                return Err(error);
+            };
+            if !read(base, Domain::SceneLinearRec709)
+                || !read(ambient, Domain::DiffuseAmbient)
+                || !read(resolved, Domain::AmbientOcclusionFactor)
+                || !write(out, Domain::SceneLinearRec709)
+                || !matches!(storage(ambient.id), Some(Storage::Input { .. }))
+                || !next(resolved.id)
+            {
+                return Err(error);
+            }
+            let resolve = writer(resolved.id).ok_or(error)?;
+            if !matches!(
+                registered_for(resolve.id()),
+                Some(PassRecipe::AmbientOcclusionResolve(_))
+            ) {
+                return Err(error);
+            }
+            (0, 0)
+        }
+        _ => return Err(error),
+    };
+    if constant_bytes == 0 {
+        if !r.constants.is_empty() {
+            return Err(error);
+        }
+    } else {
+        let [Some(cb)] = r.constants else {
+            return Err(error);
+        };
+        let mut desc = D3D11_BUFFER_DESC::default();
+        unsafe { cb.GetDesc(&mut desc) };
+        if desc.ByteWidth != constant_bytes
+            || desc.BindFlags != D3D11_BIND_CONSTANT_BUFFER.0 as u32
+            || desc.Usage != D3D11_USAGE_DEFAULT
+            || desc.CPUAccessFlags != 0
+            || desc.MiscFlags != 0
+            || desc.StructureByteStride != 0
+            || !same(device, &native(unsafe { cb.GetDevice() })?)?
+        {
+            return Err(error);
+        }
+    }
+    Ok(([extent[0].div_ceil(8), extent[1].div_ceil(8), 1], tail))
+}
+// Native SSR recipe qualification. Actual shader bytes, full-write geometry,
+// base radiance and wire values remain a separate trusted owned contract.
+fn check_reflection_recipe(
+    device: &ID3D11Device,
+    plan: &CheckedExecutionPlan,
+    pass: &PlannedPass,
+    selected: PassRecipe<'_>,
+    r: ComputeRecipe<'_>,
+    registered: &[PassRecipe<'_>],
+    lineages: &mut Vec<[HistoryLink; 5]>,
+) -> Result<([u32; 3], usize), GraphError> {
+    let error = GraphError::InvalidRecipe(plan.id(), pass.id());
+    let p = pass.ports();
+    let extent = [p[0].shape.width, p[0].shape.height];
+    if !(1..=4096).contains(&extent[0])
+        || !(1..=4096).contains(&extent[1])
+        || extent[0].checked_mul(extent[1]).is_none_or(|n| n > 262144)
+        || p.iter()
+            .any(|port| [port.shape.width, port.shape.height] != extent || port.shape.samples != 1)
+        || r.threads != [8, 8]
+        || !r.classes.is_empty()
+        || !r.samplers.is_empty()
+        || !same(device, &native(unsafe { r.shader.GetDevice() })?)?
+    {
+        return Err(error);
+    }
+    let is = |port: &PlannedPort, role, domain| {
+        port.role == role
+            && port.shape.domain == domain
+            && port.shape.format
+                == if domain == Domain::DeviceDepthLess {
+                    Format::R32DepthFamily
+                } else {
+                    Format::Rgba32Float
+                }
+    };
+    let read = |port: &PlannedPort, domain| is(port, PortRole::Read, domain);
+    let write = |port: &PlannedPort, domain| is(port, PortRole::Write, domain);
+    let storage = |id| {
+        plan.resources()
+            .iter()
+            .find(|x| x.resource.id == id)
+            .map(|x| x.resource.storage)
+    };
+    let scratch = |id| matches!(storage(id), Some(Storage::Transient | Storage::Retained));
+    let next = |id| storage(id) == Some(Storage::NextHistory);
+    let prior = |id| matches!(storage(id), Some(Storage::PreviousHistory { .. }));
+    let input = |id| matches!(storage(id), Some(Storage::Input { .. }));
+    let writer = |id| {
+        plan.passes().iter().find(|x| {
+            x.ports()
+                .iter()
+                .any(|p| p.role == PortRole::Write && p.id == id)
+        })
+    };
+    let registered_for = |id| {
+        registered
+            .iter()
+            .find(|recipe| recipe.key() == (plan.id(), id))
+            .copied()
+    };
+    let link = |id| {
+        plan.history()
+            .iter()
+            .find(|h| h.link.next == id)
+            .map(|h| h.link)
+            .ok_or(error)
+    };
+    let (constant_bytes, tail) = match selected {
+        PassRecipe::ReflectionTrace(_) => {
+            let [depth, normal, material, base, fresh, hit] = p else {
+                return Err(error);
+            };
+            if !read(depth, Domain::DeviceDepthLess)
+                || !read(normal, Domain::WorldNormalAndValid)
+                || !read(material, Domain::ReflectionMaterial)
+                || !read(base, Domain::SceneLinearRec709)
+                || !write(fresh, Domain::ReflectionSignal)
+                || !write(hit, Domain::ReflectionHit)
+                || !next(depth.id)
+                || !next(normal.id)
+                || !next(material.id)
+                || !input(base.id)
+                || !scratch(fresh.id)
+                || !next(hit.id)
+            {
+                return Err(error);
+            }
+            let geo = writer(depth.id).ok_or(error)?;
+            if writer(normal.id).map(|x| x.id()) != Some(geo.id())
+                || writer(material.id).map(|x| x.id()) != Some(geo.id())
+                || !matches!(
+                    registered_for(geo.id()),
+                    Some(PassRecipe::ReflectionGeometry(_))
+                )
+            {
+                return Err(error);
+            }
+            (48, 0)
+        }
+        PassRecipe::ReflectionResolve(_) => {
+            let (fresh, hit, depth, normal, material, motion, previous, resolved, diag, tail) =
+                match p {
+                    [f, h, d, n, m, o, g] => (f, h, d, n, m, None, None, o, g, 6),
+                    [f, h, d, n, m, v, pr, ph, pd, pn, pm, o, g] => {
+                        (f, h, d, n, m, Some(v), Some([pr, ph, pd, pn, pm]), o, g, 0)
+                    }
+                    _ => return Err(error),
+                };
+            if !read(fresh, Domain::ReflectionSignal)
+                || !read(hit, Domain::ReflectionHit)
+                || !read(depth, Domain::DeviceDepthLess)
+                || !read(normal, Domain::WorldNormalAndValid)
+                || !read(material, Domain::ReflectionMaterial)
+                || !write(resolved, Domain::ReflectionSignal)
+                || !write(diag, Domain::ReflectionDiagnostic)
+                || !scratch(fresh.id)
+                || !next(hit.id)
+                || !next(depth.id)
+                || !next(normal.id)
+                || !next(material.id)
+                || !next(resolved.id)
+                || !scratch(diag.id)
+            {
+                return Err(error);
+            }
+            let trace = writer(fresh.id).ok_or(error)?;
+            if writer(hit.id).map(|x| x.id()) != Some(trace.id())
+                || !matches!(
+                    registered_for(trace.id()),
+                    Some(PassRecipe::ReflectionTrace(_))
+                )
+            {
+                return Err(error);
+            }
+            let [td, tn, tm, _, _, _] = trace.ports() else {
+                return Err(error);
+            };
+            if [td.id, tn.id, tm.id] != [depth.id, normal.id, material.id] {
+                return Err(error);
+            }
+            let lineage = [
+                link(resolved.id)?,
+                link(hit.id)?,
+                link(depth.id)?,
+                link(normal.id)?,
+                link(material.id)?,
+            ];
+            if let Some(old) = lineages.iter().find(|old| old[0].key == lineage[0].key) {
+                if *old != lineage {
+                    return Err(error);
+                }
+            } else {
+                lineages.push(lineage);
+            }
+            if let (Some(motion), Some(previous)) = (motion, previous) {
+                if !read(motion, Domain::UvMotionStatus)
+                    || writer(motion.id).map(|x| x.id()) != writer(depth.id).map(|x| x.id())
+                {
+                    return Err(error);
+                }
+                for ((port, domain), pair) in previous
+                    .into_iter()
+                    .zip([
+                        Domain::ReflectionSignal,
+                        Domain::ReflectionHit,
+                        Domain::DeviceDepthLess,
+                        Domain::WorldNormalAndValid,
+                        Domain::ReflectionMaterial,
+                    ])
+                    .zip(lineage)
+                {
+                    if !read(port, domain) || !prior(port.id) || pair.previous != port.id {
+                        return Err(error);
+                    }
+                }
+            }
+            (64, tail)
+        }
+        PassRecipe::ReflectionComposite(_) => {
+            let [base, material, resolved, out] = p else {
+                return Err(error);
+            };
+            if !read(base, Domain::SceneLinearRec709)
+                || !read(material, Domain::ReflectionMaterial)
+                || !read(resolved, Domain::ReflectionSignal)
+                || !write(out, Domain::SceneLinearRec709)
+                || !input(base.id)
+                || !next(material.id)
+                || !next(resolved.id)
+            {
+                return Err(error);
+            }
+            let resolve = writer(resolved.id).ok_or(error)?;
+            if !matches!(
+                registered_for(resolve.id()),
+                Some(PassRecipe::ReflectionResolve(_))
+            ) {
+                return Err(error);
+            }
+            let rp = resolve.ports();
+            if rp.get(4).map(|x| x.id) != Some(material.id) {
+                return Err(error);
+            }
+            let trace = writer(rp[0].id).ok_or(error)?;
+            if !matches!(
+                registered_for(trace.id()),
+                Some(PassRecipe::ReflectionTrace(_))
+            ) || trace.ports().get(3).map(|x| x.id) != Some(base.id)
+            {
+                return Err(error);
+            }
+            (0, 0)
+        }
+        _ => return Err(error),
+    };
+    if constant_bytes == 0 {
+        if !r.constants.is_empty() {
+            return Err(error);
+        }
+    } else {
+        let [Some(cb)] = r.constants else {
+            return Err(error);
+        };
+        let mut desc = D3D11_BUFFER_DESC::default();
+        unsafe { cb.GetDesc(&mut desc) };
+        if desc.ByteWidth != constant_bytes
+            || desc.BindFlags != D3D11_BIND_CONSTANT_BUFFER.0 as u32
+            || desc.Usage != D3D11_USAGE_DEFAULT
+            || desc.CPUAccessFlags != 0
+            || desc.MiscFlags != 0
+            || desc.StructureByteStride != 0
+            || !same(device, &native(unsafe { cb.GetDevice() })?)?
+        {
+            return Err(error);
+        }
+    }
+    Ok(([extent[0].div_ceil(8), extent[1].div_ceil(8), 1], tail))
+}
+impl<'a> GraphExecutor<'a> {
+    /// # Safety
+    /// The caller legitimately owns this native immediate context/device on one
+    /// render thread. Serialized producer/consumer work between execution calls
+    /// is permitted; no independent raw alias/interleaved use during each call.
+    /// Every recipe
+    /// is trusted current original shader/linkage with only the exact ordered
+    /// SRV/UAV and supplied CB/sampler slots, exact group dimensions and full
+    /// writes of all outputs. No shared/tiled/wrapped/foreign native resources.
+    /// This does not acquire a host/game context or inspect arbitrary shaders.
+    pub unsafe fn attach(
+        context: &'a ID3D11DeviceContext,
+        epoch: GraphEpoch,
+        plans: Vec<CheckedExecutionPlan>,
+        recipes: &[ComputeRecipe<'a>],
+    ) -> Result<Self, GraphError> {
+        if recipes.len() > gge_core::execution_plan::MAX_EXECUTION_VARIANTS * MAX_PASSES {
+            return Err(GraphError::RecipeCount);
+        }
+        let registered: Vec<_> = recipes.iter().copied().map(PassRecipe::Compute).collect();
+        // SAFETY: identical trusted owner/recipe contract as attach_mixed.
+        unsafe { Self::attach_mixed(context, epoch, plans, &registered) }
+    }
+    /// Register compute and trusted fullscreen overwrite recipes at setup.
+    ///
+    /// # Safety
+    /// Same explicit serialized native-owner contract as `attach`. Fullscreen
+    /// VS uses only SV_VertexID and declared SRVs; it actually covers the full
+    /// extent, PS writes every declared RTV and optional D32 depth, no discard,
+    /// uninitialized target reads, undisclosed slots or arbitrary geometry. The
+    /// fixed states created here allow overwrite only, not host blending/stencil.
+    pub unsafe fn attach_mixed(
+        context: &'a ID3D11DeviceContext,
+        epoch: GraphEpoch,
+        plans: Vec<CheckedExecutionPlan>,
+        recipes: &[PassRecipe<'a>],
+    ) -> Result<Self, GraphError> {
+        if plans.is_empty() || plans.len() > gge_core::execution_plan::MAX_EXECUTION_VARIANTS {
+            return Err(ExecutionError::TooManyPlans.into());
+        }
+        if recipes.len() > gge_core::execution_plan::MAX_EXECUTION_VARIANTS * MAX_PASSES {
+            return Err(GraphError::RecipeCount);
+        }
+        let device = native(unsafe { context.GetDevice() })?;
+        // End read-only qualification before the owner can issue unrelated work.
+        {
+            let _qualification = unsafe { PassScope::attach(context) }?;
+        }
+        let mut checked = Vec::new();
+        let mut g01_lineages = Vec::new();
+        let mut ao_lineages = Vec::new();
+        let mut reflection_lineages = Vec::new();
+        let mut diffuse_lineages = Vec::new();
+        let mut fog_controls = Vec::new();
+        let mut contact_lineages = Vec::new();
+        let mut weather_controls = Vec::new();
+        let mut water_controls = Vec::new();
+        let mut material_controls = Vec::new();
+        let mut cloud_shadow_controls = Vec::new();
+        let mut cloud_temporal_controls = Vec::new();
+        let mut cloud_lineages = Vec::new();
+        for plan in &plans {
+            for resource in plan.resources() {
+                if !resource.resource.shape.is_histogram()
+                    && formats(resource.resource.shape, RequiredView::Read).is_none()
+                {
+                    return Err(GraphError::UnsupportedShape(resource.resource.id));
+                }
+            }
+            for pass in plan.passes() {
+                let err = GraphError::InvalidRecipe(plan.id(), pass.id());
+                let mut matching = recipes.iter().filter(|r| r.key() == (plan.id(), pass.id()));
+                let recipe = *matching.next().ok_or(err)?;
+                if matching.next().is_some() {
+                    return Err(err);
+                }
+                let mut outputs = pass
+                    .ports()
+                    .iter()
+                    .filter(|p| p.role == PortRole::Write)
+                    .peekable();
+                let first = outputs.peek().ok_or(err)?.shape;
+                let extent = [first.width, first.height];
+                let mut n = 0;
+                let mut depth_write = false;
+                let mut color_writes = 0;
+                for port in outputs {
+                    n += 1;
+                    if [port.shape.width, port.shape.height] != extent {
+                        return Err(err);
+                    }
+                    let required = match recipe {
+                        PassRecipe::Compute(_)
+                        | PassRecipe::LuminanceHistogram(_)
+                        | PassRecipe::ExposureResolve(_)
+                        | PassRecipe::AmbientOcclusionGather(_)
+                        | PassRecipe::AmbientOcclusionResolve(_)
+                        | PassRecipe::AmbientOcclusionComposite(_)
+                        | PassRecipe::ReflectionTrace(_)
+                        | PassRecipe::ReflectionResolve(_)
+                        | PassRecipe::ReflectionComposite(_)
+                        | PassRecipe::DiffuseGather(_)
+                        | PassRecipe::DiffuseResolve(_)
+                        | PassRecipe::DiffuseComposite(_)
+                        | PassRecipe::ContactTrace(_)
+                        | PassRecipe::ContactResolve(_)
+                        | PassRecipe::ContactComposite(_)
+                        | PassRecipe::FogVolume(_)
+                        | PassRecipe::WeatherLight(_)
+                        | PassRecipe::WaterWetness(_)
+                        | PassRecipe::MaterialLighting(_)
+                        | PassRecipe::CloudShadow(_)
+                        | PassRecipe::CloudTemporalMarch(_)
+                        | PassRecipe::CloudTemporalResolve(_) => RequiredView::Uav,
+                        PassRecipe::Fullscreen(_)
+                        | PassRecipe::ExposurePreview(_)
+                        | PassRecipe::HudComposite(_)
+                        | PassRecipe::ReflectionGeometry(_)
+                        | PassRecipe::DiffuseGeometry(_)
+                        | PassRecipe::ContactGeometry(_)
+                            if port.shape.format == Format::R32DepthFamily =>
+                        {
+                            if depth_write {
+                                return Err(err);
+                            }
+                            depth_write = true;
+                            RequiredView::Dsv
+                        }
+                        PassRecipe::Fullscreen(_)
+                        | PassRecipe::ExposurePreview(_)
+                        | PassRecipe::HudComposite(_)
+                        | PassRecipe::ReflectionGeometry(_)
+                        | PassRecipe::DiffuseGeometry(_)
+                        | PassRecipe::ContactGeometry(_) => {
+                            if depth_write {
+                                return Err(err);
+                            } // optional D32 must be last
+                            color_writes += 1;
+                            RequiredView::Rtv
+                        }
+                    };
+                    if !(port.shape.is_histogram()
+                        && matches!(recipe, PassRecipe::LuminanceHistogram(_)))
+                        && formats(port.shape, required).is_none()
+                    {
+                        return Err(GraphError::UnsupportedShape(port.id));
+                    }
+                }
+                match recipe {
+                    PassRecipe::Compute(r) => {
+                        if !same(&device, &native(unsafe { r.shader.GetDevice() })?)? {
+                            return Err(err);
+                        }
+                        let [tx, ty] = r.threads;
+                        if tx == 0
+                            || ty == 0
+                            || tx.checked_mul(ty).is_none_or(|n| n > 1024)
+                            || n > COMPUTE_OUTPUTS
+                        {
+                            return Err(err);
+                        }
+                        if pass.ports().iter().any(|p| {
+                            p.shape.is_histogram()
+                                || p.shape.is_exposure_meter()
+                                || p.shape.is_g01_display_domain()
+                                || p.shape.is_ao_domain()
+                                || p.shape.is_ssr_domain()
+                                || p.shape.is_gi_domain()
+                                || p.shape.is_fog_domain()
+                                || p.shape.is_contact_domain()
+                                || p.shape.is_weather_domain()
+                                || p.shape.is_water_domain()
+                                || p.shape.is_material_domain()
+                                || p.shape.is_cloud_shadow_domain()
+                                || p.shape.is_cloud_temporal_domain()
+                        }) {
+                            return Err(err);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe: r,
+                            groups: [extent[0].div_ceil(tx), extent[1].div_ceil(ty), 1],
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::LuminanceHistogram(r) => {
+                        let ports = pass.ports();
+                        if ports.len() != 2
+                            || ports[0].role != PortRole::Read
+                            || ports[1].role != PortRole::Write
+                            || ports[0].shape.domain != Domain::SceneLinearRec709
+                            || ports[0].shape.format != Format::Rgba32Float
+                            || ports[0].shape.samples != 1
+                            || ports[0].shape.width > 4096
+                            || ports[0].shape.height > 4096
+                            || !ports[1].shape.is_histogram()
+                            || r.threads != [16, 16]
+                            || !r.classes.is_empty()
+                            || !r.constants.is_empty()
+                            || !r.samplers.is_empty()
+                            || !same(&device, &native(unsafe { r.shader.GetDevice() })?)?
+                        {
+                            return Err(err);
+                        }
+                        let input = ports[0].shape;
+                        checked.push(Recipe::Compute {
+                            recipe: r,
+                            groups: [input.width.div_ceil(16), input.height.div_ceil(16), 1],
+                            clear_histogram: true,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::ExposureResolve(r) => {
+                        let ports = pass.ports();
+                        let storage = |id| {
+                            plan.resources()
+                                .iter()
+                                .find(|p| p.resource.id == id)
+                                .map(|p| p.resource.storage)
+                        };
+                        let valid = match ports {
+                            [bins, out] => {
+                                bins.role == PortRole::Read
+                                    && bins.shape.is_histogram()
+                                    && out.role == PortRole::Write
+                                    && out.shape.is_exposure_meter()
+                                    && storage(out.id) == Some(Storage::NextHistory)
+                            }
+                            [bins, previous, out] => {
+                                bins.role == PortRole::Read
+                                    && bins.shape.is_histogram()
+                                    && previous.role == PortRole::Read
+                                    && previous.shape.is_exposure_meter()
+                                    && matches!(
+                                        storage(previous.id),
+                                        Some(Storage::PreviousHistory { .. })
+                                    )
+                                    && plan.history().iter().any(|h| {
+                                        h.link.previous == previous.id && h.link.next == out.id
+                                    })
+                                    && out.role == PortRole::Write
+                                    && out.shape.is_exposure_meter()
+                                    && storage(out.id) == Some(Storage::NextHistory)
+                            }
+                            _ => false,
+                        };
+                        if !valid
+                            || r.threads != [1, 1]
+                            || !r.classes.is_empty()
+                            || !r.samplers.is_empty()
+                            || r.constants.len() != 1
+                            || r.constants[0].is_none()
+                            || !same(&device, &native(unsafe { r.shader.GetDevice() })?)?
+                        {
+                            return Err(err);
+                        }
+                        g01_display::check_meter_lineage(plan, pass, recipes, &mut g01_lineages)?;
+                        let cb = r.constants[0].as_ref().expect("checked meter constants");
+                        let mut desc = D3D11_BUFFER_DESC::default();
+                        unsafe {
+                            cb.GetDesc(&mut desc);
+                        }
+                        if desc.ByteWidth != 32
+                            || desc.BindFlags != D3D11_BIND_CONSTANT_BUFFER.0 as u32
+                            || !same(&device, &native(unsafe { cb.GetDevice() })?)?
+                        {
+                            return Err(err);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe: r,
+                            groups: [1, 1, 1],
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::AmbientOcclusionGather(r)
+                    | PassRecipe::AmbientOcclusionResolve(r)
+                    | PassRecipe::AmbientOcclusionComposite(r) => {
+                        let (groups, null_read_tail) = check_ao_recipe(
+                            &device,
+                            plan,
+                            pass,
+                            recipe,
+                            r,
+                            recipes,
+                            &mut ao_lineages,
+                        )?;
+                        checked.push(Recipe::Compute {
+                            recipe: r,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail,
+                        });
+                    }
+                    PassRecipe::ReflectionTrace(r)
+                    | PassRecipe::ReflectionResolve(r)
+                    | PassRecipe::ReflectionComposite(r) => {
+                        let (groups, null_read_tail) = check_reflection_recipe(
+                            &device,
+                            plan,
+                            pass,
+                            recipe,
+                            r,
+                            recipes,
+                            &mut reflection_lineages,
+                        )?;
+                        checked.push(Recipe::Compute {
+                            recipe: r,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail,
+                        });
+                    }
+                    PassRecipe::DiffuseGather(r)
+                    | PassRecipe::DiffuseResolve(r)
+                    | PassRecipe::DiffuseComposite(r) => {
+                        let (groups, null_read_tail) = gi::check_recipe(
+                            &device,
+                            plan,
+                            pass,
+                            recipe,
+                            r,
+                            recipes,
+                            &mut diffuse_lineages,
+                        )?;
+                        checked.push(Recipe::Compute {
+                            recipe: r,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail,
+                        });
+                    }
+                    PassRecipe::FogVolume(r) => {
+                        let (recipe, groups) =
+                            fog::check_fog_recipe(context, &device, epoch, plan, pass, r)?;
+                        fog_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::ContactTrace(r)
+                    | PassRecipe::ContactResolve(r)
+                    | PassRecipe::ContactComposite(r) => {
+                        let (groups, null_read_tail) = contact::check_recipe(
+                            &device,
+                            plan,
+                            pass,
+                            recipe,
+                            r,
+                            recipes,
+                            &mut contact_lineages,
+                        )?;
+                        checked.push(Recipe::Compute {
+                            recipe: r,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail,
+                        });
+                    }
+                    PassRecipe::WeatherLight(r) => {
+                        let (recipe, groups) =
+                            weather::check_weather_recipe(context, &device, epoch, plan, pass, r)?;
+                        weather_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::WaterWetness(r) => {
+                        let (recipe, groups) =
+                            water::check_water_recipe(context, &device, epoch, plan, pass, r)?;
+                        water_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::MaterialLighting(r) => {
+                        let (recipe, groups) = material::check_material_recipe(
+                            context, &device, epoch, plan, pass, r,
+                        )?;
+                        material_controls.push((plan.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::CloudShadow(r) => {
+                        let (recipe, groups) = cloud_shadow::check_cloud_shadow_recipe(
+                            context, &device, epoch, plan, pass, r,
+                        )?;
+                        cloud_shadow_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::CloudTemporalMarch(r) | PassRecipe::CloudTemporalResolve(r) => {
+                        let (recipe, groups, tail, registration) = cloud_temporal::check_recipe(
+                            context,
+                            &device,
+                            epoch,
+                            plan,
+                            pass,
+                            recipe,
+                            r,
+                            recipes,
+                            &mut cloud_lineages,
+                        )?;
+                        if let Some(registration) = registration {
+                            if cloud_temporal_controls
+                                .iter()
+                                .any(|old: &cloud_temporal::Registration<'_>| old.plan == plan.id())
+                            {
+                                return Err(err);
+                            }
+                            cloud_temporal_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: tail,
+                        });
+                    }
+                    PassRecipe::Fullscreen(r)
+                    | PassRecipe::ExposurePreview(r)
+                    | PassRecipe::HudComposite(r)
+                    | PassRecipe::ReflectionGeometry(r)
+                    | PassRecipe::DiffuseGeometry(r)
+                    | PassRecipe::ContactGeometry(r) => {
+                        let reflection_geometry =
+                            matches!(recipe, PassRecipe::ReflectionGeometry(_));
+                        if matches!(
+                            recipe,
+                            PassRecipe::ExposurePreview(_) | PassRecipe::HudComposite(_)
+                        ) {
+                            g01_display::check_exposure_display(
+                                plan, pass, recipe, r, recipes, extent,
+                            )?;
+                        } else if reflection_geometry {
+                            let [normal, motion, material, depth] = pass.ports() else {
+                                return Err(err);
+                            };
+                            let storage = |id| {
+                                plan.resources()
+                                    .iter()
+                                    .find(|p| p.resource.id == id)
+                                    .map(|p| p.resource.storage)
+                            };
+                            if [normal, motion, material, depth]
+                                .into_iter()
+                                .zip([
+                                    Domain::WorldNormalAndValid,
+                                    Domain::UvMotionStatus,
+                                    Domain::ReflectionMaterial,
+                                    Domain::DeviceDepthLess,
+                                ])
+                                .any(|(p, domain)| {
+                                    p.role != PortRole::Write
+                                        || p.shape.domain != domain
+                                        || p.shape.samples != 1
+                                        || p.shape.format
+                                            != if domain == Domain::DeviceDepthLess {
+                                                Format::R32DepthFamily
+                                            } else {
+                                                Format::Rgba32Float
+                                            }
+                                })
+                                || [normal, material, depth]
+                                    .iter()
+                                    .any(|p| storage(p.id) != Some(Storage::NextHistory))
+                                || !matches!(
+                                    storage(motion.id),
+                                    Some(Storage::Transient | Storage::Retained)
+                                )
+                                || r.vertex_reads != 0
+                                || !r.vertex_classes.is_empty()
+                                || !r.pixel_classes.is_empty()
+                                || !r.vertex_samplers.is_empty()
+                                || !r.pixel_samplers.is_empty()
+                                || extent[0] > 4096
+                                || extent[1] > 4096
+                                || extent[0].checked_mul(extent[1]).is_none_or(|n| n > 262144)
+                            {
+                                return Err(err);
+                            }
+                        } else if matches!(recipe, PassRecipe::DiffuseGeometry(_)) {
+                            gi::check_geometry(plan, pass, r, extent)?;
+                        } else if matches!(recipe, PassRecipe::ContactGeometry(_)) {
+                            contact::check_geometry(plan, pass, r, extent)?;
+                        } else if pass.ports().iter().any(|p| {
+                            p.shape.is_histogram()
+                                || p.shape.is_exposure_meter()
+                                || p.shape.is_g01_display_domain()
+                                || p.shape.is_ao_domain()
+                                || p.shape.is_ssr_domain()
+                                || p.shape.is_gi_domain()
+                                || p.shape.is_fog_domain()
+                                || p.shape.is_contact_domain()
+                                || p.shape.is_weather_domain()
+                                || p.shape.is_water_domain()
+                                || p.shape.is_material_domain()
+                                || p.shape.is_cloud_shadow_domain()
+                                || p.shape.is_cloud_temporal_domain()
+                        }) {
+                            return Err(err);
+                        }
+                        let reads = pass
+                            .ports()
+                            .iter()
+                            .filter(|p| p.role == PortRole::Read)
+                            .count();
+                        if color_writes > COLOR_OUTPUTS
+                            || r.vertex_reads > reads
+                            || !same(&device, &native(unsafe { r.vertex.GetDevice() })?)?
+                            || !same(&device, &native(unsafe { r.pixel.GetDevice() })?)?
+                        {
+                            return Err(err);
+                        }
+                        checked.push(Recipe::Fullscreen {
+                            recipe: r,
+                            extent,
+                            color_writes,
+                            depth_write,
+                        });
+                    }
+                }
+            }
+            // Exactly one actual march feeds exactly one resolve in a cloud
+            // plan; never allow orphan March work without the paired stamp.
+            let marches = recipes
+                .iter()
+                .filter(|r| matches!(r,PassRecipe::CloudTemporalMarch(v) if v.plan==plan.id()))
+                .count();
+            let resolves = cloud_temporal_controls
+                .iter()
+                .filter(|r| r.plan == plan.id())
+                .count();
+            if marches != resolves || marches > 1 {
+                return Err(GraphError::RecipeCount);
+            }
+        }
+        if checked.len() != recipes.len() {
+            return Err(GraphError::RecipeCount);
+        }
+        let session = ExecutionSession::new(epoch, plans)?;
+        let fullscreen = checked
+            .iter()
+            .any(|r| matches!(r, Recipe::Fullscreen { .. }))
+            .then(|| FullscreenStates::new(&device))
+            .transpose()?;
+        Ok(Self {
+            device,
+            context,
+            epoch,
+            session,
+            recipes: checked,
+            profile_keys: recipes
+                .iter()
+                .map(|r| {
+                    let (plan, pass) = r.key();
+                    (plan, pass, profiling::Kind::for_recipe(*r))
+                })
+                .collect(),
+            fog_controls,
+            weather_controls,
+            water_controls,
+            material_controls,
+            cloud_shadow_controls,
+            cloud_temporal_controls,
+            fullscreen,
+            binding_buffer: Vec::with_capacity(MAX_RESOURCES),
+            arena_set: None,
+            issued_dispatches: 0,
+            issued_draws: 0,
+        })
+    }
+    fn required_view(&self, plan: &CheckedExecutionPlan, id: ResourceId) -> RequiredView {
+        for pass in plan.passes() {
+            if let Some(port) = pass
+                .ports()
+                .iter()
+                .find(|p| p.id == id && p.role == PortRole::Write)
+            {
+                let recipe = self
+                    .recipes
+                    .iter()
+                    .find(|r| r.key() == (plan.id(), pass.id()))
+                    .expect("checked writer recipe");
+                return match recipe {
+                    Recipe::Compute { .. } => RequiredView::Uav,
+                    Recipe::Fullscreen { .. } if port.shape.format == Format::R32DepthFamily => {
+                        RequiredView::Dsv
+                    }
+                    Recipe::Fullscreen { .. } => RequiredView::Rtv,
+                };
+            }
+        }
+        RequiredView::Read
+    }
+    pub fn plan(&self, id: PlanId) -> Option<&CheckedExecutionPlan> {
+        self.session.plan(id)
+    }
+    pub fn issued_dispatches(&self) -> u64 {
+        self.issued_dispatches
+    }
+    pub fn issued_draws(&self) -> u64 {
+        self.issued_draws
+    }
+    pub fn invalidate_history(&mut self) -> Result<(), GraphError> {
+        self.session.invalidate_history()?;
+        let owner = self.session.ticket();
+        for registration in &self.cloud_temporal_controls {
+            registration.controls.clear_history(owner);
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// Producer input and external output loans must be current ordinary owned
+    /// resources with exact producer epoch/submission and declared semantics;
+    /// they must not alias imported/shared allocations or be mutated independently
+    /// during this execution. The caller serializes all context access while this
+    /// method owns the short active-frame PassScope. The scope ends before any
+    /// returned export can be consumed; ordinary producer/readback calls between
+    /// executions are not inside this lease. The caller acknowledges `issue Dispatch` is not GPU completion: any readback
+    /// or display is a separately authorized owner operation. Resource errors or
+    /// a failed scoped pass poison the CPU frame; no partial history/export receipt.
+    pub unsafe fn execute_frame<'frame>(
+        &'frame mut self,
+        id: PlanId,
+        epoch: GraphEpoch,
+        submission: u64,
+        arena: Option<&'frame OwnedResources>,
+        resources: &'frame [NativeBinding<'frame>],
+    ) -> Result<NativeFrameReceipt<'frame>, GraphError> {
+        unsafe { self.execute_frame_inner(id, epoch, submission, arena, resources, None) }
+    }
+
+    /// Qualify a bounded optional actual graph marker ring. The supported active
+    /// variants must have identical ordered closed single-effect marker lanes;
+    /// the joint G03/G04 native recipe is refused rather than misattributed.
+    /// # Safety
+    /// The caller exclusively serializes this native owner/context and must
+    /// never overlap another disjoint query interval with the returned ring.
+    pub unsafe fn create_profiler(
+        &self,
+        variants: &[PlanId],
+        slots: usize,
+    ) -> Result<GraphProfiler<'a>, ProfileError> {
+        unsafe { GraphProfiler::new(self, variants, slots) }
+    }
+
+    /// Execute an actual graph with one native aggregate bracket and exact
+    /// closed stage markers. Timing unavailability/full never changes graph
+    /// execution. A successful graph receipt is not a consumer/Present ACK.
+    /// # Safety
+    /// All `execute_frame` requirements apply. The private profiling ring must
+    /// belong to this exact executor and context, with no overlapping disjoint
+    /// interval, concurrent/native alias calls, or producer/consumer work inside.
+    pub unsafe fn execute_profiled_frame<'frame>(
+        &'frame mut self,
+        id: PlanId,
+        epoch: GraphEpoch,
+        submission: u64,
+        arena: Option<&'frame OwnedResources>,
+        resources: &'frame [NativeBinding<'frame>],
+        profiler: &mut GraphProfiler<'a>,
+    ) -> Result<ProfiledFrame<'frame>, ProfileError> {
+        let mut timing = None;
+        let invocation =
+            profiler.invocation(self.session.ticket(), epoch, id, submission, &mut timing)?;
+        let native = unsafe {
+            self.execute_frame_inner(id, epoch, submission, arena, resources, Some(invocation))
+        };
+        match native {
+            Ok(receipt) => Ok(ProfiledFrame::new(
+                receipt,
+                timing.expect("admitted profiled frame"),
+            )),
+            Err(error) => Err(ProfileError::Graph { error, timing }),
+        }
+    }
+
+    /// Qualify a separate native joint G03/G04 ring. The shader stages are
+    /// measured together, never as individual effect timings; only joint
+    /// active variants with the exact three-stage schedule are allowed.
+    /// # Safety
+    /// Same exclusive serial native owner and non-overlapping disjoint interval
+    /// requirement as `create_profiler`.
+    pub unsafe fn create_joint_diffuse_profiler(
+        &self,
+        variants: &[PlanId],
+        slots: usize,
+    ) -> Result<JointDiffuseProfiler<'a>, ProfileError> {
+        unsafe { JointDiffuseProfiler::new(self, variants, slots) }
+    }
+    /// Execute the exact registered joint graph with three shared-stage native
+    /// markers. No underlying per-effect marker receipt escapes this API.
+    /// # Safety
+    /// All `execute_profiled_frame` requirements apply.
+    pub unsafe fn execute_joint_diffuse_frame<'frame>(
+        &'frame mut self,
+        id: PlanId,
+        epoch: GraphEpoch,
+        submission: u64,
+        arena: Option<&'frame OwnedResources>,
+        resources: &'frame [NativeBinding<'frame>],
+        profiler: &mut JointDiffuseProfiler<'a>,
+    ) -> Result<ProfiledFrame<'frame>, ProfileError> {
+        if profiler.correlation_lost {
+            return Err(ProfileError::CorrelationLost);
+        }
+        unsafe {
+            self.execute_profiled_frame(
+                id,
+                epoch,
+                submission,
+                arena,
+                resources,
+                &mut profiler.inner,
+            )
+        }
+    }
+
+    /// Select an explicit nonempty subset of actual independent effect stage
+    /// families while the native aggregate still brackets the complete graph.
+    /// Per-variant actual coverage is immutable; neither omitted stages nor
+    /// shared G03/G04 receive individual numeric receipts. Existing 16-lane
+    /// bound and equal ordered active variant roster are unchanged.
+    /// # Safety
+    /// Same exclusive serial native owner and non-overlapping disjoint interval
+    /// requirement as `create_profiler`.
+    pub unsafe fn create_selected_profiler(
+        &self,
+        variants: &[PlanId],
+        slots: usize,
+        effects: &[SelectedEffect],
+    ) -> Result<SelectedGraphProfiler<'a>, ProfileError> {
+        unsafe { SelectedGraphProfiler::new(self, variants, slots, effects) }
+    }
+    /// Execute the exact selected plan and return its actual owner-bound
+    /// coverage with the successful native graph loan, before consumer ACK.
+    /// # Safety
+    /// All `execute_profiled_frame` requirements apply.
+    pub unsafe fn execute_selected_profiled_frame<'frame>(
+        &'frame mut self,
+        id: PlanId,
+        epoch: GraphEpoch,
+        submission: u64,
+        arena: Option<&'frame OwnedResources>,
+        resources: &'frame [NativeBinding<'frame>],
+        profiler: &mut SelectedGraphProfiler<'a>,
+    ) -> Result<SelectedProfiledFrame<'frame>, ProfileError> {
+        let coverage = profiler.qualify_coverage(self.session.ticket(), epoch, id)?;
+        let frame = unsafe {
+            self.execute_profiled_frame(
+                id,
+                epoch,
+                submission,
+                arena,
+                resources,
+                &mut profiler.inner,
+            )
+        }?;
+        Ok(SelectedProfiledFrame::new(frame, coverage))
+    }
+
+    unsafe fn execute_frame_inner<'frame>(
+        &'frame mut self,
+        id: PlanId,
+        epoch: GraphEpoch,
+        submission: u64,
+        arena: Option<&'frame OwnedResources>,
+        resources: &'frame [NativeBinding<'frame>],
+        profiling: Option<profiling::Invocation<'_, 'a>>,
+    ) -> Result<NativeFrameReceipt<'frame>, GraphError> {
+        if epoch != self.epoch {
+            return Err(ExecutionError::ForeignEpoch.into());
+        }
+        let plan = self
+            .session
+            .plan(id)
+            .ok_or(ExecutionError::UnknownPlan(id))?;
+        // G07's shader can return before writing if a native CB declares a
+        // different extent. The private control upload proof is exact to the
+        // admitted current submission, and is checked before any bindings or
+        // graph frame are admitted. OFF has no registered fog recipe.
+        for &(plan_id, pass_id, controls) in &self.fog_controls {
+            if plan_id == id && !controls.is_current(epoch, submission) {
+                return Err(GraphError::InvalidFogControls(plan_id, pass_id));
+            }
+        }
+        // G11 exact native CB extent and coefficient proof, before bindings.
+        for &(plan_id, pass_id, controls) in &self.weather_controls {
+            if plan_id == id && !controls.is_current(epoch, submission) {
+                return Err(GraphError::InvalidWeatherControls(plan_id, pass_id));
+            }
+        }
+        // A mismatched native water constant block can return before writing
+        // every declared UAV. Check exact current epoch/submission upload
+        // proof before graph resource/dispatch admission; OFF has no recipe.
+        for &(plan_id, pass_id, controls) in &self.water_controls {
+            if plan_id == id && !controls.is_current(epoch, submission) {
+                return Err(GraphError::InvalidWaterControls(plan_id, pass_id));
+            }
+        }
+        if self
+            .material_controls
+            .iter()
+            .any(|(plan, controls)| *plan == id && !controls.is_current(epoch, submission))
+        {
+            return Err(GraphError::StaleMaterialControls(id));
+        }
+        // G08 exact dual-CB current proof, before bindings or frame mutation.
+        for &(plan_id, pass_id, controls) in &self.cloud_shadow_controls {
+            if plan_id == id && !controls.is_current(epoch, submission) {
+                return Err(GraphError::InvalidCloudShadowControls(plan_id, pass_id));
+            }
+        }
+        let cloud_owner = self.session.ticket();
+        let active_cloud = self
+            .cloud_temporal_controls
+            .iter()
+            .find(|r| r.plan == id)
+            .copied();
+        if active_cloud.is_some_and(|r| {
+            !r.controls
+                .is_current(cloud_owner, epoch, submission, r.history)
+        }) {
+            return Err(GraphError::StaleCloudTemporalControls(id));
+        }
+        // If both independent owned branches are selected, require exact
+        // current density/clock/origin/extent plus receiver projection BEFORE
+        // any native loan admission or one-use cloud proof consumption.
+        if let Some(active) = active_cloud {
+            for &(plan_id, pass_id, shadow) in &self.cloud_shadow_controls {
+                if plan_id == id && !active.controls.matches_shadow(shadow, epoch, submission) {
+                    return Err(GraphError::CombinedCloudMismatch(plan_id, pass_id));
+                }
+            }
+        }
+        if resources.len() != plan.resources().len() {
+            return Err(GraphError::BindingCount);
+        }
+        let mut actual = [None; MAX_RESOURCES];
+        self.binding_buffer.clear();
+        let mut frame_set = None;
+        // Observe every bound native backing/view/device/epoch before any pass.
+        for (index, (planned, binding)) in plan.resources().iter().zip(resources).enumerate() {
+            let resource = planned.resource;
+            if binding.id != resource.id {
+                return Err(GraphError::BindingRole(resource.id));
+            }
+            let required = self.required_view(plan, resource.id);
+            let (views, content) = match (resource.storage, binding.source) {
+                (
+                    Storage::Input { .. },
+                    Source::Input {
+                        texture,
+                        srv,
+                        producer_epoch,
+                        producer_submission,
+                    },
+                ) => {
+                    if producer_epoch != epoch || producer_submission != submission {
+                        return Err(GraphError::ForeignEpoch(resource.id));
+                    }
+                    (
+                        ResourceViews {
+                            texture: Some(texture),
+                            histogram: None,
+                            srv,
+                            uav: None,
+                            rtv: None,
+                            dsv: None,
+                        },
+                        Content::Input { submission },
+                    )
+                }
+                (
+                    Storage::ExternalOutput { .. },
+                    Source::ExternalOutput {
+                        texture,
+                        srv,
+                        uav,
+                        epoch: output_epoch,
+                    },
+                ) if required == RequiredView::Uav => {
+                    if output_epoch != epoch {
+                        return Err(GraphError::ForeignEpoch(resource.id));
+                    }
+                    (
+                        ResourceViews {
+                            texture: Some(texture),
+                            histogram: None,
+                            srv,
+                            uav: Some(uav),
+                            rtv: None,
+                            dsv: None,
+                        },
+                        Content::Uninitialized,
+                    )
+                }
+                (
+                    Storage::ExternalOutput { .. },
+                    Source::ExternalColor {
+                        texture,
+                        srv,
+                        rtv,
+                        epoch: output_epoch,
+                    },
+                ) if required == RequiredView::Rtv => {
+                    if output_epoch != epoch {
+                        return Err(GraphError::ForeignEpoch(resource.id));
+                    }
+                    (
+                        ResourceViews {
+                            texture: Some(texture),
+                            histogram: None,
+                            srv,
+                            uav: None,
+                            rtv: Some(rtv),
+                            dsv: None,
+                        },
+                        Content::Uninitialized,
+                    )
+                }
+                (
+                    Storage::ExternalOutput { .. },
+                    Source::ExternalDepth {
+                        texture,
+                        srv,
+                        dsv,
+                        epoch: output_epoch,
+                    },
+                ) if required == RequiredView::Dsv => {
+                    if output_epoch != epoch {
+                        return Err(GraphError::ForeignEpoch(resource.id));
+                    }
+                    (
+                        ResourceViews {
+                            texture: Some(texture),
+                            histogram: None,
+                            srv,
+                            uav: None,
+                            rtv: None,
+                            dsv: Some(dsv),
+                        },
+                        Content::Uninitialized,
+                    )
+                }
+                (
+                    Storage::Transient
+                    | Storage::Retained
+                    | Storage::NextHistory
+                    | Storage::PreviousHistory { .. },
+                    Source::Arena { ticket },
+                ) => {
+                    let arena = arena.ok_or(GraphError::MissingArena)?;
+                    let set = arena.current().ok_or(GraphError::MissingArena)?;
+                    if set.generation() != epoch.resource_generation
+                        || ticket.generation() != set.generation()
+                        || self.arena_set.is_some_and(|prior| prior != set)
+                        || frame_set.is_some_and(|prior| prior != set)
+                    {
+                        return Err(GraphError::ForeignArena);
+                    }
+                    frame_set = Some(set);
+                    let content = if matches!(resource.storage, Storage::PreviousHistory { .. }) {
+                        let key = plan
+                            .history()
+                            .iter()
+                            .find(|h| h.link.previous == resource.id)
+                            .expect("checked history schema")
+                            .link
+                            .key;
+                        let prior = self
+                            .session
+                            .history(key)
+                            .ok_or(ExecutionError::HistoryUnavailable(key))?;
+                        Content::PreviousHistory {
+                            submission: prior.submission(),
+                        }
+                    } else {
+                        Content::Uninitialized
+                    };
+                    (borrowed_arena(arena, ticket, resource.id)?, content)
+                }
+                _ => return Err(GraphError::BindingRole(resource.id)),
+            };
+            let checked = qualify(&self.device, resource.id, resource.shape, required, views)?;
+            actual[index] = Some(checked);
+            self.binding_buffer.push(FrameBinding {
+                session: self.session.ticket(),
+                id: resource.id,
+                shape: resource.shape,
+                epoch,
+                declared_backing: binding.declared_backing,
+                backing: checked.backing,
+                content,
+            });
+        }
+        // No driver resource creation, binding or dispatch has occurred. The CPU
+        // contract checks exact full-port bindings, distinct COM-derived backing
+        // tokens and committed history before first native guard invocation.
+        native(unsafe { self.device.GetDeviceRemovedReason() })?;
+        let mut frame = self
+            .session
+            .begin_frame(id, epoch, submission, &self.binding_buffer)?;
+        // A qualified cloud upload is a one-attempt proof. Only this real
+        // logical admission consumes it; invalid bindings retain retry ability.
+        // Preflight (including future paired G08 volume checks) remains above.
+        let admitted_cloud = active_cloud
+            .map(|r| {
+                r.controls
+                    .admit_current(cloud_owner, epoch, submission, r.history)
+            })
+            .transpose()?;
+        if self.arena_set.is_none() {
+            self.arena_set = frame_set;
+        }
+        // The unprofiled path keeps its original short active-frame lease.
+        // The profiled path has a separate lease *inside* each actual pass
+        // callback: native query End/Begin never interleaves a PassScope lease.
+        let render = |mut markers: Option<(
+            &mut gge_profiler::frame_query::d3d11::FrameScope<'_>,
+            &[(PassId, profiling::Kind)],
+        )>|
+         -> Result<FrameReceipt, GraphError> {
+            let mut scope = if markers.is_none() && frame.next_pass().is_some() {
+                Some(unsafe { PassScope::attach(self.context) }?)
+            } else {
+                None
+            };
+            while let Some(pass) = frame.next_pass() {
+                let recipe = *self
+                    .recipes
+                    .iter()
+                    .find(|r| r.key() == (id, pass))
+                    .expect("checked recipe");
+                // Only the closed verified G08 registration uses the native sparse
+                // t2..6/u2..4 layout. No arbitrary caller slot offset; every other
+                // existing recipe remains dense from 0. Untouched prefix participates
+                // in the actual whole-context hazard guard without being rebound.
+                let compute_start = if self
+                    .cloud_shadow_controls
+                    .iter()
+                    .any(|&(p, q, _)| p == id && q == pass)
+                {
+                    2
+                } else {
+                    0
+                };
+                let result = frame.run_pass(pass, |ports| -> Result<(), GraphError> {
+                    let mut perform = |scope: &mut PassScope<'_>| -> Result<(), GraphError> {
+                        let find = |binding: FrameBinding| {
+                            actual
+                                .iter()
+                                .flatten()
+                                .find(|r| r.id == binding.id && r.backing == binding.backing)
+                                .ok_or(GraphError::NativeView(binding.id))
+                        };
+                        let mut reads: [Option<ID3D11ShaderResourceView>; MAX_PORTS_PER_PASS] =
+                            std::array::from_fn(|_| None);
+                        let mut nr = 0;
+                        match recipe {
+                            Recipe::Compute {
+                                recipe: r,
+                                groups,
+                                clear_histogram,
+                                null_read_tail,
+                            } => {
+                                let mut writes: [Option<ID3D11UnorderedAccessView>;
+                                    COMPUTE_OUTPUTS] = std::array::from_fn(|_| None);
+                                let mut nw = 0;
+                                for port in ports.ports() {
+                                    let view = find(port.binding)?;
+                                    match port.role {
+                                        PortRole::Read => {
+                                            reads[nr] = Some(view.views.srv.clone());
+                                            nr += 1;
+                                        }
+                                        PortRole::Write => {
+                                            writes[nw] = Some(
+                                                view.views
+                                                    .uav
+                                                    .ok_or(GraphError::BindingRole(view.id))?
+                                                    .clone(),
+                                            );
+                                            nw += 1;
+                                        }
+                                    }
+                                }
+                                let pass = Compute {
+                                    shader: Shader {
+                                        shader: r.shader,
+                                        classes: r.classes,
+                                    },
+                                    bindings: Bindings {
+                                        constants: Range {
+                                            start: 0,
+                                            values: r.constants,
+                                        },
+                                        reads: Range {
+                                            start: compute_start,
+                                            values: &reads[..nr + null_read_tail],
+                                        },
+                                        samplers: Range {
+                                            start: 0,
+                                            values: r.samplers,
+                                        },
+                                    },
+                                    outputs: Range {
+                                        start: compute_start,
+                                        values: &writes[..nw],
+                                    },
+                                    groups,
+                                };
+                                let issued = self
+                                    .issued_dispatches
+                                    .checked_add(1)
+                                    .ok_or(GraphError::DispatchOverflow)?;
+                                // SAFETY: active owned short lease, actual preverified views and trusted recipe.
+                                let outcome = unsafe {
+                                    let submit = |dispatch: crate::pass_state::Dispatch<'_>| {
+                                        dispatch.dispatch();
+                                        self.issued_dispatches = issued;
+                                    };
+                                    if clear_histogram {
+                                        scope.with_histogram_compute(&pass, submit)
+                                    } else {
+                                        scope.with_compute(true, &pass, submit)
+                                    }
+                                }?;
+                                if outcome != PassOutcome::Executed(()) {
+                                    return Err(GraphError::UnexpectedBypass);
+                                }
+                            }
+                            Recipe::Fullscreen {
+                                recipe: r,
+                                extent,
+                                color_writes,
+                                depth_write,
+                            } => {
+                                let mut targets: [Option<ID3D11RenderTargetView>; COLOR_OUTPUTS] =
+                                    std::array::from_fn(|_| None);
+                                let mut nc = 0;
+                                let mut depth = None;
+                                for port in ports.ports() {
+                                    let view = find(port.binding)?;
+                                    match port.role {
+                                        PortRole::Read => {
+                                            reads[nr] = Some(view.views.srv.clone());
+                                            nr += 1;
+                                        }
+                                        PortRole::Write
+                                            if port.binding.shape.format
+                                                == Format::R32DepthFamily =>
+                                        {
+                                            depth = Some(
+                                                view.views
+                                                    .dsv
+                                                    .ok_or(GraphError::BindingRole(view.id))?,
+                                            );
+                                        }
+                                        PortRole::Write => {
+                                            targets[nc] = Some(
+                                                view.views
+                                                    .rtv
+                                                    .ok_or(GraphError::BindingRole(view.id))?
+                                                    .clone(),
+                                            );
+                                            nc += 1;
+                                        }
+                                    }
+                                }
+                                if nc != color_writes
+                                    || depth.is_some() != depth_write
+                                    || r.vertex_reads > nr
+                                {
+                                    return Err(GraphError::InvalidRecipe(r.plan, r.pass));
+                                }
+                                let states = self
+                                    .fullscreen
+                                    .as_ref()
+                                    .expect("registered fullscreen states");
+                                let viewports = [D3D11_VIEWPORT {
+                                    Width: extent[0] as f32,
+                                    Height: extent[1] as f32,
+                                    MinDepth: 0.,
+                                    MaxDepth: 1.,
+                                    ..Default::default()
+                                }];
+                                let scissors = [RECT {
+                                    left: 0,
+                                    top: 0,
+                                    right: extent[0] as i32,
+                                    bottom: extent[1] as i32,
+                                }];
+                                let pass = Graphics {
+                                    vertex: Shader {
+                                        shader: r.vertex,
+                                        classes: r.vertex_classes,
+                                    },
+                                    pixel: Shader {
+                                        shader: r.pixel,
+                                        classes: r.pixel_classes,
+                                    },
+                                    vertex_bindings: Bindings {
+                                        constants: Range {
+                                            start: 0,
+                                            values: r.vertex_constants,
+                                        },
+                                        reads: Range {
+                                            start: 0,
+                                            values: &reads[..r.vertex_reads],
+                                        },
+                                        samplers: Range {
+                                            start: 0,
+                                            values: r.vertex_samplers,
+                                        },
+                                    },
+                                    pixel_bindings: Bindings {
+                                        constants: Range {
+                                            start: 0,
+                                            values: r.pixel_constants,
+                                        },
+                                        reads: Range {
+                                            start: 0,
+                                            values: &reads[r.vertex_reads..nr],
+                                        },
+                                        samplers: Range {
+                                            start: 0,
+                                            values: r.pixel_samplers,
+                                        },
+                                    },
+                                    targets: &targets[..nc],
+                                    depth,
+                                    blend: None,
+                                    blend_factor: [0.; 4],
+                                    sample_mask: u32::MAX,
+                                    depth_stencil: Some(if depth_write {
+                                        &states.depth_on
+                                    } else {
+                                        &states.depth_off
+                                    }),
+                                    stencil_ref: 0,
+                                    rasterizer: Some(&states.rasterizer),
+                                    viewports: &viewports,
+                                    scissors: &scissors,
+                                };
+                                let issued = self
+                                    .issued_draws
+                                    .checked_add(1)
+                                    .ok_or(GraphError::DrawOverflow)?;
+                                // SAFETY: exact checked output identities/roles/extent, full overwrite
+                                // states and trusted fullscreen recipe. The guard verifies native
+                                // compatibility/hazards and owns all touched bindings until restored.
+                                let outcome = unsafe {
+                                    scope.with_graphics(true, &pass, |draw| {
+                                        draw.draw();
+                                        self.issued_draws = issued;
+                                    })
+                                }?;
+                                if outcome != PassOutcome::Executed(()) {
+                                    return Err(GraphError::UnexpectedBypass);
+                                }
+                            }
+                        }
+                        Ok(())
+                    };
+                    if let Some((marker, passes)) = markers.as_mut() {
+                        let kind = passes
+                            .iter()
+                            .find(|(id, _)| *id == pass)
+                            .map(|(_, kind)| *kind)
+                            .ok_or(GraphError::ProfilingSchedule)?;
+                        match kind {
+                            profiling::Kind::Measured(key) => marker
+                                .pass(key, |ctx| {
+                                    let mut lease = unsafe { PassScope::attach(ctx) }?;
+                                    perform(&mut lease)
+                                })
+                                .map_err(|_| GraphError::ProfilingSchedule)?,
+                            profiling::Kind::Unattributed => {
+                                let mut lease = unsafe { PassScope::attach(self.context) }?;
+                                perform(&mut lease)
+                            }
+                            profiling::Kind::SingleGeometry
+                            | profiling::Kind::JointGeometry
+                            | profiling::Kind::JointStage(_) => Err(GraphError::ProfilingSchedule),
+                        }
+                    } else {
+                        perform(scope.as_mut().expect("active graph scope"))
+                    }
+                });
+                match result {
+                    Ok(()) => {}
+                    Err(RunError::Admission(e)) => return Err(e.into()),
+                    Err(RunError::Work(e)) => return Err(e),
+                }
+            }
+            // End the native lease before publishing any borrowed output. A graph
+            // receipt does not authorize interleaving calls during a pass.
+            drop(scope);
+            // Even a device error discovered after the last void dispatch prevents
+            // the CPU finish/historical adoption. No Map/Flush/fence is performed.
+            native(unsafe { self.device.GetDeviceRemovedReason() })?;
+            Ok(frame.finish()?)
+        };
+        let logical = if let Some(invocation) = profiling {
+            let owner = invocation.ring.owner();
+            let recorded = unsafe {
+                invocation
+                    .ring
+                    .record(invocation.frame, invocation.schedule, |markers| {
+                        render(Some((markers, invocation.passes)))
+                    })
+            }
+            .map_err(|_| GraphError::ProfilingSchedule)?;
+            *invocation.out = Some(ProfileSubmission::new(
+                owner,
+                invocation.frame,
+                recorded.admission,
+                recorded.status,
+            ));
+            let logical = recorded.render?;
+            match recorded.status {
+                gge_profiler::frame_query::FrameStatus::Complete
+                | gge_profiler::frame_query::FrameStatus::NoDispatch => logical,
+                status => {
+                    // A final actual device-health failure after the marker
+                    // closure cannot publish the already-finished logical history.
+                    self.invalidate_history()?;
+                    return Err(match status {
+                        gge_profiler::frame_query::FrameStatus::DeviceLost(code) => {
+                            GraphError::Native(code)
+                        }
+                        _ => GraphError::ProfilingSchedule,
+                    });
+                }
+            }
+        } else {
+            render(None)?
+        };
+        // Both actual checked native passes and final device health preceded
+        // the logical finish. Keep current volume/camera only for this exact
+        // execution-session's active cloud pair; no independent Present/ACK.
+        for registration in &self.cloud_temporal_controls {
+            if active_cloud
+                .is_none_or(|active| !std::ptr::eq(active.controls, registration.controls))
+            {
+                registration.controls.clear_history(cloud_owner);
+            }
+        }
+        if let Some(admitted) = admitted_cloud {
+            admitted.commit();
+        }
+        let mut exports = [None; MAX_RESOURCES];
+        let mut count = 0;
+        for (out, receipt) in exports.iter_mut().zip(logical.exports()) {
+            let views = actual
+                .iter()
+                .flatten()
+                .find(|r| r.id == receipt.binding().id && r.backing == receipt.binding().backing)
+                .expect("qualified export binding")
+                .views;
+            *out = Some(NativeExport {
+                receipt,
+                texture: views.texture.expect("checked texture-only export"),
+                srv: views.srv,
+            });
+            count += 1;
+        }
+        Ok(NativeFrameReceipt {
+            logical,
+            exports,
+            count,
+        })
+    }
+}

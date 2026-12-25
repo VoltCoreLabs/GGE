@@ -1,4 +1,8 @@
-# D3D11 raster regions (P01.4a)
+# Owned D3D11 resource and state helpers (P01.4)
+
+See [typed affected-state restoration and owned resource generations](docs/affected-state-and-resources.md) for `PassScope`, `OwnedResources`, native hazard admission, precise limits and Windows evidence gates. The earlier raster-region helper below remains a separate narrowly bounded operation, not the general pass API.
+
+## Raster regions (P01.4a)
 
 This crate provides one piece of a renderer state guard for an explicitly owned,
 single-render-thread D3D11 immediate context at feature level 11.0 or above.

@@ -2,6 +2,7 @@
 //! Inputs are world-space rays and an explicitly supplied opaque distance, not game depth.
 use crate::preview::{View, ViewFormat};
 
+pub mod temporal;
 pub mod weather;
 
 pub const MAX_STEPS: u32 = 64;

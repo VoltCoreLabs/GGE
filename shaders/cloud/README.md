@@ -147,3 +147,129 @@ or claim about the final GGE grade.
 P06.1 remains partial until full owned-harness integration, a ≥60 s moving
 cloud scene with independent visual QA and physical GPU per-pass timing using
 P01.3. P06.2 and P06.3 require proven real Legacy sky/depth/lighting contracts.
+
+## Temporal owned cloud laboratory (P06.1 implementation)
+
+`CloudTemporalLab` (`gge.d3d11.cloud-temporal-lab.v1`) is an additive development
+bundle; neither previous ABI changed. The march wrapper still consumes the
+144-byte weather b0, t0 linear background and t1 unit world ray plus opaque
+metric distance; u0 fresh composite and u1 scatter/transmittance are accompanied
+by u2 `[extinction-weighted metric centroid, clipped entry, clipped exit,
+first opaque distance]`. Empty/invalid geometry has no positive centroid (a
+miss has `w=-1`). Optical depth and its first moment are integrated together.
+The original radiometric oracle evaluates independent f64 midpoint quadrature.
+
+The resolve's separate **112-byte b0** consists of six float4 rows and one
+uint4: current camera origin; previous origin and tan horizontal half-FOV;
+previous right and tan vertical half-FOV; previous up and history weight;
+previous forward; horizontal wind displacement to subtract; extent xy and
+admission bit z. The remaining fields are reserved zeros. t0/t1 are the same
+current-frame background/rays; t2/t3 current scatter/geometry; t4/t5 the prior
+resolved scatter and prior geometry only when history is admitted. Outputs u0
+composite/current alpha, u1 resolved scatter/T and u2 diagnostic `[weight,
+previousPixelX,previousPixelY,reason]`. Reasons 0–4 are no admitted history,
+current opaque/empty/unqualified, projection outside/behind, prior depth or
+optical/data mismatch, and valid reuse. Missing-history bindings are null,
+not dummy textures. Metadata describes declared layouts; the Windows fixture
+also independently reflects the actual SDK-compiled blobs (resource types,
+slots, buffer sizes and offsets, thread-group dimensions).
+
+A true world-space optical centroid is projected into the *previous* camera
+using the current ray and back-advection by wind × elapsed synthetic time.
+Nearest valid prior texel selection intentionally avoids interpolating a prior
+opaque edge. Both rays must represent qualified sky, the previous centroid
+must agree with the reprojected distance (2 m or 2.5% max), and T must agree
+within 0.15. A current 3×3 sky neighbourhood clamps prior scatter/T before a
+bounded 0.75 history weight. No temporal reuse on current opaque rays, missing
+or disoccluded prior cloud/depth, or empty/invalid samples; all still receive
+current fresh clipped integration. The current source alpha never accumulates.
+The exact shader/CPU binary32 opacity cutoff and camera-basis admission avoid
+precision-boundary disagreement. The host rejects cut, new extent/generation,
+nonconsecutive sequence, backwards or >0.25 s clock jump, sizeable camera/FOV
+change, seed/lighting/quality changes and abrupt resolved weather control
+change. Small continuous weather changes do not reseed or reset history.
+
+Fixed laboratory Low/Balanced/High = 16/32/64 midpoint samples, at most 262,144
+pixels and two 8×8 compute dispatches per active frame. No jittered sampling,
+secondary sun-shadow march or performance uplift claimed; this deterministic
+nearest-centroid resolve intentionally favors stable conservative rejection over
+unverified production quality. Off/precision-empty returns actual upstream
+without creating cloud shaders/rays/scratch or dispatch; no optional cloud
+work until active. The separate producer background/staging and preallocated profiler
+queries are diagnostic resources; polling existing intervals is not new cloud work.
+Strict increasing native frame admission rejects duplicate/older attempts before
+any history mutation or GPU work (a newly attempted malformed frame may consume
+its sequence and clears old history). The owned context verifies canonical
+IUnknown identity and actual SRV/UAV format/dimension/base mip/backing,
+ping-pongs separate textures and clears
+used bindings, not a general state guard for arbitrary game context.
+
+```powershell
+$fxc = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe"
+$bundle = Join-Path $env:TEMP ('gge-temporal-development-' + [guid]::NewGuid().ToString('N'))
+cargo run --locked -p gge-shader-pack -- build-cloud-temporal-lab --fxc "$fxc" --shaders shaders/cloud --out "$bundle"
+cargo run --locked -p gge-shader-pack -- verify-cloud-temporal-lab --bundle "$bundle"
+cargo test --locked -p gge-shader-pack --test cloud_temporal_policy
+cargo test --locked -p gge-test-harness --test cloud_lab -- --nocapture
+cargo run --locked -p gge-test-harness -- --cloud-lab --cloud-bundle "$bundle" --warp
+```
+
+The last test builds both real SM5 programs twice with `/Ges /WX /O3`, verifies
+manifest/digests, reflects the DXBC and launches the **actual** harness entry
+point on an owned WARP device. The native fixture checks every small motion
+frame's current march and temporal resolve against independent f64 oracles,
+including exact alpha, previous-pixel/decision, stationary replay, real moved
+history/clamp, deliberate cut, sequence gap, resize, opaque/reveal, clear/off
+source identity and untouched scratch, malformed admission, plus direct
+negative GPU b0 and prior data/binary32 boundary witnesses. A byte-corrupted
+bundle must fail before running GPU work. These are intended Windows gates,
+not claims that this source alone passed them.
+
+### Opt-in 60-second synthetic motion evidence
+
+```powershell
+$out = Join-Path $env:TEMP ('gge-cloud-capture-' + [guid]::NewGuid().ToString('N'))
+cargo run --release --locked -p gge-test-harness -- --cloud-lab --cloud-bundle "$bundle" --cloud-quality balanced --export-cloud "$out"
+```
+
+No automatic software fallback: the command above requests hardware; `--warp`
+is explicit software evidence only. Capture writes **1800 actually rendered
+256×144 frames** at a scripted 30 Hz timebase, for 60 seconds of sequence
+content (wall runtime is not FPS). It includes deterministic changing camera,
+wind, continuous Cumulus→Overcast→Storm→Cumulus coverage, clipped opaque
+plates, explicit cut and fixed seed. A private existing local parent and new
+output directory are required, not a shared/concurrently modified path. More
+than 1 GB disk space is needed (1,061,683,200 raw image bytes + PNGs and reports).
+Files are created exclusively; partial failure leaves an incomplete directory
+without `complete.txt`, never silently replaces existing data.
+
+- `frame-NNNN.rgba32f`: exact native linear RGBA32F little-endian top-left rows;
+  `.png`: corresponding lossless diagnostic display code (Reinhard compression
+  then sRGB, straight alpha), no game capture or generated video.
+- `frames.csv`: per-frame tick, camera basis, weather controls, seed, wind,
+  history diagnostics, dispatch count and exact raw/PNG SHA-256. `manifest.json`
+  is the actual checked input manifest; `capture.csv` names the adapter ID,
+  driver, feature level, dimensions, timebase, quality, shaders and hashes.
+- `gpu-queries.csv`: separate sequential **nonoverlapping** existing D3D11
+  query-ring intervals for march and resolve (raw ticks/calibration/ns only
+  when valid, invalid/skipped/no-dispatch/unavailable separate with native
+  HRESULT on query failures). The raw rows must exactly cover admitted frames
+  for both passes. One non-flushing oldest
+  poll per ring per frame; a bounded teardown-only drain. Staging-map and file
+  output are explicit diagnostics after measured intervals and must not be used
+  to calculate render throughput. `complete.txt` is last after final device and
+  optional debug audit. WARP ticks are not physical-GPU performance evidence.
+
+To view as a 60-second video, if FFmpeg is installed, encode the captured PNGs
+from a completed output directory (use a new video path):
+
+```powershell
+ffmpeg -n -framerate 30 -start_number 0 -i "$out/frame-%04d.png" -frames:v 1800 -c:v libx264 -pix_fmt yuv420p "$out/cloud-motion.mp4"
+```
+
+The command is a separate operator-side playback conversion, not an already
+rendered video or software dependency of GGE. P06.1 code can be checked on the
+owned lab; **full acceptance still needs actual Windows FXC/WARP evidence,
+P01.3 physical GPU timing and independent inspection of the ≥60 s captured
+motion/video for temporal quality**. The project still makes no GTA claims.
+P06.2 remains separate and requires real Legacy source contracts.

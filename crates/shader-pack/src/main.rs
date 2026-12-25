@@ -10,7 +10,7 @@ use std::process::{Command, ExitCode};
 use tempfile::Builder;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const USAGE: &str = "usage: gge-shader-pack <build|build-scene-depth|build-surface-motion|build-lit-water|build-preview-sdr|build-exposure|build-cloud-reference|build-cloud-weather-reference> --fxc <absolute SDK fxc.exe> --shaders <source dir> --out <NEW directory> | <verify|verify-scene-depth|verify-surface-motion|verify-lit-water|verify-preview-sdr|verify-exposure|verify-cloud-reference|verify-cloud-weather-reference> --bundle <directory>";
+const USAGE: &str = "usage: gge-shader-pack <build|build-scene-depth|build-surface-motion|build-lit-water|build-preview-sdr|build-exposure|build-cloud-reference|build-cloud-weather-reference|build-cloud-temporal-lab|build-ao-owned-lab|build-ssr-owned-lab|build-diffuse-owned-lab|build-contact-owned-lab|build-weather-light-lab|build-fog-owned-lab|build-water-owned-lab|build-material-owned-lab|build-cloud-shadow-lab> --fxc <absolute SDK fxc.exe> --shaders <source dir> --out <NEW directory> | <verify|verify-scene-depth|verify-surface-motion|verify-lit-water|verify-preview-sdr|verify-exposure|verify-cloud-reference|verify-cloud-weather-reference|verify-cloud-temporal-lab|verify-ao-owned-lab|verify-ssr-owned-lab|verify-diffuse-owned-lab|verify-contact-owned-lab|verify-weather-light-lab|verify-fog-owned-lab|verify-water-owned-lab|verify-material-owned-lab|verify-cloud-shadow-lab> --bundle <directory>";
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     File::create_new(path)?.write_all(bytes)?;
@@ -80,6 +80,26 @@ fn command(name: &OsString) -> Option<(bool, Layout)> {
         "verify-cloud-reference" => Some((false, Layout::CloudReference)),
         "build-cloud-weather-reference" => Some((true, Layout::CloudWeatherReference)),
         "verify-cloud-weather-reference" => Some((false, Layout::CloudWeatherReference)),
+        "build-cloud-shadow-lab" => Some((true, Layout::CloudShadowLab)),
+        "verify-cloud-shadow-lab" => Some((false, Layout::CloudShadowLab)),
+        "build-material-owned-lab" => Some((true, Layout::MaterialOwnedLab)),
+        "verify-material-owned-lab" => Some((false, Layout::MaterialOwnedLab)),
+        "build-water-owned-lab" => Some((true, Layout::WaterOwnedLab)),
+        "verify-water-owned-lab" => Some((false, Layout::WaterOwnedLab)),
+        "build-fog-owned-lab" => Some((true, Layout::FogOwnedLab)),
+        "verify-fog-owned-lab" => Some((false, Layout::FogOwnedLab)),
+        "build-weather-light-lab" => Some((true, Layout::WeatherLightLab)),
+        "verify-weather-light-lab" => Some((false, Layout::WeatherLightLab)),
+        "build-contact-owned-lab" => Some((true, Layout::ContactOwnedLab)),
+        "verify-contact-owned-lab" => Some((false, Layout::ContactOwnedLab)),
+        "build-diffuse-owned-lab" => Some((true, Layout::DiffuseOwnedLab)),
+        "verify-diffuse-owned-lab" => Some((false, Layout::DiffuseOwnedLab)),
+        "build-ssr-owned-lab" => Some((true, Layout::SsrOwnedLab)),
+        "verify-ssr-owned-lab" => Some((false, Layout::SsrOwnedLab)),
+        "build-ao-owned-lab" => Some((true, Layout::AoOwnedLab)),
+        "verify-ao-owned-lab" => Some((false, Layout::AoOwnedLab)),
+        "build-cloud-temporal-lab" => Some((true, Layout::CloudTemporalLab)),
+        "verify-cloud-temporal-lab" => Some((false, Layout::CloudTemporalLab)),
         "build-exposure" => Some((true, Layout::AutoExposure)),
         "verify-exposure" => Some((false, Layout::AutoExposure)),
         "build-preview-sdr" => Some((true, Layout::PreviewSdr)),

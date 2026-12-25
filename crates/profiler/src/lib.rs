@@ -4,6 +4,55 @@
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod d3d11;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod owned_budget;
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+mod memory_freshness {
+    use std::time::{Duration, Instant};
+    pub(crate) const MAX_AGE: Duration = Duration::from_secs(1);
+    // Shared exact predicate for native receipt binding; pure portable witness
+    // uses monotonic values without sleeping or inventing a native measurement.
+    pub(crate) fn exact<T: Eq>(taken: T, current: T, sampled: Instant, now: Instant) -> bool {
+        taken == current
+            && now
+                .checked_duration_since(sampled)
+                .is_some_and(|age| age <= MAX_AGE)
+    }
+    #[test]
+    fn actual_predicate_refuses_each_changed_boundary_and_expired_age() {
+        let now = Instant::now();
+        let stamp = (Some(1u64), None::<u64>, 7u64, false);
+        let boundary = now.checked_add(MAX_AGE).unwrap();
+        assert_eq!(boundary.checked_duration_since(now), Some(MAX_AGE));
+        assert!(exact(stamp, stamp, now, boundary));
+        let after_boundary = MAX_AGE + Duration::from_nanos(1);
+        let expired = now.checked_add(after_boundary).unwrap();
+        assert_eq!(expired.checked_duration_since(now), Some(after_boundary));
+        assert!(!exact(stamp, stamp, now, expired));
+        for changed in [
+            (Some(999), None, 7, false),
+            (Some(1), Some(1), 7, false),
+            (Some(1), None, 8, false),
+            (Some(1), None, 7, true),
+        ] {
+            assert!(!exact(stamp, changed, now, now));
+        }
+        // Windows std's checked_duration_since tolerates a reversed
+        // difference within one QueryPerformanceCounter tick as zero.
+        // Use a wider actual future witness and prove it is unambiguous,
+        // rather than expecting a 1ns reversal to fail on every platform.
+        let future = now.checked_add(Duration::from_millis(1)).unwrap();
+        assert!(future > now);
+        assert!(now.checked_duration_since(future).is_none());
+        assert!(!exact(stamp, stamp, future, now));
+    }
+}
+
+pub mod report;
+
+pub mod frame_query;
+
 /// Raw ticks in a single non-disjoint frequency domain. Equal endpoints are valid:
 /// the work fell below the query's resolution, not necessarily zero actual work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

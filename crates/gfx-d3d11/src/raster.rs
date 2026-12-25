@@ -44,7 +44,7 @@ pub struct Regions<'a> {
     pub scissors: Option<&'a [RECT]>,
 }
 
-fn validate(regions: Regions<'_>) -> Result<(), RegionError> {
+pub(crate) fn validate(regions: Regions<'_>) -> Result<(), RegionError> {
     if regions.viewports.is_some_and(|p| p.len() > LIMIT)
         || regions.scissors.is_some_and(|r| r.len() > LIMIT)
     {

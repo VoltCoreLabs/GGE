@@ -283,6 +283,971 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::CloudShadowLab => {
+            let program = "cloud_shadow_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, slot, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-cloud-shadow-lab",
+                vec![
+                    resource("owned_original_linear", f, 2),
+                    resource("known_owned_sun_direct_component", f, 3),
+                    resource("native_metric_d32_depth", d, 4),
+                    resource("native_world_normal", f, 5),
+                    resource("explicit_ground_receiver_mask", f, 6),
+                    field("cloud_origin_time", "FLOAT4", 0, 0),
+                    field("cloud_box_min_extinction", "FLOAT4", 0, 16),
+                    field("cloud_box_max_variation", "FLOAT4", 0, 32),
+                    field("cloud_wind_scale", "FLOAT4", 0, 48),
+                    field("cloud_unit_sun_phase", "FLOAT4", 0, 64),
+                    field("cloud_sun_radiance_reserved", "FLOAT4", 0, 80),
+                    field("cloud_ambient_reserved", "FLOAT4", 0, 96),
+                    field("cloud_extent_steps_seed", "UINT4", 0, 112),
+                    field("cloud_weather_shape", "FLOAT4", 0, 128),
+                    field("receiver_metric_projection", "FLOAT4", 1, 0),
+                    field("shadow_strength_reserved", "FLOAT4", 1, 16),
+                ],
+                vec![
+                    uav("cloud_attenuated_direct_original_alpha", 2),
+                    uav("actual_metric_entry_exit_transmittance_steps", 3),
+                    uav("receiver_ray_hit_changed_reserved", 4),
+                ],
+                vec![
+                    "exact_existing_cloud_weather_world_density_source_include",
+                    "exact_cloud_geometry_camera_clock_stamp_quality",
+                    "known_native_ground_depth_normal_receiver_and_direct_component",
+                    "bounded_upward_sun_ray_through_actual_volume",
+                    "16_32_64_midpoint_steps_no_temporal_image_feedback",
+                    "compute_b0_existing_cloud_144_bytes_and_b1_receiver_32_bytes",
+                    "included_march_t0_t1_u0_u1_unreachable_not_bound",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "empty_below_horizon_off_zero_strength_original_no_optional_work",
+                    "preserve_unclassified_ambient_alpha_raw_inactive",
+                    "no_game_lighting_stage_sky_inference_or_physical_timing_claim",
+                ],
+                "compute_no_viewport",
+                "actual_native_forward_d32_geometry_only",
+                0,
+                0,
+            )
+        }
+        Layout::MaterialOwnedLab => {
+            let program = "material_lighting_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-material-lighting-lab",
+                vec![
+                    resource("owned_original_linear", f, 0),
+                    resource("native_metric_d32_depth", d, 1),
+                    resource("native_world_normal", f, 2),
+                    resource("explicit_dielectric_metal_skin_mask", f, 3),
+                    resource("known_linear_albedo", f, 4),
+                    resource("known_owned_prior_direct", f, 5),
+                    resource("known_owned_prior_ambient", f, 6),
+                    resource("explicit_thin_skin_transmission_profile", f, 7),
+                    field("metric_projection", "FLOAT4", 0),
+                    field("unit_light_and_strength", "FLOAT4", 16),
+                    field("direct_radiance_reserved", "FLOAT4", 32),
+                    field("ambient_irradiance_reserved", "FLOAT4", 48),
+                    field("extent_reserved", "UINT4", 64),
+                ],
+                vec![
+                    uav("material_adjusted_linear_original_alpha", 0),
+                    uav("bounded_owned_direct_target", 1),
+                    uav("bounded_owned_ambient_target", 2),
+                    uav("class_light_facing_view_facing_valid", 3),
+                ],
+                vec![
+                    "explicit_dielectric_conductor_skin_material_authority",
+                    "native_metric_depth_and_native_world_normal",
+                    "bounded_single_scatter_ggx_smith_schlick_energy_partition",
+                    "explicit_thin_skin_diffuse_transmission_proxy_no_inferred_skin",
+                    "raw_safe_owned_direct_ambient_decomposition",
+                    "no_inferred_environment_or_unclassified_relighting",
+                    "original_alpha_raw_inactive_channels_and_unknown_source_fallback",
+                    "fixed_work_no_sampling_loop_8x8_at_most_262144_lab_pixels",
+                    "compute_b0_80_bytes",
+                    "off_or_zero_strength_original_no_optional_work",
+                    "no_game_character_material_or_physical_timing_claim",
+                ],
+                "compute_no_viewport",
+                "actual_native_forward_d32_geometry_only",
+                0,
+                0,
+            )
+        }
+        Layout::WaterOwnedLab => {
+            let program = "water_wetness_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-water-wetness-lab",
+                vec![
+                    resource("owned_original_linear", f, 0),
+                    resource("actual_owned_surface_depth", d, 1),
+                    resource("explicit_owned_surface_normal", f, 2),
+                    resource("explicit_dry_wettable_water_material", f, 3),
+                    resource("known_diffuse_component", f, 4),
+                    resource("native_visible_background_depth", d, 5),
+                    resource("native_visible_background_normal", f, 6),
+                    resource("native_visible_background_radiance", f, 7),
+                    field("metric_projection", "FLOAT4", 0),
+                    field("trace_thickness_water_wetness", "FLOAT4", 16),
+                    field("absorption_rgb_reserved", "FLOAT4", 32),
+                    field("unit_sun_reserved", "FLOAT4", 48),
+                    field("sun_radiance_reserved", "FLOAT4", 64),
+                    field("extent_steps_refinement", "UINT4", 80),
+                ],
+                vec![
+                    uav("owned_water_wetness_linear_original_alpha", 0),
+                    uav("actual_reflection_hit_xy_depth_path", 1),
+                    uav("actual_transmission_hit_xy_depth_path", 2),
+                    uav("lane_fresnel_or_wetness_actual_samples_valid", 3),
+                ],
+                vec![
+                    "explicit_owned_water_surface_wettable_dry_material",
+                    "two_bounded_visible_screen_space_rays_snell_schlick_absorption",
+                    "no_offscreen_inferred_sky_or_unqualified_background",
+                    "known_diffuse_and_directional_sun_only_wetness",
+                    "continuous_owned_weather_wetness_zero_parameter_anchor",
+                    "16_32_64_coarse_steps_plus_five_refinement_per_ray",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "compute_b0_96_bytes",
+                    "dry_or_unknown_or_unqualified_hit_exact_original",
+                    "no_game_water_mask_weather_or_physical_timing_claim",
+                ],
+                "compute_no_viewport",
+                "native_depth_clear_is_not_known_background",
+                0,
+                0,
+            )
+        }
+        Layout::FogOwnedLab => {
+            let program = "fog_volume_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-fog-lab",
+                vec![
+                    resource("owned_composed_original", f, 0),
+                    resource("owned_linear_background", f, 1),
+                    resource("native_forward_d32_back_depth", d, 2),
+                    resource("explicit_straight_front_coverage", f, 3),
+                    resource("authored_native_front_depth", d, 4),
+                    resource("explicit_geometry_sky_front_valid_mask", f, 5),
+                    field("metric_projection", "FLOAT4", 0),
+                    field("camera_origin_max_distance", "FLOAT4", 16),
+                    field("density_height_base_anisotropy", "FLOAT4", 32),
+                    field("unit_sun_reserved", "FLOAT4", 48),
+                    field("sun_radiance_reserved", "FLOAT4", 64),
+                    field("ambient_radiance_reserved", "FLOAT4", 80),
+                    field("medium_tint_reserved", "FLOAT4", 96),
+                    field("extent_steps_reserved", "UINT4", 112),
+                ],
+                vec![
+                    uav("fog_integrated_color_original_alpha", 0),
+                    uav("metric_distances_transmittances", 1),
+                    uav("actual_segments_front_coverage_valid", 2),
+                ],
+                vec![
+                    "explicit_owned_weather_solar_light_authority_and_density",
+                    "metric_depth_or_known_sky_horizon",
+                    "beer_lambert_height_density_bounded_henyey_greenstein_single_scattering",
+                    "explicit_front_layer_depth_and_coverage_no_inferred_transparency",
+                    "exact_composed_original_and_raw_alpha",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "16_32_64_midpoint_steps_plus_at_most_one_front_split",
+                    "compute_b0_128_bytes",
+                    "off_or_zero_effective_density_original_no_optional_work",
+                    "no_game_weather_depth_or_physical_timing_claim",
+                ],
+                "compute_no_viewport",
+                "native_depth_clear_requires_explicit_sky_mask",
+                0,
+                0,
+            )
+        }
+        Layout::WeatherLightLab => {
+            let program = "weather_light_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.weather-light-lab",
+                vec![
+                    resource("owned_linear_base", f, 0),
+                    resource("owned_direct_component", f, 1),
+                    resource("owned_ambient_component", f, 2),
+                    resource("owned_sky_component", f, 3),
+                    resource("explicit_geometry_sky_valid_mask", f, 4),
+                    resource("native_forward_d32_depth", d, 5),
+                    field("direct_rgb_coefficient_reserved", "FLOAT4", 0),
+                    field("ambient_rgb_coefficient_reserved", "FLOAT4", 16),
+                    field("sky_rgb_coefficient_reserved", "FLOAT4", 32),
+                    field("extent_reserved", "UINT4", 48),
+                ],
+                vec![
+                    uav("weather_component_adjusted_linear_base_alpha", 0),
+                    uav("valid_lane_changed_diagnostic", 1),
+                ],
+                vec![
+                    "explicit_owned_simulation_clock_solar_weather_authority",
+                    "six_closed_weather_modes_six_cyclic_solar_anchors",
+                    "continuously_interrupted_weather_profile_from_exact_current_coefficients",
+                    "raw_exact_component_decomposition",
+                    "known_geometry_and_sky_separate_no_unknown_lighting_or_hud",
+                    "preserve_unclassified_emissive_alpha_raw_inactive",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "compute_b0_64_bytes",
+                    "off_or_unknown_original_no_optional_work",
+                    "no_game_weather_inference_or_exposure_fog_precipitation_or_performance_claim",
+                ],
+                "compute_no_viewport",
+                "native_depth_clear_requires_explicit_sky_mask",
+                0,
+                0,
+            )
+        }
+        Layout::ContactOwnedLab => {
+            let trace = "contact_trace_cs";
+            let resolve = "contact_temporal_cs";
+            let composite = "contact_composite_cs";
+            let resource = |name, format, program: &str, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, program: &str, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, program: &str, slot| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let mut inputs = vec![
+                resource("native_forward_d32_depth", d, trace, 0),
+                resource("world_normal_valid", f, trace, 1),
+                resource("explicit_receiver_caster_valid_mask", f, trace, 2),
+                resource("owned_exact_direct_light", f, trace, 3),
+                resource("owned_base", f, trace, 4),
+                field("projection_near_far_tan_xy", "FLOAT4", trace, 0),
+                field("known_toward_light_unit_xyz_strength", "FLOAT4", trace, 16),
+                field("metric_radius_thickness_reserved", "FLOAT4", trace, 32),
+                field("extent_coarse_refinement", "UINT4", trace, 48),
+            ];
+            for (name, format, slot) in [
+                ("fresh_visibility_distance_valid", f, 0),
+                ("current_blocker_texel_depth_valid", f, 1),
+                ("current_depth", d, 2),
+                ("current_normal", f, 3),
+                ("current_receiver_caster_mask", f, 4),
+                ("motion_status_if_admitted", f, 5),
+                ("previous_shadow_if_admitted", f, 6),
+                ("previous_blocker_if_admitted", f, 7),
+                ("previous_depth_if_admitted", d, 8),
+                ("previous_normal_if_admitted", f, 9),
+                ("previous_mask_if_admitted", f, 10),
+            ] {
+                inputs.push(resource(name, format, resolve, slot));
+            }
+            for (name, format, offset) in [
+                ("projection_near_far_tan_xy", "FLOAT4", 0),
+                ("current_origin_weight", "FLOAT4", 16),
+                ("previous_origin_reserved", "FLOAT4", 32),
+                ("extent_history_reserved", "UINT4", 48),
+            ] {
+                inputs.push(field(name, format, resolve, offset));
+            }
+            for (name, slot) in [
+                ("owned_base", 0),
+                ("owned_exact_direct_light", 1),
+                ("explicit_receiver_caster_mask", 2),
+                ("resolved_visibility", 3),
+            ] {
+                inputs.push(resource(name, f, composite, slot));
+            }
+            (
+                "gge.reference.contact-owned-lab",
+                inputs,
+                vec![
+                    uav("fresh_visibility_distance_valid", trace, 0),
+                    uav("current_blocker_texel_depth_valid", trace, 1),
+                    uav("actual_coarse_refinement_hit_diagnostic", trace, 2),
+                    uav("resolved_visibility_current_distance_valid", resolve, 0),
+                    uav("history_weight_receiver_pixel_reason", resolve, 1),
+                    uav(
+                        "owned_direct_only_contact_shadow_preserved_alpha",
+                        composite,
+                        0,
+                    ),
+                ],
+                vec![
+                    "owned_static_geometry_forward_perspective_fixed_axes",
+                    "native_d32_normals_explicit_receiver_caster_and_known_directional_light",
+                    "8x8_compute_groups_at_most_262144_pixels",
+                    "bounded_metric_16_32_64_samples_4_same_caster_refinement",
+                    "actual_screen_visible_masked_contact_blocker_only_no_offscreen_guess",
+                    "compute_b0_trace_64_temporal_64_bytes",
+                    "dual_actual_receiver_blocker_motion_depth_normal_mask_rejection",
+                    "no_prior_shadow_on_current_lit_same_surface_clamp",
+                    "exact_distinct_native_views_master_off_original",
+                    "known_direct_light_only_preserve_other_lighting_alpha",
+                    "no_game_inputs_or_real_performance_claim",
+                ],
+                "compute_no_viewport",
+                "forward_metric_contact_blocker_screen_depth",
+                0,
+                0,
+            )
+        }
+        Layout::DiffuseOwnedLab => {
+            let gather = "diffuse_gather_cs";
+            let resolve = "diffuse_temporal_cs";
+            let composite = "diffuse_composite_cs";
+            let resource = |name, format, program: &str, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, program: &str, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, program: &str, slot| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let mut inputs = vec![
+                resource("native_forward_d32_depth", d, gather, 0),
+                resource("world_normal_valid", f, gather, 1),
+                resource("exact_owned_direct_radiance_only", f, gather, 2),
+                resource("explicit_diffuse_albedo", f, gather, 3),
+                resource("explicit_sky_radiance_mask", f, gather, 4),
+                field("projection_near_far_tan_xy", "FLOAT4", gather, 0),
+                field(
+                    "metric_radius_thickness_bounce_sky_strength",
+                    "FLOAT4",
+                    gather,
+                    16,
+                ),
+                field("extent_directions_rings", "UINT4", gather, 32),
+            ];
+            for (name, format, slot) in [
+                ("fresh_diffuse_bounce_rgb_support", f, 0),
+                ("fresh_sky_rgb_support", f, 1),
+                ("current_depth", d, 2),
+                ("current_normal", f, 3),
+                ("current_albedo", f, 4),
+                ("motion_status_if_admitted", f, 5),
+                ("previous_bounce_if_admitted", f, 6),
+                ("previous_sky_if_admitted", f, 7),
+                ("previous_depth_if_admitted", d, 8),
+                ("previous_normal_if_admitted", f, 9),
+                ("previous_albedo_if_admitted", f, 10),
+            ] {
+                inputs.push(resource(name, format, resolve, slot));
+            }
+            for (name, format, offset) in [
+                ("projection_near_far_tan_xy", "FLOAT4", 0),
+                ("current_origin_weight", "FLOAT4", 16),
+                ("previous_origin_reserved", "FLOAT4", 32),
+                ("extent_history_lane_mask", "UINT4", 48),
+            ] {
+                inputs.push(field(name, format, resolve, offset));
+            }
+            for (name, slot) in [
+                ("owned_base_excludes_current_bounce_and_sky", 0),
+                ("resolved_diffuse_bounce", 1),
+                ("resolved_sky", 2),
+            ] {
+                inputs.push(resource(name, f, composite, slot));
+            }
+            (
+                "gge.reference.diffuse-owned-lab",
+                inputs,
+                vec![
+                    uav("fresh_bounce_rgb_support", gather, 0),
+                    uav("fresh_sky_rgb_support", gather, 1),
+                    uav("gather_support_blocked_diagnostic", gather, 2),
+                    uav("resolved_bounce_rgb_current_support", resolve, 0),
+                    uav("resolved_sky_rgb_current_support", resolve, 1),
+                    uav("prior_pixel_and_separate_lane_reason", resolve, 2),
+                    uav("owned_diffuse_additions_preserved_base_alpha", composite, 0),
+                ],
+                vec![
+                    "owned_static_geometry_forward_perspective_fixed_axes",
+                    "native_d32_normals_explicit_albedo_direct_radiance_sky_mask",
+                    "8x8_compute_groups_at_most_262144_pixels",
+                    "bounded_metric_8_16_32_taps_three_screen_segment_probes",
+                    "two_cosines_metric_distance_and_known_visible_source_only",
+                    "explicit_visible_sky_upper_aperture_no_offscreen_fill",
+                    "independent_bounce_sky_activation_and_temporal_current_support",
+                    "compute_b0_gather_48_temporal_64_bytes",
+                    "qualified_receiver_motion_depth_normal_albedo_illumination_and_clamp",
+                    "no_prior_when_unqualified_no_feedback",
+                    "exact_distinct_native_views_master_off_original",
+                    "bounded_hdr_and_exact_alpha_no_game_or_hardware_claim",
+                ],
+                "compute_no_viewport",
+                "forward_metric_gather_and_screen_segment_occlusion",
+                0,
+                0,
+            )
+        }
+        Layout::SsrOwnedLab => {
+            let trace = "ssr_trace_cs";
+            let resolve = "ssr_temporal_cs";
+            let composite = "ssr_composite_cs";
+            let resource = |name, format, program: &str, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, program: &str, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, program: &str, slot| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let mut inputs = vec![
+                resource("native_forward_d32_depth", d, trace, 0),
+                resource("world_normal_valid", f, trace, 1),
+                resource("owned_material_roughness_reflectivity_valid", f, trace, 2),
+                resource("owned_unreflected_linear_rgb_alpha", f, trace, 3),
+                field("projection_near_far_tan_xy", "FLOAT4", trace, 0),
+                field(
+                    "trace_distance_thickness_strength_reserved",
+                    "FLOAT4",
+                    trace,
+                    16,
+                ),
+                field("extent_coarse_refinement", "UINT4", trace, 32),
+            ];
+            for (name, format, slot) in [
+                ("fresh_reflection_rgb_confidence", f, 0),
+                ("current_hit_texel_metric_z_valid", f, 1),
+                ("current_depth", d, 2),
+                ("current_normal", f, 3),
+                ("current_material", f, 4),
+                ("motion_status_if_admitted", f, 5),
+                ("previous_resolved_reflection_if_admitted", f, 6),
+                ("previous_hit_if_admitted", f, 7),
+                ("previous_depth_if_admitted", d, 8),
+                ("previous_normal_if_admitted", f, 9),
+                ("previous_material_if_admitted", f, 10),
+            ] {
+                inputs.push(resource(name, format, resolve, slot));
+            }
+            for (name, format, offset) in [
+                ("projection_near_far_tan_xy", "FLOAT4", 0),
+                ("current_origin_weight", "FLOAT4", 16),
+                ("previous_origin_reserved", "FLOAT4", 32),
+                ("extent_history_reserved", "UINT4", 48),
+            ] {
+                inputs.push(field(name, format, resolve, offset));
+            }
+            for (name, slot) in [
+                ("owned_unreflected_base", 0),
+                ("owned_material", 1),
+                ("resolved_reflection", 2),
+            ] {
+                inputs.push(resource(name, f, composite, slot));
+            }
+            (
+                "gge.reference.ssr-owned-lab",
+                inputs,
+                vec![
+                    uav("fresh_reflection_rgb_confidence", trace, 0),
+                    uav("current_hit_texel_metric_z_valid", trace, 1),
+                    uav("resolved_reflection_rgb_current_confidence", resolve, 0),
+                    uav("history_weight_receiver_pixel_reason", resolve, 1),
+                    uav("owned_reflection_mix_alpha_preserved", composite, 0),
+                ],
+                vec![
+                    "owned_static_geometry_forward_perspective_fixed_axes",
+                    "native_d32_depth_world_normal_exact_material_and_base",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "bounded_metric_16_32_64_steps_5_refinement",
+                    "first_front_back_crossing_only_screen_visible_valid_hit",
+                    "no_offscreen_or_invented_environment",
+                    "edge_roughness_confidence_current_hit_required",
+                    "compute_b0_trace_48_temporal_64_bytes",
+                    "dual_receiver_hit_reprojection_depth_normal_material",
+                    "same_surface_neighborhood_clamp_no_prior_on_invalid",
+                    "exact_distinct_native_views",
+                    "master_off_or_zero_strength_original_no_dispatch",
+                    "no_game_inputs_or_real_performance_claim",
+                ],
+                "compute_no_viewport",
+                "forward_metric_reflection_depth_hit_and_receiver_rejection",
+                0,
+                0,
+            )
+        }
+        Layout::AoOwnedLab => {
+            let march = "ao_reconstruct_cs";
+            let resolve = "ao_temporal_cs";
+            let composite = "ao_ambient_composite_cs";
+            let resource = |name, format, program: &str, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, program: &str, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, program: &str, slot| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let mut inputs = vec![
+                resource("regular_d32_less_depth_r32_view", "R32_FLOAT", march, 0),
+                resource("world_normal_and_valid", "R32G32B32A32_FLOAT", march, 1),
+                field("near_far_tan_half_fov_xy", "FLOAT4", march, 0),
+                field(
+                    "radius_m_angular_bias_strength_reserved",
+                    "FLOAT4",
+                    march,
+                    16,
+                ),
+                field("extent_directions_rings", "UINT4", march, 32),
+            ];
+            for (name, format, slot) in [
+                ("fresh_ao_visibility_support_valid", "R32G32B32A32_FLOAT", 0),
+                (
+                    "current_metric_view_position_valid",
+                    "R32G32B32A32_FLOAT",
+                    1,
+                ),
+                ("current_world_normal_valid", "R32G32B32A32_FLOAT", 2),
+                (
+                    "qualified_previous_minus_current_uv_status_if_admitted",
+                    "R32G32B32A32_FLOAT",
+                    3,
+                ),
+                ("previous_resolved_ao_if_admitted", "R32G32B32A32_FLOAT", 4),
+                ("previous_native_depth_if_admitted", "R32_FLOAT", 5),
+                ("previous_world_normal_if_admitted", "R32G32B32A32_FLOAT", 6),
+            ] {
+                inputs.push(resource(name, format, resolve, slot));
+            }
+            for (name, format, offset) in [
+                ("previous_near_far_tan_half_fov_xy", "FLOAT4", 0),
+                ("current_world_origin_history_weight", "FLOAT4", 16),
+                ("previous_world_origin_reserved", "FLOAT4", 32),
+                ("extent_history_admission_reserved", "UINT4", 48),
+            ] {
+                inputs.push(field(name, format, resolve, offset));
+            }
+            for (name, slot) in [
+                ("original_owned_linear_rec709", 0),
+                ("exact_owned_diffuse_ambient_contribution_reserved_alpha", 1),
+                ("resolved_ao_visibility_support_valid", 2),
+            ] {
+                inputs.push(resource(name, "R32G32B32A32_FLOAT", composite, slot));
+            }
+            let outputs = vec![
+                uav("fresh_ao_visibility_support_valid", march, 0),
+                uav("metric_view_position_valid", march, 1),
+                uav("resolved_ao_visibility_support_valid", resolve, 0),
+                uav("history_weight_prior_pixel_reason_diagnostic", resolve, 1),
+                uav("ambient_only_composite_original_alpha", composite, 0),
+            ];
+            (
+                "gge.reference.ao-owned-lab",
+                inputs,
+                outputs,
+                vec![
+                    "owned_static_world_geometry_forward_perspective_fixed_axes",
+                    "native_d32_less_depth_and_world_normal_valid",
+                    "strict_distinct_equal_extent_single_mip_views",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "metric_radius_fixed_denominator_8_16_32_taps",
+                    "far_discontinuity_and_invalid_sky_neutral_fallback",
+                    "compute_b0_march_48_temporal_64_bytes",
+                    "qualified_motion_prior_metric_depth_normals_and_same_surface_clamp",
+                    "no_optional_history_binding_on_cut_missing_or_invalid_motion",
+                    "exact_owned_diffuse_ambient_only_preserve_other_light_alpha",
+                    "master_off_or_zero_strength_original_no_dispatch",
+                    "no_game_inputs_or_real_performance_claim",
+                ],
+                "compute_no_viewport",
+                "forward_d32_metric_reconstruction_silhouette_reject",
+                0,
+                0,
+            )
+        }
+        Layout::CloudTemporalLab => {
+            let march = "cloud_temporal_march_cs";
+            let resolve = "cloud_temporal_resolve_cs";
+            let resource = |name, program: &str, slot| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, program: &str, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, program: &str, slot| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let mut inputs = vec![
+                resource("owned_scene_linear_rec709", march, 0),
+                resource("unit_world_ray_and_opaque_distance_m", march, 1),
+            ];
+            for (name, format, offset) in [
+                ("origin_time", "FLOAT4", 0),
+                ("box_min_extinction_per_meter", "FLOAT4", 16),
+                ("box_max_variation", "FLOAT4", 32),
+                ("wind_scale", "FLOAT4", 48),
+                ("sun_direction_g", "FLOAT4", 64),
+                ("sun_radiance", "FLOAT4", 80),
+                ("ambient", "FLOAT4", 96),
+                ("extent_steps_seed", "UINT4", 112),
+                (
+                    "coverage_extinction_gain_feather_vertical_taper",
+                    "FLOAT4",
+                    128,
+                ),
+            ] {
+                inputs.push(field(name, format, march, offset));
+            }
+            for (name, slot) in [
+                ("owned_scene_linear_rec709", 0),
+                ("current_unit_world_ray_and_opaque_distance_m", 1),
+                ("current_premultiplied_scatter_and_transmittance", 2),
+                ("current_optical_centroid_entry_exit_opaque_m", 3),
+                ("previous_resolved_scatter_and_transmittance_if_admitted", 4),
+                (
+                    "previous_optical_centroid_entry_exit_opaque_m_if_admitted",
+                    5,
+                ),
+            ] {
+                inputs.push(resource(name, resolve, slot));
+            }
+            for (name, format, offset) in [
+                ("current_world_camera_origin", "FLOAT4", 0),
+                ("previous_origin_tan_half_fov_x", "FLOAT4", 16),
+                ("previous_right_tan_half_fov_y", "FLOAT4", 32),
+                ("previous_up_history_weight", "FLOAT4", 48),
+                ("previous_forward", "FLOAT4", 64),
+                ("world_wind_back_advection_m", "FLOAT4", 80),
+                ("extent_history_admission", "UINT4", 96),
+            ] {
+                inputs.push(field(name, format, resolve, offset));
+            }
+            let outputs = vec![
+                uav("fresh_cloud_composite_linear_rec709", march, 0),
+                uav("current_premultiplied_scatter_and_transmittance", march, 1),
+                uav("current_optical_centroid_entry_exit_opaque_m", march, 2),
+                uav("resolved_cloud_composite_current_alpha", resolve, 0),
+                uav(
+                    "resolved_cloud_scatter_and_transmittance_history",
+                    resolve,
+                    1,
+                ),
+                uav("history_weight_prior_pixel_reason_diagnostic", resolve, 2),
+            ];
+            (
+                "gge.reference.cloud-temporal-lab",
+                inputs,
+                outputs,
+                vec![
+                    "owned_synthetic_same_frame_camera_rays_and_scene_linear_color",
+                    "finite_metric_opaque_sky_distance_not_device_depth",
+                    "strictly_distinct_single_mip_equal_extent_views",
+                    "compute_b0_march_144_resolve_112_bytes",
+                    "8x8_compute_group_at_most_262144_lab_pixels",
+                    "at_most_64_midpoint_samples_per_ray",
+                    "optical_depth_weighted_world_centroid",
+                    "previous_history_only_on_valid_consecutive_sky",
+                    "world_wind_back_advection_nearest_history_and_current_neighbourhood_clamp",
+                    "off_or_empty_returns_original_without_dispatch",
+                    "no_game_inputs_or_publisher_authentication",
+                ],
+                "compute_no_viewport",
+                "opaque_ray_distance_clip_and_sky_only_temporal",
+                0,
+                0,
+            )
+        }
         Layout::AutoExposure => {
             let resource = |name, fmt, stage: &str, program: &str, slot| {
                 port(
@@ -570,7 +1535,18 @@ pub(super) fn expected(layout: Layout) -> Effect {
             capabilities: caps.into_iter().map(str::to_owned).collect(),
             topology: if matches!(
                 layout,
-                Layout::CloudReference | Layout::CloudWeatherReference
+                Layout::CloudReference
+                    | Layout::CloudWeatherReference
+                    | Layout::CloudTemporalLab
+                    | Layout::AoOwnedLab
+                    | Layout::SsrOwnedLab
+                    | Layout::DiffuseOwnedLab
+                    | Layout::ContactOwnedLab
+                    | Layout::WeatherLightLab
+                    | Layout::FogOwnedLab
+                    | Layout::WaterOwnedLab
+                    | Layout::MaterialOwnedLab
+                    | Layout::CloudShadowLab
             ) {
                 "compute_only"
             } else if matches!(layout, Layout::AutoExposure) {
@@ -626,9 +1602,52 @@ pub(super) fn expected(layout: Layout) -> Effect {
         } else {
             vec![]
         },
-        quality: Quality {
-            applicability: "not_applicable_reference_fixture".into(),
-            levels: vec![],
+        quality: if matches!(layout, Layout::CloudShadowLab) {
+            Quality {
+                applicability: "owned_lab_exact_cloud_density_bounded_sun_ray_midpoint_steps"
+                    .into(),
+                levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
+            }
+        } else if matches!(layout, Layout::WaterOwnedLab) {
+            Quality {
+                applicability: "owned_lab_two_bounded_visible_rays_five_refinement_each".into(),
+                levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
+            }
+        } else if matches!(layout, Layout::FogOwnedLab) {
+            Quality {
+                applicability: "owned_lab_bounded_midpoint_steps_optional_front_split".into(),
+                levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
+            }
+        } else if matches!(layout, Layout::AoOwnedLab) {
+            Quality {
+                applicability: "owned_lab_bounded_metric_kernel_taps".into(),
+                levels: vec!["low_8".into(), "balanced_16".into(), "high_32".into()],
+            }
+        } else if matches!(layout, Layout::ContactOwnedLab) {
+            Quality {
+                applicability: "owned_lab_bounded_contact_coarse_steps_four_refinement".into(),
+                levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
+            }
+        } else if matches!(layout, Layout::DiffuseOwnedLab) {
+            Quality {
+                applicability: "owned_lab_bounded_diffuse_taps_plus_three_visibility_probes".into(),
+                levels: vec!["low_8".into(), "balanced_16".into(), "high_32".into()],
+            }
+        } else if matches!(layout, Layout::SsrOwnedLab) {
+            Quality {
+                applicability: "owned_lab_bounded_coarse_steps_plus_five_refinement".into(),
+                levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
+            }
+        } else if matches!(layout, Layout::CloudTemporalLab) {
+            Quality {
+                applicability: "owned_lab_fixed_midpoint_step_count".into(),
+                levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
+            }
+        } else {
+            Quality {
+                applicability: "not_applicable_reference_fixture".into(),
+                levels: vec![],
+            }
         },
     }
 }

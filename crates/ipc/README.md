@@ -81,3 +81,41 @@ harness plus Manager's native worker over a fixed endpoint with actual test-owne
 WARP submissions, stale/late/error/restart, frame ACK and local durable CAS.
 Protocol pure fixtures check closed schema, bounds, IDs, revisions and correlation.
 A passing test is not GTA, physical GPU/FPS, release or gameplay acceptance.
+
+## P04.4 provisional allowlist-only diagnostic JSON
+
+`diagnostics::RuntimeReport::from_owned_reads` projects only a coherent set of
+three exact correlated status/capability/metrics request/reply pairs from the
+existing owned-harness protocol. Distinct request IDs, same ephemeral epoch and
+revision, plausible frame progression/count and master/effective intent are
+checked; the raw epoch/IDs, config or preset/profile/path never enter the export.
+A report-local scope marker replaces the session ID. CPU-submit duration in
+nanoseconds and submitted frames are reported only from the typed reply,
+not as game Present count, physical GPU timings, applied effects or FPS. An
+unavailable value is explicitly labelled, distinct from a measured zero.
+
+`diagnostics::LabReport::reported` is a separate **reported owned laboratory**
+raw-query DTO, not verified by the pure exporter and not linked to the IPC
+runtime epoch. It accepts only a typed hardware/WARP backend, matching software
+flag, feature level and optional numeric PCI model-class identifiers. No adapter
+name, subsystem/LUID/serial, machine/user identifier, driver text or free-form
+fields are accepted. At most 512 strictly ordered unique effect/frame/pass
+receipts (pass ordinal 0–15). Raw valid ticks/frequency and derived floored
+integer elapsed nanoseconds preserve exact precision; invalid, skipped, pending
+and unavailable rows contain only typed reasons, not fake zero times. Native
+query initialization/failure, abandoned pending intervals and teardown timeout
+remain distinct row-level unavailable reasons, with actual negative HRESULT on
+only the variants whose native source supplies it. Mixed valid and unavailable
+receipts retain earlier valid rows and independent counts. Per-effect counts
+and not-measured/no-valid-interval versus available raw intervals are explicit.
+Nothing here establishes a performance benchmark or proves GTA integration.
+The future actual native recorder/adapter must supply verified provenance.
+
+`diagnostics::export_json` returns deterministic bounded compact schema-v1 JSON
+bytes only; counters/ticks/durations use decimal strings, optional supplied
+Git/build-artifact hashes are fixed-length typed bytes, and game FPS/applied
+effects remain explicitly unavailable. No filesystem, network, automatic upload,
+profile names, config, raw logs, unknown fields or path arguments. The actual
+localized UI, explicit user export action/safe destination, real per-effect
+recorder and P04.2/P02.6 dependencies remain future work; this is not completed
+P04.4 or native/physical/game evidence.

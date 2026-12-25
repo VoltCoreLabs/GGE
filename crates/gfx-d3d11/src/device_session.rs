@@ -239,6 +239,15 @@ impl<R> DeviceSession<R> {
         self.live = None;
     }
 
+    /// A higher owner lease observed a real callback unwind that its local
+    /// caller caught before it escaped with_current. Retire that exact device
+    /// generation; this is a work fault, not a fabricated native removal.
+    pub(crate) fn retire_work_unwound(&mut self, ticket: DeviceEpoch) -> Result<(), StateError> {
+        self.validate(ticket)?;
+        self.retire(Fault::WorkUnwound);
+        Ok(())
+    }
+
     /// Consume an HRESULT from this exact epoch's own graphics call. Do not treat
     /// a host-reported code as proof of hardware loss: query the device separately.
     pub fn observe_dxgi(

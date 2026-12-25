@@ -1,3 +1,4 @@
+mod cloud_lab;
 mod debug;
 mod ipc_peer;
 mod preview;
@@ -200,6 +201,9 @@ fn create_device(
 }
 
 pub(super) fn run(options: Options) -> Result<(), String> {
+    if options.cloud_lab {
+        return cloud_lab::run(options);
+    }
     if options.ipc_owned {
         return ipc_peer::run(options);
     }

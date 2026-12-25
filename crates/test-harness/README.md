@@ -130,3 +130,15 @@ See [`gge-ipc`](../ipc/README.md) for the closed contract and trust boundaries.
 Windows tests run the actual two-process peer/transport and verify config ACK,
 capture, conflict/replay, disconnect and new epoch; the Manager native worker
 fixture separately exercises the same fixed endpoint and local durable CAS.
+
+## Owned volumetric cloud lab (P06.1)
+
+Use the separate [`cloud temporal lab`](../../shaders/cloud/README.md#temporal-owned-cloud-laboratory-p061-implementation)
+entry point with an explicitly trusted development FXC bundle, not the ordinary
+scene/IPC fixture. It runs actual owned D3D11 march and sky-only temporal resolve
+on private textures, with an independent CPU oracle and typed metric ray/depth
+producer. The fixture refuses malformed or foreign history and verifies original
+source identity when disabled/empty. `--export-cloud` explicitly captures the
+fixed 1800-frame (60 seconds at scripted 30 Hz) sequence and raw per-pass query
+receipts in a new private local directory. No GTA access or physical-GPU/FPS
+claim from WARP; see the linked capture contract and remaining acceptance gates.

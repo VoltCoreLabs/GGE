@@ -9,11 +9,20 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
+pub mod ao;
 pub mod cloud;
+pub mod cloud_shadow;
+pub mod contact;
 mod contract;
+pub mod diffuse;
 mod dxbc;
 pub mod exposure;
+pub mod fog;
+pub mod material;
 pub mod preview;
+pub mod ssr;
+pub mod water;
+pub mod weather_light;
 
 pub const MAX_SHADER_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024;
@@ -60,6 +69,16 @@ pub enum Layout {
     AutoExposure,
     CloudReference,
     CloudWeatherReference,
+    CloudTemporalLab,
+    AoOwnedLab,
+    SsrOwnedLab,
+    DiffuseOwnedLab,
+    ContactOwnedLab,
+    WeatherLightLab,
+    FogOwnedLab,
+    WaterOwnedLab,
+    MaterialOwnedLab,
+    CloudShadowLab,
 }
 
 impl Layout {
@@ -73,6 +92,16 @@ impl Layout {
             Self::AutoExposure => "gge.d3d11.auto-exposure.v1",
             Self::CloudReference => "gge.d3d11.cloud-reference.v1",
             Self::CloudWeatherReference => "gge.d3d11.cloud-weather-reference.v1",
+            Self::CloudTemporalLab => "gge.d3d11.cloud-temporal-lab.v1",
+            Self::AoOwnedLab => "gge.d3d11.ao-owned-lab.v1",
+            Self::SsrOwnedLab => "gge.d3d11.ssr-owned-lab.v1",
+            Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
+            Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
+            Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
+            Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
+            Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
+            Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
+            Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -112,6 +141,168 @@ impl Layout {
                 file: "cloud_weather_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::CloudShadowLab => &[ShaderSpec {
+                id: "cloud_shadow_cs",
+                source: "cloud_shadow_cs.hlsl",
+                entry: "CSCloudShadow",
+                profile: "cs_5_0",
+                file: "cloud_shadow_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::MaterialOwnedLab => &[ShaderSpec {
+                id: "material_lighting_cs",
+                source: "material_lighting_cs.hlsl",
+                entry: "CSMaterialLighting",
+                profile: "cs_5_0",
+                file: "material_lighting_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::WaterOwnedLab => &[ShaderSpec {
+                id: "water_wetness_cs",
+                source: "water_wetness_cs.hlsl",
+                entry: "CSWaterWetness",
+                profile: "cs_5_0",
+                file: "water_wetness_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::FogOwnedLab => &[ShaderSpec {
+                id: "fog_volume_cs",
+                source: "fog_volume_cs.hlsl",
+                entry: "CSFogVolume",
+                profile: "cs_5_0",
+                file: "fog_volume_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::WeatherLightLab => &[ShaderSpec {
+                id: "weather_light_cs",
+                source: "weather_light_cs.hlsl",
+                entry: "CSWeatherLight",
+                profile: "cs_5_0",
+                file: "weather_light_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::ContactOwnedLab => &[
+                ShaderSpec {
+                    id: "contact_trace_cs",
+                    source: "contact_trace_cs.hlsl",
+                    entry: "CSContactTrace",
+                    profile: "cs_5_0",
+                    file: "contact_trace_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "contact_temporal_cs",
+                    source: "contact_temporal_cs.hlsl",
+                    entry: "CSContactTemporal",
+                    profile: "cs_5_0",
+                    file: "contact_temporal_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "contact_composite_cs",
+                    source: "contact_composite_cs.hlsl",
+                    entry: "CSContactComposite",
+                    profile: "cs_5_0",
+                    file: "contact_composite_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
+            Self::DiffuseOwnedLab => &[
+                ShaderSpec {
+                    id: "diffuse_gather_cs",
+                    source: "diffuse_gather_cs.hlsl",
+                    entry: "CSDiffuseGather",
+                    profile: "cs_5_0",
+                    file: "diffuse_gather_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "diffuse_temporal_cs",
+                    source: "diffuse_temporal_cs.hlsl",
+                    entry: "CSDiffuseTemporal",
+                    profile: "cs_5_0",
+                    file: "diffuse_temporal_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "diffuse_composite_cs",
+                    source: "diffuse_composite_cs.hlsl",
+                    entry: "CSDiffuseComposite",
+                    profile: "cs_5_0",
+                    file: "diffuse_composite_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
+            Self::SsrOwnedLab => &[
+                ShaderSpec {
+                    id: "ssr_trace_cs",
+                    source: "ssr_trace_cs.hlsl",
+                    entry: "CSSsrTrace",
+                    profile: "cs_5_0",
+                    file: "ssr_trace_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "ssr_temporal_cs",
+                    source: "ssr_temporal_cs.hlsl",
+                    entry: "CSSsrTemporal",
+                    profile: "cs_5_0",
+                    file: "ssr_temporal_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "ssr_composite_cs",
+                    source: "ssr_composite_cs.hlsl",
+                    entry: "CSSsrComposite",
+                    profile: "cs_5_0",
+                    file: "ssr_composite_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
+            Self::AoOwnedLab => &[
+                ShaderSpec {
+                    id: "ao_reconstruct_cs",
+                    source: "ao_reconstruct_cs.hlsl",
+                    entry: "CSAoReconstruct",
+                    profile: "cs_5_0",
+                    file: "ao_reconstruct_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "ao_temporal_cs",
+                    source: "ao_temporal_cs.hlsl",
+                    entry: "CSAoTemporal",
+                    profile: "cs_5_0",
+                    file: "ao_temporal_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "ao_ambient_composite_cs",
+                    source: "ao_ambient_composite_cs.hlsl",
+                    entry: "CSAoAmbientComposite",
+                    profile: "cs_5_0",
+                    file: "ao_ambient_composite_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
+            Self::CloudTemporalLab => &[
+                ShaderSpec {
+                    id: "cloud_temporal_march_cs",
+                    source: "cloud_temporal_march_cs.hlsl",
+                    entry: "CSCloudTemporalMarch",
+                    profile: "cs_5_0",
+                    file: "cloud_temporal_march_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "cloud_temporal_resolve_cs",
+                    source: "cloud_temporal_resolve_cs.hlsl",
+                    entry: "CSCloudTemporalResolve",
+                    profile: "cs_5_0",
+                    file: "cloud_temporal_resolve_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::AutoExposure => &[
                 ShaderSpec {
                     id: "exposure_histogram_cs",
@@ -295,6 +486,11 @@ fn digest(bytes: &[u8]) -> String {
     result
 }
 
+/// Digest exact captured bytes for lab provenance. A checksum is not publisher authentication.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    digest(bytes)
+}
+
 fn artifact(dir: &Path, spec: ShaderSpec) -> Result<Artifact, PackError> {
     let bytes = read_bounded(&dir.join(spec.file), MAX_SHADER_BYTES)?;
     dxbc::check(&bytes, spec.version).map_err(|why| PackError(format!("{}: {why}", spec.file)))?;
@@ -413,6 +609,147 @@ pub fn checked_programs(dir: &Path, layout: Layout) -> Result<Vec<Box<[u8]>>, Pa
         .zip(&m.shaders)
         .map(|(&s, a)| load_artifact(dir, s, a))
         .collect()
+}
+
+/// Exact checked development bundle and its actual manifest bytes for capture provenance.
+/// Hash integrity and declared ABI are not bytecode reflection or publisher authentication.
+#[derive(Debug)]
+pub struct CloudTemporalPack {
+    pub march: Box<[u8]>,
+    pub resolve: Box<[u8]>,
+    pub manifest: Box<[u8]>,
+}
+pub fn verify_cloud_temporal_bundle(dir: &Path) -> Result<CloudTemporalPack, PackError> {
+    let layout = Layout::CloudTemporalLab;
+    let manifest = read_bounded(&dir.join("manifest.json"), MAX_MANIFEST_BYTES)?;
+    let m = parse_manifest(&manifest, layout)?;
+    let [march, resolve] = layout
+        .specs()
+        .iter()
+        .zip(&m.shaders)
+        .map(|(&s, a)| load_artifact(dir, s, a))
+        .collect::<Result<Vec<_>, _>>()?
+        .try_into()
+        .map_err(|_| PackError("unexpected temporal program count".into()))?;
+    Ok(CloudTemporalPack {
+        march,
+        resolve,
+        manifest: manifest.into_boxed_slice(),
+    })
+}
+
+/// Exact checked development programs for the additive, owned metric AO lab ABI.
+#[derive(Debug)]
+pub struct AoOwnedPack {
+    pub reconstruct: Box<[u8]>,
+    pub temporal: Box<[u8]>,
+    pub composite: Box<[u8]>,
+}
+pub fn verify_ao_owned_bundle(dir: &Path) -> Result<AoOwnedPack, PackError> {
+    let [reconstruct, temporal, composite] = read_fixed(dir, Layout::AoOwnedLab)?;
+    Ok(AoOwnedPack {
+        reconstruct,
+        temporal,
+        composite,
+    })
+}
+
+/// Exact checked development programs for the additive owned SSR lab.
+#[derive(Debug)]
+pub struct SsrOwnedPack {
+    pub trace: Box<[u8]>,
+    pub temporal: Box<[u8]>,
+    pub composite: Box<[u8]>,
+}
+pub fn verify_ssr_owned_bundle(dir: &Path) -> Result<SsrOwnedPack, PackError> {
+    let [trace, temporal, composite] = read_fixed(dir, Layout::SsrOwnedLab)?;
+    Ok(SsrOwnedPack {
+        trace,
+        temporal,
+        composite,
+    })
+}
+
+/// Exact checked development programs for the additive owned diffuse/sky lab.
+#[derive(Debug)]
+pub struct DiffuseOwnedPack {
+    pub gather: Box<[u8]>,
+    pub temporal: Box<[u8]>,
+    pub composite: Box<[u8]>,
+}
+pub fn verify_diffuse_owned_bundle(dir: &Path) -> Result<DiffuseOwnedPack, PackError> {
+    let [gather, temporal, composite] = read_fixed(dir, Layout::DiffuseOwnedLab)?;
+    Ok(DiffuseOwnedPack {
+        gather,
+        temporal,
+        composite,
+    })
+}
+
+/// Exact checked development programs for the additive owned contact-shadow lab.
+#[derive(Debug)]
+pub struct ContactOwnedPack {
+    pub trace: Box<[u8]>,
+    pub temporal: Box<[u8]>,
+    pub composite: Box<[u8]>,
+}
+pub fn verify_contact_owned_bundle(dir: &Path) -> Result<ContactOwnedPack, PackError> {
+    let [trace, temporal, composite] = read_fixed(dir, Layout::ContactOwnedLab)?;
+    Ok(ContactOwnedPack {
+        trace,
+        temporal,
+        composite,
+    })
+}
+
+/// Exact checked development program for explicit owned weather lighting.
+#[derive(Debug)]
+pub struct WeatherLightPack {
+    pub color: Box<[u8]>,
+}
+pub fn verify_weather_light_bundle(dir: &Path) -> Result<WeatherLightPack, PackError> {
+    let [color] = read_fixed(dir, Layout::WeatherLightLab)?;
+    Ok(WeatherLightPack { color })
+}
+
+/// Exact checked owned participating-medium development program.
+#[derive(Debug)]
+pub struct FogOwnedPack {
+    pub volume: Box<[u8]>,
+}
+pub fn verify_fog_owned_bundle(dir: &Path) -> Result<FogOwnedPack, PackError> {
+    let [volume] = read_fixed(dir, Layout::FogOwnedLab)?;
+    Ok(FogOwnedPack { volume })
+}
+
+/// Exact checked owned water/wetness development program.
+#[derive(Debug)]
+pub struct WaterOwnedPack {
+    pub water: Box<[u8]>,
+}
+pub fn verify_water_owned_bundle(dir: &Path) -> Result<WaterOwnedPack, PackError> {
+    let [water] = read_fixed(dir, Layout::WaterOwnedLab)?;
+    Ok(WaterOwnedPack { water })
+}
+
+/// Exact checked owned material lighting development program.
+#[derive(Debug)]
+pub struct MaterialOwnedPack {
+    pub material: Box<[u8]>,
+}
+pub fn verify_material_owned_bundle(dir: &Path) -> Result<MaterialOwnedPack, PackError> {
+    let [material] = read_fixed(dir, Layout::MaterialOwnedLab)?;
+    Ok(MaterialOwnedPack { material })
+}
+
+/// Exact checked owned direct-light cloud shadow development program.
+#[derive(Debug)]
+pub struct CloudShadowPack {
+    pub shadow: Box<[u8]>,
+}
+pub fn verify_cloud_shadow_bundle(dir: &Path) -> Result<CloudShadowPack, PackError> {
+    let [shadow] = read_fixed(dir, Layout::CloudShadowLab)?;
+    Ok(CloudShadowPack { shadow })
 }
 
 fn read_fixed<const N: usize>(dir: &Path, layout: Layout) -> Result<[Box<[u8]>; N], PackError> {

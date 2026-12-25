@@ -168,8 +168,7 @@ impl Destination {
         }
         Ok(Self { root, parts })
     }
-    pub(crate) fn write(self, data: &[Captured]) -> Result<(), String> {
-        let encoded = encode_set(data)?;
+    pub(crate) fn begin(self) -> Result<NewDirectory, String> {
         let (leaf, parents) = self.parts.split_last().ok_or("missing output folder")?;
         let mut dir = self.root;
         let mut guards = vec![pin(&dir)?];
@@ -192,26 +191,44 @@ impl Destination {
             }
         })?;
         guards.push(pin(&dir)?);
-        // New names only; leave an incomplete, newly created directory on an I/O failure instead
-        // of deleting files by path. Callers must never report success until every file is flushed.
+        Ok(NewDirectory {
+            dir,
+            _guards: guards,
+        })
+    }
+    pub(crate) fn write(self, data: &[Captured]) -> Result<(), String> {
+        let encoded = encode_set(data)?;
+        let target = self.begin()?;
         for (name, bytes) in NAMES.into_iter().zip(encoded) {
-            let path = dir.join(name);
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .share_mode(0)
-                .open(&path)
-                .map_err(|e| format!("cannot create {name} in new output folder: {e}"))?;
-            f.write_all(&bytes)
-                .and_then(|_| f.sync_all())
-                .map_err(|e| {
-                    format!("writing {name}; new output directory may be incomplete: {e}")
-                })?;
+            target.write_new(name, &bytes)?;
         }
-        drop(guards);
         Ok(())
     }
 }
+/// Pinned new, owner-controlled directory. Never replace an existing file or remove by path.
+/// The trusted/private parent restriction from Destination still applies.
+pub(crate) struct NewDirectory {
+    dir: PathBuf,
+    _guards: Vec<File>,
+}
+impl NewDirectory {
+    pub(crate) fn write_new(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        if !valid_name(name) {
+            return Err("invalid fixed export filename".into());
+        }
+        let path = self.dir.join(name);
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&path)
+            .map_err(|e| format!("cannot create {name} in new output folder: {e}"))?;
+        f.write_all(bytes)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("writing {name}; new output directory may be incomplete: {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

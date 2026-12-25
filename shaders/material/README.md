@@ -1,0 +1,81 @@
+# G10 owned material lighting lab (P06.5, provisional)
+
+Original compute fixture with explicit material authority, actual owned D32
+geometry and normals, distinct old direct/ambient source components, and known
+light. Not a game hook, GTA character mesh, automatic skin/material recognition,
+or accepted physical material implementation. P05.3 provisional and P01.5 actual
+Legacy verified class/roughness/metallic/masks remain separate. No scene-color
+heuristics, texture inference, environment/reflected light, or automatic material
+classification. Prior bundles/ABI unchanged.
+
+## Inputs and source authority
+
+MaterialOwnedLab gge.d3d11.material-owned-lab.v1: 80-byte b0: perspective projection,
+unit light direction and explicit strength, nonnegative linear direct radiance,
+known ambient irradiance (reserved zeros), extent/reserved uint4. Single-sample
+fixed-axis metric D32 native geometry, exact distinct native views/mip/slice,
+8x8 compute groups max 262144 pixels, no loop over samples or history.
+
+t0 Original, t1 DeviceDepth, t2 WorldNormal, t3 OwnedMaterial, t4 OwnedAlbedo,
+t5 OwnedOldDirect, t6 OwnedOldAmbient, t7 OwnedSkinProfile. Material class x:
+1 dielectric, 2 conductor, 3 explicit known skin surrogate; unknown otherwise.
+Roughness y .2–1, metallic z exactly 0 for dielectric/skin or 1 for conductor,
+w=1 valid. Linear albedo RGB in [0,1], reserved alpha zero. Skin RGB transmission
+coefficients and independent fraction w in [0,1] only on qualified class 3,
+all others require skin texture zero. This explicit coefficient is a thin-sheet
+proxy, not anatomical thickness, realistic subsurface transport or a face model.
+The owned fixture classifies an actual native plane as a *skin material surrogate*,
+not a real character and not a guess about gameplay.
+
+Old direct and ambient RGB must be finite nonnegative normal/zero, within original
+RGB by exact raw magnitude and Sterbenz sum-fits contract; reserved zero. Leave
+unclassified/emissive residual alone, replacing only the known lane contribution.
+Original alpha is raw metadata, never a material mask. Unknown/unqualified/malformed
+material, depth, normals or source decomposition returns original and neutral
+receipts; invalid original itself diagnostic zero. Wrong extent no writes. OFF
+or effective-zero strength same qualified original resource, no optional allocation
+or dispatch; stale/foreign attempts do not consume or relabel current receipts.
+
+## BRDF and bounded response
+
+Single-scatter Cook–Torrance GGX normal distribution, exact Smith separable
+masking, Schlick Fresnel, bounded normal/view facing and roughness. Dielectric
+F0=.04, conductor F0=albedo and no diffuse lobe. Direct diffuse shares
+(1-metallic)*(1-Fresnel) rather than adding unrestricted diffuse to specular.
+Known ambient is explicitly diffuse irradiance only; no fabricated conductor
+environment specular. This is a conservative bounded engineering BRDF, not a
+claim of calibrated complete multi-scattering or global energy proof.
+
+An explicit thin-skin fraction partitions the diffuse budget; the optional
+tinted scattering share is split equally across front and back hemispheres,
+never duplicated. The front diffuse lobe retains the remaining fraction. Known
+back light can therefore contribute to the explicit skin surrogate, never to
+a dielectric/conductor, and only from the actual supplied directional light.
+Ambient uses the front portion only. The f64 independent test includes normal
+incidence analytic specular/diffuse and a numerical hemispheric energy witness
+for the declared roughness values at normal viewing; it is not a general
+radiometric validation of every material/angle.
+
+Target owned direct and ambient radiance bounded to [0,64]; blend the target
+minus old owned lane by explicit strength onto original. Bounded HDR saturation
+clips only excess owned contribution, no invented source. Raw inactive channels
+and original alpha stay exact; unknown and failed qualification leave all bits
+of valid original. Outputs u0 MaterialColor, u1 DirectTarget, u2 AmbientTarget
+(target linear RGB, reserved zero), u3 Diagnostic (class, signed N·L, N·V, valid).
+No temporal image feedback, no offscreen lighting, no speculative history.
+Fixed per-pixel cost not GPU timing/fps.
+
+Offline developer build:
+cargo run -p gge-shader-pack -- build-material-owned-lab --fxc <absolute SDK x64 fxc.exe> --shaders shaders/material --out <new-directory>
+and verify-material-owned-lab --bundle <directory>. Manifest describes exact ABI
+and byte identity, neither release signature nor substitute for native reflection.
+Independent portable oracle: cargo test -p gge-shader-pack --test material_policy.
+The Windows-only native fixture (cargo test -p gge-shader-pack --test d3d11_material_owned)
+builds twice with actual SDK FXC, checks DXBC/manifest and native D3DReflect
+bindings, then executes actual WARP: independent f64 per readback pixel, actual
+known dielectric/conductor/skin surrogate and unknown, exact normal-incidence
+GGX/front/back skin formula, matched geometry with directional light reversed,
+raw component sum/alpha and malformed positive-conditioned direct source,
+strength blend, movement/resize/OFF/zero and actual owner/foreign/stale receipts.
+Native execution is pending Windows CI; WARP is software adapter, not physical
+timing/FPS or gameplay.

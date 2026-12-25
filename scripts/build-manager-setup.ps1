@@ -180,12 +180,12 @@ if ($legacy) {
     $legacyParent = Join-Path $target 'legacy-release'
     if (Test-Path -LiteralPath $legacyParent) { $legacyParent = Get-ExactLocalDirectory $legacyParent }
     if (Test-PathOverlap $legacySource $legacyParent) { throw 'Signed release source overlaps the writable Legacy build target.' }
-    foreach ($home in @(
+    foreach ($cachePath in @(
         $(if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.cargo' }),
         $(if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.rustup' })
     )) {
-        if (![IO.Path]::IsPathFullyQualified($home)) { throw 'Legacy packaging requires absolute toolchain cache paths.' }
-        $toolHome = Get-ExactLocalDirectory $home
+        if (![IO.Path]::IsPathFullyQualified($cachePath)) { throw 'Legacy packaging requires absolute toolchain cache paths.' }
+        $toolHome = Get-ExactLocalDirectory $cachePath
         if (Test-PathOverlap $legacySource $toolHome) { throw 'Signed release source overlaps a writable toolchain cache.' }
     }
     # mt.exe extraction and the Windows compiler/linker also use temporary

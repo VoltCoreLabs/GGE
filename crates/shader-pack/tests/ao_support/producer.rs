@@ -71,11 +71,9 @@ pub(super) struct Producer<'a> {
     first: ID3D11PixelShader,
     history: ID3D11PixelShader,
     layout: ID3D11InputLayout,
-    vb: ID3D11Buffer,
     cb: ID3D11Buffer,
     raster: ID3D11RasterizerState,
     depth: ID3D11DepthStencilState,
-    vertex_count: u32,
     resources: Option<Resources>,
     current: Option<Submitted>,
     last_attempt: Option<Frame>,
@@ -123,27 +121,15 @@ impl<'a> Producer<'a> {
                 .CreateInputLayout(&attrs, &pack.surface_vs, Some(&mut layout))?;
             g.device.CreateDepthStencilState(&dd, Some(&mut depth))?;
         }
-        let vertices = scene::vertices();
-        let vb_bytes: Vec<_> = vertices
-            .as_flattened()
-            .iter()
-            .flat_map(|x| x.to_le_bytes())
-            .collect();
         Ok(Self {
             g,
             vs: take(vs, "surface VS")?,
             first: take(first, "surface first PS")?,
             history: take(history, "surface motion PS")?,
             layout: take(layout, "surface input layout")?,
-            vb: g.buffer(
-                vb_bytes.len() as u32,
-                D3D11_BIND_VERTEX_BUFFER,
-                Some(&vb_bytes),
-            )?,
             cb: g.buffer(144, D3D11_BIND_CONSTANT_BUFFER, None)?,
             raster: g.raster()?,
             depth: take(depth, "surface depth state")?,
-            vertex_count: vertices.len() as u32,
             resources: None,
             current: None,
             last_attempt: None,
@@ -211,6 +197,19 @@ impl<'a> Producer<'a> {
                     && p.slot == self.last_slot
             })
             .map(|p| p.frame);
+        let vertices = scene::vertices(frame)
+            .ok_or("could not align static fixture mesh to raster lattice")?;
+        let vertex_count = vertices.len() as u32;
+        let vb_bytes: Vec<_> = vertices
+            .as_flattened()
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let vb = self.g.buffer(
+            vb_bytes.len() as u32,
+            D3D11_BIND_VERTEX_BUFFER,
+            Some(&vb_bytes),
+        )?;
         let wire = scene::uniform(frame, prior);
         let g = self.g;
         // SAFETY: actual serialized owned context. DSV and normal/motion RTV are distinct;
@@ -235,13 +234,8 @@ impl<'a> Producer<'a> {
             g.ctx
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             g.ctx.IASetInputLayout(&self.layout);
-            g.ctx.IASetVertexBuffers(
-                0,
-                1,
-                Some([Some(self.vb.clone())].as_ptr()),
-                Some(&40),
-                Some(&0),
-            );
+            g.ctx
+                .IASetVertexBuffers(0, 1, Some([Some(vb.clone())].as_ptr()), Some(&40), Some(&0));
             g.ctx.VSSetShader(&self.vs, None);
             g.ctx
                 .VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
@@ -264,7 +258,7 @@ impl<'a> Producer<'a> {
             g.ctx.OMSetDepthStencilState(&self.depth, 0);
             g.ctx
                 .OMSetRenderTargets(Some(&[Some(normal.clone()), Some(motion.clone())]), dsv);
-            g.ctx.Draw(self.vertex_count, 0);
+            g.ctx.Draw(vertex_count, 0);
             g.ctx
                 .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
             g.ctx.PSSetShaderResources(0, Some(&[None]));

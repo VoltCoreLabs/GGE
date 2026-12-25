@@ -23,13 +23,13 @@ mod memory_freshness {
     fn actual_predicate_refuses_each_changed_boundary_and_expired_age() {
         let now = Instant::now();
         let stamp = (Some(1u64), None::<u64>, 7u64, false);
-        assert!(exact(stamp, stamp, now, now.checked_add(MAX_AGE).unwrap()));
-        assert!(!exact(
-            stamp,
-            stamp,
-            now,
-            now.checked_add(MAX_AGE + Duration::from_nanos(1)).unwrap()
-        ));
+        let boundary = now.checked_add(MAX_AGE).unwrap();
+        assert_eq!(boundary.checked_duration_since(now), Some(MAX_AGE));
+        assert!(exact(stamp, stamp, now, boundary));
+        let after_boundary = MAX_AGE + Duration::from_nanos(1);
+        let expired = now.checked_add(after_boundary).unwrap();
+        assert_eq!(expired.checked_duration_since(now), Some(after_boundary));
+        assert!(!exact(stamp, stamp, now, expired));
         for changed in [
             (Some(999), None, 7, false),
             (Some(1), Some(1), 7, false),
@@ -38,12 +38,14 @@ mod memory_freshness {
         ] {
             assert!(!exact(stamp, changed, now, now));
         }
-        assert!(!exact(
-            stamp,
-            stamp,
-            now.checked_add(Duration::from_nanos(1)).unwrap(),
-            now
-        ));
+        // Windows std's checked_duration_since tolerates a reversed
+        // difference within one QueryPerformanceCounter tick as zero.
+        // Use a wider actual future witness and prove it is unambiguous,
+        // rather than expecting a 1ns reversal to fail on every platform.
+        let future = now.checked_add(Duration::from_millis(1)).unwrap();
+        assert!(future > now);
+        assert!(now.checked_duration_since(future).is_none());
+        assert!(!exact(stamp, stamp, future, now));
     }
 }
 

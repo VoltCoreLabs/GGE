@@ -34,8 +34,8 @@ void CSAoTemporal(uint3 id:SV_DispatchThreadID)
     ResolvedAo.GetDimensions(w,h);if(any(uint2(w,h)!=size))return;
     Diagnostic.GetDimensions(w,h);if(any(uint2(w,h)!=size))return;
     float4 fresh=FreshAo.Load(int3(id.xy,0));
-    float4 point=CurrentPosition.Load(int3(id.xy,0)), n=CurrentNormal.Load(int3(id.xy,0));
-    if(!validAo(fresh)||!validPoint(point)||!validNormal(n))fresh=float4(1,0,0,0);
+    float4 viewPoint=CurrentPosition.Load(int3(id.xy,0)), n=CurrentNormal.Load(int3(id.xy,0));
+    if(!validAo(fresh)||!validPoint(viewPoint)||!validNormal(n))fresh=float4(1,0,0,0);
     ResolvedAo[id.xy]=fresh;Diagnostic[id.xy]=float4(0,-1,-1,0);
     [branch] if(!validHistory())return; // optional prior SRVs are null when not admitted
     MotionStatus.GetDimensions(w,h);if(any(uint2(w,h)!=size))return;
@@ -44,9 +44,9 @@ void CSAoTemporal(uint3 id:SV_DispatchThreadID)
     PreviousNormal.GetDimensions(w,h);if(any(uint2(w,h)!=size))return;
     float4 motion=MotionStatus.Load(int3(id.xy,0));
     Diagnostic[id.xy]=float4(0,-1,-1,1);
-    if(!validAo(fresh)||!validPoint(point)||!validNormal(n)||!all(isfinite(motion))||
+    if(!validAo(fresh)||!validPoint(viewPoint)||!validNormal(n)||!all(isfinite(motion))||
        motion.z!=1.f||motion.w!=4.f||any(abs(motion.xy)>1.f))return;
-    precise float3 oldPoint=point.xyz+CurrentOriginWeight.xyz-PreviousOrigin.xyz;
+    precise float3 oldPoint=viewPoint.xyz+CurrentOriginWeight.xyz-PreviousOrigin.xyz;
     Diagnostic[id.xy]=float4(0,-1,-1,2);
     if(!all(isfinite(oldPoint))||oldPoint.z<PreviousProjection.x||oldPoint.z>=PreviousProjection.y)return;
     precise float2 uv=(float2(id.xy)+.5f)/float2(size)+motion.xy;
@@ -69,9 +69,9 @@ void CSAoTemporal(uint3 id:SV_DispatchThreadID)
     [unroll] for(int dy=-1;dy<=1;++dy){[unroll] for(int dx=-1;dx<=1;++dx){
         int2 q=int2(id.xy)+int2(dx,dy);if(any(q<0)||any(q>=int2(size)))continue;
         float4 qp=CurrentPosition.Load(int3(q,0)),qn=CurrentNormal.Load(int3(q,0)),qa=FreshAo.Load(int3(q,0));
-        precise float neighborDepthDelta=qp.z-point.z;
+        precise float neighborDepthDelta=qp.z-viewPoint.z;
         if(!validPoint(qp)||!validNormal(qn)||!validAo(qa)||dotOrdered(n.xyz,qn.xyz)<.92f||
-           abs(neighborDepthDelta)>max(.025f,.02f*point.z))continue;
+           abs(neighborDepthDelta)>max(.025f,.02f*viewPoint.z))continue;
         lo=min(lo,qa.x);hi=max(hi,qa.x);
     }}
     float boundedOld=clamp(old.x,lo,hi);

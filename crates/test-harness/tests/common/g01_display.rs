@@ -282,8 +282,43 @@ pub(super) fn preview_reference(p: [f32; 4], ev: f64) -> [u8; 4] {
             rgb[k] / peak * target
         });
     }
-    out[3] = (f64::from(p[3]) * 255.).round_ties_even() as u8;
+    // Alpha in PSExposedSDR is explicitly rounded to an 8-bit code in
+    // binary32: round(v.a * 255.0) / 255.0. The exact product of a binary32
+    // value and 255 fits in f64; round that product to binary32 before the
+    // nearest-even integer conversion. For example, .3f32 is slightly above
+    // 0.3 but the shader product is exactly 76.5, which rounds to 76, not 77.
+    let scaled_alpha = (f64::from(p[3]) * 255.) as f32;
+    out[3] = scaled_alpha.round_ties_even() as u8;
     out
+}
+
+#[test]
+fn preview_alpha_obeys_binary32_nearest_even_at_adjacent_ties() {
+    // Real UNORM endpoints plus explicit neighboring binary32 input values
+    // on either side of the rounded multiply ties. Both the lower and upper
+    // even code cases distinguish this contract from a f64-only conversion.
+    for (bits, expected) in [
+        (0x0000_0000, 0),
+        (0x3e99_9999, 76),
+        (0x3e99_999a, 76),
+        (0x3e99_999b, 77),
+        (0x3eff_ffff, 127),
+        (0x3f00_0000, 128),
+        (0x3f00_0001, 128),
+        (0x3f66_6665, 229),
+        (0x3f66_6666, 230),
+        (0x3f66_6667, 230),
+        (0x3f80_0000, 255),
+    ] {
+        let a = f32::from_bits(bits);
+        assert_eq!(preview_reference([0.5, 0.5, 0.5, a], 0.)[3], expected);
+    }
+    let lower_even = f32::from_bits(0x3e99_999a);
+    let upper_even = f32::from_bits(0x3f66_6666);
+    assert_eq!((f64::from(lower_even) * 255.) as f32, 76.5);
+    assert_eq!((f64::from(upper_even) * 255.) as f32, 229.5);
+    assert_eq!((f64::from(lower_even) * 255.).round_ties_even(), 77.);
+    assert_eq!((f64::from(upper_even) * 255.).round_ties_even(), 229.);
 }
 pub(super) fn hud_reference(scene: [u8; 4], hud: [u8; 4]) -> [u8; 4] {
     if hud[3] == 0 {

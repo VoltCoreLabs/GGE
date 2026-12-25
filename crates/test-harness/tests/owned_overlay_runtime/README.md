@@ -24,7 +24,10 @@ exercise the actual owned policy; no global keyboard/mouse hook or input
 injection outside these test windows. Each visible binding is accepted only
 after real native renderer output, exact S_OK Present, and matching
 `finish_frame`. Original pixels/alpha/outside-ROI and native sentinel state
-are checked. Exact master label ROI differs for unavailable/OFF/ON. Live
+are checked. The exact native master label suffix ROI covers the three
+full glyph cells after the common `MASTER REQ: ` prefix (base x164..200,
+y68..82, scaled by the actual DPI). Every stroke and blank is checked
+against independent N/A, OFF and ON bitmaps and all three are distinct. Live
 status/config/capabilities are same-epoch, same-revision typed receipts;
 a current displayed ActionBinding and matching full validated source are
 required before a master-only intent is admitted. ACK is accepted only for

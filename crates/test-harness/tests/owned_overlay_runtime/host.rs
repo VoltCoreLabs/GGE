@@ -669,16 +669,59 @@ impl Host {
         } else {
             assert_eq!(composed, original);
         }
-        // Test a status label's actual glyph pixel region, not uncorrelated
-        // wallclock text or a CPU rendering substitute. Return only that ROI.
+        // Read the full three-cell suffix of MASTER REQ: (12 common cells at
+        // 12 base pixels each, starting at x20). The old x20..130 crop was
+        // entirely common prefix and y68..75 captured only half of each glyph.
+        // Read actual composed native pixels, not a CPU rendering substitute.
         let scale = ((u32::from(self.layout.dpi.get()) + 48) / 96).clamp(1, 3) as usize;
         let row_bytes = self.layout.width.get() as usize * 4;
         let mut label = Vec::new();
-        for y in 68 * scale..75 * scale {
+        for y in 68 * scale..82 * scale {
             label.extend_from_slice(
-                &composed[y * row_bytes + 20 * scale * 4..y * row_bytes + 130 * scale * 4],
+                &composed[y * row_bytes + 164 * scale * 4..y * row_bytes + 200 * scale * 4],
             );
         }
         (plan, label)
+    }
+
+    /// Independent exact bitmap oracle for the three Master suffixes. Check
+    /// every scaled stroke and space in the actual native readback, retaining
+    /// the pairwise distinctness assertions in the owner/IPC integration test.
+    pub(super) fn assert_master_label(&self, label: &[u8], expected: &[u8; 3]) {
+        let scale = ((u32::from(self.layout.dpi.get()) + 48) / 96).clamp(1, 3) as usize;
+        let width = 36 * scale;
+        assert_eq!(label.len(), width * 14 * scale * 4);
+        let glyph = |ch| match ch {
+            b'N' => [17u8, 25, 21, 19, 17, 17, 17],
+            b'/' => [1, 2, 2, 4, 8, 8, 16],
+            b'A' => [14, 17, 17, 31, 17, 17, 17],
+            b'O' => [14, 17, 17, 17, 17, 17, 14],
+            b'F' => [31, 16, 16, 30, 16, 16, 16],
+            b' ' => [0; 7],
+            _ => panic!("unexpected Master suffix"),
+        };
+        let stroke = [235, 242, 248, BASE[3]];
+        // Two base columns separating each glyph are always background. The
+        // actual fixed focus fill is straight-alpha composited over BASE;
+        // permit one RGB quantization unit, but require every blank equal it.
+        let background = &label[10 * scale * 4..(10 * scale + 1) * 4];
+        assert_eq!(background[3], BASE[3]);
+        for (&actual, target) in background[..3].iter().zip([38u8, 69, 90]) {
+            assert!(actual.abs_diff(target) <= 1, "actual focused Master fill");
+        }
+        for y in 0..14 * scale {
+            for x in 0..width {
+                let (cell, col) = (x / (12 * scale), x % (12 * scale) / (2 * scale));
+                let row = y / (2 * scale);
+                let ink = col < 5 && glyph(expected[cell])[row] & (1 << (4 - col)) != 0;
+                let i = (y * width + x) * 4;
+                assert_eq!(
+                    &label[i..i + 4],
+                    if ink { &stroke } else { background },
+                    "actual Master suffix {:?} pixel ({x},{y})",
+                    expected
+                );
+            }
+        }
     }
 }

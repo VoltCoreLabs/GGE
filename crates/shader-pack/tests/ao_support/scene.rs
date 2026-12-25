@@ -105,27 +105,224 @@ pub(super) fn frame(
         },
     }
 }
-/// Native existing surface VS has 40-byte vertex stride; only world POSITION/NORMAL are consumed.
-pub(super) fn vertices() -> Vec<[f32; 10]> {
-    let mut out = Vec::new();
-    for plane in PLANES {
-        let axes = if plane.axis == 2 { [0, 1] } else { [0, 2] };
-        let corners = [
-            [plane.min[0], plane.min[1]],
-            [plane.max[0], plane.min[1]],
-            [plane.max[0], plane.max[1]],
-            [plane.min[0], plane.max[1]],
-        ];
-        for i in [0, 1, 2, 0, 2, 3] {
-            let mut v = [0.; 10];
-            v[plane.axis] = plane.value;
-            v[axes[0]] = corners[i][0];
-            v[axes[1]] = corners[i][1];
-            v[3..6].copy_from_slice(&plane.normal);
-            out.push(v);
+// D3D11.3 functional specification §3.4.1: final raster xy are n.8 fixed point,
+// and interpolation is set up on those snapped vertices. A tiny authored chart must
+// not accidentally change coverage or its metric interpolation because of that snap.
+const SUBPIXELS: f64 = 256.;
+type Screen = [f64; 2];
+type Grid = [i64; 2];
+
+fn corners(plane: Plane) -> [[f32; 3]; 4] {
+    let axes = if plane.axis == 2 { [0, 1] } else { [0, 2] };
+    [
+        [plane.min[0], plane.min[1]],
+        [plane.max[0], plane.min[1]],
+        [plane.max[0], plane.max[1]],
+        [plane.min[0], plane.max[1]],
+    ]
+    .map(|p| {
+        let mut v = [0.; 3];
+        v[plane.axis] = plane.value;
+        v[axes[0]] = p[0];
+        v[axes[1]] = p[1];
+        v
+    })
+}
+fn project(f: Frame, p: [f32; 3]) -> Option<Screen> {
+    let d = std::array::from_fn::<_, 3, _>(|k| f64::from(p[k]) - f64::from(f.origin[k]));
+    if !(f64::from(f.projection.near)..=f64::from(f.projection.far)).contains(&d[2]) {
+        return None;
+    }
+    Some([
+        (0.5 + 0.5 * d[0] / (d[2] * f64::from(f.projection.tan_half_fov[0])))
+            * f64::from(f.extent[0]),
+        (0.5 - 0.5 * d[1] / (d[2] * f64::from(f.projection.tan_half_fov[1])))
+            * f64::from(f.extent[1]),
+    ])
+}
+// Clip in continuous viewport coordinates; inset by one subpixel to avoid a second
+// guard-band/frustum clip after binary32 VS projection. No pixel center is in that rim.
+fn clip(mut polygon: Vec<Screen>, extent: [u32; 2]) -> Vec<Screen> {
+    for k in 0..2 {
+        for (limit, sign) in [
+            (1. / SUBPIXELS, 1.),
+            (f64::from(extent[k]) - 1. / SUBPIXELS, -1.),
+        ] {
+            let input = std::mem::take(&mut polygon);
+            for (&a, &b) in input.iter().zip(input.iter().cycle().skip(1)) {
+                let ai = sign * (a[k] - limit) >= 0.;
+                let bi = sign * (b[k] - limit) >= 0.;
+                if ai {
+                    polygon.push(a);
+                }
+                if ai != bi {
+                    let t = (limit - a[k]) / (b[k] - a[k]);
+                    let mut q = std::array::from_fn(|i| a[i] + t * (b[i] - a[i]));
+                    q[k] = limit;
+                    polygon.push(q);
+                }
+            }
         }
     }
-    out
+    polygon
+}
+fn crosses(poly: &[Screen], p: Screen) -> impl Iterator<Item = f64> + '_ {
+    poly.iter()
+        .zip(poly.iter().cycle().skip(1))
+        .map(move |(&a, &b)| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]))
+}
+fn covered(poly: &[Screen], p: Screen) -> bool {
+    crosses(poly, p).all(|s| s >= 0.) || crosses(poly, p).all(|s| s <= 0.)
+}
+// Exactly compare the snapped external polygon against center coverage. A covered
+// center on its boundary is not acceptable: that would reintroduce top-left ambiguity.
+fn matches_grid(poly: &[Grid], samples: &[(Grid, bool)]) -> bool {
+    let area: i64 = poly
+        .iter()
+        .zip(poly.iter().cycle().skip(1))
+        .map(|(a, b)| a[0] * b[1] - a[1] * b[0])
+        .sum();
+    let sign = area.signum();
+    let side = |a: Grid, b: Grid, p: Grid| {
+        sign * ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]))
+    };
+    if sign == 0
+        || poly
+            .iter()
+            .zip(poly.iter().cycle().skip(1))
+            .zip(poly.iter().cycle().skip(2))
+            .any(|((&a, &b), &c)| a == b || side(a, b, c) < 0)
+    {
+        return false;
+    }
+    samples.iter().all(|&(p, expected)| {
+        let m = poly
+            .iter()
+            .zip(poly.iter().cycle().skip(1))
+            .map(|(&a, &b)| side(a, b, p))
+            .min()
+            .unwrap();
+        m != 0 && (m > 0) == expected
+    })
+}
+fn choose_grid(poly: &[Screen], extent: [u32; 2]) -> Option<Vec<Grid>> {
+    // Clipped quadrilateral: at most eight vertices, at most four lattice neighbours
+    // per vertex. Search nearest first, with a closed finite bound and no native readback.
+    if !(3..=8).contains(&poly.len()) {
+        return None;
+    }
+    let samples: Vec<_> = (0..extent[1])
+        .flat_map(|y| {
+            (0..extent[0]).map(move |x| {
+                let p = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+                (p.map(|v| (v * SUBPIXELS) as i64), covered(poly, p))
+            })
+        })
+        .collect();
+    let choices: Vec<Vec<Grid>> = poly
+        .iter()
+        .map(|p| {
+            let p = p.map(|x| x * SUBPIXELS);
+            let mut opts = Vec::new();
+            for x in [p[0].floor() as i64, p[0].ceil() as i64] {
+                for y in [p[1].floor() as i64, p[1].ceil() as i64] {
+                    if !opts.contains(&[x, y]) {
+                        opts.push([x, y]);
+                    }
+                }
+            }
+            let distance = |q: &Grid| (q[0] as f64 - p[0]).powi(2) + (q[1] as f64 - p[1]).powi(2);
+            opts.sort_by(|a, b| distance(a).total_cmp(&distance(b)).then(a.cmp(b)));
+            opts
+        })
+        .collect();
+    fn search(choices: &[Vec<Grid>], samples: &[(Grid, bool)], out: &mut Vec<Grid>) -> bool {
+        if out.len() == choices.len() {
+            return matches_grid(out, samples);
+        }
+        for &p in &choices[out.len()] {
+            out.push(p);
+            if search(choices, samples, out) {
+                return true;
+            }
+            out.pop();
+        }
+        false
+    }
+    let mut out = Vec::with_capacity(poly.len());
+    search(&choices, &samples, &mut out).then_some(out)
+}
+// Reconstruct a world vertex on the SAME fixed plane from the chosen projected location.
+// The geometry is not a screen-depth chart: the native rasterizer still interpolates
+// the real world positions, normals, perspective depth and previous clip coordinates.
+fn plane_vertex(f: Frame, plane: Plane, grid: Grid) -> Option<[f32; 3]> {
+    let q = grid.map(|v| v as f64 / SUBPIXELS);
+    let dir = screen_ray(f, q);
+    if dir[plane.axis].abs() < 1e-12 {
+        return None;
+    }
+    let origin = f.origin.map(f64::from);
+    let z = (f64::from(plane.value) - origin[plane.axis]) / dir[plane.axis];
+    if !(f64::from(f.projection.near)..=f64::from(f.projection.far)).contains(&z) {
+        return None;
+    }
+    let mut p = std::array::from_fn(|i| (origin[i] + z * dir[i]) as f32);
+    p[plane.axis] = plane.value;
+    // Both legal binary32 shader mul/add forms must project comfortably inside the
+    // intended n.8 rounding cell, including the actual uploaded matrix's rounding.
+    let m = matrix(f);
+    let w = p[2] + m[3][3];
+    for fused in [false, true] {
+        let xy = std::array::from_fn::<_, 2, _>(|i| {
+            let v = if fused {
+                p[i].mul_add(m[i][i], m[3][i])
+            } else {
+                p[i] * m[i][i] + m[3][i]
+            };
+            let sign = if i == 0 { 0.5 } else { -0.5 };
+            f64::from((v / w * sign + 0.5) * f.extent[i] as f32)
+        });
+        if xy
+            .into_iter()
+            .zip(q)
+            .any(|(a, b)| !a.is_finite() || (a - b).abs() >= 0.25 / SUBPIXELS)
+        {
+            return None;
+        }
+    }
+    Some(p)
+}
+/// The 40-byte input ABI is unchanged. This bounded test-only tessellation of the
+/// same static chart makes each covered pixel center independent of vertex snapping.
+pub(super) fn vertices(f: Frame) -> Option<Vec<[f32; 10]>> {
+    if f.extent[0] == 0 || f.extent[1] == 0 || f.extent[0] > 64 || f.extent[1] > 64 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for plane in PLANES {
+        let projected: Vec<_> = corners(plane)
+            .into_iter()
+            .map(|p| project(f, p))
+            .collect::<Option<_>>()?;
+        let polygon = clip(projected, f.extent);
+        if polygon.is_empty() {
+            continue;
+        }
+        let grid = choose_grid(&polygon, f.extent)?;
+        let points: Vec<_> = grid
+            .into_iter()
+            .map(|q| plane_vertex(f, plane, q))
+            .collect::<Option<_>>()?;
+        for i in 1..points.len() - 1 {
+            for vtx in [points[0], points[i], points[i + 1]] {
+                let mut v = [0.; 10];
+                v[..3].copy_from_slice(&vtx);
+                v[3..6].copy_from_slice(&plane.normal);
+                out.push(v);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 /// CPU-independent frame math for actual surface VS row-major world->clip upload.
 fn matrix(c: Frame) -> [[f32; 4]; 4] {
@@ -179,14 +376,15 @@ pub(super) struct Pixel {
     pub original: [f32; 4],
     pub ambient: [f32; 4],
 }
-fn ray(f: Frame, x: u32, y: u32) -> [f64; 3] {
+fn screen_ray(f: Frame, p: Screen) -> [f64; 3] {
     [
-        (2. * (f64::from(x) + 0.5) / f64::from(f.extent[0]) - 1.)
-            * f64::from(f.projection.tan_half_fov[0]),
-        (1. - 2. * (f64::from(y) + 0.5) / f64::from(f.extent[1]))
-            * f64::from(f.projection.tan_half_fov[1]),
+        (2. * p[0] / f64::from(f.extent[0]) - 1.) * f64::from(f.projection.tan_half_fov[0]),
+        (1. - 2. * p[1] / f64::from(f.extent[1])) * f64::from(f.projection.tan_half_fov[1]),
         1.,
     ]
+}
+fn ray(f: Frame, x: u32, y: u32) -> [f64; 3] {
+    screen_ray(f, [f64::from(x) + 0.5, f64::from(y) + 0.5])
 }
 pub(super) fn pixel(f: Frame, x: u32, y: u32) -> Pixel {
     let dir = ray(f, x, y);

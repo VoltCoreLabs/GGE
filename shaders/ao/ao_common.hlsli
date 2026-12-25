@@ -19,8 +19,8 @@ float3 reconstruct(uint2 p,uint2 extent,float depth,float4 projection)
 {
     float z=metricZ(depth,projection);
     precise float2 ndc=(float2(p)+.5f)/float2(extent)*float2(2.f,-2.f)+float2(-1.f,1.f);
-    precise float3 point=float3(ndc*projection.zw*z,z);
-    return point;
+    precise float3 viewPoint=float3(ndc*projection.zw*z,z);
+    return viewPoint;
 }
 float dotOrdered(float3 a,float3 b){precise float v=((a.x*b.x+a.y*b.y)+a.z*b.z);return v;}
 bool validNormal(float4 n)

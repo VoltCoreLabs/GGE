@@ -40,11 +40,11 @@ void CSSsrTrace(uint3 id:SV_DispatchThreadID)
        !(ExtentSteps.z==16u||ExtentSteps.z==32u||ExtentSteps.z==64u)||Metric.z==0.f)return;
     float d=DeviceDepth.Load(int3(id.xy,0));float4 n=WorldNormal.Load(int3(id.xy,0));float4 m=OwnedMaterial.Load(int3(id.xy,0));
     if(!validDepth(d)||!normalValid(n)||!materialValid(m)||m.x>=.9f||m.y==0.f||!colorValid(LinearBase.Load(int3(id.xy,0))))return;
-    precise float3 point=pointAt(id.xy,size,d,Projection);
-    precise float3 incident=point/sqrt(orderedDot(point,point));
+    precise float3 viewPoint=pointAt(id.xy,size,d,Projection);
+    precise float3 incident=viewPoint/sqrt(orderedDot(viewPoint,viewPoint));
     precise float facing=orderedDot(n.xyz,incident);if(facing>=-.05f)return;
     precise float3 ray=incident-n.xyz*(2.f*facing);
-    precise float3 origin=point+n.xyz*.06f;
+    precise float3 origin=viewPoint+n.xyz*.06f;
     uint2 ip;float last,z;float2 uv;
     if(!raySample(origin,ray,0.f,ip,last,z,uv))return;
     precise float stride=Metric.x/float(ExtentSteps.z);float prevT=0.f;

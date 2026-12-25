@@ -631,8 +631,28 @@ struct Pixel {
     background_color: [f32; 4],
     kind: Kind,
 }
-fn chart() -> [Pixel; COUNT] {
-    std::array::from_fn(|i| {
+// Fixed-size chart payloads must be allocated directly on the heap: the
+// unoptimized native test used to retain several full inline charts and
+// array::map copied the entire chart by value for each of the eight SRVs.
+// A boxed-slice conversion preserves the exact size without constructing a
+// [T; COUNT] temporary on the test thread's stack.
+fn heap_fixed<T>(items: impl ExactSizeIterator<Item = T>) -> Box<[T; COUNT]> {
+    assert_eq!(items.len(), COUNT);
+    items
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+        .try_into()
+        .ok()
+        .expect("exact fixed fixture extent")
+}
+fn channel<T>(values: &[Pixel; COUNT], select: impl FnMut(&Pixel) -> T) -> Box<[T; COUNT]> {
+    heap_fixed(values.iter().map(select))
+}
+fn solid(v: [f32; 4]) -> Box<[[f32; 4]; COUNT]> {
+    heap_fixed(std::iter::repeat_n(v, COUNT))
+}
+fn chart() -> Box<[Pixel; COUNT]> {
+    heap_fixed((0..COUNT).map(|i| {
         let x = (i % W as usize) as u32;
         let y = (i / W as usize) as u32;
         // Exact explicit opaque wall plane at z=6m. Known distinct colored
@@ -704,26 +724,29 @@ fn chart() -> [Pixel; COUNT] {
             p.original = [-f32::from_bits(1), 0., 0., 1.];
         }
         p
-    })
+    }))
 }
 struct Sources {
-    values: [Pixel; COUNT],
+    values: Box<[Pixel; COUNT]>,
     inputs: [Input; 8],
     epoch: GraphEpoch,
     submission: u64,
 }
+// Only a small metadata/COM-handle record may remain inline, even when a
+// native test intentionally keeps several independent source generations.
+const _: () = assert!(size_of::<Sources>() <= 256);
 impl Sources {
     fn new(d: &ID3D11Device, epoch: GraphEpoch, submission: u64) -> Self {
         let values = chart();
         let inputs = [
-            color(d, &values.map(|p| p.original), 0),
-            depth(d, &values.map(|p| p.surface_depth)),
-            color(d, &values.map(|p| p.surface_normal), 0),
-            color(d, &values.map(|p| p.material), 0),
-            color(d, &values.map(|p| p.diffuse), 0),
-            depth(d, &values.map(|p| p.background_depth)),
-            color(d, &values.map(|p| p.background_normal), 0),
-            color(d, &values.map(|p| p.background_color), 0),
+            color(d, &channel(&values, |p| p.original), 0),
+            depth(d, &channel(&values, |p| p.surface_depth)),
+            color(d, &channel(&values, |p| p.surface_normal), 0),
+            color(d, &channel(&values, |p| p.material), 0),
+            color(d, &channel(&values, |p| p.diffuse), 0),
+            depth(d, &channel(&values, |p| p.background_depth)),
+            color(d, &channel(&values, |p| p.background_normal), 0),
+            color(d, &channel(&values, |p| p.background_color), 0),
         ];
         Self {
             values,
@@ -759,26 +782,28 @@ impl Sources {
         result
     }
     fn verify(&self, d: &ID3D11Device, c: &ID3D11DeviceContext) {
-        for (i, values) in [
-            (0, self.values.map(|p| p.original)),
-            (2, self.values.map(|p| p.surface_normal)),
-            (3, self.values.map(|p| p.material)),
-            (4, self.values.map(|p| p.diffuse)),
-            (6, self.values.map(|p| p.background_normal)),
-            (7, self.values.map(|p| p.background_color)),
-        ] {
-            exact(&read_color(d, c, &self.inputs[i].texture), &values);
+        type SourceField<T> = (usize, fn(&Pixel) -> T);
+        let colors: [SourceField<[f32; 4]>; 6] = [
+            (0, |p| p.original),
+            (2, |p| p.surface_normal),
+            (3, |p| p.material),
+            (4, |p| p.diffuse),
+            (6, |p| p.background_normal),
+            (7, |p| p.background_color),
+        ];
+        for (i, select) in colors {
+            let values = channel(&self.values, select);
+            exact(&read_color(d, c, &self.inputs[i].texture), &values[..]);
         }
-        for (i, values) in [
-            (1, self.values.map(|p| p.surface_depth)),
-            (5, self.values.map(|p| p.background_depth)),
-        ] {
+        let depths: [SourceField<f32>; 2] = [(1, |p| p.surface_depth), (5, |p| p.background_depth)];
+        for (i, select) in depths {
+            let values = channel(&self.values, select);
             assert_eq!(
                 read_depth(d, c, &self.inputs[i].texture)
                     .iter()
                     .map(|v| v.to_bits())
                     .collect::<Vec<_>>(),
-                values.map(f32::to_bits)
+                values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             );
         }
     }
@@ -1210,14 +1235,10 @@ fn snapshot(c: &ID3D11DeviceContext) -> State {
     }
 }
 fn sentinel(d: &ID3D11Device, c: &ID3D11DeviceContext, shader: &ID3D11ComputeShader) -> State {
-    let read0 = color(d, &[[0.25; 4]; COUNT], 0);
-    let read7 = color(d, &[[0.375; 4]; COUNT], 0);
-    let writable0 = color(d, &[[0.5; 4]; COUNT], D3D11_BIND_UNORDERED_ACCESS.0 as u32);
-    let writable3 = color(
-        d,
-        &[[0.625; 4]; COUNT],
-        D3D11_BIND_UNORDERED_ACCESS.0 as u32,
-    );
+    let read0 = color(d, &solid([0.25; 4]), 0);
+    let read7 = color(d, &solid([0.375; 4]), 0);
+    let writable0 = color(d, &solid([0.5; 4]), D3D11_BIND_UNORDERED_ACCESS.0 as u32);
+    let writable3 = color(d, &solid([0.625; 4]), D3D11_BIND_UNORDERED_ACCESS.0 as u32);
     let (mut u0, mut u3, mut cb) = (None, None, None);
     unsafe {
         d.CreateUnorderedAccessView(&writable0.texture, None, Some(&mut u0))
@@ -1267,7 +1288,7 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     let (d, c) = device();
     // Cold OFF-only registration needs no optional shader, private constant
     // buffer or output arena. Returned identity and bytes are actual original.
-    let original = color(&d, &chart().map(|p| p.original), 0);
+    let original = color(&d, &channel(&chart(), |p| p.original), 0);
     let mut off = unsafe {
         GraphExecutor::attach_mixed(&c, epoch(1), vec![plan(OFF, Mutation::None)], &[]).unwrap()
     };
@@ -1289,7 +1310,7 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     );
     exact(
         &read_color(&d, &c, &original.texture),
-        &chart().map(|p| p.original),
+        &channel(&chart(), |p| p.original)[..],
     );
     assert_eq!((off.issued_dispatches(), off.issued_draws()), (0, 0));
     drop(off);
@@ -1590,7 +1611,7 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     );
     exact(
         &read_color(&d, &c, &source16.inputs[0].texture),
-        &source16.values.map(|p| p.original),
+        &channel(&source16.values, |p| p.original)[..],
     );
     assert_eq!(observed(&d, &c, &arena, set), only_wet);
     assert_eq!(snapshot(&c), state);
@@ -1735,7 +1756,7 @@ fn actual_owned_profiled_water_graph_preserves_pixels_and_exact_single_marker() 
         [PassKey::new(9, 0).unwrap()]
     );
     let state = sentinel(&d, &c, &shader);
-    let consumer = color(&d, &[[-9.; 4]; COUNT], 0);
+    let consumer = color(&d, &solid([-9.; 4]), 0);
     for (_, uav) in outputs(&arena, set) {
         unsafe {
             c.ClearUnorderedAccessViewFloat(uav, &[-1.; 4]);
@@ -1775,7 +1796,7 @@ fn actual_owned_profiled_water_graph_preserves_pixels_and_exact_single_marker() 
     for (actual, expected) in observed(&d, &c, &arena, set).iter().zip(&poison) {
         exact(actual, expected);
     }
-    exact(&read_color(&d, &c, &consumer.texture), &[[-9.; 4]; COUNT]);
+    exact(&read_color(&d, &c, &consumer.texture), &solid([-9.; 4])[..]);
 
     let mut first = None;
     let mut calibrated = 0usize;
@@ -1954,7 +1975,7 @@ fn actual_owned_profiled_water_graph_preserves_pixels_and_exact_single_marker() 
     }
     exact(
         &read_color(&d, &c, &consumer.texture),
-        &src.values.map(|p| p.original),
+        &channel(&src.values, |p| p.original)[..],
     );
     src.verify(&d, &c);
     assert_eq!(snapshot(&c), state);

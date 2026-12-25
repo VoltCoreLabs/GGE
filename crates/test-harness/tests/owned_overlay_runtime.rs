@@ -284,6 +284,8 @@ fn actual_owned_overlay_presented_master_intent_to_g01_native_boundary() {
     let (unknown, unknown_label) = host.draw(&mut policy, 2);
     let unknown = unknown.unwrap();
     assert_eq!(unknown.runtime, RuntimeView::Unavailable);
+    assert_eq!(unknown.focus, Focus::Master);
+    host.assert_master_label(&unknown_label, b"N/A");
     assert!(unknown.action_binding.is_none());
     assert!(host.activate(&mut policy).binding.is_none());
     let link = RuntimeLink::new(1, runtime_epoch(peer.session)).unwrap();
@@ -295,6 +297,7 @@ fn actual_owned_overlay_presented_master_intent_to_g01_native_boundary() {
     assert_eq!(old.config, source);
     let (plan, off_label) = host.draw(&mut policy, 3);
     let binding = presented_binding(plan, old.snapshot);
+    host.assert_master_label(&off_label, b"OFF");
     assert_ne!(
         off_label, unknown_label,
         "actual requested OFF glyphs differ from unavailable"
@@ -347,6 +350,8 @@ fn actual_owned_overlay_presented_master_intent_to_g01_native_boundary() {
     assert!(active.snapshot.master_requested);
     assert_eq!(peer.last.route, NativeRoute::Warm);
     let (plan, on_label) = host.draw(&mut policy, 6);
+    host.assert_master_label(&on_label, b"ON ");
+    assert_ne!(on_label, unknown_label);
     assert_ne!(
         on_label, off_label,
         "actual requested ON glyphs differ from OFF"

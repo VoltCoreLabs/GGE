@@ -14,6 +14,7 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
 if ([string]::IsNullOrWhiteSpace($env:GITHUB_WORKSPACE) -or [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { throw 'Required hosted workspace/temp path unavailable.' }
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+. (Join-Path $PSScriptRoot '../../../scripts/owned-native-uia.ps1')
 $release = Get-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'target/x86_64-pc-windows-msvc/release')
 if (!$release.PSIsContainer -or ($release.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Expected an ordinary release directory.' }
 function Get-BuiltBinary([string]$path,[string]$expectedName) {
@@ -48,13 +49,8 @@ $peerOut = Join-Path $work 'peer.stdout.txt'
 $peerErr = Join-Path $work 'peer.stderr.txt'
 $manager = $null
 $peer = $null
-$document = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@(
-    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Document),
-    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'manager-main')
-))
 $group = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Group)
 $button = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)
-$children = [Windows.Automation.TreeScope]::Children
 $desc = [Windows.Automation.TreeScope]::Descendants
 $locales = @(
     [pscustomobject]@{Tag='ru'; Title='Нативный стенд GGE'; Offline='Движок не подключён'; Connect='Подключиться к стенду'; Reset='Сбросить эффект на стенде'; Disconnect='Отключиться от стенда'; Disconnected='Нет соединения со стендом.'; Connected='Состояние стенда прочитано.'; Acknowledged='Запрос конфигурации подтверждён стендом; игровые эффекты не применены.'; Session='Сессия стенда'; Revision='Ревизия runtime'; Ack='Последнее подтверждение'; Operation='Сброс эффекта (G01)'; Request='ID запроса'; Expected='Ожидалась ревизия'; Frame='Кадр ACK'; Applied='Игровые эффекты применены'; No='Нет'},
@@ -132,19 +128,15 @@ function Read-ReceiptGroups($doc,$locale) {
     return [pscustomobject]@{Current=$current; Ack=$ack}
 }
 function Find-PhaseView([string]$phase,[long]$windowId,[string]$localeTag,[string]$epoch) {
-    $owner = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$manager.Id)
-    $roots = [Windows.Automation.AutomationElement]::RootElement.FindAll($children,$owner)
+    $roots=@(Get-OwnedUiaRoots $manager $managerBinary.FullName $windowId)
     $diag.Polls++
     $diag.MaxRoots=[Math]::Max([int]$diag.MaxRoots,$roots.Count)
-    if ($roots.Count -gt 32) {throw 'Unexpected number of owned Manager UIA roots.'}
     $valid = @()
-    foreach ($root in $roots) {
+    foreach ($candidate in $roots) {
         try {
-            $hwnd=[long]$root.Current.NativeWindowHandle
-            if ($hwnd -eq 0 -or ($windowId -ne 0 -and $hwnd -ne $windowId)) {continue}
-            $documents=$root.FindAll($desc,$document)
-            if ($documents.Count -gt 16) {throw 'Unexpected number of owned Manager Documents.'}
-            foreach ($doc in $documents) {
+            $hwnd=$candidate.Hwnd
+            $doc=Find-OwnedDocument $candidate.Root 'manager-main'
+            if($null -ne $doc) {
                 $diag.Document=$true
                 foreach ($locale in $locales) {
                     if ($localeTag -and $locale.Tag -cne $localeTag) {continue}
@@ -176,7 +168,7 @@ function Find-PhaseView([string]$phase,[long]$windowId,[string]$localeTag,[strin
                             $next=Find-Button $doc 'lab-disconnect' $locale.Disconnect
                         }
                     }
-                    if ($null -eq $next -or !$next.Current.IsEnabled) {continue}
+                    if ($null -eq $next -or !$next.Current.IsEnabled -or $next.Current.ProcessId -ne $manager.Id) {continue}
                     $valid += [pscustomobject]@{Hwnd=$hwnd; Locale=$locale.Tag; Session=$sessionValue; Request=$requestValue; Frame=$frameValue; Button=$next}
                 }
             }
@@ -195,12 +187,15 @@ function Wait-Phase([string]$phase,[int]$seconds,[long]$windowId=0,[string]$loca
         if ($null -ne $view) {return $view}
         Start-Sleep -Milliseconds 150
     } while ($timer.Elapsed.TotalSeconds -lt $seconds)
+    Show-OwnedUiaFailure $manager $managerBinary.FullName $windowId "manager-main phase=$phase"
     throw "Owned live UIA phase '$phase' not proven; elapsedMs=$($timer.ElapsedMilliseconds) polls=$($diag.Polls) documentSeen=$($diag.Document) maxOwnedRoots=$($diag.MaxRoots) staleElements=$($diag.Stale). No retry, optional skip, or game claim."
 }
 function Invoke-Once($view,[string]$action) {
     Assert-OwnProcess $manager $managerBinary
     Assert-OwnProcess $peer $peerBinary
-    if (!$view.Button.Current.IsEnabled) {throw "Owned $action button became disabled."}
+    if(![GgeOwnedNativeWindows]::Owns([IntPtr]$view.Hwnd,[uint32]$manager.Id) -or
+       ![GgeOwnedNativeWindows]::IsWindowVisible([IntPtr]$view.Hwnd) -or $view.Button.Current.ProcessId -ne $manager.Id -or
+       !$view.Button.Current.IsEnabled){throw "Owned $action button authority changed."}
     # No global focus, synthetic keyboard/mouse events or coordinate clicks. A stale/failed
     # Invoke is a strict failure, never an excuse to submit the mutation a second time.
     $pattern=$view.Button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)

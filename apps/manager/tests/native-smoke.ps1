@@ -27,6 +27,7 @@ if($ObserverSelfTest){
 }
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+. (Join-Path $PSScriptRoot '../../../scripts/owned-native-uia.ps1')
 $metadata=Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../Cargo.toml')
 $match=[regex]::Match($metadata,'(?m)^version = "(?<v>[0-9]+\.[0-9]+\.[0-9]+)"$')
 if(!$match.Success){throw 'Manager Cargo package version not found.'}
@@ -36,12 +37,10 @@ if($binary.PSIsContainer -or $binary.Name -cne 'gge-manager.exe' -or $binary.Len
 $sha=(Get-FileHash -LiteralPath $binary.FullName -Algorithm SHA256).Hash
 $pe=$binary.VersionInfo
 if($pe.ProductName -cne 'GGE Manager' -or $pe.OriginalFilename -cne 'gge-manager.exe' -or $pe.FileVersion -cne "$version.0" -or $pe.ProductVersion -cne "$version.0"){throw 'Native PE version/product identity mismatch.'}
-$children=[Windows.Automation.TreeScope]::Children
 $desc=[Windows.Automation.TreeScope]::Descendants
 function IdCondition([string]$id){return [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$id)}
 function NameCondition([string]$name){return [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$name)}
 function RoleCondition($role){return [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,$role)}
-$document=[Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@((IdCondition 'manager-main'),(RoleCondition ([Windows.Automation.ControlType]::Document))))
 function Find-Id($root,[string]$id,[string]$name='',$role=$null){
     $terms=@((IdCondition $id))
     if($name){$terms+=NameCondition $name}
@@ -67,24 +66,19 @@ function Wait-Receipt([bool]$english,[int]$seconds,[long]$expectedHwnd=0){
     $language=if($english){'Переключить на русский'}else{'Switch to English'}
     do{
         Assert-OwnProcess
-        $owner=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$process.Id)
-        $roots=[Windows.Automation.AutomationElement]::RootElement.FindAll($children,$owner)
+        $roots=@(Get-OwnedUiaRoots $process $binary.FullName $expectedHwnd)
         $diag.Polls++;$diag.MaxRoots=[Math]::Max($diag.MaxRoots,$roots.Count)
-        if($roots.Count -gt 32){throw 'Unexpected number of owned UIA roots.'}
         $valid=@()
-        foreach($w in $roots){
+        foreach($candidate in $roots){
             try{
-                $hwnd=[long]$w.Current.NativeWindowHandle
-                if($hwnd -eq 0 -or ($expectedHwnd -ne 0 -and $hwnd -ne $expectedHwnd)){continue}
-                $docs=$w.FindAll($desc,$document)
-                if($docs.Count -gt 1){throw 'Ambiguous GPUI workspace.'}
-                if($docs.Count -ne 1){continue}
-                $doc=$docs[0]
+                $hwnd=$candidate.Hwnd
+                $doc=Find-OwnedDocument $candidate.Root 'manager-main'
+                if($null -eq $doc){continue}
                 if($null -eq (Find-Id $doc 'manager-version' $version) -or $null -eq (Find-Id $doc 'engine-status' $offline) -or $null -eq (Find-Id $doc 'lab-status' $lab) -or $null -eq (Find-Id $doc 'preset-status' $local)){continue}
                 if($null -ne (Find-Id $doc 'lab-session') -or $null -ne (Find-Id $doc 'lab-ack')){continue}
                 $install=Find-Id $doc 'game-install' '' ([Windows.Automation.ControlType]::Button)
                 $toggle=Find-Id $doc 'language' $language ([Windows.Automation.ControlType]::Button)
-                if($null -eq $install -or $install.Current.IsEnabled -or $null -eq $toggle -or !$toggle.Current.IsEnabled){continue}
+                if($null -eq $install -or $install.Current.IsEnabled -or $null -eq $toggle -or !$toggle.Current.IsEnabled -or $toggle.Current.ProcessId -ne $process.Id){continue}
                 $valid += [pscustomobject]@{Hwnd=$hwnd;Toggle=$toggle}
             }catch [Windows.Automation.ElementNotAvailableException]{$diag.Stale++}
         }
@@ -92,6 +86,7 @@ function Wait-Receipt([bool]$english,[int]$seconds,[long]$expectedHwnd=0){
         if($valid.Count -eq 1){return $valid[0]}
         Start-Sleep -Milliseconds 150
     }while($timer.Elapsed.TotalSeconds -lt $seconds)
+    Show-OwnedUiaFailure $process $binary.FullName $expectedHwnd "manager-main offline english=$english"
     throw "Native GPUI same-window receipt not established; polls=$($diag.Polls) maxOwnedRoots=$($diag.MaxRoots) stale=$($diag.Stale). No fallback."
 }
 try{
@@ -99,9 +94,11 @@ try{
     $initial=Wait-Receipt $false 35
     if($ExerciseLanguage){
         Assert-OwnProcess
+        if(![GgeOwnedNativeWindows]::Owns([IntPtr]$initial.Hwnd,[uint32]$process.Id) -or ![GgeOwnedNativeWindows]::IsWindowVisible([IntPtr]$initial.Hwnd) -or $initial.Toggle.Current.ProcessId -ne $process.Id -or !$initial.Toggle.Current.IsEnabled){throw 'Owned language control authority changed.'}
         $initial.Toggle.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
         $english=Wait-Receipt $true 10 $initial.Hwnd
         Assert-OwnProcess
+        if(![GgeOwnedNativeWindows]::Owns([IntPtr]$english.Hwnd,[uint32]$process.Id) -or ![GgeOwnedNativeWindows]::IsWindowVisible([IntPtr]$english.Hwnd) -or $english.Toggle.Current.ProcessId -ne $process.Id -or !$english.Toggle.Current.IsEnabled){throw 'Owned language control authority changed.'}
         $english.Toggle.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
         [void](Wait-Receipt $false 10 $initial.Hwnd)
         Write-Output 'PASS actual native GPUI language Invoke RU→EN→RU, same window and disconnected receipt.'

@@ -83,8 +83,8 @@ impl Fixture {
     }
     fn missing(&mut self, index: usize, status: &str, native: &str) {
         self.rows[index][30] = status.to_owned();
-        for f in 31..35 {
-            self.rows[index][f].clear();
+        for field in &mut self.rows[index][31..35] {
+            field.clear();
         }
         self.rows[index][35] = native.to_owned();
     }

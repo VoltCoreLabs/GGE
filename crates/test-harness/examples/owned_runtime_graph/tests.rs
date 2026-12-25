@@ -791,10 +791,8 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
                         graph,
                         demo,
                         &state,
-                        (12,
-                        Some(epoch),
-                        Command::GetConfig,
-                        SubmitMode::Actual
+                        (12, Some(epoch), Command::GetConfig),
+                        SubmitMode::Actual,
                     )),
                     off
                 );
@@ -803,12 +801,14 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
                     graph,
                     demo,
                     &state,
-                    13,
-                    Some(epoch),
-                    Command::ApplyConfig {
-                        expected_revision: 2,
-                        config: on.clone(),
-                    }),
+                    (
+                        13,
+                        Some(epoch),
+                        Command::ApplyConfig {
+                            expected_revision: 2,
+                            config: on.clone(),
+                        },
+                    ),
                     SubmitMode::Actual,
                 );
                 assert_error(&old_rev, ErrorCode::Conflict, 3);

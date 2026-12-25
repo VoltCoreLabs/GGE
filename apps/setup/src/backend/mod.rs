@@ -811,7 +811,11 @@ impl Owned {
         } else {
             None
         };
-        let registry = roots.registration.observe()?;
+        let registry = if active.is_some() {
+            roots.registration.observe_active()?
+        } else {
+            roots.registration.observe()?
+        };
         let expected = self.expected_registry(active)?;
         if registry
             .as_ref()
@@ -926,9 +930,9 @@ impl Session {
             return Err(Error::Bundle);
         }
         version(bundle.version())?;
-        roots
+        let registry_admission = roots
             .registration
-            .check_mutation(action == Action::Uninstall)?;
+            .check_mutation(action == Action::Uninstall, action == Action::Install)?;
         let (mut owned, bootstrapped) = match roots.open()? {
             Some(owned) => (owned, false),
             None => {
@@ -1128,6 +1132,18 @@ impl Session {
             {
                 return Err(Error::Conflict);
             }
+            // Only here, after the durable prepared record and exact pre-live
+            // revalidation, may explicit Install create the fixed missing ARP
+            // terminal. Keep its verified native chain through leaf publication.
+            let desired = owned.expected_registry(next_active.as_ref())?;
+            let registry_prepared = roots.registration.prepare_mutation(
+                registry_admission,
+                observed.registry.as_ref(),
+                desired.as_ref(),
+            )?;
+            roots.cut("registry-parent-prepared");
+            owned.verify_history(roots, &current)?;
+            roots.registration.reverify_prepared(&registry_prepared)?;
             if uninstall {
                 if let Some(seal) = observed.manager {
                     owned.manager.remove_owned(MANAGER_EXE, seal)?;
@@ -1183,10 +1199,7 @@ impl Session {
                 }
             }
             owned.verify_history(roots, &current)?;
-            let desired = owned.expected_registry(next_active.as_ref())?;
-            roots
-                .registration
-                .apply(observed.registry.as_ref(), desired.as_ref())?;
+            roots.registration.apply_prepared(registry_prepared)?;
             // Exact old backups are removed only after new payload/registration verified;
             // never remove an unexplained object or recursively clean a directory.
             owned.exactly(roots, next_active.as_ref(), next_maintenance)?;

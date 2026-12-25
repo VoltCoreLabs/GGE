@@ -4,9 +4,9 @@ use super::*;
 use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-struct Fixture {
-    roots: Roots,
-    session: Session,
+pub(super) struct Fixture {
+    pub(super) roots: Roots,
+    pub(super) session: Session,
     nonce: uuid::Uuid,
     temp: tempfile::TempDir,
 }
@@ -16,7 +16,7 @@ fn tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(raw.strip_prefix(r"\\?\").unwrap_or(raw)).unwrap()
 }
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let temp = tempdir();
         let local = temp.path().join("Локальная папка GGE");
         let programs = temp.path().join("Programs Fixture");
@@ -52,7 +52,7 @@ impl Fixture {
             SelfSource::fixture(source).unwrap(),
         )
     }
-    fn inspect(&self) -> Status {
+    pub(super) fn inspect(&self) -> Status {
         self.session.inspect_with(&self.roots).unwrap()
     }
     fn install(&self) -> Status {
@@ -61,7 +61,7 @@ impl Fixture {
             .apply_with(&self.roots, Action::Install, before.token)
             .unwrap()
     }
-    fn preserve(&self) {
+    pub(super) fn preserve(&self) {
         assert_eq!(
             fs::read(
                 self.roots

@@ -105,7 +105,28 @@ $installedRoot=Join-Path $local 'VoltCoreLabs.GGE.NativeSetup'
 $installedManager=Join-Path $installedRoot 'Manager\gge-manager.exe'
 $maintenance=Join-Path $installedRoot 'Maintenance\Setup.exe'
 $shortcut=Join-Path $programs 'GGE Manager.lnk'
-$arp='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\VoltCoreLabs.GGE.NativeManager'
+$arpCurrentVersion='HKCU:\Software\Microsoft\Windows\CurrentVersion'
+$arpParent='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+$arpChain=@(
+    'HKCU:\Software',
+    'HKCU:\Software\Microsoft',
+    'HKCU:\Software\Microsoft\Windows',
+    $arpCurrentVersion,
+    $arpParent
+)
+$arpLeaf='VoltCoreLabs.GGE.NativeManager'
+$arp=Join-Path $arpParent $arpLeaf
+$arpWitnessState=Join-Path $local 'GGE-Native-Setup-CI-Arp-Witness.bin'
+$arpWitnessParentValue='GGE-CI-FOREIGN-PARENT-VALUE-v1'
+$arpWitnessSiblingName='GGE-CI-FOREIGN-REGISTRY-SIBLING-v1'
+$arpWitnessSibling=Join-Path $arpParent $arpWitnessSiblingName
+$arpWitnessLeafValue='GGE-CI-FOREIGN-SIBLING-VALUE-v1'
+$arpWitnessParentBytes=[Text.Encoding]::UTF8.GetBytes('GGE hosted ARP parent fixture value v1')
+$arpWitnessSiblingBytes=[Text.Encoding]::UTF8.GetBytes('GGE hosted ARP sibling fixture value v1')
+$script:arpBefore=$null
+$script:arpParentDigest=$null
+$script:arpInitiallyMissing=$false
+$script:arpWitnessActive=$false
 $legacyArp='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\GGE Manager'
 $legacyId='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.voltcorelabs.gge.manager'
 $profiles=Join-Path $local 'io.voltcorelabs.gge.manager'
@@ -146,6 +167,162 @@ function SentinelCheck{
 function Write-ExactFixture([string]$path,[byte[]]$bytes){
     $stream=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
     try{$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
+}
+# Current-user registry chain observation is read-only. In particular, do
+# not precreate a missing ARP parent to make Setup's initial Ready gate pass.
+function Arp-ChainSnapshot{
+    return [string]::Join('|',@($arpChain | ForEach-Object {
+        if(Test-Path -LiteralPath $_){'present'}else{'absent'}
+    }))
+}
+function Assert-ArpBeforeInstall{
+    if($null -eq $script:arpBefore -or (Arp-ChainSnapshot) -cne $script:arpBefore -or (Test-Path -LiteralPath $arp)){
+        throw 'Read-only Setup inspection/request/cancel changed the fixed ARP chain or owned leaf.'
+    }
+    if(!$script:arpInitiallyMissing -and (Arp-ParentDigest) -cne $script:arpParentDigest){
+        throw 'Read-only Setup inspection/request/cancel changed the existing shared ARP parent.'
+    }
+}
+function Arp-ParentDigest{
+    # On a hosted runner with an already present parent, do not plant a
+    # marker there. Compare only direct child names and typed parent values
+    # (excluding the exact GGE leaf), not arbitrary foreign subkey contents.
+    $key=Get-Item -LiteralPath $arpParent
+    try{
+        $children=@($key.GetSubKeyNames() | Where-Object {$_ -cne $arpLeaf} | Sort-Object -CaseSensitive)
+        $names=@($key.GetValueNames() | Sort-Object -CaseSensitive)
+        if($children.Count -gt 256 -or $names.Count -gt 256){throw 'ARP parent observation exceeds fixture bounds.'}
+        $rows=@()
+        [long]$total=0
+        foreach($child in $children){
+            if($child.Length -gt 512){throw 'Unexpected ARP child name length.'}
+            $total += $child.Length
+        }
+        foreach($name in $names){
+            if($name.Length -gt 512){throw 'Unexpected ARP value name length.'}
+            $kind=$key.GetValueKind($name)
+            $value=$key.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if($kind -eq [Microsoft.Win32.RegistryValueKind]::Binary -or $kind -eq [Microsoft.Win32.RegistryValueKind]::None){
+                if($value -isnot [byte[]] -or $value.Length -gt 65536){throw 'Unexpected bounded ARP binary value.'}
+                $data=[Convert]::ToBase64String($value)
+            }elseif($kind -eq [Microsoft.Win32.RegistryValueKind]::MultiString){
+                if($value -isnot [string[]] -or $value.Count -gt 256){throw 'Unexpected bounded ARP multi-string.'}
+                $data=@($value)
+                foreach($part in $data){if($part.Length -gt 65536){throw 'Unexpected ARP multi-string length.'};$total+=$part.Length}
+            }elseif($kind -eq [Microsoft.Win32.RegistryValueKind]::String -or $kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString){
+                if($value -isnot [string] -or $value.Length -gt 65536){throw 'Unexpected bounded ARP string.'}
+                $data=$value
+            }elseif($kind -eq [Microsoft.Win32.RegistryValueKind]::DWord -or $kind -eq [Microsoft.Win32.RegistryValueKind]::QWord){
+                if($value -isnot [int] -and $value -isnot [long]){throw 'Unexpected ARP integer value.'}
+                $data=$value.ToString([Globalization.CultureInfo]::InvariantCulture)
+            }else{throw 'Unknown ARP registry value type; preserve fixture.'}
+            $total += $name.Length+([string]$data).Length
+            if($total -gt 262144){throw 'ARP parent observation exceeds fixture byte bound.'}
+            $rows+=[pscustomobject]@{name=$name;kind=$kind.ToString();data=$data}
+        }
+        $json=[pscustomobject]@{children=$children;values=$rows} | ConvertTo-Json -Compress -Depth 6
+        $bytes=[Text.Encoding]::UTF8.GetBytes($json)
+        if($bytes.Length -gt 1MB){throw 'ARP parent canonical observation exceeds byte bound.'}
+        return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    }finally{$key.Dispose()}
+}
+function Arp-StateBytes{
+    if($script:arpInitiallyMissing){
+        return ,([Text.Encoding]::UTF8.GetBytes("GGE hosted ARP witness v1`ncreated-parent`n"))
+    }
+    if($script:arpParentDigest -cnotmatch '^[0-9a-f]{64}$'){throw 'Missing exact original ARP parent digest.'}
+    return ,([Text.Encoding]::UTF8.GetBytes("GGE hosted ARP witness v1`nexisting-parent`n$($script:arpParentDigest)`n"))
+}
+function Assert-ArpMarkerValue([string]$path,[string]$name,[byte[]]$expected,[switch]$SoleValue){
+    $key=Get-Item -LiteralPath $path
+    try{
+        $names=@($key.GetValueNames())
+        if($names -cnotcontains $name -or $key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::Binary){
+            throw 'ARP fixture foreign marker missing or type changed.'
+        }
+        if($SoleValue -and ($names.Count -ne 1 -or $key.GetSubKeyNames().Count -ne 0)){throw 'ARP fixture sibling has unexpected contents; preserve.'}
+        $bytes=$key.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if($bytes -isnot [byte[]] -or [Convert]::ToBase64String($bytes) -cne [Convert]::ToBase64String($expected)){throw 'ARP fixture foreign marker bytes changed.'}
+    }finally{$key.Dispose()}
+}
+function Arp-WitnessCheck{
+    if(!$script:arpWitnessActive){return}
+    if(!(Test-Path -LiteralPath $arpParent)){throw 'Setup removed shared ARP parent; preservation failed.'}
+    ExactFixtureBytes $arpWitnessState (Arp-StateBytes)
+    if($script:arpInitiallyMissing){
+        Assert-ArpMarkerValue $arpParent $arpWitnessParentValue $arpWitnessParentBytes
+        Assert-ArpMarkerValue $arpWitnessSibling $arpWitnessLeafValue $arpWitnessSiblingBytes -SoleValue
+    }elseif((Arp-ParentDigest) -cne $script:arpParentDigest){
+        throw 'Setup changed existing shared ARP parent values or foreign sibling names.'
+    }
+}
+function Start-ArpWitness{
+    # Only after actual explicit Confirm Install, exact owned ARP registration
+    # and Manager/shortcut checks. A preexisting parent is never written by
+    # our fixture; its direct state is independently compared read-only.
+    if(!(Test-Path -LiteralPath $arpParent) -or !(Test-Path -LiteralPath $arp) -or (Test-Path -LiteralPath $arpWitnessState)){
+        throw 'Explicit actual Setup install did not establish exact ARP parent/leaf or witness collision.'
+    }
+    if($script:arpInitiallyMissing){
+        if(Test-Path -LiteralPath $arpWitnessSibling){throw 'ARP foreign fixture sibling collision.'}
+        $key=Get-Item -LiteralPath $arpParent
+        try{
+            if(@($key.GetValueNames()) -contains $arpWitnessParentValue){throw 'ARP foreign fixture parent-value collision.'}
+        }finally{$key.Dispose()}
+        # Hosted disposable fixture marker only, no force and no parent creation.
+        [void](New-ItemProperty -LiteralPath $arpParent -Name $arpWitnessParentValue -PropertyType Binary -Value $arpWitnessParentBytes)
+        [void](New-Item -Path $arpWitnessSibling)
+        [void](New-ItemProperty -LiteralPath $arpWitnessSibling -Name $arpWitnessLeafValue -PropertyType Binary -Value $arpWitnessSiblingBytes)
+    }elseif((Arp-ParentDigest) -cne $script:arpParentDigest){
+        throw 'Explicit Setup install changed existing ARP parent state beyond its own leaf.'
+    }
+    Write-ExactFixture $arpWitnessState (Arp-StateBytes)
+    $script:arpWitnessActive=$true
+    Arp-WitnessCheck
+}
+function Reopen-ArpWitness{
+    # Existing verified file sentinels must already have been reopened; the
+    # fixed ARP witness state belongs to this same hosted two-phase fixture.
+    $item=Get-Item -LiteralPath $arpWitnessState
+    if($item.PSIsContainer -or $item.Length -le 0 -or $item.Length -gt 160 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Unexpected ARP witness state file.'}
+    $text=[Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($item.FullName))
+    if($text -ceq "GGE hosted ARP witness v1`ncreated-parent`n"){
+        $script:arpInitiallyMissing=$true
+        $script:arpParentDigest=$null
+    }else{
+        $match=[regex]::Match($text,'\AGGE hosted ARP witness v1\nexisting-parent\n(?<sha>[0-9a-f]{64})\n\z')
+        if(!$match.Success){throw 'Unknown ARP witness state; preserve fixture.'}
+        $script:arpInitiallyMissing=$false
+        $script:arpParentDigest=$match.Groups['sha'].Value
+    }
+    $script:arpWitnessActive=$true
+    Arp-WitnessCheck
+}
+function Remove-ArpWitness{
+    if(!$script:arpWitnessActive -or (Test-Path -LiteralPath $arp)){throw 'Refuse ARP witness cleanup before verified exact owned uninstall.'}
+    Arp-WitnessCheck
+    if($script:arpInitiallyMissing){
+        # Only exact fixture values and one now-empty sibling leaf. Never
+        # delete the shared ARP parent (even if Setup created it).
+        Remove-ItemProperty -LiteralPath $arpWitnessSibling -Name $arpWitnessLeafValue
+        $key=Get-Item -LiteralPath $arpWitnessSibling
+        try{
+            if($key.GetValueNames().Count -ne 0 -or $key.GetSubKeyNames().Count -ne 0){throw 'ARP fixture sibling is not empty; preserve.'}
+        }finally{$key.Dispose()}
+        Remove-Item -LiteralPath $arpWitnessSibling
+        Assert-ArpMarkerValue $arpParent $arpWitnessParentValue $arpWitnessParentBytes
+        Remove-ItemProperty -LiteralPath $arpParent -Name $arpWitnessParentValue
+        if(Test-Path -LiteralPath $arpWitnessSibling){throw 'ARP fixture sibling cleanup failed.'}
+        $key=Get-Item -LiteralPath $arpParent
+        try{
+            if(@($key.GetValueNames()) -contains $arpWitnessParentValue){throw 'ARP fixture parent-value cleanup failed.'}
+        }finally{$key.Dispose()}
+    }
+    if(!(Test-Path -LiteralPath $arpParent)){throw 'Shared ARP parent unexpectedly removed.'}
+    ExactFixtureBytes $arpWitnessState (Arp-StateBytes)
+    Remove-Item -LiteralPath $arpWitnessState
+    $script:arpWitnessActive=$false
+    Write-Output 'PASS actual shared ARP parent retained; exact hosted foreign marker/readonly-existing-parent evidence preserved.'
 }
 function Start-FixtureSentinels{
     $script:profileCreated=!(Test-Path -LiteralPath $profiles)
@@ -239,7 +416,7 @@ function Start-Setup([string]$path,[switch]$Uninstall){
     ExactHash $path $setupHash
     $script:setupPath=$path
     $script:setupHwnd=[long]0
-    Write-Host "UIA_DIAG arpParentPresent=$(Test-Path -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall')"
+    Write-Host "UIA_DIAG arpCurrentVersionPresent=$(Test-Path -LiteralPath $arpCurrentVersion) arpParentPresent=$(Test-Path -LiteralPath $arpParent)"
     $script:setupStartupLog=New-GgeUiaStartupLog $temp.FullName
     if($Uninstall){$script:setupProcess=Start-Process -FilePath $path -ArgumentList '--uninstall' -PassThru -RedirectStandardError $script:setupStartupLog.Stderr}
     else{$script:setupProcess=Start-Process -FilePath $path -PassThru -RedirectStandardError $script:setupStartupLog.Stderr}
@@ -312,6 +489,8 @@ function Confirm-Action([string]$id,[string]$name){
     }
     [void](Find-Control 'setup-confirmation' $prompt)
     Check-ConfirmationRevision
+    if($id -ceq 'setup-install' -and !$script:arpWitnessActive){Assert-ArpBeforeInstall}
+    if($script:arpWitnessActive){Arp-WitnessCheck}
     Invoke-Control 'setup-confirm' 'Confirm'
 }
 function Disabled-Update{
@@ -319,6 +498,8 @@ function Disabled-Update{
     if($element.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or $element.Current.IsEnabled){throw 'Update must be unavailable for an already installed exact same package.'}
 }
 function Registration-Check{
+    if(!(Test-Path -LiteralPath $arpParent)){throw 'Exact shared ARP parent missing after Install.'}
+    Arp-WitnessCheck
     ExactHash $installedManager $managerHash;ExactHash $maintenance $setupHash
     $reg=Get-ItemProperty -LiteralPath $arp
     if($reg.DisplayName -cne 'GGE Manager' -or $reg.DisplayVersion -cne $version -or
@@ -341,6 +522,7 @@ function Registration-Check{
     SentinelCheck
 }
 function Removal-Check{
+    Arp-WitnessCheck
     if((Test-Path -LiteralPath $installedManager) -or (Test-Path -LiteralPath $shortcut) -or (Test-Path -LiteralPath $arp)){throw 'Manager/shortcut/ARP removal not verified.'}
     ExactHash $maintenance $setupHash
     SentinelCheck
@@ -407,17 +589,22 @@ function Uninstall-Verified{
 }
 try{
     if($UninstallOnly){
-        Reopen-FixtureSentinels;Uninstall-Verified
-        Remove-FixtureSentinels
+        Reopen-FixtureSentinels;Reopen-ArpWitness;Uninstall-Verified
+        Remove-ArpWitness;Remove-FixtureSentinels
         return
     }
-    foreach($path in @($installedRoot,$shortcut,$arp,$legacyArp,$legacyId,(Join-Path $local 'GGE Manager'),$sentinel)){
+    foreach($path in @($installedRoot,$shortcut,$arp,$legacyArp,$legacyId,(Join-Path $local 'GGE Manager'),$sentinel,$arpWitnessState)){
         if(Test-Path -LiteralPath $path){throw 'Hosted fixture collision/legacy state; refusing to touch existing data.'}
     }
+    $script:arpBefore=Arp-ChainSnapshot
+    $script:arpInitiallyMissing=!(Test-Path -LiteralPath $arpParent)
+    if(!$script:arpInitiallyMissing){$script:arpParentDigest=Arp-ParentDigest}
+    Write-Output "Actual hosted initial ARP chain=$($script:arpBefore) currentVersionPresent=$(Test-Path -LiteralPath $arpCurrentVersion) missingParent=$($script:arpInitiallyMissing)"
     Start-FixtureSentinels
     $before=@(SnapshotProfile)
     Start-Setup $setup.FullName
     [void](Find-Control 'setup-status' 'Готов к установке')
+    Assert-ArpBeforeInstall
     Invoke-Control 'setup-language-en' 'English'
     [void](Find-Control 'setup-status' 'Ready to install')
     [void](Find-Control 'setup-package-sha' "SHA-256: $managerHash")
@@ -428,17 +615,20 @@ try{
     [void](Find-Control 'setup-status' 'Готов к установке')
     Invoke-Control 'setup-language-en' 'English'
     [void](Find-Control 'setup-status' 'Ready to install')
+    Assert-ArpBeforeInstall
     Invoke-Control 'setup-install' 'Install'
     [void](Find-Control 'setup-confirmation' 'Install GGE Manager for the current user only?')
     Check-ConfirmationRevision
+    Assert-ArpBeforeInstall
     foreach($path in @($installedRoot,$shortcut,$arp)){if(Test-Path -LiteralPath $path){throw 'Merely requesting Install changed data.'}}
     Invoke-Control 'setup-cancel' 'Cancel'
     [void](Find-Control 'setup-install' 'Install' -Enabled)
+    Assert-ArpBeforeInstall
     foreach($path in @($installedRoot,$shortcut,$arp)){if(Test-Path -LiteralPath $path){throw 'Cancel changed data.'}}
     SameProfile $before;SentinelCheck
     Confirm-Action 'setup-install' 'Install'
     [void](Find-Control 'setup-result' 'Manager installed and verified.')
-    Registration-Check;SameProfile $before;Disabled-Update
+    Registration-Check;Start-ArpWitness;SameProfile $before;Disabled-Update
     # Explicit fixture-owned exact Manager removal only, to test repair. No broad delete.
     ExactHash $installedManager $managerHash;Remove-Item -LiteralPath $installedManager
     Invoke-Control 'setup-refresh' 'Refresh status'
@@ -446,6 +636,7 @@ try{
     Confirm-Action 'setup-repair' 'Repair'
     [void](Find-Control 'setup-result' 'Manager repaired and verified.')
     Registration-Check;SameProfile $before
+    Write-Output "PASS actual read-only ARP Ready/request/Cancel unchanged; missingInitialParent=$($script:arpInitiallyMissing); confirmed Setup Install established exact own registration and preserved shared parent."
     Write-Output "PASS actual UIA Cancel+Install+Repair, RU/EN/RU/EN, exact same-package Update disabled, native registration and shortcut; Setup SHA256 $setupHash; installed Manager SHA256 $managerHash"
     Launch-Installed
     Uninstall-Verified
@@ -461,7 +652,7 @@ try{
         # Deliberately leave only the verified installation and sentinel for installed Manager
         # smoke/live UIA and a separate -UninstallOnly exact production Setup phase.
     }else{
-        Remove-FixtureSentinels
+        Remove-ArpWitness;Remove-FixtureSentinels
     }
 }catch{
     Show-GgeUiaStartupLog $script:setupStartupLog

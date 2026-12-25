@@ -129,12 +129,22 @@ function New-GgeUiaStartupLog([string]$parent){
     [void][IO.Directory]::CreateDirectory($dir)
     return [pscustomobject]@{Parent=$parentPath;Directory=$dir;Stderr=(Join-Path $dir 'child.stderr.txt')}
 }
+function Get-GgeUiaStartupDirectory($log){
+    $dir=Get-Item -LiteralPath $log.Directory -ErrorAction SilentlyContinue
+    if($null -eq $dir){return $null}
+    if(!$dir.PSIsContainer -or $dir.FullName -ine $log.Directory -or
+       [IO.Path]::TrimEndingDirectorySeparator($dir.Parent.FullName) -ine $log.Parent -or
+       ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Diagnostic root changed.'}
+    return $dir
+}
 function Show-GgeUiaStartupLog($log){
     if($null -eq $log){return}
     try{
+        $dir=Get-GgeUiaStartupDirectory $log
+        if($null -eq $dir){Write-Host 'UIA_DIAG startupStderr=absent';return}
         $file=Get-Item -LiteralPath $log.Stderr -ErrorAction SilentlyContinue
         if($null -eq $file){Write-Host 'UIA_DIAG startupStderr=absent';return}
-        if($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $file.Length -gt 16384){
+        if($file.FullName -ine $log.Stderr -or $file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $file.Length -gt 16384){
             Write-Host 'UIA_DIAG startupStderr=unexpected';return
         }
         $stream=[IO.File]::Open($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite))
@@ -155,10 +165,8 @@ function Show-GgeUiaStartupLog($log){
 function Remove-GgeUiaStartupLog($log){
     if($null -eq $log){return}
     # The caller has stopped its exact child before disposing the log.
-    $dir=Get-Item -LiteralPath $log.Directory -ErrorAction SilentlyContinue
+    $dir=Get-GgeUiaStartupDirectory $log
     if($null -eq $dir){return}
-    if(!$dir.PSIsContainer -or $dir.FullName -ine $log.Directory -or [IO.Path]::TrimEndingDirectorySeparator($dir.Parent.FullName) -ine $log.Parent -or
-       ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Diagnostic root changed; refusing cleanup.'}
     $items=@(Get-ChildItem -LiteralPath $dir.FullName -Force)
     if($items.Count -gt 1){throw 'Unexpected diagnostic files; refusing cleanup.'}
     if($items.Count -eq 1){

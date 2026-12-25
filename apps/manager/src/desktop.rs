@@ -1,0 +1,1075 @@
+//! Native Manager shell. This window never attaches to a game process.
+use crate::diagnostics::{self, Diagnostics};
+use crate::editor::{self, Editor};
+use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveTarget};
+use crate::runtime_live;
+use crate::state::{self, ManagerState, RuntimeAction};
+use gpui::{
+    AccessibleAction, App, Bounds, Context, Entity, FocusHandle, KeyBinding, Role, SharedString,
+    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
+};
+use std::ffi::OsString;
+use std::io::Write as _;
+use std::os::windows::ffi::OsStringExt as _;
+use std::path::PathBuf;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
+
+fn local_data_root() -> Result<PathBuf, LocalError> {
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: fixed Windows Known Folder identifier; null token denotes the current user.
+    // The returned allocation is owned by CoTaskMemFree, including error cases.
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, std::ptr::null_mut(), &mut raw) };
+    let result = if hr < 0 || raw.is_null() {
+        Err(LocalError::Unavailable)
+    } else {
+        // SAFETY: successful SHGetKnownFolderPath yields a NUL-terminated PWSTR.
+        // Bound scan by Windows extended path capacity.
+        let len = (0..32768).find(|i| unsafe { *raw.add(*i) == 0 });
+        len.map(|len| {
+            PathBuf::from(OsString::from_wide(unsafe {
+                std::slice::from_raw_parts(raw, len)
+            }))
+        })
+        .filter(|root| root.is_absolute())
+        .ok_or(LocalError::Unavailable)
+    };
+    if !raw.is_null() {
+        // SAFETY: exactly the allocation returned by SHGetKnownFolderPath.
+        unsafe { CoTaskMemFree(raw.cast()) };
+    }
+    result
+}
+
+actions!(manager, [TabNext, TabPrevious]);
+struct Desktop {
+    state: ManagerState,
+    focus: FocusHandle,
+    english: bool,
+    name: Entity<Editor>,
+    rollback: Entity<Editor>,
+    local_editor: Entity<Editor>,
+    runtime_editor: Entity<Editor>,
+    local_effect: gge_presets::EffectId,
+    runtime_effect: gge_presets::EffectId,
+    show_local_exports: bool,
+    show_local_gates: bool,
+    show_runtime_metrics: bool,
+    show_details: bool,
+    diagnostics: Diagnostics,
+    stale_action: bool,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ButtonBinding {
+    authority: state::ActionBinding,
+    local_effect: gge_presets::EffectId,
+    runtime_effect: gge_presets::EffectId,
+    editors: [u64; 4],
+    diagnostics: (u64, bool, Option<usize>),
+}
+impl Desktop {
+    fn label(&self, ru: &'static str, en: &'static str) -> &'static str {
+        if self.english { en } else { ru }
+    }
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let name = cx.new(|cx| {
+            Editor::new(
+                "preset-name",
+                "Имя нового / выбранного пресета",
+                false,
+                gge_presets::MAX_NAME_BYTES,
+                cx,
+            )
+        });
+        let rollback =
+            cx.new(|cx| Editor::new("preset-revision", "Версия для восстановления", false, 3, cx));
+        let local_editor = cx.new(|cx| {
+            Editor::new(
+                "preset-editor",
+                "JSON для локального сохранения или импорта",
+                true,
+                gge_presets::MAX_DOCUMENT_BYTES,
+                cx,
+            )
+        });
+        let runtime_editor = cx.new(|cx| {
+            Editor::new(
+                "runtime-editor",
+                "JSON намерения runtime (v2)",
+                true,
+                gge_presets::MAX_DOCUMENT_BYTES,
+                cx,
+            )
+        });
+        cx.observe(&name, |_, _, cx| cx.notify()).detach();
+        cx.observe(&rollback, |_, _, cx| cx.notify()).detach();
+        cx.observe(&local_editor, |this, editor, cx| {
+            let text = &editor.read(cx).text;
+            if this.state.local_draft.text != *text {
+                this.state.local_draft.text = text.clone();
+                this.state.local_draft.dirty = true;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe(&runtime_editor, |this, editor, cx| {
+            let text = &editor.read(cx).text;
+            if this.state.runtime.draft.text != *text {
+                this.state.runtime.draft.text = text.clone();
+                this.state.runtime.draft.dirty = true;
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            state: ManagerState::default(),
+            focus,
+            english: false,
+            name,
+            rollback,
+            local_editor,
+            runtime_editor,
+            local_effect: gge_presets::EffectId::G01,
+            runtime_effect: gge_presets::EffectId::G01,
+            show_local_exports: false,
+            show_local_gates: false,
+            show_runtime_metrics: false,
+            show_details: false,
+            diagnostics: Diagnostics::default(),
+            stale_action: false,
+        }
+    }
+    fn sync_editors(&self, cx: &mut Context<Self>) {
+        self.local_editor.update(cx, |field, cx| {
+            field.load(
+                &self.state.local_draft.text,
+                self.state.local_draft.generation,
+                cx,
+            )
+        });
+        self.runtime_editor.update(cx, |field, cx| {
+            field.load(
+                &self.state.runtime.draft.text,
+                self.state.runtime.draft.generation,
+                cx,
+            )
+        });
+    }
+    fn configure_editors(&self, cx: &mut Context<Self>) {
+        let enabled = !self.state.local_busy();
+        let rollback = enabled
+            && self
+                .state
+                .local_snapshot
+                .as_ref()
+                .is_some_and(|s| s.revision >= 2);
+        self.name.update(cx, |field, cx| {
+            field.configure(
+                self.label(
+                    "Имя нового / выбранного пресета",
+                    "Name for a new / selected preset",
+                ),
+                self.state.local_editor_enabled(),
+                cx,
+            )
+        });
+        self.rollback.update(cx, |field, cx| {
+            field.configure(
+                self.label("Версия для восстановления", "Revision to restore"),
+                rollback,
+                cx,
+            )
+        });
+        self.local_editor.update(cx, |field, cx| {
+            field.configure(
+                self.label(
+                    "JSON для локального сохранения или импорта",
+                    "JSON for local save or import",
+                ),
+                self.state.local_editor_enabled(),
+                cx,
+            )
+        });
+        self.runtime_editor.update(cx, |field, cx| {
+            field.configure(
+                self.label("JSON намерения runtime (v2)", "Runtime intent JSON (v2)"),
+                self.state.runtime_editor_enabled(),
+                cx,
+            )
+        });
+    }
+    fn button_binding(&self, cx: &Context<Self>) -> ButtonBinding {
+        ButtonBinding {
+            authority: self.state.action_binding(),
+            local_effect: self.local_effect,
+            runtime_effect: self.runtime_effect,
+            editors: [
+                self.name.read(cx).edit_generation(),
+                self.rollback.read(cx).edit_generation(),
+                self.local_editor.read(cx).edit_generation(),
+                self.runtime_editor.read(cx).edit_generation(),
+            ],
+            diagnostics: self.diagnostics.binding(),
+        }
+    }
+    fn run_bound<F>(&mut self, binding: &ButtonBinding, action: &F, cx: &mut Context<Self>)
+    where
+        F: Fn(&mut Self, &mut Context<Self>),
+    {
+        if &self.button_binding(cx) != binding
+            || self.local_editor.read(cx).text != self.state.local_draft.text
+            || self.runtime_editor.read(cx).text != self.state.runtime.draft.text
+        {
+            self.stale_action = true;
+            cx.notify();
+            return;
+        }
+        self.stale_action = false;
+        action(self, cx);
+        // Synchronous before returning from this UI event. Even queued IME or
+        // AccessKit SetValue input must see editors locked while workers settle.
+        self.configure_editors(cx);
+        cx.notify();
+    }
+    fn button<F>(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        enabled: bool,
+        action: F,
+        cx: &Context<Self>,
+    ) -> impl IntoElement
+    where
+        F: Fn(&mut Self, &mut Context<Self>) + Clone + 'static,
+    {
+        let id = id.into();
+        let label = label.into();
+        let binding = self.button_binding(cx);
+        let click_binding = binding.clone();
+        let key_binding = binding.clone();
+        let click = action.clone();
+        let key = action.clone();
+        let this = cx.entity().downgrade();
+        let description = if self.english {
+            "Unavailable"
+        } else {
+            "Недоступно"
+        };
+        let element = div()
+            .id(id.clone())
+            .accessibility_id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x355456))
+            .bg(rgb(if enabled { 0x244449 } else { 0x263035 }))
+            .text_color(rgb(if enabled { 0xd4f3ea } else { 0x849396 }))
+            .when(enabled, |el| {
+                el.focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x35646a)))
+                    .focus(|style| style.border_color(rgb(0x81d8bd)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_bound(&click_binding, &click, cx);
+                    }))
+                    .on_key_down(cx.listener(
+                        move |this, event: &gpui::KeyDownEvent, window, cx| {
+                            if !event.is_held
+                                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                            {
+                                this.run_bound(&key_binding, &key, cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.run_bound(&binding, &action, cx);
+                        });
+                    })
+            })
+            .when(!enabled, |el| el.aria_description(description))
+            .child(label);
+        crate::semantics::Semantic::new(element, !enabled, false)
+    }
+    fn toggle_language(&mut self, _: &mut Context<Self>) {
+        self.english = !self.english;
+    }
+    fn open_local(&mut self, cx: &mut Context<Self>) {
+        let Some(ticket) = self.state.begin_local() else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            local_data_root().and_then(|root| preset_store::open_local(&root))
+        });
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs(10));
+        cx.spawn(async move |entity, cx| {
+            timer.await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.state.expire_local(ticket) {
+                    this.configure_editors(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.state.finish_local(ticket, result, false);
+                this.sync_editors(cx);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn local_deadline(&mut self, ticket: state::Ticket, cx: &mut Context<Self>) {
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs(10));
+        cx.spawn(async move |entity, cx| {
+            timer.await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.state.expire_local(ticket) {
+                    this.configure_editors(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    fn change_local(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.state.local_snapshot.as_ref() else {
+            return;
+        };
+        let explicit = matches!(operation, Operation::Save { .. });
+        if let Operation::Save {
+            ref profile,
+            ref json,
+        } = operation
+            && (!self.state.can_save_local()
+                || snapshot.active_profile.as_ref() != Some(profile)
+                || json != &self.state.local_draft.text)
+        {
+            return;
+        }
+        let request = EditRequest::for_snapshot(snapshot, operation);
+        let Some(ticket) = self.state.begin_local() else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            local_data_root().and_then(|root| preset_store::edit_local(&root, request))
+        });
+        self.local_deadline(ticket, cx);
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.state.finish_local(ticket, result, explicit);
+                this.sync_editors(cx);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn recover_local(&mut self, profile: Option<String>, cx: &mut Context<Self>) {
+        let Some(ticket) = self.state.begin_local() else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            local_data_root()
+                .and_then(|root| preset_store::recover_local(&root, profile.as_deref()))
+        });
+        self.local_deadline(ticket, cx);
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.state.finish_recovery(ticket, result);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn active_profile(&self) -> Option<String> {
+        self.state.local_snapshot.as_ref()?.active_profile.clone()
+    }
+    fn create_local(&mut self, cx: &mut Context<Self>) {
+        let name = self.name.read(cx).text.clone();
+        self.change_local(Operation::Create { name }, cx);
+    }
+    fn duplicate_local(&mut self, cx: &mut Context<Self>) {
+        if let Some(profile) = self.active_profile() {
+            let name = self.name.read(cx).text.clone();
+            self.change_local(Operation::Duplicate { profile, name }, cx);
+        }
+    }
+    fn rename_local(&mut self, cx: &mut Context<Self>) {
+        if let Some(profile) = self.active_profile() {
+            let name = self.name.read(cx).text.clone();
+            self.change_local(Operation::Rename { profile, name }, cx);
+        }
+    }
+    fn reset_local(&mut self, cx: &mut Context<Self>) {
+        if let Some(profile) = self.active_profile() {
+            self.change_local(Operation::Reset { profile }, cx);
+        }
+    }
+    fn migrate_local(&mut self, cx: &mut Context<Self>) {
+        if let Some(profile) = self.active_profile() {
+            self.change_local(Operation::Migrate { profile }, cx);
+        }
+    }
+    fn reset_local_effect(&mut self, cx: &mut Context<Self>) {
+        if let Some(profile) = self.active_profile() {
+            self.change_local(
+                Operation::ResetEffect {
+                    profile,
+                    effect: self.local_effect.as_str().to_owned(),
+                },
+                cx,
+            );
+        }
+    }
+    fn rollback_local(&mut self, cx: &mut Context<Self>) {
+        if let Ok(revision) = self.rollback.read(cx).text.parse() {
+            self.change_local(Operation::Rollback { revision }, cx);
+        }
+    }
+    fn save_local(&mut self, cx: &mut Context<Self>) {
+        if let Some(profile) = self.active_profile() {
+            self.change_local(
+                Operation::Save {
+                    profile,
+                    json: self.state.local_draft.text.clone(),
+                },
+                cx,
+            );
+        }
+    }
+    fn import_local(&mut self, cx: &mut Context<Self>) {
+        self.change_local(
+            Operation::Import {
+                json: self.state.local_draft.text.clone(),
+            },
+            cx,
+        );
+    }
+    fn use_saved(&mut self, cx: &mut Context<Self>) {
+        self.state.load_local_draft();
+        self.sync_editors(cx);
+    }
+    fn use_runtime(&mut self, cx: &mut Context<Self>) {
+        self.state.runtime.load_draft(None);
+        self.sync_editors(cx);
+    }
+    fn use_local_runtime(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self
+            .state
+            .local_snapshot
+            .as_ref()
+            .and_then(|s| s.current_json.clone())
+            && gge_ipc::protocol::ConfigDocument::from_json(text.as_bytes()).is_ok()
+        {
+            self.state.runtime.load_draft(Some(text));
+            self.sync_editors(cx);
+        }
+    }
+    fn apply_runtime(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.state.runtime.target() else {
+            return;
+        };
+        let request = runtime_live::ApplyRequest::new(
+            target.session.clone(),
+            target.revision.clone(),
+            self.state.runtime.draft.text.clone(),
+        );
+        let Some(ticket) = self.state.begin_runtime(RuntimeAction::Apply) else {
+            return;
+        };
+        let work = cx
+            .background_executor()
+            .spawn(async move { runtime_live::apply(request) });
+        self.runtime_deadline(ticket, 16, cx);
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.state.finish_ack(ticket, &target, result);
+                this.sync_editors(cx);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn capture_runtime(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.state.runtime.target() else {
+            return;
+        };
+        let Some(local) = self.state.capture_target() else {
+            return;
+        };
+        let Some(target_local) = self
+            .state
+            .local_snapshot
+            .as_ref()
+            .and_then(RuntimeSaveTarget::for_snapshot)
+        else {
+            return;
+        };
+        let request = runtime_live::SaveRequest::new(
+            target.session.clone(),
+            target.revision.clone(),
+            target_local,
+        );
+        let Some(ticket) = self.state.begin_runtime(RuntimeAction::Capture) else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            local_data_root()
+                .map_err(|_| runtime_live::BridgeError::LocalUnavailable)
+                .and_then(|root| runtime_live::save(&root, request))
+        });
+        self.runtime_deadline(ticket, 16, cx);
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.state.finish_capture(ticket, &target, &local, result);
+                this.sync_editors(cx);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn scan_games(&mut self, cx: &mut Context<Self>) {
+        if !self.diagnostics.start() {
+            return;
+        }
+        let work = cx
+            .background_executor()
+            .spawn(async move { gge_installer::discovery::discover_windows() });
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.diagnostics.accept_scan(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn choose_game(&mut self, cx: &mut Context<Self>) {
+        if !self.diagnostics.start() {
+            return;
+        }
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                self.label("Выбрать папку GTA V", "Select GTA V folder")
+                    .into(),
+            ),
+        });
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            let selected = prompt
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .and_then(|paths| {
+                    if paths.len() == 1 {
+                        paths.into_iter().next()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(path) = selected {
+                let result = executor
+                    .spawn(async move { gge_installer::discovery::manual_candidate(&path) })
+                    .await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.diagnostics.accept_manual(result);
+                    cx.notify();
+                });
+            } else {
+                let _ = entity.update(cx, |this, cx| {
+                    this.diagnostics.cancel();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+    fn inspect_game(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(candidate) = self.diagnostics.candidate(index) else {
+            return;
+        };
+        if !self.diagnostics.start() {
+            return;
+        }
+        let work = cx
+            .background_executor()
+            .spawn(async move { gge_installer::inspect::preflight_selected(&candidate, None) });
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.diagnostics.accept_inspection(index, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn refresh_status(&mut self, cx: &mut Context<Self>) {
+        // Native status belongs to this process; never convert it into connection or installation evidence.
+        if let Some(i) = self.diagnostics.selected() {
+            self.inspect_game(i, cx);
+        } else {
+            cx.notify();
+        }
+    }
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        self.query_runtime(false, cx);
+    }
+    fn refresh_runtime(&mut self, cx: &mut Context<Self>) {
+        self.query_runtime(true, cx);
+    }
+    fn query_runtime(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        let expected = if refresh {
+            self.state
+                .runtime
+                .current
+                .as_ref()
+                .map(|c| c.session.clone())
+        } else {
+            None
+        };
+        if refresh && expected.is_none() {
+            return;
+        }
+        let Some(ticket) = self.state.begin_runtime(if refresh {
+            RuntimeAction::Refresh
+        } else {
+            RuntimeAction::Connect
+        }) else {
+            return;
+        };
+        let query = expected.clone();
+        let work = cx.background_executor().spawn(async move {
+            match query {
+                Some(session) => runtime_live::refresh(&session),
+                None => runtime_live::connect(),
+            }
+        });
+        self.runtime_deadline(ticket, 26, cx);
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.state.finish_query(ticket, expected.as_deref(), result);
+                this.sync_editors(cx);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn runtime_deadline(&mut self, ticket: state::Ticket, secs: u64, cx: &mut Context<Self>) {
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs(secs));
+        cx.spawn(async move |entity, cx| {
+            timer.await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.state.expire_runtime(ticket) {
+                    this.configure_editors(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    fn disconnect(&mut self, _: &mut Context<Self>) {
+        self.state.disconnect();
+    }
+    fn reset_effect(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.state.runtime.target() else {
+            return;
+        };
+        let effect = self.runtime_effect;
+        let Some(ticket) = self.state.begin_runtime(RuntimeAction::Reset(effect)) else {
+            return;
+        };
+        let work_target = target.clone();
+        let work = cx.background_executor().spawn(async move {
+            runtime_live::reset(runtime_live::ResetRequest::new(
+                work_target.session,
+                work_target.revision,
+                effect,
+            ))
+        });
+        self.runtime_deadline(ticket, 16, cx);
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.state.finish_ack(ticket, &target, result);
+                this.sync_editors(cx);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+fn heading(id: &'static str, label: &'static str) -> impl IntoElement {
+    div()
+        .id(id)
+        .accessibility_id(id)
+        .role(Role::Heading)
+        .aria_level(2)
+        .aria_label(label)
+        .text_lg()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(label)
+}
+fn status(id: &'static str, label: impl Into<SharedString>) -> impl IntoElement {
+    let label = label.into();
+    div()
+        .id(id)
+        .accessibility_id(id)
+        .role(Role::Status)
+        .aria_label(label.clone())
+        .text_color(rgb(0xbacdcb))
+        .child(label)
+}
+fn panel() -> gpui::Div {
+    div()
+        .p_4()
+        .rounded_lg()
+        .bg(rgb(0x1b2b30))
+        .border_1()
+        .border_color(rgb(0x2d464b))
+        .flex()
+        .flex_col()
+        .gap_3()
+}
+fn row() -> gpui::Div {
+    div().flex().flex_wrap().gap_2().items_center()
+}
+fn field_label(label: &str) -> impl IntoElement {
+    div()
+        .text_sm()
+        .text_color(rgb(0xa6c0bf))
+        .child(label.to_owned())
+}
+fn readonly_json(
+    id: &str,
+    title: &str,
+    text: &str,
+    english: bool,
+    cx: &Context<Desktop>,
+    desktop: &Desktop,
+) -> impl IntoElement {
+    let value = text.to_owned();
+    div()
+        .id(SharedString::from(id.to_owned()))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(field_label(title))
+        .child(
+            div()
+                .id(SharedString::from(format!("{id}-value")))
+                .overflow_scroll()
+                .max_h(px(150.))
+                .p_2()
+                .bg(rgb(0x10191d))
+                .font_family("Consolas")
+                .text_size(px(12.))
+                .child(text.to_owned()),
+        )
+        .child(desktop.button(
+            format!("{id}-copy"),
+            if english {
+                "Copy JSON"
+            } else {
+                "Копировать JSON"
+            },
+            !value.is_empty(),
+            move |_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.clone())),
+            cx,
+        ))
+}
+impl Desktop {
+    fn effects(
+        &self,
+        id: &'static str,
+        selected: gge_presets::EffectId,
+        enabled: bool,
+        is_runtime: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        row()
+            .id(id)
+            .role(Role::Group)
+            .aria_label(self.label("Эффект", "Effect"))
+            .children(gge_presets::EffectId::ALL.into_iter().map(|effect| {
+                let label = format!(
+                    "{}{}",
+                    effect.as_str(),
+                    if effect == selected { " ✓" } else { "" }
+                );
+                self.button(
+                    format!("{id}-{}", effect.as_str()),
+                    label,
+                    enabled,
+                    move |this, _| {
+                        if is_runtime {
+                            this.runtime_effect = effect
+                        } else {
+                            this.local_effect = effect
+                        }
+                    },
+                    cx,
+                )
+            }))
+    }
+    fn game_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let d = &self.diagnostics;
+        panel().child(heading("game-title",if d.selected().is_some(){self.label("Локальная диагностика игры","Local game diagnostics")}else{self.label("Копия игры не выбрана","No game copy selected")}))
+            .child(self.label("Диагностика только чтение; результаты не подтверждают совместимость или право установки.","Read-only diagnostics; observations do not establish compatibility or installation authorization."))
+            .child(row().child(self.button("game-scan",self.label("Найти GTA V","Find GTA V"),!d.busy(),Self::scan_games,cx))
+                .child(self.button("game-folder",self.label("Выбрать папку","Choose folder"),!d.busy(),Self::choose_game,cx)))
+            .child(status("game-diagnostics-status",d.status(self.english)))
+            .children(d.candidates().iter().enumerate().map(|(i,c)|{
+                let path=c.local_path().display().to_string();
+                let sources=c.sources().iter().map(|source|diagnostics::source(*source,self.english)).collect::<Vec<_>>().join(", ");
+                div().flex().flex_col().gap_1().child(self.button(format!("game-candidate-{i}"),path,!d.busy(),move|this,cx|this.inspect_game(i,cx),cx)).child(sources)
+            }))
+            .when_some(d.inspection(),|el,report|el.children(diagnostics::report_lines(report,self.english).into_iter().map(|line|div().child(line))))
+            .child(row().child(self.label("Совместимость: не подтверждена","Compatibility: unverified")).child(self.label("Производительность игры: нет данных","Game performance: no data")))
+            .child(row().child(field_label(self.label("Версия менеджера","Manager version"))).child(status("manager-version",env!("CARGO_PKG_VERSION"))))
+            .child(row().child(self.button("game-install",self.label("Установить","Install"),false,|_,_|{},cx))
+              .child(self.button("status-refresh",self.label("Обновить статус","Refresh status"),!d.busy(),Self::refresh_status,cx)))
+    }
+    fn preset_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let busy = self.state.local_busy();
+        let snapshot = self.state.local_snapshot.as_ref();
+        let active = snapshot.and_then(|s| {
+            s.profiles
+                .iter()
+                .find(|row| Some(&row.id) == s.active_profile.as_ref())
+        });
+        let catalog = snapshot.is_some_and(|s| s.mode == "catalog");
+        let editable = !busy && active.is_some_and(|a| !a.builtin);
+        let v2 = editable && active.is_some_and(|a| a.schema_version == 2);
+        let name = &self.name.read(cx).text;
+        let valid_name = !name.is_empty() && name.len() <= gge_presets::MAX_NAME_BYTES;
+        let valid_json =
+            gge_presets::Preset::from_json(self.state.local_draft.text.as_bytes()).is_ok();
+        let rollback_rev = self.rollback.read(cx).text.parse::<u16>().ok();
+        panel().id("preset-panel").role(Role::Group).aria_label(self.label("Локальные пресеты","Local presets"))
+            .child(heading("preset-title",self.label("Локальные пресеты","Local presets")))
+            .child(self.label("Сохранение меняет только локальные настройки. Без подтверждённого движка ничего не применяется.","Saving changes local intent only. Nothing is applied without a confirmed engine."))
+            .child(row().child(self.button("preset-open",self.label("Открыть / инициализировать","Open / initialize"),!busy,Self::open_local,cx))
+                .child(self.button("preset-recovery",self.label("Читать последнюю валидную копию","Read last valid copy"),!busy,|this,cx|this.recover_local(None,cx),cx)))
+            .child(status("preset-status",self.state.local_status(self.english)))
+            .when_some(snapshot,|el,s|{
+                let mut el=el.child(format!("{}: {} · {}: {}",self.label("Ревизия","Revision"),s.revision,self.label("Локальная квитанция","Local receipt"),match s.durability{Some("file_synced_and_visible")=>self.label("Файл синхронизирован, публикация видима","File synced and publication visible"),Some("file_and_directory_synced")=>self.label("Файл и каталог синхронизированы","File and directory synced"),_=>"—"}));
+                if s.mode=="legacy"{el=el.child(self.label("Старый одиночный пресет. Миграция только по вашему запросу.","Legacy single preset. Migration only on your request."))
+                    .child(self.button("preset-init-catalog",self.label("Мигрировать в каталог","Migrate to catalogue"),!busy,|this,cx|this.change_local(Operation::InitializeCatalog,cx),cx));}
+                if catalog{el=el.child(field_label(self.label("Выбранный профиль","Selected profile")))
+                    .child(row().children(s.profiles.iter().map(|profile|{
+                        let id=profile.id.clone();let selected=Some(&id)==s.active_profile.as_ref();
+                        let label=format!("{} · v{}{} · {}",profile.name,profile.schema_version,if selected{" ✓"}else{""},if profile.builtin{self.label("встроенный","built-in").to_owned()}else{id[id.len().saturating_sub(8)..].to_owned()});
+                        self.button(format!("profile-{id}"),label,!busy&&!selected,move|this,cx|this.change_local(Operation::Select{profile:id.clone()},cx),cx)
+                    })))
+                    .child(field_label(self.label("Имя нового / выбранного пресета","Name for a new / selected preset"))).child(self.name.clone())
+                    .child(row()
+                        .child(self.button("preset-create",self.label("Создать","Create"),!busy&&valid_name,Self::create_local,cx))
+                        .child(self.button("preset-duplicate",self.label("Дублировать","Duplicate"),!busy&&valid_name&&active.is_some(),Self::duplicate_local,cx))
+                        .child(self.button("preset-rename",self.label("Переименовать","Rename"),editable&&valid_name,Self::rename_local,cx))
+                        .child(self.button("preset-reset",self.label("Сбросить выбранный","Reset selected"),editable,Self::reset_local,cx))
+                        .child(self.button("preset-migrate",self.label("Мигрировать выбранный","Migrate selected"),editable&&active.is_some_and(|a|a.schema_version==1),Self::migrate_local,cx)))
+                    .child(self.effects("preset-effects",self.local_effect,v2,false,cx))
+                    .child(self.button("preset-reset-effect",self.label("Сбросить эффект","Reset effect"),v2,Self::reset_local_effect,cx));
+                }
+                el.child(field_label(self.label("Версия для восстановления","Revision to restore"))).child(self.rollback.clone())
+                    .child(self.button("preset-rollback",self.label("Восстановить отдельной новой версией","Restore as a new separate revision"),!busy&&rollback_rev.is_some_and(|r|r>0&&r<s.revision),Self::rollback_local,cx))
+                    .child(self.button("preset-exports",self.label("Сохранённый JSON / исходный JSON","Saved JSON / original JSON"),true,|this,_|this.show_local_exports = !this.show_local_exports,cx))
+                    .when(self.show_local_exports,|el|el.child(readonly_json("local-current",self.label("Сохранённый JSON (экспорт)","Saved JSON (export)"),s.current_json.as_deref().unwrap_or(""),self.english,cx,self))
+                       .child(readonly_json("local-original",self.label("Исходный JSON (сравнение)","Original JSON (compare)"),s.original_json.as_deref().unwrap_or(""),self.english,cx,self))
+                       .child(self.button("preset-use-saved",self.label("Заменить черновик сохранённым JSON","Replace draft with saved JSON"),!busy&&s.current_json.is_some(),Self::use_saved,cx)))
+                    .child(field_label(if self.state.local_draft.dirty{self.label("JSON · Несохранённый черновик","JSON · Unsaved draft")}else{self.label("JSON для локального сохранения или импорта","JSON for local save or import")}))
+                    .child(self.local_editor.clone())
+                    .when(self.state.local_draft.dirty&&!self.state.can_save_local(),|el|el.child(status("preset-stale",self.label("Черновик относится к другому профилю или ревизии, либо JSON некорректен. Черновик сохранён.","Draft is stale or invalid. It remains in the editor."))))
+                    .child(self.label("Числа JSON — запрос, не замеренные FPS/VRAM.","JSON numbers are requests, not measured FPS or VRAM."))
+                    .child(row().child(self.button("preset-save",self.label("Сохранить выбранный","Save selected"),editable&&self.state.can_save_local(),Self::save_local,cx))
+                         .child(self.button("preset-import",self.label("Импортировать как новый","Import as new"),!busy&&catalog&&valid_json,Self::import_local,cx)))
+                    .when(!s.gates.is_empty(),|el|el.child(self.button("preset-gates",self.label("Доступность","Availability"),true,|this,_|this.show_local_gates = !this.show_local_gates,cx))
+                        .when(self.show_local_gates,|el|el.children(s.gates.iter().map(|g|div().child(format!("{} · {}: {} · {}: {} · {}",g.id,self.label("Запрошено","Requested"),self.yes_no(g.requested),self.label("После master","After master"),self.yes_no(g.effective),if g.disposition=="off"{self.label("Выкл.","Off")}else{self.label("Недоступно: нет подтверждённого движка и входов","Unavailable: no confirmed engine or inputs")}))))))
+            })
+            .when(snapshot.is_none()&&self.state.local_draft.dirty,|el|el.child(field_label(self.label("Несохранённый черновик (только чтение)","Unsaved draft (read only)"))).child(self.local_editor.clone()))
+            .when_some(self.state.recovery.as_ref(),|el,r|el.child(format!("{} · {}",self.label("Последняя валидная локальная копия (только чтение)","Last valid local copy (read only)"),r.revision))
+                .child(row().children(r.profiles.iter().map(|profile|{let target=profile.id.clone();let selected=Some(&target)==r.selected_profile.as_ref();self.button(format!("recovery-{target}"),format!("{} · v{}{}",profile.name,profile.schema_version,if selected{" ✓"}else{""}),!busy&&!selected,move|this,cx|this.recover_local(Some(target.clone()),cx),cx)})))
+                .child(readonly_json("recovery-current",self.label("Сохранённый JSON","Saved JSON"),r.current_json.as_deref().unwrap_or(""),self.english,cx,self))
+                .child(readonly_json("recovery-original",self.label("Исходный JSON","Original JSON"),r.original_json.as_deref().unwrap_or(""),self.english,cx,self)))
+    }
+    fn yes_no(&self, value: bool) -> &'static str {
+        if value {
+            self.label("Да", "Yes")
+        } else {
+            self.label("Нет", "No")
+        }
+    }
+    fn runtime_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let runtime = &self.state.runtime;
+        let current = runtime.current.as_ref();
+        let busy = self.state.runtime_busy();
+        let available = current.is_some() && !busy;
+        let local_v2 = self
+            .state
+            .local_snapshot
+            .as_ref()
+            .and_then(|s| s.current_json.as_ref())
+            .is_some_and(|text| {
+                gge_ipc::protocol::ConfigDocument::from_json(text.as_bytes()).is_ok()
+            });
+        panel().id("runtime-panel").role(Role::Group).aria_label(self.label("Нативный стенд GGE","GGE native lab"))
+            .child(heading("lab-title",self.label("Нативный стенд GGE","GGE native lab")))
+            .child(self.label("Только явно запущенный собственный стенд D3D11. Это не GTA V, не подключение к игре и не включение игровых эффектов.","Only an explicitly started owned D3D11 lab peer. This is not GTA V, a game attachment, or active game effects."))
+            .child(row()
+                 .child(self.button("lab-connect",self.label("Подключиться к стенду","Connect to lab"),current.is_none()&&!busy,Self::connect,cx))
+                 .child(self.button("lab-refresh",self.label("Прочитать состояние стенда","Read lab state"),available,Self::refresh_runtime,cx))
+                 .child(self.button("lab-disconnect",self.label("Отключиться от стенда","Disconnect from lab"),current.is_some()||busy,Self::disconnect,cx)))
+            .child(status("lab-status",self.state.runtime_status(self.english)))
+            .when_some(current,|el,_|el
+                 .child(div().id("lab-session").accessibility_id("lab-session").role(Role::Group).aria_label(runtime.session_receipt(self.english)).child(runtime.session_receipt(self.english)))
+                 .when_some(runtime.last_ack.as_ref(),|el,_|el.child(div().id("lab-ack").accessibility_id("lab-ack").role(Role::Group).aria_label(runtime.ack_receipt(self.english)).child(runtime.ack_receipt(self.english))))
+                 .child(self.button("lab-metrics",self.label("Наблюдения собственного стенда / Запросы и доступность","Owned-lab observations / Intent and availability"),true,|this,_|this.show_runtime_metrics = !this.show_runtime_metrics,cx))
+                 .when(self.show_runtime_metrics,|el|el.when_some(runtime.snapshot.as_ref(),|el,s|el
+                      .child(format!("{}: {}",self.label("Master (запрошено)","Master (requested)"),self.yes_no(s.master_requested)))
+                      .child(format!("{}: {}",self.label("Отправлено кадров","Frames submitted"),s.submitted_frames))
+                      .child(format!("CPU submit, ns: {}",s.cpu_submit_ns.as_deref().unwrap_or(self.label("Недоступно","Unavailable"))))
+                      .child(self.label("GPU-эффекты / FPS / VRAM: недоступно","GPU effects / FPS / VRAM: unavailable"))
+                      .children(s.effects.iter().map(|g|div().child(format!("{} · {}: {} · {}: {} · {} · {}: {}",g.id,self.label("Запрошено","Requested"),self.yes_no(g.requested),self.label("После master","After master"),self.yes_no(g.effective),self.label("Недоступно: нет подтверждённого эффекта","Unavailable: no confirmed effect"),self.label("Игровые эффекты применены","Game effects applied"),self.yes_no(g.applied))))))
+                      .when(runtime.snapshot.is_none(),|el|el.child(self.label("Новые метрики и доступность требуют повторной явной проверки стенда.","New metrics and availability require another explicit lab check."))))
+                 .child(field_label(if runtime.draft.dirty{self.label("JSON намерения runtime (v2) · Черновик","Runtime intent JSON (v2) · Draft")}else{self.label("JSON намерения runtime (v2)","Runtime intent JSON (v2)")}))
+                 .child(self.runtime_editor.clone())
+                 .when(runtime.draft.dirty&&!runtime.can_apply(),|el|el.child(status("runtime-stale",self.label("Черновик относится к другой сессии или ревизии, либо JSON некорректен. Явно загрузите актуальный JSON.","Draft is stale or invalid. Explicitly load current JSON for a new request."))))
+                 .child(row()
+                    .child(self.button("lab-use-runtime",self.label("Загрузить текущий JSON runtime","Load current runtime JSON"),available,Self::use_runtime,cx))
+                    .child(self.button("lab-use-local",self.label("Загрузить сохранённый локальный пресет v2","Load saved local v2 preset"),available&&!self.state.local_busy()&&local_v2,Self::use_local_runtime,cx))
+                    .child(self.button("lab-apply",self.label("Отправить намерение","Send intent"),available&&runtime.can_apply(),Self::apply_runtime,cx)))
+                 .child(self.effects("lab-effects",self.runtime_effect,available,true,cx))
+                 .child(self.button("lab-reset",self.label("Сбросить эффект на стенде","Reset effect in lab"),available,Self::reset_effect,cx))
+                 .child(self.label("Сохраняется подтверждённый снимок runtime в выбранный пользовательский профиль v2, а не черновик.","Save uses the acknowledged runtime snapshot, not the editor draft, in the selected existing custom v2 profile."))
+                 .child(self.state.capture_target().map(|target|{
+                     let name=self.state.local_snapshot.as_ref().and_then(|s|s.profiles.iter().find(|p|p.id==target.profile)).map(|p|p.name.as_str()).unwrap_or("");
+                     let suffix=&target.profile[target.profile.len().saturating_sub(8)..];
+                     format!("{}: {name} · {suffix} · {}: {}",self.label("Локальная цель","Local destination"),self.label("Локальная ревизия","Local revision"),target.revision)
+                 }).unwrap_or_else(||self.label("Нет выбранного пользовательского профиля v2.","No existing custom v2 profile selected.").to_owned()))
+                 .child(self.button("lab-capture",self.label("Сохранить снимок стенда в выбранный локальный пресет","Save lab snapshot to selected local preset"),available&&!self.state.local_busy()&&self.state.capture_target().is_some(),Self::capture_runtime,cx)))
+            .when(current.is_none()&&runtime.draft.dirty,|el|el.child(field_label(self.label("Черновик (только чтение)","Draft (read only)"))).child(self.runtime_editor.clone()))
+    }
+}
+impl Render for Desktop {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.configure_editors(cx);
+        let narrow = window.viewport_size().width < px(740.);
+        div().id("manager").role(Role::Application).aria_label("GGE Manager").track_focus(&self.focus)
+            .on_action(cx.listener(|_,_:&TabNext,window,cx|window.focus_next(cx)))
+            .on_action(cx.listener(|_,_:&TabPrevious,window,cx|window.focus_prev(cx)))
+            .size_full().flex().bg(rgb(0x10191d)).text_color(rgb(0xf0f6f5))
+            .when(!narrow,|el|el.child(div().w(px(208.)).bg(rgb(0x162429)).flex().flex_col().p_5().gap_3()
+                .child(div().text_3xl().font_weight(gpui::FontWeight::BOLD).text_color(rgb(0x89e4c8)).child("GGE"))
+                .child(self.label("Менеджер графики","Graphics manager")).child(div().mt_4().text_color(rgb(0x93aeb0)).child("GTA V Legacy"))
+                .child("Windows x64 / D3D11")))
+            .child(div().id("main").accessibility_id("manager-main").role(Role::Document).aria_label(self.label("Рабочая область GGE","GGE workspace")).flex_1().overflow_y_scroll().flex().flex_col().p_5().gap_4()
+                .child(row().justify_between().child(heading("home-heading",self.label("Локальная копия игры","Local game installation")))
+                    .child(self.button("language",self.label("Switch to English","Переключить на русский"),true,Self::toggle_language,cx)))
+                .child(status("engine-status",self.label("Движок не подключён","Engine disconnected")))
+                .when(self.stale_action,|el|el.child(status("stale-action",self.label("Состояние изменилось. Действие отклонено, сначала проверьте текущий выбор.","State changed. Action refused; review the current selection first."))))
+                .child(self.game_panel(cx))
+                .child(self.runtime_panel(cx)).child(self.preset_panel(cx))
+                .child(self.button("check-details",self.label("Что проверяет менеджер?","What does the manager check?"),true,|this,_|this.show_details = !this.show_details,cx))
+                .when(self.show_details,|el|el.child(self.label("Локальный статус менеджера не означает подключение к игре. Менеджер не меняет файлы игры. Отдельно можно явно подключиться к собственному стенду; это не подтверждает FPS или активные игровые эффекты.","Local Manager status does not mean a game connection. The Manager does not change game files. A separate owned lab connection can be requested explicitly; this does not establish game FPS or active game effects."))))
+    }
+}
+pub(crate) fn run() -> std::process::ExitCode {
+    let Ok(platform) = gpui_platform_windows::WindowsPlatform::new(false) else {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "GGE_STARTUP role=manager stage=platform result=error"
+        );
+        return std::process::ExitCode::FAILURE;
+    };
+    let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+    let completed = opened.clone();
+    gpui::Application::with_platform(std::rc::Rc::new(platform)).run(move |cx: &mut App| {
+        // GPUI may start headless if the current window station is not
+        // interactive; Manager requires a genuinely connected native window.
+        if cx.graphical_environment().is_none() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "GGE_STARTUP role=manager stage=windowing result=error"
+            );
+            cx.quit();
+            return;
+        }
+        editor::bind(cx);
+        cx.bind_keys([
+            KeyBinding::new("tab", TabNext, None),
+            KeyBinding::new("shift-tab", TabPrevious, None),
+        ]);
+        let bounds = Bounds::centered(None, size(px(1080.), px(780.)), cx);
+        let open = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(440.), px(380.))),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("GGE Manager".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| Desktop::new(window, cx)),
+        );
+        // The returned task completes only after native creation and initial
+        // draw. Its error must not leave the application running invisibly.
+        cx.spawn(async move |cx| match open.await {
+            Ok(_) => {
+                completed.set(true);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "GGE_STARTUP role=manager stage=window result=ok"
+                );
+                cx.update(|app| app.activate(true));
+            }
+            Err(_) => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "GGE_STARTUP role=manager stage=window result=error"
+                );
+                cx.update(|app| app.quit());
+            }
+        })
+        .detach();
+    });
+    if opened.get() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
+}

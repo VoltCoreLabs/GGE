@@ -19,48 +19,83 @@ jobs:
       matrix:
         os: [windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up pinned Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.4
-      - name: Verify and build Manager frontend
-        working-directory: apps/manager
+      - name: Verify pinned native Rust toolchain
         shell: pwsh
-        run: bun install --frozen-lockfile && bun run typecheck && bun run lint && bun run test && bun run build
+        run: |
+          $version = & rustc --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^rustc 1\.100\.1 ') { throw 'Expected Rust 1.100.1.' }
+          $version
+          rustup target list --installed
+      - name: Require actual Windows SDK FXC for GPUI renderer
+        shell: pwsh
+        run: |
+          if (Test-Path Env:GPUI_SHADERS_DIR) { throw 'Precompiled GPUI shader override is forbidden in native CI.' }
+          . ./scripts/native-sdk-tools.ps1
+          $fxc = Get-GgeSdkTool 'fxc.exe'
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output "PASS genuine Windows SDK FXC: version=$($fxc.VersionInfo.FileVersion)"
+          Get-FileHash -LiteralPath $fxc.FullName -Algorithm SHA256
+      - name: Verify locked native Manager and Setup source graph
+        shell: pwsh
+        run: ./scripts/verify-native-ui.ps1
       - run: rustc -Vv
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace --all-targets
+      - run: cargo clippy --locked --workspace --all-targets --features gge-setup/native-ui -- -D warnings
+      - run: cargo test --locked --workspace --all-targets --features gge-setup/native-ui
       - run: cargo xtask status
       - name: Check QA frametime fixtures (when present)
         if: hashFiles('tests/fixtures/qa/verify-frametime-oracles.ps1') != ''
         shell: pwsh
         run: ./tests/fixtures/qa/verify-frametime-oracles.ps1
-      - name: Build Windows x64 release
+      - name: Build Windows x64 release workspace tools
         if: runner.os == 'Windows'
-        run: cargo build --locked --release --workspace --exclude gge-manager --target x86_64-pc-windows-msvc
-      - name: Build embedded x64 Manager with the locked workspace
-        working-directory: apps/manager
-        run: bun run tauri build --target x86_64-pc-windows-msvc --no-bundle -- --locked
-      - name: Build unsigned manager-only x64 NSIS package (do not install)
-        working-directory: apps/manager
-        run: bun run tauri bundle --target x86_64-pc-windows-msvc --bundles nsis --no-binary-patching --no-sign
-      - name: Report built manager package checksum
+        run: cargo build --locked --release --workspace --exclude gge-manager --exclude gge-setup --target x86_64-pc-windows-msvc
+      - name: Build native x64 Manager with the locked workspace
+        shell: pwsh
+        run: ./scripts/build-native-manager.ps1
+      - name: Build unsigned single-file native Manager-only Setup
+        shell: pwsh
+        run: ./scripts/build-manager-setup.ps1 -ManagerAlreadyBuilt
+      - name: Report built native Manager and Setup checksums
         shell: pwsh
         run: |
-          $files = @(Get-ChildItem -LiteralPath 'target/x86_64-pc-windows-msvc/release/bundle/nsis' -Filter '*-setup.exe' -File)
-          if ($files.Count -ne 1 -or $files[0].Length -le 0) { throw 'Expected one non-empty manager-only setup.' }
-          Get-FileHash -LiteralPath $files[0].FullName -Algorithm SHA256
-      - name: Verify native Manager version and disconnected bridge
+          $release = 'target/x86_64-pc-windows-msvc/release'
+          $manager = Get-Item -LiteralPath "$release/gge-manager.exe"
+          $setup = Get-Item -LiteralPath "$release/Setup.exe"
+          $source = Get-Item -LiteralPath "$release/gge-setup.exe"
+          if ($manager.Length -le 0 -or $setup.Length -le 0 -or $setup.Length -ne $source.Length) { throw 'Missing or invalid native release artifacts.' }
+          $managerHash = Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256
+          $setupHash = Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256
+          if ($setupHash.Hash -cne (Get-FileHash -LiteralPath $source.FullName -Algorithm SHA256).Hash) { throw 'Setup.exe alias differs from the native build.' }
+          $managerHash
+          $setupHash
+      - name: Verify actual native Setup install and repair on hosted Windows
+        id: setup_install
         shell: pwsh
-        run: ./apps/manager/tests/native-smoke.ps1 -Exe ./target/x86_64-pc-windows-msvc/release/gge-manager.exe
-      - name: Verify built Manager UI and owned lab frame acknowledgement
+        timeout-minutes: 8
+        run: ./apps/setup/tests/native-setup-smoke.ps1 -SetupExe ./target/x86_64-pc-windows-msvc/release/Setup.exe -ManagerExe ./target/x86_64-pc-windows-msvc/release/gge-manager.exe -LeaveInstalledForManagerSmoke
+      - name: Verify installed native Manager version, offline status and language
         shell: pwsh
         timeout-minutes: 3
-        run: ./apps/manager/tests/native-live-smoke.ps1 -ManagerExe ./target/x86_64-pc-windows-msvc/release/gge-manager.exe -HarnessExe ./target/x86_64-pc-windows-msvc/release/gge-test-harness.exe
+        run: |
+          $built = Get-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release/gge-manager.exe'
+          $installed = Get-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VoltCoreLabs.GGE.NativeSetup/Manager/gge-manager.exe')
+          if ($installed.Length -ne $built.Length -or (Get-FileHash -LiteralPath $installed.FullName -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $built.FullName -Algorithm SHA256).Hash) { throw 'Installed Manager differs from built artifact.' }
+          ./apps/manager/tests/native-smoke.ps1 -Exe $installed.FullName -ExerciseLanguage
+      - name: Verify installed native Manager UI and owned lab frame acknowledgement
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $installed = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VoltCoreLabs.GGE.NativeSetup/Manager/gge-manager.exe'
+          ./apps/manager/tests/native-live-smoke.ps1 -ManagerExe $installed -HarnessExe ./target/x86_64-pc-windows-msvc/release/gge-test-harness.exe -InstalledManager
+      - name: Verify actual Setup uninstall and user data preservation
+        if: ${{ always() && steps.setup_install.outcome == 'success' }}
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./apps/setup/tests/native-setup-smoke.ps1 -SetupExe ./target/x86_64-pc-windows-msvc/release/Setup.exe -ManagerExe ./target/x86_64-pc-windows-msvc/release/gge-manager.exe -UninstallOnly

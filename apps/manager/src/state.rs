@@ -1,0 +1,1074 @@
+//! Native state machine shared by every GPUI control. A deadline abandons authority,
+//! not the actual worker. Exact tickets and the shared local lease remain held until
+//! native settlement, and stale workers can never retarget a dirty editor.
+use crate::preset_store::{LocalError, LocalSnapshot, ProfileRow, RecoveryExport};
+use crate::runtime_live::{BridgeError, LocalPersist, RuntimeAck, RuntimeSnapshot, SaveOutcome};
+use gge_ipc::protocol::ConfigDocument;
+use gge_presets::{EffectId, Preset};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LocalOrigin {
+    pub store: String,
+    pub revision: u16,
+    pub profile: String,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Target {
+    pub session: String,
+    pub revision: String,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct Draft<T> {
+    pub text: String,
+    pub origin: Option<T>,
+    pub dirty: bool,
+    /// Every explicit or authoritative load binds a new generation, even if
+    /// the JSON bytes are unchanged. Retained dirty drafts keep their generation.
+    pub generation: u64,
+}
+impl<T> Default for Draft<T> {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            origin: None,
+            dirty: false,
+            generation: 0,
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) struct Current {
+    pub session: String,
+    pub revision: String,
+    pub config: String,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RuntimeAction {
+    Connect,
+    Refresh,
+    Apply,
+    Reset(EffectId),
+    Capture,
+}
+impl RuntimeAction {
+    fn is_mutation(self) -> bool {
+        !matches!(self, Self::Connect | Self::Refresh)
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Ticket {
+    sequence: u64,
+    generation: u64,
+}
+#[derive(Clone, Copy, Debug)]
+struct Active {
+    ticket: Ticket,
+    runtime: Option<RuntimeAction>,
+    expired: bool,
+}
+#[derive(Default)]
+struct Requests {
+    sequence: u64,
+    generation: u64,
+    active: Option<Active>,
+}
+impl Requests {
+    fn start(&mut self, runtime: Option<RuntimeAction>) -> Option<Ticket> {
+        if self.active.is_some() {
+            return None;
+        }
+        self.sequence = self.sequence.checked_add(1)?;
+        let ticket = Ticket {
+            sequence: self.sequence,
+            generation: self.generation,
+        };
+        self.active = Some(Active {
+            ticket,
+            runtime,
+            expired: false,
+        });
+        Some(ticket)
+    }
+    fn current(&self, ticket: Ticket) -> bool {
+        self.active
+            .is_some_and(|a| a.ticket == ticket && !a.expired)
+            && ticket.generation == self.generation
+    }
+    fn expire(&mut self, ticket: Ticket) -> Option<Active> {
+        if !self.current(ticket) {
+            return None;
+        }
+        let active = self.active.as_mut()?;
+        active.expired = true;
+        Some(*active)
+    }
+    fn invalidate(&mut self) {
+        if let Some(active) = self.active.as_mut() {
+            active.expired = true;
+        }
+        self.generation = self.generation.saturating_add(1);
+    }
+    fn finish(&mut self, ticket: Ticket) -> Option<Active> {
+        if self.active.is_some_and(|a| a.ticket == ticket) {
+            self.active.take()
+        } else {
+            None
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct RuntimeState {
+    pub current: Option<Current>,
+    pub snapshot: Option<RuntimeSnapshot>,
+    pub draft: Draft<Target>,
+    pub last_ack: Option<RuntimeAck>,
+}
+impl RuntimeState {
+    pub(crate) fn target(&self) -> Option<Target> {
+        self.current.as_ref().map(|c| Target {
+            session: c.session.clone(),
+            revision: c.revision.clone(),
+        })
+    }
+    fn disconnect(&mut self) {
+        self.current = None;
+        self.snapshot = None;
+        self.last_ack = None;
+    }
+    pub(crate) fn load_draft(&mut self, text: Option<String>) {
+        if let Some(current) = self.current.as_ref() {
+            let dirty = text.is_some();
+            self.draft = Draft {
+                text: text.unwrap_or_else(|| current.config.clone()),
+                origin: self.target(),
+                dirty,
+                generation: self
+                    .draft
+                    .generation
+                    .checked_add(1)
+                    .expect("runtime draft generation exhausted"),
+            };
+        }
+    }
+    pub(crate) fn can_apply(&self) -> bool {
+        self.target().is_some()
+            && self.target() == self.draft.origin
+            && ConfigDocument::from_json(self.draft.text.as_bytes()).is_ok()
+    }
+    fn accept_snapshot(&mut self, snapshot: RuntimeSnapshot) {
+        let session = snapshot.session_id.clone();
+        let same = self
+            .last_ack
+            .as_ref()
+            .is_some_and(|a| a.session_id == session);
+        self.current = Some(Current {
+            session,
+            revision: snapshot.runtime_revision.clone(),
+            config: snapshot.config_json.clone(),
+        });
+        self.snapshot = Some(snapshot);
+        if !same {
+            self.last_ack = None;
+        }
+        if !self.draft.dirty {
+            self.load_draft(None);
+        }
+    }
+    fn accept_ack(&mut self, ack: RuntimeAck) {
+        let apply = ack.operation == "apply_config";
+        self.current = Some(Current {
+            session: ack.session_id.clone(),
+            revision: ack.runtime_revision.clone(),
+            config: ack.config_json.clone(),
+        });
+        self.snapshot = None;
+        self.last_ack = Some(ack);
+        if !self.draft.dirty || apply {
+            self.load_draft(None);
+        }
+    }
+    pub(crate) fn session_receipt(&self, en: bool) -> String {
+        self.current
+            .as_ref()
+            .map(|c| {
+                format!(
+                    "{}: {} · {}: {}",
+                    if en {
+                        "Lab session"
+                    } else {
+                        "Сессия стенда"
+                    },
+                    c.session,
+                    if en {
+                        "Runtime revision"
+                    } else {
+                        "Ревизия runtime"
+                    },
+                    c.revision
+                )
+            })
+            .unwrap_or_default()
+    }
+    pub(crate) fn ack_receipt(&self, en: bool) -> String {
+        self.last_ack.as_ref().map(|a|{
+            let (ack,operation,request,expected,revision,frame,applied,no)=if en {
+                ("Last acknowledgement", match a.operation {"reset_effect"=>"Effect reset","save_preset"=>"Snapshot for save",_=>"Intent"},"Request ID","Expected revision","Runtime revision","ACK frame","Game effects applied","No")
+            }else{
+                ("Последнее подтверждение",match a.operation{"reset_effect"=>"Сброс эффекта","save_preset"=>"Снимок для сохранения",_=>"Намерение"},"ID запроса","Ожидалась ревизия","Ревизия runtime","Кадр ACK","Игровые эффекты применены","Нет")
+            };
+            let effect=a.effect.map_or_else(String::new,|e|format!(" ({e})"));
+            format!("{ack}: {operation}{effect} · {request}: {} · {expected}: {} · {revision}: {} · {frame}: {} · {applied}: {no}",a.request_id,a.expected_revision,a.runtime_revision,a.frame_id)
+        }).unwrap_or_default()
+    }
+}
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+enum LocalMessage {
+    #[default]
+    Empty,
+    Checking,
+    Loaded,
+    Saved,
+    Unchanged,
+    Recovery,
+    Error(LocalError),
+}
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+enum RuntimeMessage {
+    #[default]
+    Disconnected,
+    Checking,
+    Pending,
+    Connected,
+    Acknowledged,
+    Captured,
+    CapturedUnchanged,
+    CapturedLocalFailed(LocalError),
+    DisconnectedPending,
+    Error(BridgeError),
+}
+
+/// A visible control's immutable authority at render time. A delayed input
+/// cannot be rebound to a replacement store, profile, revision or session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ActionBinding {
+    local: Option<(String, u16, Option<String>)>,
+    recovery: Option<(u16, Option<String>)>,
+    runtime: Option<Target>,
+    capture: Option<LocalOrigin>,
+    local_seq: u64,
+    runtime_seq: u64,
+    runtime_generation: u64,
+    local_draft_generation: u64,
+    runtime_draft_generation: u64,
+    local_busy: bool,
+    runtime_busy: bool,
+}
+#[derive(Default)]
+pub(crate) struct ManagerState {
+    pub local_snapshot: Option<LocalSnapshot>,
+    pub recovery: Option<RecoveryExport>,
+    pub local_draft: Draft<LocalOrigin>,
+    pub runtime: RuntimeState,
+    local_request: Requests,
+    runtime_request: Requests,
+    local_lease: bool,
+    local_message: LocalMessage,
+    runtime_message: RuntimeMessage,
+}
+impl ManagerState {
+    pub(crate) fn action_binding(&self) -> ActionBinding {
+        ActionBinding {
+            local: self
+                .local_snapshot
+                .as_ref()
+                .map(|s| (s.store_id.clone(), s.revision, s.active_profile.clone())),
+            recovery: self
+                .recovery
+                .as_ref()
+                .map(|r| (r.revision, r.selected_profile.clone())),
+            runtime: self.runtime.target(),
+            capture: self.capture_target(),
+            local_seq: self.local_request.sequence,
+            runtime_seq: self.runtime_request.sequence,
+            runtime_generation: self.runtime_request.generation,
+            local_draft_generation: self.local_draft.generation,
+            runtime_draft_generation: self.runtime.draft.generation,
+            local_busy: self.local_busy(),
+            runtime_busy: self.runtime_busy(),
+        }
+    }
+    pub(crate) fn local_editor_enabled(&self) -> bool {
+        !self.local_busy()
+            && self
+                .local_snapshot
+                .as_ref()
+                .is_some_and(|s| s.mode == "catalog")
+    }
+    pub(crate) fn runtime_editor_enabled(&self) -> bool {
+        !self.runtime_busy() && self.runtime.current.is_some()
+    }
+    pub(crate) fn local_busy(&self) -> bool {
+        self.local_lease
+    }
+    pub(crate) fn runtime_busy(&self) -> bool {
+        self.runtime_request.active.is_some()
+    }
+    pub(crate) fn local_origin(&self) -> Option<LocalOrigin> {
+        let s = self.local_snapshot.as_ref()?;
+        let profile = s.active_profile.clone()?;
+        (s.mode == "catalog"
+            && s.profiles
+                .iter()
+                .any(|row| row.id == profile && !row.builtin))
+        .then(|| LocalOrigin {
+            store: s.store_id.clone(),
+            revision: s.revision,
+            profile,
+        })
+    }
+    pub(crate) fn load_local_draft(&mut self) {
+        self.local_draft = Draft {
+            text: self
+                .local_snapshot
+                .as_ref()
+                .and_then(|s| s.current_json.clone())
+                .unwrap_or_default(),
+            origin: self.local_origin(),
+            dirty: false,
+            generation: self
+                .local_draft
+                .generation
+                .checked_add(1)
+                .expect("local draft generation exhausted"),
+        };
+    }
+    pub(crate) fn can_save_local(&self) -> bool {
+        self.local_origin().is_some()
+            && self.local_origin() == self.local_draft.origin
+            && Preset::from_json(self.local_draft.text.as_bytes()).is_ok()
+    }
+    pub(crate) fn begin_local(&mut self) -> Option<Ticket> {
+        if self.local_lease {
+            return None;
+        }
+        let ticket = self.local_request.start(None)?;
+        self.local_lease = true;
+        self.local_message = LocalMessage::Checking;
+        Some(ticket)
+    }
+    fn accept_local(&mut self, snapshot: LocalSnapshot, explicit_save: bool) {
+        self.local_message = match snapshot.persistence {
+            "saved" => LocalMessage::Saved,
+            "unchanged" => LocalMessage::Unchanged,
+            _ => LocalMessage::Loaded,
+        };
+        self.local_snapshot = Some(snapshot);
+        self.recovery = None;
+        if !self.local_draft.dirty || explicit_save {
+            self.load_local_draft();
+        }
+    }
+    fn fail_local(&mut self, error: LocalError) {
+        self.local_message = LocalMessage::Error(error);
+        self.recovery = None;
+        if matches!(
+            error,
+            LocalError::Conflict
+                | LocalError::Unavailable
+                | LocalError::Uncertain
+                | LocalError::Superseded
+        ) {
+            self.local_snapshot = None;
+        }
+    }
+    pub(crate) fn expire_local(&mut self, ticket: Ticket) -> bool {
+        if self.local_request.expire(ticket).is_none() {
+            return false;
+        }
+        self.fail_local(LocalError::Uncertain);
+        true
+    }
+    pub(crate) fn finish_local(
+        &mut self,
+        ticket: Ticket,
+        result: Result<LocalSnapshot, LocalError>,
+        explicit_save: bool,
+    ) {
+        let current = self.local_request.current(ticket);
+        if self.local_request.finish(ticket).is_none() {
+            return;
+        }
+        self.local_lease = false;
+        if !current {
+            return;
+        }
+        match result {
+            Ok(s) if valid_local(&s) => self.accept_local(s, explicit_save),
+            Ok(_) => self.fail_local(LocalError::Uncertain),
+            Err(error) => self.fail_local(error),
+        }
+    }
+    pub(crate) fn finish_recovery(
+        &mut self,
+        ticket: Ticket,
+        result: Result<RecoveryExport, LocalError>,
+    ) {
+        let current = self.local_request.current(ticket);
+        if self.local_request.finish(ticket).is_none() {
+            return;
+        }
+        self.local_lease = false;
+        if !current {
+            return;
+        }
+        self.local_snapshot = None;
+        match result {
+            Ok(recovery) if valid_recovery(&recovery) => {
+                self.recovery = Some(recovery);
+                self.local_message = LocalMessage::Recovery;
+            }
+            Ok(_) => self.fail_local(LocalError::Uncertain),
+            Err(error) => self.fail_local(error),
+        }
+    }
+    pub(crate) fn capture_target(&self) -> Option<LocalOrigin> {
+        let target = self.local_origin()?;
+        self.local_snapshot
+            .as_ref()?
+            .profiles
+            .iter()
+            .any(|row| row.id == target.profile && row.schema_version == 2)
+            .then_some(target)
+    }
+    pub(crate) fn begin_runtime(&mut self, action: RuntimeAction) -> Option<Ticket> {
+        if self.runtime_busy()
+            || action == RuntimeAction::Connect && self.runtime.current.is_some()
+            || action == RuntimeAction::Refresh && self.runtime.current.is_none()
+            || action.is_mutation() && self.runtime.target().is_none()
+            || action == RuntimeAction::Apply && !self.runtime.can_apply()
+        {
+            return None;
+        }
+        if action == RuntimeAction::Capture && (self.local_lease || self.capture_target().is_none())
+        {
+            return None;
+        }
+        let ticket = self.runtime_request.start(Some(action))?;
+        if action == RuntimeAction::Capture {
+            self.local_lease = true;
+        }
+        self.runtime_message = if action.is_mutation() {
+            RuntimeMessage::Pending
+        } else {
+            RuntimeMessage::Checking
+        };
+        Some(ticket)
+    }
+    pub(crate) fn expire_runtime(&mut self, ticket: Ticket) -> bool {
+        let Some(active) = self.runtime_request.expire(ticket) else {
+            return false;
+        };
+        let action = active.runtime.expect("runtime action");
+        self.runtime.disconnect();
+        self.runtime_message = RuntimeMessage::Error(if action.is_mutation() {
+            BridgeError::Uncertain
+        } else {
+            BridgeError::Timeout
+        });
+        if action == RuntimeAction::Capture {
+            self.fail_local(LocalError::Uncertain);
+        }
+        true
+    }
+    pub(crate) fn disconnect(&mut self) {
+        let active = self.runtime_request.active;
+        self.runtime_request.invalidate();
+        self.runtime.disconnect();
+        if active.is_some_and(|a| a.runtime == Some(RuntimeAction::Capture)) {
+            self.fail_local(LocalError::Uncertain);
+        }
+        self.runtime_message = if active.is_some() {
+            RuntimeMessage::DisconnectedPending
+        } else {
+            RuntimeMessage::Disconnected
+        };
+    }
+    fn finish_runtime(&mut self, ticket: Ticket) -> Option<RuntimeAction> {
+        let current = self.runtime_request.current(ticket);
+        let action = self.runtime_request.finish(ticket)?.runtime?;
+        if action == RuntimeAction::Capture {
+            self.local_lease = false;
+        }
+        current.then_some(action)
+    }
+    pub(crate) fn finish_query(
+        &mut self,
+        ticket: Ticket,
+        expected: Option<&str>,
+        result: Result<RuntimeSnapshot, BridgeError>,
+    ) {
+        if !matches!(
+            self.finish_runtime(ticket),
+            Some(RuntimeAction::Connect | RuntimeAction::Refresh)
+        ) {
+            return;
+        }
+        match result {
+            Ok(snapshot)
+                if valid_runtime(&snapshot)
+                    && expected.is_none_or(|epoch| epoch == snapshot.session_id) =>
+            {
+                self.runtime.accept_snapshot(snapshot);
+                self.runtime_message = RuntimeMessage::Connected;
+            }
+            Ok(snapshot) => {
+                self.runtime.disconnect();
+                self.runtime_message = RuntimeMessage::Error(
+                    if expected.is_some_and(|epoch| epoch != snapshot.session_id) {
+                        BridgeError::SessionMismatch
+                    } else {
+                        BridgeError::Unavailable
+                    },
+                );
+            }
+            Err(error) => {
+                self.runtime.disconnect();
+                self.runtime_message = RuntimeMessage::Error(error);
+            }
+        }
+    }
+    pub(crate) fn finish_ack(
+        &mut self,
+        ticket: Ticket,
+        target: &Target,
+        result: Result<RuntimeAck, BridgeError>,
+    ) {
+        let Some(action) = self.finish_runtime(ticket) else {
+            return;
+        };
+        match result {
+            Ok(ack)
+                if matches!(action, RuntimeAction::Apply | RuntimeAction::Reset(_))
+                    && self.runtime.target().as_ref() == Some(target)
+                    && matches_ack(&ack, target, action) =>
+            {
+                self.runtime.accept_ack(ack);
+                self.runtime_message = RuntimeMessage::Acknowledged;
+            }
+            Ok(_) => {
+                self.runtime.disconnect();
+                self.runtime_message = RuntimeMessage::Error(BridgeError::Uncertain);
+            }
+            Err(error) => {
+                self.runtime.disconnect();
+                self.runtime_message = RuntimeMessage::Error(error);
+            }
+        }
+    }
+    pub(crate) fn finish_capture(
+        &mut self,
+        ticket: Ticket,
+        target: &Target,
+        local: &LocalOrigin,
+        result: Result<SaveOutcome, BridgeError>,
+    ) {
+        if self.finish_runtime(ticket) != Some(RuntimeAction::Capture) {
+            return;
+        }
+        match result {
+            Ok(outcome)
+                if self.runtime.target().as_ref() == Some(target)
+                    && self.capture_target().as_ref() == Some(local)
+                    && matches_ack(&outcome.ack, target, RuntimeAction::Capture) =>
+            {
+                let receipt = match outcome.local {
+                    LocalPersist::Receipt { snapshot }
+                        if matches_local_receipt(&outcome.ack, &snapshot, local) =>
+                    {
+                        Ok(*snapshot)
+                    }
+                    LocalPersist::Failed { code } => Err(code),
+                    _ => Err(LocalError::Uncertain),
+                };
+                self.runtime.accept_ack(outcome.ack);
+                match receipt {
+                    Ok(snapshot) => {
+                        self.runtime_message = if snapshot.persistence == "saved" {
+                            RuntimeMessage::Captured
+                        } else {
+                            RuntimeMessage::CapturedUnchanged
+                        };
+                        self.accept_local(snapshot, false);
+                    }
+                    Err(error) => {
+                        self.fail_local(error);
+                        self.local_snapshot = None;
+                        self.runtime_message = RuntimeMessage::CapturedLocalFailed(error);
+                    }
+                }
+            }
+            Ok(_) => {
+                self.runtime.disconnect();
+                self.runtime_message = RuntimeMessage::Error(BridgeError::Uncertain);
+                self.fail_local(LocalError::Uncertain);
+            }
+            Err(error) => {
+                self.runtime.disconnect();
+                self.runtime_message = RuntimeMessage::Error(error);
+                self.local_snapshot = None;
+                self.fail_local(local_error(error).unwrap_or(LocalError::Uncertain));
+            }
+        }
+    }
+    pub(crate) fn local_status(&self, en: bool) -> String {
+        let pair = match self.local_message {
+            LocalMessage::Empty => ("Нет локальной версии", "No local revision"),
+            LocalMessage::Checking => ("Проверяем хранилище…", "Checking the store…"),
+            LocalMessage::Loaded => ("Локальная версия прочитана", "Local revision loaded"),
+            LocalMessage::Saved => ("Локальная версия сохранена", "Local revision saved"),
+            LocalMessage::Unchanged => ("Изменений нет", "No changes"),
+            LocalMessage::Recovery => (
+                "Последняя валидная локальная копия (только чтение)",
+                "Last valid local copy (read only)",
+            ),
+            LocalMessage::Error(LocalError::Uncertain) => (
+                "Исход сохранения не подтверждён. Не повторяйте действие; откройте хранилище для сверки.",
+                "The write outcome is unconfirmed. Do not retry; reopen the store to inspect.",
+            ),
+            LocalMessage::Error(LocalError::Conflict) => (
+                "Версия изменилась. Черновик сохранён; откройте хранилище.",
+                "Revision changed. Draft retained; reopen the store.",
+            ),
+            LocalMessage::Error(LocalError::Invalid) => (
+                "Неверные данные или недопустимое действие.",
+                "Invalid data or operation.",
+            ),
+            LocalMessage::Error(LocalError::Unavailable) => (
+                "Хранилище недоступно или повреждено. Не перезаписываем данные.",
+                "The store is unavailable or damaged. No data are overwritten.",
+            ),
+            LocalMessage::Error(LocalError::Capacity) => (
+                "Лимит хранилища. История не удалена.",
+                "Storage limit reached. History has not been deleted.",
+            ),
+            LocalMessage::Error(LocalError::ImmutableBuiltin) => (
+                "Встроенные профили неизменяемы; создайте копию.",
+                "Built-in profiles are immutable; create a copy.",
+            ),
+            LocalMessage::Error(LocalError::Superseded) => (
+                "Сохранение состоялось, но версия уже изменилась; откройте хранилище для сверки.",
+                "The write completed but a later revision exists; reopen the store to inspect.",
+            ),
+        };
+        let mut text = if en { pair.1 } else { pair.0 }.to_owned();
+        if self.local_request.active.is_some_and(|a| a.expired) {
+            text.push_str(if en {
+                " Native operation still settling."
+            } else {
+                " Нативная операция ещё завершается."
+            });
+        }
+        text
+    }
+    pub(crate) fn runtime_status(&self, en: bool) -> String {
+        let pair = match self.runtime_message {
+            RuntimeMessage::Disconnected => ("Нет соединения со стендом.", "No lab connection."),
+            RuntimeMessage::Checking => ("Проверяем локальный стенд…", "Checking the local lab…"),
+            RuntimeMessage::Pending => (
+                "Запрос отправлен. Ожидаем подтверждение границы кадра…",
+                "Request sent. Waiting for frame-boundary acknowledgement…",
+            ),
+            RuntimeMessage::Connected => ("Состояние стенда прочитано.", "Lab state loaded."),
+            RuntimeMessage::Acknowledged => (
+                "Запрос конфигурации подтверждён стендом; игровые эффекты не применены.",
+                "Configuration intent acknowledged by the lab; game effects are not applied.",
+            ),
+            RuntimeMessage::Captured => (
+                "Снимок стенда подтверждён и сохранён локально.",
+                "Lab snapshot acknowledged and saved locally.",
+            ),
+            RuntimeMessage::CapturedUnchanged => (
+                "Снимок подтверждён; сохранённый локальный профиль уже совпадает.",
+                "Snapshot acknowledged; the selected local profile already matches.",
+            ),
+            RuntimeMessage::CapturedLocalFailed(_) => (
+                "Снимок стенда подтверждён, локальное сохранение не подтверждено.",
+                "Lab snapshot acknowledged; local save was not confirmed.",
+            ),
+            RuntimeMessage::DisconnectedPending => (
+                "Соединение забыто; прежний запрос мог завершиться. Не повторяйте действие, сначала сверяйте состояние.",
+                "Connection forgotten; the prior request may have completed. Do not retry it; reconcile first.",
+            ),
+            RuntimeMessage::Error(BridgeError::Uncertain) => (
+                "Исход запроса не подтверждён. Не повторяйте его; подключитесь и сверяйте состояние.",
+                "Request outcome unconfirmed. Do not retry; connect and compare first.",
+            ),
+            RuntimeMessage::Error(BridgeError::Disconnected) => {
+                ("Нет соединения со стендом.", "No lab connection.")
+            }
+            RuntimeMessage::Error(BridgeError::Timeout) => (
+                "Стенд не ответил вовремя. Сверьте состояние.",
+                "Lab response timed out. Reconcile state.",
+            ),
+            RuntimeMessage::Error(BridgeError::Conflict) => (
+                "Ревизия runtime изменилась. Черновик сохранён; сначала сверяйте состояние.",
+                "Runtime revision changed. Draft retained; reconcile first.",
+            ),
+            RuntimeMessage::Error(BridgeError::SessionMismatch) => (
+                "Сессия стенда изменилась. Подключитесь явно.",
+                "Lab session changed. Explicitly reconnect.",
+            ),
+            RuntimeMessage::Error(BridgeError::VersionMismatch) => (
+                "Версия протокола не совпадает. Соединение не принято.",
+                "Protocol version mismatch. Connection refused.",
+            ),
+            RuntimeMessage::Error(BridgeError::PeerMismatch) => (
+                "Локальный процесс не прошёл проверку.",
+                "The local process failed verification.",
+            ),
+            RuntimeMessage::Error(BridgeError::Invalid) => (
+                "Некорректный запрос или пресет.",
+                "Invalid request or preset.",
+            ),
+            RuntimeMessage::Error(BridgeError::Replay) => (
+                "Повторный запрос отклонён. Сначала сверяйте состояние.",
+                "Repeated request rejected. Reconcile first.",
+            ),
+            RuntimeMessage::Error(BridgeError::Busy) => (
+                "Стенд или локальная операция заняты.",
+                "The lab or local operation is busy.",
+            ),
+            RuntimeMessage::Error(BridgeError::Capacity) => (
+                "Лимит запросов или ревизий.",
+                "Request or revision limit reached.",
+            ),
+            RuntimeMessage::Error(_) => (
+                "Нет подтверждённых данных от стенда.",
+                "No verified lab response.",
+            ),
+        };
+        let mut text = if en { pair.1 } else { pair.0 }.to_owned();
+        if let RuntimeMessage::CapturedLocalFailed(error) = self.runtime_message {
+            let reason = match error {
+                LocalError::Invalid => {
+                    if en {
+                        "Invalid local target"
+                    } else {
+                        "Неверная локальная цель"
+                    }
+                }
+                LocalError::Unavailable => {
+                    if en {
+                        "Local store unavailable"
+                    } else {
+                        "Хранилище недоступно"
+                    }
+                }
+                LocalError::Conflict => {
+                    if en {
+                        "Local revision or selected profile changed"
+                    } else {
+                        "Локальная версия или профиль изменились"
+                    }
+                }
+                LocalError::Capacity => {
+                    if en {
+                        "Local capacity limit"
+                    } else {
+                        "Лимит локального хранилища"
+                    }
+                }
+                LocalError::ImmutableBuiltin => {
+                    if en {
+                        "Built-in profile immutable"
+                    } else {
+                        "Встроенный профиль неизменяем"
+                    }
+                }
+                LocalError::Uncertain => {
+                    if en {
+                        "Local outcome uncertain"
+                    } else {
+                        "Исход локального сохранения не подтверждён"
+                    }
+                }
+                LocalError::Superseded => {
+                    if en {
+                        "Local receipt superseded"
+                    } else {
+                        "Локальная версия уже изменилась"
+                    }
+                }
+            };
+            text.push_str(" · ");
+            text.push_str(reason);
+        }
+        if self.runtime_request.active.is_some_and(|a| a.expired) {
+            text.push_str(if en {
+                " Native request still settling."
+            } else {
+                " Нативный запрос ещё завершается."
+            });
+        }
+        text
+    }
+}
+fn hex_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        && id.bytes().any(|c| c != b'0')
+}
+fn number(value: &str) -> Option<u64> {
+    (value.len() <= 20
+        && !value.is_empty()
+        && (value.len() == 1 || !value.starts_with('0'))
+        && value.bytes().all(|c| c.is_ascii_digit()))
+    .then(|| value.parse().ok())
+    .flatten()
+}
+fn valid_local(s: &LocalSnapshot) -> bool {
+    if s.schema_version != 1
+        || !hex_id(&s.store_id)
+        || s.runtime_link != "not_connected"
+        || s.applied
+        || s.revision > gge_presets::storage::MAX_REVISIONS
+        || !s.profiles.iter().all(valid_profile)
+        || s.durability
+            .is_some_and(|v| !matches!(v, "file_synced_and_visible" | "file_and_directory_synced"))
+        || !matches!(s.persistence, "loaded" | "saved" | "unchanged")
+        || (s.persistence == "saved") != s.durability.is_some()
+    {
+        return false;
+    }
+    if s.mode == "empty" {
+        return s.revision == 0
+            && s.active_profile.is_none()
+            && s.profiles.is_empty()
+            && s.gates.is_empty()
+            && s.current_json.is_none()
+            && s.original_json.is_none();
+    }
+    if s.revision == 0
+        || s.gates.len() != EffectId::ALL.len()
+        || !s
+            .current_json
+            .as_ref()
+            .is_some_and(|v| Preset::from_json(v.as_bytes()).is_ok())
+        || !s
+            .original_json
+            .as_ref()
+            .is_some_and(|v| Preset::from_json(v.as_bytes()).is_ok())
+    {
+        return false;
+    }
+    let Some(preset) = s
+        .current_json
+        .as_ref()
+        .and_then(|json| Preset::from_json(json.as_bytes()).ok())
+    else {
+        return false;
+    };
+    if !s
+        .gates
+        .iter()
+        .zip(gge_presets::capability::production_gate(&preset))
+        .all(|(g, e)| {
+            g.id == e.effect.as_str()
+                && g.applied == e.applied
+                && g.requested == e.requested
+                && g.effective == e.effective
+                && g.availability == e.availability.as_str()
+                && g.disposition == e.disposition.as_str()
+                && g.evidence == e.evidence.as_str()
+        })
+    {
+        return false;
+    }
+    if s.mode == "legacy" {
+        return s.active_profile.is_none() && s.profiles.is_empty();
+    }
+    s.mode == "catalog"
+        && s.profiles.len() <= 35
+        && s.profiles.iter().filter(|p| p.builtin).count() == 3
+        && s.active_profile.as_ref().is_some_and(|id| {
+            s.profiles.iter().any(|p| {
+                p.id == *id
+                    && p.schema_version == preset.schema_version()
+                    && p.name == preset.name()
+            })
+        })
+        && s.profiles
+            .iter()
+            .map(|p| &p.id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == s.profiles.len()
+}
+fn valid_runtime(s: &RuntimeSnapshot) -> bool {
+    let Some(submitted) = number(&s.submitted_frames) else {
+        return false;
+    };
+    let optional = |v: &Option<String>, positive: bool| {
+        v.as_ref()
+            .is_none_or(|v| number(v).is_some_and(|n| !positive || n > 0))
+    };
+    if s.protocol_version != 1
+        || s.scope != "owned_harness"
+        || !hex_id(&s.session_id)
+        || number(&s.runtime_revision).is_none()
+        || s.applied
+        || !optional(&s.status_frame_id, true)
+        || !optional(&s.metrics_frame_id, true)
+        || !optional(&s.cpu_submit_ns, false)
+    {
+        return false;
+    }
+    let metrics = s.metrics_frame_id.as_deref().and_then(number);
+    if submitted == 0 && (metrics.is_some() || s.cpu_submit_ns.is_some())
+        || submitted > 0 && metrics.is_none_or(|n| n < submitted)
+        || s.status_frame_id
+            .as_deref()
+            .and_then(number)
+            .is_some_and(|n| metrics.is_none_or(|m| n > m))
+    {
+        return false;
+    }
+    let Ok(preset) = Preset::from_json(s.config_json.as_bytes()) else {
+        return false;
+    };
+    preset.schema_version() == 2
+        && preset.master_requested() == s.master_requested
+        && s.effects.len() == EffectId::ALL.len()
+        && s.effects.iter().zip(EffectId::ALL).all(|(row, e)| {
+            row.id == e.as_str()
+                && !row.applied
+                && row.availability == "unavailable"
+                && row.requested == preset.effect_intent(e)
+                && row.effective == (row.requested && s.master_requested)
+        })
+}
+fn matches_ack(a: &RuntimeAck, target: &Target, action: RuntimeAction) -> bool {
+    let (method, effect, delta) = match action {
+        RuntimeAction::Apply => ("apply_config", None, 1),
+        RuntimeAction::Reset(e) => ("reset_effect", Some(e.as_str()), 1),
+        RuntimeAction::Capture => ("save_preset", None, 0),
+        _ => return false,
+    };
+    a.protocol_version == 1
+        && a.scope == "owned_harness"
+        && !a.applied
+        && hex_id(&a.session_id)
+        && a.session_id == target.session
+        && a.expected_revision == target.revision
+        && a.operation == method
+        && a.effect == effect
+        && number(&a.request_id).is_some_and(|n| n > 0)
+        && number(&a.frame_id).is_some_and(|n| n > 0)
+        && number(&a.expected_revision)
+            .and_then(|n| n.checked_add(delta))
+            .is_some_and(|n| number(&a.runtime_revision) == Some(n))
+        && ConfigDocument::from_json(a.config_json.as_bytes()).is_ok()
+}
+
+fn local_error(error: BridgeError) -> Option<LocalError> {
+    match error {
+        BridgeError::LocalInvalid => Some(LocalError::Invalid),
+        BridgeError::LocalUnavailable => Some(LocalError::Unavailable),
+        BridgeError::LocalConflict => Some(LocalError::Conflict),
+        BridgeError::LocalImmutable => Some(LocalError::ImmutableBuiltin),
+        BridgeError::LocalCapacity => Some(LocalError::Capacity),
+        BridgeError::LocalUncertain => Some(LocalError::Uncertain),
+        BridgeError::LocalSuperseded => Some(LocalError::Superseded),
+        _ => None,
+    }
+}
+fn valid_profile(row: &ProfileRow) -> bool {
+    use gge_presets::catalog::ProfileId;
+    ProfileId::parse(&row.id).is_some_and(|id| row.builtin == matches!(id, ProfileId::Builtin(_)))
+        && matches!(row.schema_version, 1 | 2)
+        && !row.name.is_empty()
+        && row.name.len() <= gge_presets::MAX_NAME_BYTES
+}
+fn valid_recovery(r: &RecoveryExport) -> bool {
+    if r.schema_version != 1
+        || !r.read_only
+        || r.revision > gge_presets::storage::MAX_REVISIONS
+        || r.profiles.len() > 35
+        || !r.profiles.iter().all(valid_profile)
+        || r.profiles
+            .iter()
+            .map(|p| &p.id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != r.profiles.len()
+    {
+        return false;
+    }
+    if r.revision == 0 {
+        return r.current_json.is_none()
+            && r.original_json.is_none()
+            && r.selected_profile.is_none()
+            && r.profiles.is_empty();
+    }
+    if !r
+        .current_json
+        .as_ref()
+        .is_some_and(|s| Preset::from_json(s.as_bytes()).is_ok())
+        || !r
+            .original_json
+            .as_ref()
+            .is_some_and(|s| Preset::from_json(s.as_bytes()).is_ok())
+    {
+        return false;
+    }
+    if r.profiles.is_empty() {
+        r.selected_profile.is_none()
+    } else {
+        r.profiles.iter().filter(|row| row.builtin).count() == 3
+            && r.selected_profile
+                .as_ref()
+                .is_some_and(|id| r.profiles.iter().any(|row| row.id == *id))
+    }
+}
+fn matches_local_receipt(ack: &RuntimeAck, snapshot: &LocalSnapshot, target: &LocalOrigin) -> bool {
+    if !valid_local(snapshot)
+        || snapshot.mode != "catalog"
+        || snapshot.store_id != target.store
+        || snapshot.active_profile.as_ref() != Some(&target.profile)
+        || !snapshot
+            .profiles
+            .iter()
+            .any(|p| p.id == target.profile && !p.builtin && p.schema_version == 2)
+    {
+        return false;
+    }
+    let revision = match snapshot.persistence {
+        "saved" => target.revision.checked_add(1),
+        "unchanged" => Some(target.revision),
+        _ => None,
+    };
+    if revision != Some(snapshot.revision) {
+        return false;
+    }
+    let Ok(captured) = Preset::from_json(ack.config_json.as_bytes()) else {
+        return false;
+    };
+    let Some(saved) = snapshot
+        .current_json
+        .as_ref()
+        .and_then(|s| Preset::from_json(s.as_bytes()).ok())
+    else {
+        return false;
+    };
+    captured.schema_version() == 2
+        && saved.schema_version() == 2
+        && captured
+            .with_name(saved.name())
+            .ok()
+            .is_some_and(|doc| doc.to_json().ok() == saved.to_json().ok())
+}
+
+#[cfg(test)]
+mod tests;

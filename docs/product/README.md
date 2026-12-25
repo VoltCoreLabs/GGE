@@ -1,6 +1,6 @@
 # GGE · Product design studies
 
-**P00.3 — for design review** (TZ §10 U01–U04; I01–I04). Open [wireframes.html](wireframes.html) directly in a modern browser. No install or server. It opens in Russian; **English** changes the entire study. The two links across the top switch between manager and in-game menu. **These are wireframes, not the Tauri app or an overlay running in GTA.**
+**P00.3 — for design review** (TZ §10 U01–U04; I01–I04). Open [wireframes.html](wireframes.html) directly in a modern browser. No install or server. It opens in Russian; **English** changes the entire study. The two links across the top switch between manager and in-game menu. **These are archived browser-viewable design wireframes, not the native Rust/GPUI Manager or an overlay running in GTA.** They are not an application runtime, a build input, or a required CI dependency.
 
 ## Two different jobs
 
@@ -28,7 +28,7 @@ Preset data contains a schema version and bounded declarative parameters, not ex
 
 ## Next implementation / approval boundaries
 
-- P02.4: define and validate a bounded preset schema, source authenticity, atomic save/recovery and migration evidence. P02.5: wire a supported local protocol to a real Tauri/React entry point. P02.6: native overlay input, focus release, DPI and frame-boundary application.
+- P02.4: define and validate a bounded preset schema, source authenticity, atomic save/recovery and migration evidence. P02.5: wire a supported local protocol to a real desktop entry point; the current implementation target is native Rust/GPUI, with the same bounded IPC and frame ACK contracts. P02.6: native overlay input, focus release, DPI and frame-boundary application.
 - Manager production navigation also includes Graphics, Performance, Installation, and Settings/diagnostics; these are **not implemented sections** in this focused wireframe. Installer and in-game acceptance require separate fixtures, native tests, and permission for actual game use. EN/RU and keyboard traversal must be re-tested on those surfaces.
 - Design review: check the empty manager and unavailable overlay, local preset selection, English text and 200% zoom. This page neither applies settings nor changes the game directory.
 - Optional browser smoke: with Python Playwright and a local Chromium executable installed, run `python docs/product/check_wireframes.py "C:/path/to/chrome.exe"`. It uses temporary browser data, serves no HTTP requests, and does not install dependencies.

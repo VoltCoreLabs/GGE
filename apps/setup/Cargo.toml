@@ -1,0 +1,42 @@
+[package]
+name = "gge-setup"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+description = "Native per-user GGE Manager-only development setup"
+
+[features]
+default = []
+native-ui = ["dep:gpui", "dep:gpui_platform_windows", "dep:accesskit"]
+bundle-manager = ["native-ui"]
+
+[[bin]]
+name = "gge-setup"
+path = "src/main.rs"
+required-features = ["native-ui"]
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.11.3"
+uuid = { version = "=1.29.3", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+gge-installer = { path = "../../crates/installer" }
+gpui = { version = "=0.3.0", optional = true, default-features = false, features = ["windows-manifest"] }
+gpui_platform_windows = { version = "=0.3.0", optional = true, default-features = false, features = ["d3d11"] }
+accesskit = { version = "=0.24.1", optional = true }
+windows = { version = "=0.62.2", default-features = false, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell"] }
+windows-sys = { version = "=0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_Registry", "Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Com", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_UI_Shell"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "=3.27.0"
+
+[build-dependencies]
+sha2 = "=0.11.3"
+embed-resource = "=3.0.12"
+
+[target.'cfg(windows)'.build-dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

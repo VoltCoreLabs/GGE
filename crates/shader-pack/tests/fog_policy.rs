@@ -344,3 +344,27 @@ fn raw_coverage_endpoints_and_canonical_mixed_arithmetic() {
     assert!(fog::compose_original(raw, [1., 1., 1., 0.25], true).is_none());
     assert!(fog::compose_original(back, [-f32::from_bits(1), 1., 1., 0.25], true).is_none());
 }
+
+#[test]
+fn henyey_greenstein_valid_pow_base_is_strictly_positive() {
+    // Abstract binary32 domain witness for the actual FXC expression. The
+    // analytic bound is (1-|g|)^2, and the original f64 oracle remains
+    // independent. No clamp, epsilon or scattering change is needed.
+    for i in 0..=135 {
+        let g = (-0.5f64 + f64::from(i) / 100.) as f32;
+        for j in 0..=400 {
+            let mu = (-1.0f64 + f64::from(j) / 200.) as f32;
+            let base = 1.0f32 + g * g - 2. * g * mu;
+            assert!(base.is_finite() && base > 0.0224);
+            assert_eq!(base.abs().to_bits(), base.to_bits());
+            let original = (1. - g * g) / ((12.5663706f64 as f32) * base.powf(1.5));
+            let corrected = (1. - g * g) / ((12.5663706f64 as f32) * base.abs().powf(1.5));
+            assert_eq!(corrected.to_bits(), original.to_bits());
+            let (g, mu) = (f64::from(g), f64::from(mu));
+            let reference =
+                (1. - g * g) / (4. * std::f64::consts::PI * (1. + g * g - 2. * g * mu).powf(1.5));
+            assert!(corrected.is_finite() && corrected > 0.);
+            assert!((f64::from(corrected) - reference).abs() <= 2e-5 * reference);
+        }
+    }
+}

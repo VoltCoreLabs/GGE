@@ -10,16 +10,16 @@ Texture2D<float4> ResolvedExposure : register(t2);
 Texture2D<float4> CurrentHdr : register(t3);
 float3 decodeSrgb(float3 v)
 {
-    return float3(v.x<=.04045f?v.x/12.92f:pow((v.x+.055f)/1.055f,2.4f),
-                  v.y<=.04045f?v.y/12.92f:pow((v.y+.055f)/1.055f,2.4f),
-                  v.z<=.04045f?v.z/12.92f:pow((v.z+.055f)/1.055f,2.4f));
+    return float3(v.x<=.04045f?v.x/12.92f:pow(abs((v.x+.055f)/1.055f),2.4f),
+                  v.y<=.04045f?v.y/12.92f:pow(abs((v.y+.055f)/1.055f),2.4f),
+                  v.z<=.04045f?v.z/12.92f:pow(abs((v.z+.055f)/1.055f),2.4f));
 }
 float3 encodeSrgb(float3 v)
 {
     v=saturate(v);
-    return float3(v.x<=.0031308f?12.92f*v.x:1.055f*pow(v.x,1.f/2.4f)-.055f,
-                  v.y<=.0031308f?12.92f*v.y:1.055f*pow(v.y,1.f/2.4f)-.055f,
-                  v.z<=.0031308f?12.92f*v.z:1.055f*pow(v.z,1.f/2.4f)-.055f);
+    return float3(v.x<=.0031308f?12.92f*v.x:1.055f*pow(abs(v.x),1.f/2.4f)-.055f,
+                  v.y<=.0031308f?12.92f*v.y:1.055f*pow(abs(v.y),1.f/2.4f)-.055f,
+                  v.z<=.0031308f?12.92f*v.z:1.055f*pow(abs(v.z),1.f/2.4f)-.055f);
 }
 float4 PSOwnedHudComposite(float4 screen:SV_Position):SV_Target0
 {

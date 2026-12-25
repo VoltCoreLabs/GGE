@@ -127,7 +127,12 @@ void CSFogVolume(uint3 id:SV_DispatchThreadID)
     float farDistance=sky?CameraDistance.w:min(metricZ(bd)/ray.z,CameraDistance.w);
     float nearDistance=rawZero(coverage)?0.f:min(metricZ(fd)/ray.z,farDistance);
     float g=Medium.w,mu=clamp(dot(ray,SunDirection.xyz),-1.f,1.f);
-    float phase=(1.f-g*g)/(12.5663706f*pow(1.f+g*g-2.f*g*mu,1.5f));
+    // The admitted g in [-.5,.85] and mu in [-1,1] give
+    // phaseBase >= (1-|g|)^2, about .0225 at the worst endpoint,
+    // with ample margin after binary32 rounding.
+    // abs is an identity here; give strict FXC the explicit pow domain.
+    float phaseBase=1.f+g*g-2.f*g*mu;
+    float phase=(1.f-g*g)/(12.5663706f*pow(abs(phaseBase),1.5f));
     float3 light=clamp(MediumTint.rgb*(AmbientRadiance.rgb+SunRadiance.rgb*phase),0.f,64.f);
     Integrated backMedium=clearMedium(),frontMedium=clearMedium();
     bool captured=rawZero(coverage);uint samples=0u;

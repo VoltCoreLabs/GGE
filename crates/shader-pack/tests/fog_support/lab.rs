@@ -528,6 +528,63 @@ impl<'a> Lab<'a> {
         if split == 0 || positive.color == originals {
             return Err("direct actual fog witnesses vacuous".into());
         }
+        // The homogeneous baseline above has no direct light. Exercise the
+        // actual HG phase with a positive known sun at both admitted anisotropy
+        // endpoints and opposite directions, on the same real private SRVs.
+        // Every pixel is compared to the independent f64 pow oracle; the
+        // optical depth and coverage are not affected by angular scattering.
+        let mut center_red = Vec::new();
+        for (anisotropy, to_sun) in [
+            (0.85, [0., 0., 1.]),
+            (0.85, [0., 0., -1.]),
+            (-0.5, [0., 0., -1.]),
+            (-0.5, [0., 0., 1.]),
+        ] {
+            let mut directed = f;
+            directed.settings.anisotropy = anisotropy;
+            directed.light.to_sun = to_sun;
+            directed.light.direct = [0.5, 0.25, 0.125];
+            let Action::Apply(phase_work) = Planner::default()
+                .plan(true, directed, Some(inputs))
+                .map_err(|why| format!("{why:?}"))?
+            else {
+                return Err("direct positive HG endpoint not admitted".into());
+            };
+            let actual = run(&phase_work.constants(), &back_depth, &front_depth)?;
+            for i in 0..24 {
+                let oracle = fog::evaluate(
+                    phase_work,
+                    [(i % 8) as u32, (i / 8) as u32],
+                    Pixel {
+                        original: originals[i],
+                        background: base,
+                        back_depth: bds[i],
+                        front: fs[i],
+                        front_depth: fds[i],
+                        mask: masks[i],
+                    },
+                )
+                .map_err(|why| format!("{why:?}"))?;
+                for (a, b) in actual.color[i].into_iter().zip(oracle.color) {
+                    if !a.is_finite() || (f64::from(a) - b).abs() > 0.0007 {
+                        return Err("actual direct positive HG endpoint color".into());
+                    }
+                }
+                if actual.color[i][3].to_bits() != base[3].to_bits()
+                    || actual.optical[i].map(f32::to_bits) != positive.optical[i].map(f32::to_bits)
+                    || actual.diagnostic[i] != positive.diagnostic[i]
+                {
+                    return Err("actual HG endpoint modified optical/alpha/coverage".into());
+                }
+            }
+            center_red.push(actual.color[12][0]);
+            if actual.color == positive.color {
+                return Err("actual direct positive HG witness vacuous".into());
+            }
+        }
+        if !(center_red[0] > center_red[1] && center_red[2] > center_red[3]) {
+            return Err("actual HG forward/backward anisotropy witness absent".into());
+        }
         let unchanged = |out: &Observed| {
             out.color
                 .iter()

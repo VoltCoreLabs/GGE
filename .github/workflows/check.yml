@@ -49,7 +49,7 @@ jobs:
       - run: rustc -Vv
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets --features gge-setup/native-ui -- -D warnings
-      - run: cargo test --locked --workspace --all-targets --features gge-setup/native-ui
+      - run: cargo test --locked --workspace --all-targets --features gge-setup/native-ui --no-fail-fast
       - name: Verify native Rust documentation contracts
         timeout-minutes: 8
         run: cargo test --locked -p gge-core -p gge-gfx-d3d11 -p gge-profiler --doc

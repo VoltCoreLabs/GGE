@@ -134,7 +134,7 @@ void CSWaterWetness(uint3 id:SV_DispatchThreadID)
         float nl=max(orderedDot(n.xyz,SunDirection.xyz),0.f);
         float3 v=SunDirection.xyz-incident;float lengthV=sqrt(orderedDot(v,v));
         float nh=lengthV>1e-6f?saturate(orderedDot(n.xyz,v/lengthV)):0.f;
-        float exponent=8.f+120.f*(1.f-m.z);float spec=.04f*a*nl*pow(nh,exponent);
+        float exponent=8.f+120.f*(1.f-m.z);float spec=.04f*a*nl*pow(abs(nh),exponent);
         uint4 result=raw;
         [unroll] for(uint k=0u;k<3u;++k){precise float change=-.35f*a*diffuse[k]+spec*SunRadiance[k];if(abs(change)>=MinPositiveNormal)result[k]=asuint(clamp(asfloat(raw[k])+change,0.f,64.f));}
         WaterColor[id.xy]=asfloat(result);Diagnostic[id.xy]=float4(2.f,a,0.f,1.f);return;

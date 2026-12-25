@@ -288,3 +288,38 @@ conditions. Native process-cut results require the normal Windows CI; local port
 codec tests and cross-target type/lint checks are not a substitute. No actual game,
 FPS, release signature, Setup.exe, or Manager uninstall UI claim follows from these
 fixtures.
+
+## P03.3 provisional embedded-package codec (not full Setup)
+
+`embedded::verify_embedded_release(&[u8])` checks a bounded, deterministic
+in-memory envelope: eight ASCII bytes `GGEEMBED`, u16 little-endian version 1,
+u32 little-endian manifest length, exact signed canonical manifest, raw 64-byte
+signature, and signed asset bytes concatenated in canonical manifest order. No
+archive, compression, second filename/length grammar, additional key, trailing
+bytes, or arbitrary path. It uses the existing production Ed25519 catalogue and
+returns immutable zero-copy asset views only after every declared length and
+SHA-256 matches. The production catalogue is still empty: a valid test package
+cannot be authenticated by this public API. The envelope's bytes do not confer
+ownership or installation authority; actual staging and game authorization
+remain separate and must reverify their exact native inputs.
+
+Windows-only `embedded::build_embedded_release(&NativeRoot)` is a read-only
+builder. The existing pinned package opener verifies the metadata and exact
+source inventory; an allocation is reserved only after the signed bounded size
+is known. The builder streams signed files from those same held handles into a
+bounded memory sink, requires the existing native final source recheck, and
+reverifies the completed envelope. It writes no files and exposes no target,
+trust override or generic installer command. Its full-payload memory use is
+bounded by the existing 512 MiB asset cap plus the 64 KiB manifest and fixed
+header/signature; the runtime verifier borrows the payload rather than copying it.
+
+Portable unit vectors check deterministic ordering, empty assets, exact raw
+signed metadata, malformed/version/truncated/trailing data, size/alias/order,
+signature and same-length digest mismatch, and strict production refusal with a
+fixture key. Windows-native fixtures use the existing private test signer and
+actual pinned source files, stable readback, extra-file drift, changed bytes and
+named streams, including file/directory stream insertion attempted only after
+source pinning (either actual drift refusal or native sharing/access refusal
+with post-pin stream creation proved). No test trust path is exported in production. This slice is not
+Setup.exe payload wiring, a trusted commercial package, an actual installation,
+clean consumer Windows verification or P03.3 acceptance.

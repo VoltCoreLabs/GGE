@@ -800,3 +800,67 @@ fn apply_ack_rebinds_clean_draft_but_capture_ack_keeps_old_dirty_history_generat
     assert_eq!(capture.runtime.draft.generation, generation);
     assert!(capture.runtime.draft.dirty && capture.runtime.can_apply());
 }
+
+#[test]
+fn advanced_report_requires_exact_target_and_real_worker_settlement() {
+    use crate::advanced_diagnostics::{ReportStatus, fixture_report};
+    let mut state = connected();
+    let target = state.runtime.target().unwrap();
+    let read = state.begin_runtime(RuntimeAction::Diagnostics).unwrap();
+    assert!(state.runtime_busy() && !state.can_export_diagnostics());
+    state.finish_diagnostics(read, &target, Ok(fixture_report(target.clone())));
+    assert!(state.can_export_diagnostics());
+    assert_eq!(state.advanced.status, ReportStatus::Ready);
+    let bytes = state.copy_diagnostics().unwrap();
+    assert!(!bytes.text().contains(&target.session));
+    let export = state
+        .begin_runtime(RuntimeAction::ExportDiagnostics)
+        .unwrap();
+    assert!(state.begin_diagnostic_write(export).is_some());
+    assert!(state.begin_diagnostic_write(export).is_none());
+    assert!(state.begin_runtime(RuntimeAction::Refresh).is_none());
+    assert!(state.expire_runtime(export));
+    assert!(state.runtime_busy() && !state.can_export_diagnostics());
+    assert_eq!(state.advanced.status, ReportStatus::Uncertain);
+    state.finish_diagnostic_export(export, ReportStatus::Saved);
+    assert!(!state.runtime_busy());
+    assert_eq!(state.advanced.status, ReportStatus::Uncertain);
+    assert!(!state.can_export_diagnostics());
+    let fresh = state.begin_runtime(RuntimeAction::Diagnostics).unwrap();
+    state.finish_diagnostics(fresh, &target, Ok(fixture_report(target.clone())));
+    assert!(state.can_export_diagnostics());
+    let refresh = state.begin_runtime(RuntimeAction::Refresh).unwrap();
+    assert!(state.advanced.report.is_none());
+    state.finish_query(refresh, Some(&target.session), Ok(snapshot("0", SESSION)));
+    assert!(!state.can_export_diagnostics());
+}
+#[test]
+fn advanced_stale_read_or_file_choice_cannot_retarget_after_disconnect() {
+    use crate::advanced_diagnostics::{ReportStatus, fixture_report};
+    let mut state = connected();
+    let target = state.runtime.target().unwrap();
+    let read = state.begin_runtime(RuntimeAction::Diagnostics).unwrap();
+    state.disconnect();
+    assert!(state.runtime_busy());
+    state.finish_diagnostics(read, &target, Ok(fixture_report(target.clone())));
+    assert!(!state.runtime_busy() && !state.can_export_diagnostics());
+    let connect = state.begin_runtime(RuntimeAction::Connect).unwrap();
+    state.finish_query(connect, None, Ok(snapshot("0", OTHER)));
+    let new_target = state.runtime.target().unwrap();
+    let read = state.begin_runtime(RuntimeAction::Diagnostics).unwrap();
+    state.finish_diagnostics(read, &new_target, Ok(fixture_report(target.clone())));
+    assert!(state.runtime.current.is_none());
+    assert_eq!(state.advanced.status, ReportStatus::Unavailable);
+    let mut state = connected();
+    let target = state.runtime.target().unwrap();
+    let read = state.begin_runtime(RuntimeAction::Diagnostics).unwrap();
+    state.finish_diagnostics(read, &target, Ok(fixture_report(target.clone())));
+    let choose = state
+        .begin_runtime(RuntimeAction::ExportDiagnostics)
+        .unwrap();
+    state.disconnect();
+    assert!(state.begin_diagnostic_write(choose).is_none());
+    assert!(state.runtime_busy());
+    state.finish_diagnostic_export(choose, ReportStatus::Canceled);
+    assert!(!state.runtime_busy() && !state.can_export_diagnostics());
+}

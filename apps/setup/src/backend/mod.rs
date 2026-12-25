@@ -98,6 +98,9 @@ pub struct Session {
 }
 impl Session {
     pub fn current() -> Result<Self> {
+        if !crate::game_bundle::compiled().allows_manager_actions() {
+            return Err(Error::Bundle);
+        }
         Ok(Self {
             bundle: crate::bundle::compiled(),
             source: SelfSource::current()?,

@@ -4,6 +4,41 @@ use std::io::Read;
 use std::path::Path;
 
 const MAX_EXE: u64 = 512 * 1024 * 1024;
+const MAX_COMBINED_PAYLOADS: usize = 384 * 1024 * 1024;
+#[cfg(all(windows, feature = "bundle-legacy-release"))]
+mod build_release;
+
+struct LegacyPayload {
+    bytes: Vec<u8>,
+    digest: [u8; 32],
+    version: String,
+    manifest_sha256: String,
+}
+#[cfg(all(windows, feature = "bundle-legacy-release"))]
+fn legacy_payload() -> LegacyPayload {
+    let source = std::env::var_os("GGE_SETUP_RELEASE_ROOT")
+        .expect("explicit absolute signed release package root");
+    let path = Path::new(&source);
+    let version =
+        std::env::var("GGE_SETUP_RELEASE_VERSION").expect("explicit signed release version");
+    let manifest_sha256 = std::env::var("GGE_SETUP_RELEASE_MANIFEST_SHA256")
+        .expect("explicit signed release manifest SHA-256");
+    let (bytes, digest) = build_release::prepare(path, &version, &manifest_sha256)
+        .expect("production trusted signed Legacy release binding (currently unavailable)");
+    // The pinned verifier checked exact native inventory and aliases before any
+    // output. A subsequent source change must rerun, not silently reuse the build.
+    println!("cargo:rerun-if-changed={}", path.display());
+    LegacyPayload {
+        bytes,
+        digest,
+        version,
+        manifest_sha256,
+    }
+}
+#[cfg(not(all(windows, feature = "bundle-legacy-release")))]
+fn legacy_payload() -> LegacyPayload {
+    panic!("a Legacy release package requires the explicit feature and genuine Windows build host");
+}
 fn pe_x64(bytes: &[u8]) -> bool {
     if bytes.get(..2) != Some(b"MZ") {
         return false;
@@ -160,11 +195,47 @@ fn main() {
         "GGE_SETUP_MANAGER_EXE",
         "GGE_SETUP_MANAGER_SHA256",
         "GGE_SETUP_MANAGER_VERSION",
+        "GGE_SETUP_RELEASE_ROOT",
+        "GGE_SETUP_RELEASE_VERSION",
+        "GGE_SETUP_RELEASE_MANIFEST_SHA256",
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
     let native_ui = std::env::var_os("CARGO_FEATURE_NATIVE_UI").is_some();
     let bundle = std::env::var_os("CARGO_FEATURE_BUNDLE_MANAGER").is_some();
+    let legacy = std::env::var_os("CARGO_FEATURE_BUNDLE_LEGACY_RELEASE").is_some();
+    let release_keys = [
+        "GGE_SETUP_RELEASE_ROOT",
+        "GGE_SETUP_RELEASE_VERSION",
+        "GGE_SETUP_RELEASE_MANIFEST_SHA256",
+    ];
+    assert!(
+        legacy
+            || release_keys
+                .iter()
+                .all(|key| std::env::var_os(key).is_none()),
+        "signed release input requires bundle-legacy-release; no implicit selection"
+    );
+    // Fail before generating either embedded payload. Production has no trusted
+    // release key at present; a requested game flavor is never a Manager-only
+    // fallback artifact.
+    let release = if legacy {
+        assert!(
+            bundle,
+            "legacy release flavor requires exact Manager bundle"
+        );
+        assert_eq!(
+            std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+            Ok("windows")
+        );
+        assert_eq!(
+            std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+            Ok("x86_64")
+        );
+        Some(legacy_payload())
+    } else {
+        None
+    };
     if native_ui && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let package_version = env!("CARGO_PKG_VERSION");
         let [major, minor, patch] = version_parts(package_version);
@@ -256,7 +327,32 @@ fn main() {
         metadata.len()
     );
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("build output"));
+    if let Some(release) = &release {
+        assert!(
+            bytes
+                .len()
+                .checked_add(release.bytes.len())
+                .is_some_and(|n| n <= MAX_COMBINED_PAYLOADS),
+            "combined bounded payloads leave executable size reserve"
+        );
+    }
     std::fs::write(out.join("gge-manager.payload"), &bytes).expect("embedded Manager artifact");
+    if let Some(release) = release {
+        std::fs::write(out.join("gge-legacy.payload"), &release.bytes)
+            .expect("embed verified exact Legacy release bytes");
+        println!(
+            "cargo:rustc-env=GGE_EMBEDDED_RELEASE_VERSION={}",
+            release.version
+        );
+        println!(
+            "cargo:rustc-env=GGE_EMBEDDED_RELEASE_MANIFEST_SHA256={}",
+            release.manifest_sha256
+        );
+        println!(
+            "cargo:rustc-env=GGE_EMBEDDED_RELEASE_ENVELOPE_SHA256={}",
+            hex(&release.digest)
+        );
+    }
     println!("cargo:rustc-env=GGE_EMBEDDED_MANAGER_SHA256={expected}");
     println!("cargo:rustc-env=GGE_EMBEDDED_MANAGER_VERSION={version}");
 }

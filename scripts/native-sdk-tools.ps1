@@ -87,17 +87,22 @@ function Invoke-GgeNativeReleaseBuild {
         [Parameter(Mandatory)][ValidateSet('gge-manager','gge-setup')][string]$Package,
         [Parameter(Mandatory)][string]$TargetDirectory,
         [Parameter(Mandatory)]$Fxc,
-        [switch]$BundleManager
+        [switch]$BundleManager,
+        [switch]$BundleLegacyRelease
     )
     if(![OperatingSystem]::IsWindows() -or (Test-Path Env:GPUI_SHADERS_DIR) -or
        $env:GPUI_FXC_PATH -ine $Fxc.FullName){throw 'A genuine native release with the exact selected SDK FXC and no shader override is required.'}
-    if($BundleManager.IsPresent -ne ($Package -ceq 'gge-setup')){throw 'Only the actual Manager-only Setup bundle is admitted here.'}
+    if(($BundleManager -and $BundleLegacyRelease) -or
+       (($BundleManager.IsPresent -or $BundleLegacyRelease.IsPresent) -ne ($Package -ceq 'gge-setup'))){
+        throw 'Exactly one explicit Setup bundle flavor is required for Setup and none for Manager.'
+    }
     $target=[IO.Path]::GetFullPath($TargetDirectory)
     $release=Join-Path $target 'x86_64-pc-windows-msvc/release'
     $expectedExe=Join-Path $release "$Package.exe"
     $fxcHash=(Get-FileHash -LiteralPath $Fxc.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     $buildArgs=@('build','--locked','--release','-p',$Package,'--target','x86_64-pc-windows-msvc','--target-dir',$target,'--message-format=json-render-diagnostics')
     if($BundleManager){$buildArgs+=@('--bin','gge-setup','--features','bundle-manager')}
+    elseif($BundleLegacyRelease){$buildArgs+=@('--bin','gge-setup','--features','bundle-legacy-release')}
     $dirs=[Collections.Generic.List[string]]::new()
     $artifacts=[Collections.Generic.List[string]]::new()
     # Cargo documents JSON build-script-executed.out_dir (including fresh build

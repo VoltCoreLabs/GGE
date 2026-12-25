@@ -1,6 +1,7 @@
 //! Bounded Windows filesystem observations. Paths must be explicitly supplied by a trusted
 //! caller (not converted from package authority). A NativeRoot pins each ancestor; all reads
 //! are snapshots, not transaction tokens, trusted game identity or permission to write.
+pub mod authenticode;
 mod pe;
 mod win;
 
@@ -61,6 +62,10 @@ pub struct FileIdentity {
     id: [u8; 16],
 }
 impl FileIdentity {
+    /// Compare a separately pinned native handle without exposing identity as authority.
+    pub fn matches_native_parts(self, volume: u64, id: [u8; 16]) -> bool {
+        self.volume == volume && self.id == id
+    }
     pub fn scope_id(self) -> RootId {
         let mut digest = Hasher::new();
         digest.update(b"GGE observed Windows filesystem scope 1\0");
@@ -828,6 +833,12 @@ impl PinnedFile<'_> {
             pin.verify()?;
         }
         self.file.verify()
+    }
+    /// Check only this exact held ordinary file for unexpected named streams.
+    pub fn verify_no_named_streams(&self) -> Result<(), NativeError> {
+        self.verify_stable()?;
+        self.file.verify_package_stream()?;
+        self.verify_stable()
     }
     /// Package-only final gate on the exact held file, every package-relative directory and
     /// package root. The ordinary discovery/game file observations remain unchanged.

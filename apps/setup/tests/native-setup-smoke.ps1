@@ -15,6 +15,41 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
 if ($LeaveInstalledForManagerSmoke -and $UninstallOnly) {throw 'Choose only one fixture phase.'}
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+# AccessKit's actual Win32 provider is activated by WM_GETOBJECT. Discover
+# only verified top-level HWNDs owned by our exact process, then ask UIA for
+# that HWND directly. No desktop-wide control-tree search/fallback or input.
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class GgeOwnedNativeWindows {
+    private delegate bool EnumProc(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll", SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(EnumProc callback, IntPtr param);
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsWindowVisible(IntPtr hwnd);
+    public static bool Owns(IntPtr hwnd, uint pid) {
+        uint actual;
+        return hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out actual) != 0 && actual == pid;
+    }
+    public static IntPtr[] Exact(uint pid) {
+        var owned = new List<IntPtr>();
+        EnumProc callback = (hwnd, param) => {
+            if (Owns(hwnd, pid)) { owned.Add(hwnd); if (owned.Count > 16) return false; }
+            return true;
+        };
+        bool completed = EnumWindows(callback, IntPtr.Zero);
+        if (owned.Count > 16) throw new InvalidOperationException("Unexpected owned top-level HWND count.");
+        if (!completed) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return owned.ToArray();
+    }
+}
+'@
 if([string]::IsNullOrWhiteSpace($env:GITHUB_WORKSPACE)){throw 'Hosted workspace required.'}
 $release=Get-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'target/x86_64-pc-windows-msvc/release')
 if(!$release.PSIsContainer -or ($release.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Expected ordinary hosted release directory.'}
@@ -114,7 +149,6 @@ $sentinelCreated=[Text.Encoding]::UTF8.GetBytes('GGE hosted Setup foreign sentin
 $profileSentinel=Join-Path $profiles 'GGE-Native-Setup-CI-Profile-Sentinel.bin'
 $profileBytes=[Text.Encoding]::UTF8.GetBytes('GGE hosted Setup explicit profile sentinel v1')
 $script:profileCreated=$false
-$children=[Windows.Automation.TreeScope]::Children
 $desc=[Windows.Automation.TreeScope]::Descendants
 $script:setupProcess=$null
 $script:setupPath=$null
@@ -255,26 +289,99 @@ function Exact-Control($scope,[string]$id,[string]$name){
     if($items.Count -eq 1 -and ([string]::IsNullOrEmpty($name) -or $items[0].Current.Name -ceq $name)){return $items[0]}
     return $null
 }
+# Exact already-owned visible top-level window, no inferred candidate.
+function Get-OwnedUiaRoots($process,[string]$path,[long]$expectedHwnd=0){
+    Assert-Process $process $path
+    foreach($native in [GgeOwnedNativeWindows]::Exact([uint32]$process.Id)){
+        $hwnd=$native.ToInt64()
+        if($hwnd -eq 0 -or ($expectedHwnd -ne 0 -and $hwnd -ne $expectedHwnd) -or
+           ![GgeOwnedNativeWindows]::IsWindowVisible($native) -or
+           ![GgeOwnedNativeWindows]::Owns($native,[uint32]$process.Id)){continue}
+        try{
+            $root=[Windows.Automation.AutomationElement]::FromHandle($native)
+            if($null -eq $root -or $root.Current.ProcessId -ne $process.Id -or
+               [long]$root.Current.NativeWindowHandle -ne $hwnd -or
+               ![GgeOwnedNativeWindows]::Owns($native,[uint32]$process.Id)){continue}
+            [pscustomobject]@{Hwnd=$hwnd;Root=$root}
+        }catch [Windows.Automation.ElementNotAvailableException]{}
+    }
+}
+function Find-OwnedDocument($root,[string]$id){
+    $docs=@()
+    # The HWND provider can itself be the exact Document; otherwise descendants
+    # must name the same exact role and stable AutomationId as the prior gate.
+    if($root.Current.AutomationId -ceq $id -and $root.Current.ControlType -eq [Windows.Automation.ControlType]::Document){$docs+= $root}
+    $docs+=@($root.FindAll($desc,(DocumentCondition $id)))
+    if($docs.Count -gt 1){throw "Ambiguous owned native Document $id"}
+    if($docs.Count -eq 1){return $docs[0]}
+    return $null
+}
+# Diagnostic observations are not acceptance. Only exact owned HWNDs/owned
+# nodes, bounded count/depth/time, no screenshots/global input/private paths.
+function Show-OwnedUiaFailure($process,[string]$path,[long]$expectedHwnd,[string]$target){
+    try{
+        Assert-Process $process $path
+        $nativeWindows=@([GgeOwnedNativeWindows]::Exact([uint32]$process.Id))
+        Write-Host "UIA_DIAG target=$target pid=$($process.Id) mainHwnd=$($process.MainWindowHandle.ToInt64()) expectedHwnd=$expectedHwnd responding=$($process.Responding) ownedTopLevel=$($nativeWindows.Count)"
+        $walker=[Windows.Automation.TreeWalker]::RawViewWalker
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        $observed=0
+        foreach($native in $nativeWindows){
+            if($clock.Elapsed.TotalSeconds -gt 5 -or $observed -ge 96){break}
+            if(![GgeOwnedNativeWindows]::Owns($native,[uint32]$process.Id)){continue}
+            Write-Host "UIA_DIAG hwnd=$($native.ToInt64()) visible=$([GgeOwnedNativeWindows]::IsWindowVisible($native))"
+            try{
+                $root=[Windows.Automation.AutomationElement]::FromHandle($native)
+                if($null -eq $root){Write-Host 'UIA_DIAG provider=null';continue}
+                $queue=[Collections.Generic.Queue[object]]::new()
+                $queue.Enqueue([pscustomobject]@{Node=$root;Depth=0})
+                while($queue.Count -gt 0 -and $observed -lt 96 -and $clock.Elapsed.TotalSeconds -lt 5){
+                    $entry=$queue.Dequeue();$node=$entry.Node
+                    if($node.Current.ProcessId -ne $process.Id){continue}
+                    $observed++
+                    $id=[string]$node.Current.AutomationId
+                    $role=[string]$node.Current.ControlType.ProgrammaticName
+                    $name='<omitted>'
+                    # Only own status and fixed role/label controls; actual
+                    # location, package data and arbitrary text are not emitted.
+                    if($id -cin @('setup-root','setup-main','setup-status','setup-install','setup-refresh','manager-main','engine-status','lab-status','preset-status') -or
+                       $node.Current.ControlType -eq [Windows.Automation.ControlType]::StatusBar){
+                        $name=[string]$node.Current.Name
+                        $name=$name -replace '[\r\n\t]',' '
+                        if($name.Length -gt 256){$name=$name.Substring(0,256)}
+                    }
+                    if($id.Length -gt 128){$id=$id.Substring(0,128)}
+                    $id=$id -replace '[\r\n\t]',' '
+                    Write-Host "UIA_DIAG depth=$($entry.Depth) nodeHwnd=$($node.Current.NativeWindowHandle) role=$role id=$id enabled=$($node.Current.IsEnabled) offscreen=$($node.Current.IsOffscreen) name=$name"
+                    if($entry.Depth -ge 10){continue}
+                    $child=$walker.GetFirstChild($node);$siblings=0
+                    while($null -ne $child -and $siblings -lt 32 -and $queue.Count -lt 96 -and $clock.Elapsed.TotalSeconds -lt 5){
+                        $queue.Enqueue([pscustomobject]@{Node=$child;Depth=$entry.Depth+1})
+                        $child=$walker.GetNextSibling($child);$siblings++
+                    }
+                }
+            }catch{Write-Host "UIA_DIAG provider exception=$($_.Exception.GetType().FullName)"}
+        }
+        Write-Host "UIA_DIAG totalOwnedNodes=$observed elapsedMs=$($clock.ElapsedMilliseconds)"
+    }catch{Write-Host "UIA_DIAG unavailable=$($_.Exception.GetType().FullName)"}
+}
 function Find-Control([string]$id,[string]$name,[switch]$Enabled,[int]$seconds=90){
     $end=[Diagnostics.Stopwatch]::StartNew()
-    $owner=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$script:setupProcess.Id)
-    $document=DocumentCondition 'setup-main'
     do{
         Budget;Assert-Process $script:setupProcess $script:setupPath
         try{
-            $roots=[Windows.Automation.AutomationElement]::RootElement.FindAll($children,$owner)
-            if($roots.Count -gt 16){throw 'Unexpected owned Setup UI roots.'}
+            $roots=@(Get-OwnedUiaRoots $script:setupProcess $script:setupPath $script:setupHwnd)
             $matches=@()
-            foreach($root in $roots){
-                $hwnd=[long]$root.Current.NativeWindowHandle
-                if($hwnd -eq 0 -or ($script:setupHwnd -ne 0 -and $hwnd -ne $script:setupHwnd)){continue}
-                $docs=$root.FindAll($desc,$document)
-                if($docs.Count -gt 1){throw 'Ambiguous owned native Setup documents.'}
-                if($docs.Count -ne 1){continue}
+            foreach($candidate in $roots){
+                $root=$candidate.Root
+                $hwnd=$candidate.Hwnd
+                $doc=Find-OwnedDocument $root 'setup-main'
+                if($null -eq $doc){continue}
                 # Language controls live in the header of this same window.
-                $scope=if($id.StartsWith('setup-language-',[StringComparison]::Ordinal)){$root}else{$docs[0]}
+                $scope=if($id.StartsWith('setup-language-',[StringComparison]::Ordinal)){$root}else{$doc}
                 $element=Exact-Control $scope $id $name
-                if($null -ne $element -and (!$Enabled -or $element.Current.IsEnabled)){
+                if($null -ne $element -and $element.Current.ProcessId -eq $script:setupProcess.Id -and
+                   (!$Enabled -or $element.Current.IsEnabled)){
                     $matches+=[pscustomobject]@{Hwnd=$hwnd;Element=$element}
                 }
             }
@@ -286,11 +393,16 @@ function Find-Control([string]$id,[string]$name,[switch]$Enabled,[int]$seconds=9
         }catch [Windows.Automation.ElementNotAvailableException]{}
         Start-Sleep -Milliseconds 150
     }while($end.Elapsed.TotalSeconds -lt $seconds)
+    Show-OwnedUiaFailure $script:setupProcess $script:setupPath $script:setupHwnd "$id/$name"
     throw "Required same-window owned Setup UIA control $id/$name not observed."
 }
 function Invoke-Control([string]$id,[string]$name){
     $element=Find-Control $id $name -Enabled
     Assert-Process $script:setupProcess $script:setupPath
+    if(![GgeOwnedNativeWindows]::Owns([IntPtr]$script:setupHwnd,[uint32]$script:setupProcess.Id) -or
+       ![GgeOwnedNativeWindows]::IsWindowVisible([IntPtr]$script:setupHwnd) -or $element.Current.ProcessId -ne $script:setupProcess.Id){
+        throw 'Owned Setup HWND/control authority changed before Invoke.'
+    }
     if($element.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or !$element.Current.IsEnabled){throw 'Expected enabled native UIA button.'}
     $element.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
@@ -356,20 +468,15 @@ function Launch-Installed{
         Start-Sleep -Milliseconds 200
     }while($deadline.Elapsed.TotalSeconds -lt 30)
     if($null -eq $script:managerProcess){throw 'Setup Launch Manager did not create its exact installed child.'}
-    $owner=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$script:managerProcess.Id)
-    $document=DocumentCondition 'manager-main'
     do{
         Budget;Assert-Process $script:managerProcess $installedManager
-        $roots=[Windows.Automation.AutomationElement]::RootElement.FindAll($children,$owner)
-        if($roots.Count -gt 16){throw 'Unexpected installed Manager roots.'}
+        $roots=@(Get-OwnedUiaRoots $script:managerProcess $installedManager)
         $valid=@()
-        foreach($root in $roots){
+        foreach($candidate in $roots){
             try{
-                if([long]$root.Current.NativeWindowHandle -eq 0){continue}
-                $docs=$root.FindAll($desc,$document)
-                if($docs.Count -gt 1){throw 'Ambiguous installed Manager Document.'}
-                if($docs.Count -ne 1){continue}
-                $doc=$docs[0]
+                $root=$candidate.Root
+                $doc=Find-OwnedDocument $root 'manager-main'
+                if($null -eq $doc){continue}
                 if($null -eq (Exact-Control $doc 'manager-version' $version) -or
                    $null -eq (Exact-Control $doc 'engine-status' 'Движок не подключён') -or
                    $null -eq (Exact-Control $doc 'lab-status' 'Нет соединения со стендом.') -or
@@ -388,6 +495,7 @@ function Launch-Installed{
         }
         Start-Sleep -Milliseconds 200
     }while($deadline.Elapsed.TotalSeconds -lt 45)
+    Show-OwnedUiaFailure $script:managerProcess $installedManager 0 'manager-main offline child'
     throw 'Installed Manager native offline view was not observed.'
 }
 function Uninstall-Verified{

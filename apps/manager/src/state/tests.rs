@@ -7,7 +7,8 @@ use gge_presets::{BuiltinProfile, Preset};
 const SESSION: &str = "0123456789abcdef0123456789abcdef";
 const OTHER: &str = "fedcba9876543210fedcba9876543210";
 const STORE: &str = "11111111111111111111111111111111";
-const CUSTOM: &str = "custom:22222222222222222222222222222222";
+const CUSTOM: &str = "custom:22222222222242228222222222222222";
+const OTHER_CUSTOM: &str = "custom:33333333333343338333333333333333";
 
 fn doc(name: &str) -> Preset {
     Preset::builtin(BuiltinProfile::Natural)
@@ -185,7 +186,30 @@ fn valid_local_receipt_is_exact_bound_and_never_applied() {
     assert!(format!("{req:?}").contains("expected_revision: 7"));
 }
 #[test]
+fn custom_profile_fixtures_require_canonical_v4_and_rfc_variant() {
+    use gge_presets::catalog::ProfileId;
+
+    for token in [CUSTOM, OTHER_CUSTOM] {
+        assert_eq!(ProfileId::parse(token).unwrap().as_token(), token);
+    }
+    let valid = local(7, CUSTOM, "loaded");
+    assert!(valid_local(&valid));
+    // Keep every other field coherent so rejection specifically exercises the UUID.
+    for token in [
+        "custom:22222222222222222222222222222222",
+        "custom:22222222222222228222222222222222", // wrong version only
+        "custom:22222222222242222222222222222222", // wrong variant only
+    ] {
+        assert!(ProfileId::parse(token).is_none());
+        let mut malformed = valid.clone();
+        malformed.active_profile = Some(token.into());
+        malformed.profiles.last_mut().unwrap().id = token.into();
+        assert!(!valid_local(&malformed), "{token}");
+    }
+}
+#[test]
 fn duplicate_profiles_wrong_gate_and_false_application_refused() {
+    assert!(valid_local(&local(7, CUSTOM, "loaded")));
     for mutate in [0, 1, 2, 3, 4, 5, 6] {
         let mut s = local(7, CUSTOM, "loaded");
         match mutate {
@@ -624,7 +648,7 @@ fn capture_unchanged_receipt_requires_same_revision_exact_custom_profile_and_int
         &wrong_builtin,
         &destination
     ));
-    let other = "custom:33333333333333333333333333333333";
+    let other = OTHER_CUSTOM;
     let mut wrong_profile = unchanged.clone();
     wrong_profile.active_profile = Some(other.to_owned());
     wrong_profile.profiles.last_mut().unwrap().id = other.to_owned();
@@ -679,7 +703,7 @@ fn explicit_same_byte_local_rebind_increments_authority_but_dirty_retention_does
     let mut state = with_local(ManagerState::default());
     let old_origin = state.local_draft.origin.clone();
     let old_generation = state.local_draft.generation;
-    let other = "custom:33333333333333333333333333333333";
+    let other = OTHER_CUSTOM;
     let same_bytes = json(&doc("Other"));
     state.local_draft.text = same_bytes.clone();
     state.local_draft.dirty = true;

@@ -581,6 +581,64 @@ impl<'a> Lab<'a> {
                 return Err(format!("actual direct AO prior rejection expected reason {expected_reason}, got {diagnostic:?}").into());
             }
         }
+        // Positive-conditioned binary32 finite guard: every lane of old, fresh,
+        // and neighborhood AO may be nonfinite in the actual typed texture.
+        // Keep the valid control (real blended history) before and after the
+        // hostile inputs; no dependence on compiler float-comparison shortcuts.
+        let nonfinite_bits = [
+            0x7f800000, 0xff800000, // +/- infinity
+            0x7fc00000, 0xffc00000, // +/- quiet NaN
+            0x7f800001, 0xff800001, // +/- signaling NaN payload
+        ];
+        for lane in 0..4 {
+            for bits in nonfinite_bits {
+                let mut old = good_ao;
+                old[lane] = f32::from_bits(bits);
+                if resolve(&resolve_wire, &old_depth, good_normal, old, good_motion)?
+                    != (factors[pivot], [0., -1., -1., 3.])
+                {
+                    return Err(
+                        format!("nonfinite old AO lane {lane} raw {bits:08x} admitted").into(),
+                    );
+                }
+                let mut current = factors;
+                current[pivot][lane] = f32::from_bits(bits);
+                r.fresh.upload(g, &current)?;
+                if resolve(&resolve_wire, &old_depth, good_normal, good_ao, good_motion)?
+                    != ([1., 0., 0., 0.], [0., -1., -1., 1.])
+                {
+                    return Err(format!(
+                        "nonfinite current AO lane {lane} raw {bits:08x} admitted"
+                    )
+                    .into());
+                }
+                current = factors;
+                current[pivot - 1][lane] = f32::from_bits(bits);
+                r.fresh.upload(g, &current)?;
+                if resolve(&resolve_wire, &old_depth, good_normal, good_ao, good_motion)?
+                    != (factors[pivot], accepted.1)
+                {
+                    return Err(format!(
+                        "nonfinite neighbor AO lane {lane} raw {bits:08x} changed clamp"
+                    )
+                    .into());
+                }
+                r.fresh.upload(g, &factors)?;
+            }
+        }
+        // Legal finite lane values, including signed zero, retain the exact
+        // range/integer/sentinel gate and the same positive admitted history.
+        if resolve(
+            &resolve_wire,
+            &old_depth,
+            good_normal,
+            [0.625, 8., 1., -0.],
+            good_motion,
+        )? != accepted
+            || resolve(&resolve_wire, &old_depth, good_normal, good_ao, good_motion)? != accepted
+        {
+            return Err("finite AO guard changed positive history".into());
+        }
         for (index, value) in [
             (0, f32::NAN.to_bits()),
             (7, 1f32.to_bits()),
@@ -652,6 +710,34 @@ impl<'a> Lab<'a> {
         {
             return Err("actual AO ambient-only/direct/alpha defense failed".into());
         }
+        // Every nonfinite lane must also keep the exact original ambient
+        // composite, even when all other lanes are valid and would darken it.
+        let mut bad_layers = [[0.5, 8., 1., 0.]; 24];
+        for lane in 0..4 {
+            for (j, bits) in nonfinite_bits.into_iter().enumerate() {
+                bad_layers[lane * nonfinite_bits.len() + j][lane] = f32::from_bits(bits);
+            }
+        }
+        r.resolved[0].upload(g, &bad_layers)?;
+        dispatch(
+            g,
+            &r.composite,
+            None,
+            [
+                source.read_view()?,
+                ambient.read_view()?,
+                r.resolved[0].read_view()?,
+            ],
+            [r.output.write_view()?],
+            f.extent,
+        );
+        if g.floats(&r.output)?
+            .iter()
+            .any(|&v| v != [10., 4., 1., 0.5])
+        {
+            return Err("nonfinite AO lane darkened actual composite".into());
+        }
+        r.resolved[0].upload(g, &ao_layer)?;
         ambient.upload(g, &[[11., 0., 0., 0.]; 24])?;
         dispatch(
             g,

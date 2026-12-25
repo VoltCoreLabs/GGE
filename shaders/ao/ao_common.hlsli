@@ -30,6 +30,8 @@ bool validNormal(float4 n)
 }
 bool validAo(float4 a)
 {
-    return all(isfinite(a))&&a.x>=MinVisibility&&a.x<=1.f&&a.y>=0.f&&a.y<=32.f&&a.y==floor(a.y)&&a.z==1.f&&a.w==0.f;
+    // Explicit IEEE binary32 finite test: strict FXC diagnoses the inlined
+    // isfinite intrinsic after the temporal fresh-value/neutral-value selection.
+    return all((asuint(a)&0x7f800000u)!=0x7f800000u)&&a.x>=MinVisibility&&a.x<=1.f&&a.y>=0.f&&a.y<=32.f&&a.y==floor(a.y)&&a.z==1.f&&a.w==0.f;
 }
 bool validPoint(float4 p){return all(isfinite(p))&&p.w==1.f&&p.z>0.f;}

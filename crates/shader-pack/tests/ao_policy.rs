@@ -474,3 +474,59 @@ fn binary32_motion_boundary_and_integer_support_are_exact() {
     assert_eq!(fractional.reason, 3);
     assert_eq!(fractional.ao, [0.75, 8., 1., 0.]);
 }
+
+#[test]
+fn explicit_binary32_ao_finite_guard_preserves_ieee_classes_and_existing_lane_rules() {
+    // All exponent classes in both signs, with the mantissa endpoints, signaling
+    // and quiet NaN boundary, and adjacent payloads. In particular signed zeros,
+    // denormals and maximum finite values are finite; all infinity/NaN payloads
+    // are not. This checks only finiteness, not the subsequent AO range rules.
+    for sign in [0u32, 0x80000000] {
+        for exponent in 0..=255u32 {
+            for mantissa in [0, 1, 0x3fffff, 0x400000, 0x400001, 0x7fffff] {
+                let raw = sign | (exponent << 23) | mantissa;
+                assert_eq!(
+                    raw & 0x7f800000 != 0x7f800000,
+                    f32::from_bits(raw).is_finite(),
+                    "raw {raw:08x}"
+                );
+            }
+        }
+    }
+    let base = [10., 4., 1., 0.5];
+    let ambient = [2., 1., 0.25, 0.];
+    let good = [0.5, 8., 1., 0.];
+    let darkened = Ok([9., 3.5, 0.875, 0.5]);
+    assert_eq!(ao::composite_reference(base, ambient, good), darkened);
+    assert_eq!(
+        ao::composite_reference(base, ambient, [0.5, -0., 1., -0.]),
+        darkened
+    );
+    for lane in 0..4 {
+        for bits in [
+            0x7f800000, 0xff800000, 0x7fc00000, 0xffc00000, 0x7f800001, 0xff800001,
+        ] {
+            let mut invalid = good;
+            invalid[lane] = f32::from_bits(bits);
+            assert_eq!(
+                ao::composite_reference(base, ambient, invalid),
+                Ok(base.map(f64::from))
+            );
+        }
+    }
+    // Finite is necessary but insufficient: the pre-existing range, integer,
+    // valid-receiver and reserved-zero rules must still reject these inputs.
+    for invalid in [
+        [0., 8., 1., 0.],
+        [1.01, 8., 1., 0.],
+        [0.5, 8.5, 1., 0.],
+        [0.5, 33., 1., 0.],
+        [0.5, 8., 0., 0.],
+        [0.5, 8., 1., 1.],
+    ] {
+        assert_eq!(
+            ao::composite_reference(base, ambient, invalid),
+            Ok(base.map(f64::from))
+        );
+    }
+}

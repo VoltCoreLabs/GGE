@@ -12,6 +12,7 @@ use crate::{
         ArenaError, Configured, NativeView, OwnedResources, ResourceDesc, Stats, TextureFormat,
         TextureRole, Ticket,
     },
+    shader_abi,
 };
 use gge_core::{
     execution_plan::{CheckedExecutionPlan, ExportOrigin, GraphEpoch, Mode, PlanId, PlanSpec},
@@ -20,6 +21,7 @@ use gge_core::{
         Variants, compile,
     },
 };
+use gge_shader_pack::VerifiedLdrGainProgram;
 use std::{
     cell::Cell,
     marker::PhantomData,
@@ -33,9 +35,11 @@ const VS: &[u8] = include_bytes!("../../../shaders/post/reference-sm5/fullscreen
 const PS: &[u8] = include_bytes!("../../../shaders/post/reference-sm5/copy_ps.dxbc");
 const OFF: PlanId = PlanId(0);
 const COPY: PlanId = PlanId(1);
+const GAIN: PlanId = PlanId(2);
 const ORIGINAL: ResourceId = ResourceId(0);
 const OUTPUT: ResourceId = ResourceId(1);
 const PASS: PassId = PassId(1);
+const GAIN_PASS: PassId = PassId(2);
 const BACKING: u64 = 1;
 const MAX_AXIS: u32 = 4096;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -62,6 +66,42 @@ pub enum Setup {
 pub enum Choice {
     Off,
     ReferenceCopy,
+    /// Immutable display-linear gain of this exact generation. Identity
+    /// is the actual original-only path, not a draw with a neutral CB.
+    LdrGain,
+}
+/// Finite binary32 scalar for explicitly owned final display color only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LdrGain(f32);
+impl LdrGain {
+    pub fn new(value: f32) -> Result<Self, BridgeError> {
+        if !value.is_finite() || !(0.5..=2.0).contains(&value) {
+            return Err(BridgeError::InvalidGain);
+        }
+        Ok(Self(value))
+    }
+    pub fn value(self) -> f32 {
+        self.0
+    }
+    pub fn is_identity(self) -> bool {
+        self.0 == 1.0
+    }
+}
+/// Explicit trusted developer setup. A nonidentity gain requires a verified
+/// fixed-layout offline bundle; identity needs no program at all.
+pub struct LdrGainSetup<'a> {
+    pub gain: LdrGain,
+    pub program: Option<&'a VerifiedLdrGainProgram>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GainRoute {
+    Unavailable,
+    Identity,
+    Active,
+}
+enum GenerationSetup<'a> {
+    Reference(Setup),
+    Gain(LdrGainSetup<'a>),
 }
 /// An explicit trusted local producer declaration, not something obtainable
 /// by inspecting native format or pixel values.
@@ -97,6 +137,10 @@ pub enum BridgeError {
     StaleGeneration,
     OlderFrame,
     CopyUnavailable,
+    InvalidGain,
+    GainUnavailable,
+    MissingGainProgram,
+    ShaderAbi,
     PrivateInputAlias,
     MissingNativeObject,
     Native(i32),
@@ -185,6 +229,56 @@ impl OwnedColorBridge {
         setup: Setup,
         work: impl for<'scope, 'native> FnOnce(&'scope mut ColorGeneration<'native>) -> T,
     ) -> Result<GenerationEnd<T>, BridgeError> {
+        unsafe {
+            self.with_setup(
+                subject,
+                device,
+                context,
+                extent,
+                GenerationSetup::Reference(setup),
+                work,
+            )
+        }
+    }
+
+    /// An explicitly trusted developer-only final-LDR gain generation. The
+    /// owner supplies a fixed immutable gain; changing it requires completing
+    /// this generation and creating a fresh one. Gain 1 admits only the
+    /// original path, without optional shader, CB or private target creation.
+    /// # Safety
+    /// All `with_generation` requirements apply. The verified program must be
+    /// trusted actual offline output of the fixed first-party LDR gain shader;
+    /// self-supplied manifest/hash/ABI are not publisher or algorithm proof.
+    pub unsafe fn with_gain_generation<T>(
+        &mut self,
+        subject: Subject,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        extent: [u32; 2],
+        setup: LdrGainSetup<'_>,
+        work: impl for<'scope, 'native> FnOnce(&'scope mut ColorGeneration<'native>) -> T,
+    ) -> Result<GenerationEnd<T>, BridgeError> {
+        unsafe {
+            self.with_setup(
+                subject,
+                device,
+                context,
+                extent,
+                GenerationSetup::Gain(setup),
+                work,
+            )
+        }
+    }
+
+    unsafe fn with_setup<T>(
+        &mut self,
+        subject: Subject,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        extent: [u32; 2],
+        setup: GenerationSetup<'_>,
+        work: impl for<'scope, 'native> FnOnce(&'scope mut ColorGeneration<'native>) -> T,
+    ) -> Result<GenerationEnd<T>, BridgeError> {
         if self.shutdown {
             return Err(BridgeError::ShutDown);
         }
@@ -206,6 +300,17 @@ impl OwnedColorBridge {
         if width > MAX_AXIS || height > MAX_AXIS {
             return Err(BridgeError::InvalidExtent);
         }
+        let (setup, route, gain_program) = match setup {
+            GenerationSetup::Reference(setup) => (setup, GainRoute::Unavailable, None),
+            GenerationSetup::Gain(LdrGainSetup { gain, .. }) if gain.is_identity() => {
+                (Setup::OriginalOnly, GainRoute::Identity, None)
+            }
+            GenerationSetup::Gain(LdrGainSetup { gain, program }) => (
+                Setup::EnableReferenceCopy,
+                GainRoute::Active,
+                Some((gain, program.ok_or(BridgeError::MissingGainProgram)?)),
+            ),
+        };
         // Read-only actual identity/health before creating any private objects.
         unsafe {
             if context.GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE {
@@ -227,6 +332,47 @@ impl OwnedColorBridge {
                 .GetDeviceRemovedReason()
                 .map_err(|e| BridgeError::Native(e.code().0))?;
         }
+        // A nonidentity setup reflects the actual exact verified offline PS
+        // before any shader object creation. No loader is touched in OFF or
+        // the existing copy-only setup. The immutable CB is initialized once.
+        let gain_native = if let Some((gain, program)) = gain_program {
+            shader_abi::qualify_ldr_gain(program).map_err(|e| match e {
+                shader_abi::Error::ShaderAbi => BridgeError::ShaderAbi,
+                shader_abi::Error::Native(code) => BridgeError::Native(code),
+            })?;
+            let (mut pixel, mut cb) = (None, None);
+            let wire = [gain.value(), 0.0, 0.0, 0.0];
+            unsafe {
+                device
+                    .CreatePixelShader(
+                        program.pixel(),
+                        None::<&ID3D11ClassLinkage>,
+                        Some(&mut pixel),
+                    )
+                    .map_err(|e| BridgeError::Native(e.code().0))?;
+                device
+                    .CreateBuffer(
+                        &D3D11_BUFFER_DESC {
+                            ByteWidth: 16,
+                            Usage: D3D11_USAGE_IMMUTABLE,
+                            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                            ..Default::default()
+                        },
+                        Some(&D3D11_SUBRESOURCE_DATA {
+                            pSysMem: wire.as_ptr().cast(),
+                            ..Default::default()
+                        }),
+                        Some(&mut cb),
+                    )
+                    .map_err(|e| BridgeError::Native(e.code().0))?;
+            }
+            Some((
+                pixel.ok_or(BridgeError::MissingNativeObject)?,
+                [Some(cb.ok_or(BridgeError::MissingNativeObject)?)],
+            ))
+        } else {
+            None
+        };
         // Original-only setup does not create optional shaders or an arena.
         let mut owned = if setup == Setup::EnableReferenceCopy {
             let mut arena =
@@ -261,48 +407,50 @@ impl OwnedColorBridge {
         } else {
             None
         };
-        let (arena, output, recipes) = if let Some((arena, output, vertex, pixel)) = &owned {
-            (
-                Some(arena),
-                Some(*output),
-                Some([PassRecipe::Fullscreen(GraphicsRecipe {
-                    plan: COPY,
-                    pass: PASS,
-                    vertex,
+        let mut recipes = Vec::new();
+        let (arena, output) = if let Some((arena, output, vertex, pixel)) = &owned {
+            let reference = GraphicsRecipe {
+                plan: COPY,
+                pass: PASS,
+                vertex,
+                pixel,
+                vertex_reads: 0,
+                vertex_classes: &[],
+                vertex_constants: &[],
+                vertex_samplers: &[],
+                pixel_classes: &[],
+                pixel_constants: &[],
+                pixel_samplers: &[],
+            };
+            recipes.push(PassRecipe::Fullscreen(reference));
+            if let Some((pixel, constants)) = &gain_native {
+                recipes.push(PassRecipe::Fullscreen(GraphicsRecipe {
+                    plan: GAIN,
+                    pass: GAIN_PASS,
                     pixel,
-                    vertex_reads: 0,
-                    vertex_classes: &[],
-                    vertex_constants: &[],
-                    vertex_samplers: &[],
-                    pixel_classes: &[],
-                    pixel_constants: &[],
-                    pixel_samplers: &[],
-                })]),
-            )
+                    pixel_constants: constants,
+                    ..reference
+                }));
+            }
+            (Some(arena), Some(*output))
         } else {
-            (None, None, None)
+            (None, None)
         };
         let epoch = GraphEpoch {
             device_owner: token.owner,
             device_generation: token.generation,
             resource_generation: output.map_or(1, Ticket::generation),
         };
-        let plans = plans(extent, setup)?;
+        let plans = plans(extent, setup, route == GainRoute::Active)?;
         // GraphExecutor holds no perpetual native mutation lease. Fixed
         // setup objects and graph remain inside this one generation scope.
-        let graph = unsafe {
-            GraphExecutor::attach_mixed(
-                context,
-                epoch,
-                plans,
-                recipes.as_ref().map_or(&[], |r| &r[..]),
-            )
-        }?;
+        let graph = unsafe { GraphExecutor::attach_mixed(context, epoch, plans, &recipes) }?;
         let mut generation = ColorGeneration {
             graph,
             device,
             arena,
             output,
+            gain_route: route,
             epoch,
             token,
             last_attempt: None,
@@ -338,6 +486,7 @@ fn same<A: windows::core::Interface, B: windows::core::Interface>(
 fn plans(
     [width, height]: [u32; 2],
     setup: Setup,
+    gain: bool,
 ) -> Result<Vec<CheckedExecutionPlan>, BridgeError> {
     let shape = Shape {
         width,
@@ -368,6 +517,15 @@ fn plans(
     }];
     let off = Variant::new(0).expect("fixed variant");
     let on = Variant::new(1).expect("fixed variant");
+    let gain_variant = Variant::new(2).expect("fixed variant");
+    let gain_passes = [Pass {
+        id: GAIN_PASS,
+        name: "exact owned final LDR display-linear gain",
+        reads: &reads,
+        writes: &writes,
+        after: &[],
+        variants: Variants::only(gain_variant),
+    }];
     let passes = [Pass {
         id: PASS,
         name: "exact owned LDR reference identity",
@@ -412,6 +570,16 @@ fn plans(
             &passes,
         )?);
     }
+    if gain {
+        result.push(make(
+            GAIN,
+            gain_variant,
+            Mode::Execute,
+            OUTPUT,
+            &declarations,
+            &gain_passes,
+        )?);
+    }
     Ok(result)
 }
 
@@ -434,6 +602,7 @@ pub struct ColorGeneration<'native> {
     device: &'native ID3D11Device,
     arena: Option<&'native OwnedResources>,
     output: Option<Ticket>,
+    gain_route: GainRoute,
     epoch: GraphEpoch,
     token: ColorGenerationToken,
     last_attempt: Option<NonZeroU64>,
@@ -458,7 +627,8 @@ impl ColorGeneration<'_> {
 
     /// OFF returns the exact current original receipt, no optional work.
     /// ReferenceCopy executes only the fixed equal-extent identity draw into
-    /// the distinct private arena output. No SDK, frame allocations, readback,
+    /// the distinct private arena output. LdrGain uses that same output in a
+    /// separate single-draw variant, with its setup-immutable gain (1 is OFF). No SDK, frame allocations, readback,
     /// wait, Flush, Present or host-context reset by this bridge.
     ///
     /// # Safety
@@ -503,6 +673,14 @@ impl ColorGeneration<'_> {
                 COPY,
                 Some(self.output.ok_or(refusal(BridgeError::CopyUnavailable))?),
             ),
+            Choice::LdrGain => match self.gain_route {
+                GainRoute::Identity => (OFF, None),
+                GainRoute::Active => (
+                    GAIN,
+                    Some(self.output.ok_or(refusal(BridgeError::GainUnavailable))?),
+                ),
+                GainRoute::Unavailable => return Err(refusal(BridgeError::GainUnavailable)),
+            },
         };
         self.last_attempt = Some(frame.submission);
         let retired = &self.retired;

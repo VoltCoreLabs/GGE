@@ -197,6 +197,19 @@ fn pixels(
     texture: &ID3D11Texture2D,
     color: [u8; 4],
 ) {
+    pixel_rows(device, context, texture, |y, row| {
+        assert!(
+            row.as_chunks::<4>().0.iter().all(|p| *p == color),
+            "actual native pixel mismatch at row {y}: {row:?}"
+        );
+    });
+}
+fn pixel_rows(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    mut inspect: impl FnMut(usize, &[u8]),
+) {
     unsafe {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         texture.GetDesc(&mut desc);
@@ -220,10 +233,7 @@ fn pixels(
                 mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize),
                 (desc.Width * 4) as usize,
             );
-            assert!(
-                row.as_chunks::<4>().0.iter().all(|p| *p == color),
-                "actual native pixel mismatch at row {y}: {row:?}"
-            );
+            inspect(y, row);
         }
         context.Unmap(&staging, 0);
     }

@@ -126,6 +126,7 @@ pub enum Layout {
     CloudShadowLab,
     ColorGradeOwnedLab,
     ColorLutOwnedLab,
+    LdrGainOwnedLab,
 }
 
 impl Layout {
@@ -154,6 +155,7 @@ impl Layout {
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
             Self::ColorLutOwnedLab => "gge.d3d11.color-lut-owned-lab.v1",
+            Self::LdrGainOwnedLab => "gge.d3d11.ldr-gain-owned-lab.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -200,6 +202,14 @@ impl Layout {
                 profile: "cs_5_0",
                 file: "cloud_shadow_cs.dxbc",
                 version: 0x0005_0050,
+            }],
+            Self::LdrGainOwnedLab => &[ShaderSpec {
+                id: "owned_ldr_gain_ps",
+                source: "owned_ldr_gain_ps.hlsl",
+                entry: "PSOwnedLdrGain",
+                profile: "ps_5_0",
+                file: "owned_ldr_gain_ps.dxbc",
+                version: 0x0000_0050,
             }],
             Self::ColorLutOwnedLab => &[ShaderSpec {
                 id: "owned_color_lut_cs",
@@ -843,6 +853,22 @@ pub struct WaterOwnedPack {
 pub fn verify_water_owned_bundle(dir: &Path) -> Result<WaterOwnedPack, PackError> {
     let [water] = read_fixed(dir, Layout::WaterOwnedLab)?;
     Ok(WaterOwnedPack { water })
+}
+
+/// Integrity-verified fixed owned final-LDR development layout. This is not
+/// publisher or source-code authentication: use only explicitly trusted
+/// first-party offline compiler output, and qualify the actual native ABI.
+pub struct VerifiedLdrGainProgram {
+    pixel: Box<[u8]>,
+}
+impl VerifiedLdrGainProgram {
+    pub fn pixel(&self) -> &[u8] {
+        &self.pixel
+    }
+}
+pub fn verify_ldr_gain_owned_bundle(dir: &Path) -> Result<VerifiedLdrGainProgram, PackError> {
+    let [pixel] = read_fixed(dir, Layout::LdrGainOwnedLab)?;
+    Ok(VerifiedLdrGainProgram { pixel })
 }
 
 /// Exact first-party owned display-linear LUT program, not publisher authentication.

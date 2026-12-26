@@ -6,7 +6,8 @@ use gge_gfx_d3d11::{
     graph_executor::GraphError,
     host_events::Subject,
     owned_color_bridge::{
-        BridgeError, Choice, ColorFrame, ColorMeaning, FrameError, OwnedColorBridge, Setup,
+        BridgeError, Choice, ColorFrame, ColorMeaning, FrameError, LdrGain, LdrGainSetup,
+        OwnedColorBridge, Setup,
     },
 };
 use std::io::Write;
@@ -77,6 +78,9 @@ fn present(
     color: [u8; 4],
 ) -> HRESULT {
     copy_to_backbuffer(device, context, chain, selected, extent, color);
+    owner_present(context, chain)
+}
+fn owner_present(context: &ID3D11DeviceContext, chain: &IDXGISwapChain1) -> HRESULT {
     // The host (not the bridge) owns this actual submission. A hidden
     // occlusion status is not a displayed frame or a performance result.
     let result = unsafe {
@@ -460,6 +464,14 @@ fn actual_owned_borrowed_final_color_identity_bridge_and_generation_retirement()
                 }
                 .unwrap();
                 assert!(unknown.rejected_or_faulted);
+                gain_witness(
+                    &mut bridge,
+                    device,
+                    context,
+                    &chain,
+                    &foreign_color,
+                    &before,
+                );
                 bridge.shutdown();
                 assert!(matches!(
                     unsafe {
@@ -482,5 +494,252 @@ fn actual_owned_borrowed_final_color_identity_bridge_and_generation_retirement()
         .unwrap();
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout,"OWNED_BORROWED_COLOR_OK owner_present_statuses={:?} accepted_off=3 reference_copies=1 declined_reference=1 same_size_resize=1 applied_effects=0 game=0",present_statuses.iter().map(|hr|hr.0).collect::<Vec<_>>()).unwrap();
+    stdout.flush().unwrap();
+}
+
+// One additional owned color operation in the existing actual host scenario.
+// Test-only strict compiler; the runtime bridge receives only a verified
+// offline fixed layout and checks the actual native reflection itself.
+fn gain_program(bytes: &[u8]) -> gge_shader_pack::VerifiedLdrGainProgram {
+    use gge_shader_pack::{Layout, offline_manifest, verify_ldr_gain_owned_bundle};
+    struct Bundle(std::path::PathBuf, &'static str);
+    impl Drop for Bundle {
+        fn drop(&mut self) {
+            for name in [self.1, "manifest.json"] {
+                let _ = std::fs::remove_file(self.0.join(name));
+            }
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let [spec] = Layout::LdrGainOwnedLab.specs() else {
+        panic!("one fixed PS")
+    };
+    let path = std::env::temp_dir().join(format!(
+        "gge-ldr-gain-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let bundle = Bundle(path, spec.file);
+    std::fs::File::create_new(bundle.0.join(spec.file))
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+    let manifest = offline_manifest(&bundle.0, Layout::LdrGainOwnedLab).unwrap();
+    std::fs::File::create_new(bundle.0.join("manifest.json"))
+        .unwrap()
+        .write_all(&manifest)
+        .unwrap();
+    let program = verify_ldr_gain_owned_bundle(&bundle.0).unwrap();
+    assert_eq!(program.pixel(), bytes);
+    program
+}
+fn compiled_gain() -> gge_shader_pack::VerifiedLdrGainProgram {
+    const HLSL: &[u8] = include_bytes!("../../../../shaders/post/owned_ldr_gain_ps.hlsl");
+    let (mut code, mut diagnostic) = (None, None);
+    if let Err(e) = unsafe {
+        D3DCompile(
+            HLSL.as_ptr().cast(),
+            HLSL.len(),
+            s!("gge-owned-ldr-gain.hlsl"),
+            None,
+            None::<&ID3DInclude>,
+            s!("PSOwnedLdrGain"),
+            s!("ps_5_0"),
+            D3DCOMPILE_ENABLE_STRICTNESS
+                | D3DCOMPILE_OPTIMIZATION_LEVEL3
+                | D3DCOMPILE_WARNINGS_ARE_ERRORS,
+            0,
+            &mut code,
+            Some(&mut diagnostic),
+        )
+    } {
+        let text = diagnostic.map(|b| unsafe {
+            String::from_utf8_lossy(std::slice::from_raw_parts(
+                b.GetBufferPointer().cast::<u8>(),
+                b.GetBufferSize(),
+            ))
+            .into_owned()
+        });
+        panic!("actual strict owned LDR gain SM5 compile {e:?} {text:?}");
+    }
+    let code = code.unwrap();
+    gain_program(unsafe {
+        std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+    })
+}
+fn chart_pixels(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+) -> Vec<[u8; 4]> {
+    let mut result = Vec::new();
+    pixel_rows(device, context, texture, |_, row| {
+        result.extend_from_slice(row.as_chunks::<4>().0)
+    });
+    result
+}
+fn present_chart(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    chain: &IDXGISwapChain1,
+    selected: &ID3D11Texture2D,
+    expected_actual: &[[u8; 4]],
+) -> HRESULT {
+    let back: ID3D11Texture2D = unsafe { chain.GetBuffer(0) }.unwrap();
+    assert_ne!(identity(&back), identity(selected));
+    unsafe {
+        context.CopyResource(&back, selected);
+    }
+    assert_eq!(chart_pixels(device, context, &back), expected_actual);
+    drop(back);
+    owner_present(context, chain)
+}
+fn expected_gain(code: u8, gain: f32) -> u8 {
+    let c = f64::from(code) / 255.0;
+    let linear = if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    };
+    let adjusted = (linear * f64::from(gain)).clamp(0.0, 1.0);
+    let encoded = if adjusted <= 0.0031308 {
+        adjusted * 12.92
+    } else {
+        1.055 * adjusted.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0).round() as u8
+}
+fn gain_witness(
+    bridge: &mut OwnedColorBridge,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    chain: &IDXGISwapChain1,
+    foreign: &HostColor,
+    before: &NativeState,
+) {
+    let program = compiled_gain();
+    let subject = Subject::OwnedSyntheticHost;
+    let extent = [4, 3];
+    let base = source(device, extent);
+    // Both transfer breakpoints, dark/highlight, clipping and independent
+    // alpha codes; all source bytes exactly read back from actual GPU texture.
+    let chart: [[u8; 4]; 12] = [
+        [0, 0, 0, 0],
+        [1, 5, 10, 1],
+        [10, 11, 12, 17],
+        [13, 15, 20, 87],
+        [32, 64, 127, 128],
+        [190, 254, 255, 255],
+        [255, 255, 255, 7],
+        [14, 7, 21, 254],
+        [200, 180, 144, 42],
+        [8, 9, 10, 76],
+        [251, 120, 31, 200],
+        [111, 127, 128, 100],
+    ];
+    unsafe {
+        context.UpdateSubresource(&base.texture, 0, None, chart.as_ptr().cast(), 16, 0);
+    }
+    assert_eq!(chart_pixels(device, context, &base.texture), chart);
+    for value in [f32::NAN, f32::INFINITY, 0.499, 2.001] {
+        assert_eq!(LdrGain::new(value), Err(BridgeError::InvalidGain));
+    }
+    let active = LdrGain::new(0.5).unwrap();
+    let missing = LdrGainSetup {
+        gain: active,
+        program: None,
+    };
+    assert!(matches!(
+        unsafe {
+            bridge.with_gain_generation::<()>(subject, device, context, extent, missing, |_| {
+                panic!("missing program callback")
+            })
+        },
+        Err(BridgeError::MissingGainProgram)
+    ));
+    // A verified self-consistent manifest is not native ABI proof: the actual
+    // shipped copy PS lacks this CB/resource ABI and cannot be admitted.
+    let wrong = gain_program(include_bytes!(
+        "../../../../shaders/post/reference-sm5/copy_ps.dxbc"
+    ));
+    let wrong = LdrGainSetup {
+        gain: active,
+        program: Some(&wrong),
+    };
+    assert!(matches!(
+        unsafe {
+            bridge.with_gain_generation::<()>(subject, device, context, extent, wrong, |_| {
+                panic!("wrong ABI callback")
+            })
+        },
+        Err(BridgeError::ShaderAbi)
+    ));
+    assert_eq!(&snapshot(context), before);
+    let mut statuses = Vec::new();
+    for gain in [0.5, 2.0, 1.0] {
+        let setup = LdrGainSetup {
+            gain: LdrGain::new(gain).unwrap(),
+            program: (gain != 1.0).then_some(&program),
+        };
+        let end = unsafe { bridge.with_gain_generation(subject, device, context, extent, setup, |g| {
+            let token = g.token();
+            let identity_gain = gain == 1.0;
+            if identity_gain {
+                assert_eq!(g.private_stats(), None);
+            } else {
+                let stats = g.private_stats().unwrap();
+                assert_eq!((stats.allocations, stats.logical_bytes), (1, 48));
+            }
+            statuses.push(g.submit(frame(&base, token, 1), Choice::LdrGain, |receipt| {
+                let selected = receipt.exports().next().unwrap();
+                assert_eq!(receipt.logical().bypass(), identity_gain);
+                assert_eq!(identity(selected.texture()) == identity(&base.texture), identity_gain);
+                assert_eq!(&snapshot(context), before);
+                let actual = chart_pixels(device, context, selected.texture());
+                assert_eq!(actual.len(), chart.len());
+                if identity_gain {
+                    assert_eq!(actual, chart);
+                } else {
+                    for (src, dst) in chart.iter().zip(&actual) {
+                        assert_eq!(dst[3], src[3]);
+                        for c in 0..3 {
+                            let expected = expected_gain(src[c], gain);
+                            assert!(dst[c].abs_diff(expected) <= 1, "native gain={gain} src={src:?} dst={dst:?} c={c} expected={expected}");
+                            if expected == 0 || expected == 255 { assert_eq!(dst[c], expected); }
+                        }
+                    }
+                    assert_ne!(actual, chart);
+                }
+                Ok::<_, ()>(present_chart(device, context, chain, selected.texture(), &actual))
+            }).unwrap());
+            let draws = u64::from(!identity_gain);
+            assert_eq!((g.issued_draws(), g.issued_dispatches()), (draws, 0));
+            if !identity_gain {
+                statuses.push(g.submit(frame(&base, token, 2), Choice::Off, |receipt| {
+                    let selected = receipt.exports().next().unwrap();
+                    assert!(receipt.logical().bypass());
+                    assert_eq!(identity(selected.texture()), identity(&base.texture));
+                    assert_eq!(&snapshot(context), before);
+                    Ok::<_, ()>(present_chart(device, context, chain, selected.texture(), &chart))
+                }).unwrap());
+                // Actual foreign device texture cannot admit the active pass.
+                assert!(matches!(g.submit(frame(foreign, token, 3), Choice::LdrGain, |_| panic!("foreign gain callback")), Err::<(),_>(FrameError::<()>::UseOriginal(BridgeError::Graph(GraphError::ForeignDevice(_))))));
+            }
+            assert_eq!((g.issued_draws(),g.issued_dispatches()), (draws,0));
+            assert_eq!(chart_pixels(device, context, &base.texture), chart);
+            assert_eq!(&snapshot(context), before);
+        }) }.unwrap();
+        assert_eq!(end.rejected_or_faulted, gain != 1.0);
+        if let Some(stats) = end.retired_arena {
+            assert_eq!(stats.native_refs, 0);
+        }
+    }
+    assert_eq!(statuses.len(), 5);
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout,"OWNED_FINAL_LDR_GAIN_OK actual_owner_present_statuses={:?} active_gain_draws=2 identity_off=1 off_after_gain=2 applied_effects=0 game=0", statuses.iter().map(|hr|hr.0).collect::<Vec<_>>()).unwrap();
     stdout.flush().unwrap();
 }

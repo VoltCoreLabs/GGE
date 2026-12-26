@@ -82,3 +82,56 @@ not an HDR, depth, PreUI, lighting or game-effect witness. Reject unknown
 versions, modes, provenance, unsafe native layouts and any unapproved
 component coexistence. No automatic activation, installation or support
 catalogue entry follows from this owned bridge.
+
+## Optional trusted-development final-LDR gain
+
+`LdrGain::new` accepts only finite binary32 values 0.5 through 2.0. The value
+is immutable for its whole generation; to change it, end the old generation
+first. `with_gain_generation` with gain exactly 1 uses the original-only
+setup: `Choice::LdrGain` is the same exact zero-pass OFF receipt and no
+optional shader, constant buffer or target is created. No bundle is needed.
+For another gain, this opt-in setup requires the sealed verified
+`VerifiedLdrGainProgram`, creates one immutable 16-byte b0 and one qualified
+pixel shader, and registers a separate checked fullscreen plan sharing the
+same single preallocated private RGBA8 output with the original identity
+plan. Each submitted choice executes at most one draw; OFF always returns
+original. The frame path never updates a CB, allocates a native resource or
+compiles a shader. Prior generation/stale/foreign/private-output input
+refusals and synchronous owner-consumer health/retirement apply unchanged.
+
+The original shader is `shaders/post/owned_ldr_gain_ps.hlsl`: point load t0
+from explicit current `R8G8B8A8_UNORM` encoded color, piecewise IEC sRGB
+RGB decode, scalar multiply in display-linear light, clamp to [0,1],
+piecewise sRGB encode once into ordinary UNORM; alpha passes through. No
+implicit hardware sRGB view transfer, HDR tone mapping or lighting, and no
+assumption that this final image excludes UI. This is intentionally a bounded
+whole-owned-image color adjustment, not a game-effect capability.
+
+Build the fixed one-program bundle offline using the trusted pinned Windows
+SDK x64 FXC (strict SM5, warnings as errors), outside any renderer:
+
+```powershell
+cargo run --locked -p gge-shader-pack -- build-ldr-gain-owned-lab --fxc <absolute SDK fxc.exe> --shaders shaders/post --out <new-directory>
+cargo run --locked -p gge-shader-pack -- verify-ldr-gain-owned-lab --bundle <directory>
+```
+
+Only an explicitly trusted developer supplies the returned fixed-layout
+bundle; a matching self-supplied manifest/hash and native ABI do **not**
+authenticate the producer or prove shader arithmetic. Before creating the
+actual optional pixel shader the bridge lazily opens the exact OS system
+`d3dcompiler_47.dll` with the already-qualified SYSTEM32-only loader, verifies
+the module path and exact `D3DReflect` symbol, and checks PS 5.0, single
+SV_Position input and SV_Target0 output, t0 Texture2D<float>, b0 16-byte
+float4, no other bindings. This reflection-only dependency is used only for
+nonidentity gain setup (and the existing explicitly trusted AO setup); it is
+not a runtime compiler or a Windows SDK install. The original copy/identity
+paths do not open it. No arbitrary shader-file path is accepted by the bridge.
+
+The same hidden owned WARP fixture now authors a strict test-only compiled
+bundle and exercises actual gain 0.5 and 2.0, independent f64 transfer math
+across both transfer knees, clipping, raw alpha, separate exact consumer
+backbuffer bytes/actual Present, OFF after each active gain in the same
+generation, and identity 1 without setup resources. A self-consistent bundle
+with the wrong actual copy-PS ABI, missing program, invalid gain and actual
+foreign source fail before optional draw. Existing native observations and
+named test count are unchanged; cross-compilation is not native execution.

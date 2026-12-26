@@ -230,6 +230,45 @@ pub(super) fn expected(layout: Layout) -> Effect {
             0,
             0,
         ),
+        Layout::LdrGainOwnedLab => (
+            "gge.reference.ldr-gain-owned-lab",
+            vec![
+                port(
+                    "final_display_srgb_encoded",
+                    "R8G8B8A8_UNORM",
+                    Binding::ShaderResource {
+                        stage: "pixel".into(),
+                        slot: 0,
+                    },
+                ),
+                port(
+                    "linear_gain_reserved",
+                    "FLOAT4",
+                    Binding::ProgramConstantField {
+                        stage: "pixel".into(),
+                        slot: 0,
+                        program: "owned_ldr_gain_ps".into(),
+                        offset_bytes: 0,
+                    },
+                ),
+            ],
+            vec![port(
+                "final_display_srgb_encoded_original_alpha",
+                "R8G8B8A8_UNORM",
+                Binding::RenderTarget { slot: 0 },
+            )],
+            vec![
+                "explicit_current_owned_final_ldr_no_hud_or_game_inference",
+                "point_load_srgb_decode_linear_gain_clamp_encode_once_unorm_views",
+                "immutable_ps_b0_16_bytes_gain_reserved_zero",
+                "identity_one_original_no_optional_work",
+                "original_alpha_and_distinct_equal_extent_output",
+            ],
+            "origin_zero_source_extent",
+            "off",
+            0,
+            0,
+        ),
         Layout::CloudReference | Layout::CloudWeatherReference => {
             let weather = matches!(layout, Layout::CloudWeatherReference);
             let program = if weather {
@@ -1862,7 +1901,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 "gge.d3d11.depth-hierarchy-owned-lab.v1".into(),
                 "gge.d3d11.ao-owned-lab.v1".into(),
             ],
-            Layout::PreviewSdr | Layout::AutoExposure => {
+            Layout::PreviewSdr | Layout::AutoExposure | Layout::LdrGainOwnedLab => {
                 vec!["gge.d3d11.copy.v1:fullscreen_vs".into()]
             }
             _ => vec![],
@@ -1895,6 +1934,14 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 unit: unit.into(),
             })
             .collect()
+        } else if matches!(layout, Layout::LdrGainOwnedLab) {
+            vec![Tunable {
+                name: "linear_gain".into(),
+                default: 1.0,
+                min: 0.5,
+                max: 2.0,
+                unit: "display_linear_gain".into(),
+            }]
         } else if matches!(layout, Layout::ColorGradeOwnedLab) {
             [
                 ("white_balance_gain_r", 1., 0.5, 2., "linear_gain"),

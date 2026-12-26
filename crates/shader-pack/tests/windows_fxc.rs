@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use gge_shader_pack::{SHADERS, verify_bundle};
+use gge_shader_pack::{SHADERS, verify_bundle, verify_ldr_gain_owned_bundle};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::{env, fs, process::Command};
@@ -65,6 +65,22 @@ fn original_sources_compile_with_real_fxc_and_errors_do_not_publish() {
         String::from_utf8_lossy(&result.stderr)
     );
     let pack = verify_bundle(&dest).unwrap();
+    // Actual pinned SDK compiler builds the new *offline* fixed owned LDR
+    // program. Runtime qualification/consumer math is in the existing native
+    // owned host group, not a second render fixture here.
+    let gain_dir = scratch.path().join("owned final LDR gain");
+    let gain = build_layout("build-ldr-gain-owned-lab", &fxc, &source, &gain_dir);
+    assert!(
+        gain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gain.stderr)
+    );
+    assert!(
+        verify_ldr_gain_owned_bundle(&gain_dir)
+            .unwrap()
+            .pixel()
+            .starts_with(b"DXBC")
+    );
     for (spec, token) in SHADERS.iter().zip(["vertex_id", "dcl_resource_texture2d"]) {
         let dump = |file: PathBuf| {
             let output = Command::new(&fxc)

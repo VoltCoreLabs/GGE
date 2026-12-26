@@ -26,6 +26,9 @@ pub enum Format {
 pub enum Domain {
     SceneLinearRec709,
     DisplayEncodedSrgb,
+    /// Explicit post-tone-map, pre-transfer/Pre-HUD display-linear Rec709.
+    /// This is not encoded sRGB and must never be inferred from texture format.
+    DisplayLinearRec709,
     WorldNormalAndValid,
     /// xy = previousUV-currentUV, Y down; z/w validity/rejection.
     UvMotionStatus,
@@ -175,6 +178,9 @@ impl Shape {
     pub const fn is_exposure_meter(self) -> bool {
         matches!(self.domain, Domain::ExposureMeter)
     }
+    pub const fn is_display_grade_domain(self) -> bool {
+        matches!(self.domain, Domain::DisplayLinearRec709)
+    }
     pub const fn is_g01_display_domain(self) -> bool {
         matches!(self.domain, Domain::G01SceneDisplay | Domain::G01HudDisplay)
     }
@@ -294,6 +300,16 @@ impl Shape {
         )
     }
     fn valid(self) -> bool {
+        if self.is_display_grade_domain() {
+            return self.samples == 1
+                && self.format == Format::Rgba32Float
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 262144);
+        }
         if self.is_g01_display_domain() {
             return self.samples == 1
                 && self.format == Format::Rgba8Unorm
@@ -585,6 +601,16 @@ pub fn compile(
             && !matches!(
                 r.storage,
                 Storage::PreviousHistory { .. } | Storage::NextHistory
+            )
+        {
+            return Err(PlanError::InternalOnly(r.id));
+        }
+        // A declared display-linear source is explicit current input; a grade
+        // result is private current storage/export, never fabricated history.
+        if r.shape.is_display_grade_domain()
+            && !matches!(
+                r.storage,
+                Storage::Input { .. } | Storage::Transient | Storage::Retained
             )
         {
             return Err(PlanError::InternalOnly(r.id));

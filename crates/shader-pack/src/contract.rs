@@ -364,6 +364,61 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::ColorGradeOwnedLab => {
+            let program = "owned_color_grade_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-display-linear-color-grade",
+                vec![
+                    port(
+                        "owned_post_tone_map_display_linear_rec709",
+                        f,
+                        Binding::ProgramResource {
+                            stage: "compute".into(),
+                            slot: 0,
+                            program: program.into(),
+                        },
+                    ),
+                    field("white_balance_gains_and_saturation", "FLOAT4", 0),
+                    field("contrast_reserved", "FLOAT4", 16),
+                    field("extent_reserved", "UINT4", 32),
+                ],
+                vec![port(
+                    "graded_display_linear_rec709_original_alpha",
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )],
+                vec![
+                    "explicit_post_tone_map_display_linear_rec709_before_transfer",
+                    "bounded_rgb_gains_saturation_monotone_contrast",
+                    "uniform_peak_then_common_chroma_gamut_compression",
+                    "off_or_neutral_original_no_optional_work",
+                    "raw_original_alpha_and_unqualified_pixel_fallback",
+                    "no_exposure_tone_mapping_transfer_hud_or_game_authority",
+                    "compute_b0_48_bytes",
+                    "fixed_work_8x8_at_most_262144_lab_pixels",
+                ],
+                "compute_no_viewport",
+                "none",
+                0,
+                0,
+            )
+        }
         Layout::MaterialOwnedLab => {
             let program = "material_lighting_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -1547,6 +1602,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::WaterOwnedLab
                     | Layout::MaterialOwnedLab
                     | Layout::CloudShadowLab
+                    | Layout::ColorGradeOwnedLab
             ) {
                 "compute_only"
             } else if matches!(layout, Layout::AutoExposure) {
@@ -1589,6 +1645,23 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 ("max_ev", 6., 0., 12., "stops"),
                 ("brighten_half_life", 1., 0.01, 16., "seconds"),
                 ("darken_half_life", 0.25, 0.01, 16., "seconds"),
+            ]
+            .into_iter()
+            .map(|(name, default, min, max, unit)| Tunable {
+                name: name.into(),
+                default,
+                min,
+                max,
+                unit: unit.into(),
+            })
+            .collect()
+        } else if matches!(layout, Layout::ColorGradeOwnedLab) {
+            [
+                ("white_balance_gain_r", 1., 0.5, 2., "linear_gain"),
+                ("white_balance_gain_g", 1., 0.5, 2., "linear_gain"),
+                ("white_balance_gain_b", 1., 0.5, 2., "linear_gain"),
+                ("saturation", 1., 0., 2., "relative_chroma"),
+                ("contrast", 1., 0.5, 1.5, "relative_midpoint_slope"),
             ]
             .into_iter()
             .map(|(name, default, min, max, unit)| Tunable {

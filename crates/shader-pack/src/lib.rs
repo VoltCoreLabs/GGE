@@ -12,6 +12,7 @@ use std::path::Path;
 pub mod ao;
 pub mod cloud;
 pub mod cloud_shadow;
+pub mod color_grade;
 pub mod contact;
 mod contract;
 pub mod diffuse;
@@ -79,6 +80,7 @@ pub enum Layout {
     WaterOwnedLab,
     MaterialOwnedLab,
     CloudShadowLab,
+    ColorGradeOwnedLab,
 }
 
 impl Layout {
@@ -102,6 +104,7 @@ impl Layout {
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
+            Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -147,6 +150,14 @@ impl Layout {
                 entry: "CSCloudShadow",
                 profile: "cs_5_0",
                 file: "cloud_shadow_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::ColorGradeOwnedLab => &[ShaderSpec {
+                id: "owned_color_grade_cs",
+                source: "owned_color_grade_cs.hlsl",
+                entry: "CSOwnedColorGrade",
+                profile: "cs_5_0",
+                file: "owned_color_grade_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::MaterialOwnedLab => &[ShaderSpec {
@@ -730,6 +741,13 @@ pub struct WaterOwnedPack {
 pub fn verify_water_owned_bundle(dir: &Path) -> Result<WaterOwnedPack, PackError> {
     let [water] = read_fixed(dir, Layout::WaterOwnedLab)?;
     Ok(WaterOwnedPack { water })
+}
+
+/// Exact first-party owned display-linear grade bundle. Integrity is not publisher
+/// authentication or native reflection of arbitrary bytecode.
+pub fn verify_color_grade_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [grade] = read_fixed(dir, Layout::ColorGradeOwnedLab)?;
+    Ok(grade)
 }
 
 /// Exact checked owned material lighting development program.

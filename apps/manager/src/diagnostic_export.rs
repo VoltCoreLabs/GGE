@@ -1,7 +1,11 @@
 //! An explicit user-selected new JSON file, not a general writer. Keep exact
 //! existing parent identity pinned; create only one leaf, never replace, rename,
 //! delete or create directories. Post-create failure preserves the artifact.
-use crate::advanced_diagnostics::{ExportBytes, ReportStatus};
+use crate::{
+    advanced_diagnostics::{ExportBytes, ReportStatus},
+    lab_diagnostics::DocumentName,
+};
+use gge_installer::discovery::Candidate;
 use gge_installer::native::NativeRoot;
 use std::{
     fs::{File, OpenOptions},
@@ -11,7 +15,7 @@ use std::{
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle},
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 use windows_sys::{
     Wdk::{
@@ -107,12 +111,105 @@ pub(crate) fn write_new(path: &Path, report: &ExportBytes) -> ReportStatus {
     let Ok(root) = NativeRoot::open(parent) else {
         return ReportStatus::Refused;
     };
-    // Existing file, case alias, traversal, reserved name, ADS, reparse or invalid
-    // parent is refused by the existing exact read-only path gate.
-    if !matches!(root.open_file(name), Ok(None)) {
+    write_rooted(&root, name, report, None)
+}
+
+/// The accessible route is narrower than the existing visual chooser: an
+/// exact new filename inside the actual current-user Documents Known Folder.
+/// The already retained root and selected game's original identity are held
+/// through native publication. There is no arbitrary path/byte entry point.
+pub(crate) fn write_imported_documents_new(
+    documents: &NativeRoot,
+    name: &DocumentName,
+    report: &ExportBytes,
+    selected_game: Option<&Candidate>,
+) -> ReportStatus {
+    write_imported_documents_with_resolver(
+        documents,
+        name,
+        report,
+        selected_game,
+        &crate::desktop::current_documents_path,
+    )
+}
+
+fn write_imported_documents_with_resolver(
+    documents: &NativeRoot,
+    name: &DocumentName,
+    report: &ExportBytes,
+    selected_game: Option<&Candidate>,
+    resolve: &dyn Fn() -> Option<PathBuf>,
+) -> ReportStatus {
+    if documents
+        .path()
+        .parent()
+        .is_none_or(|parent| parent.parent().is_none())
+        || report.bytes().is_empty()
+        || report.bytes().len() > gge_ipc::diagnostics::MAX_DIAGNOSTIC_BYTES
+    {
         return ReportStatus::Refused;
     }
-    let Ok(directory) = open_parent(&root) else {
+    let selected = match selected_game {
+        Some(candidate) => match NativeRoot::open(candidate.local_path()) {
+            Ok(game) if candidate.matches_observed_root(&game) => Some(game),
+            _ => return ReportStatus::Refused,
+        },
+        None => None,
+    };
+    let guard = |root: &NativeRoot| {
+        // Reobserve the actual Known Folder immediately before native
+        // admission (twice across the exact parent open). Any changed path,
+        // replaced directory, alias or unavailable ancestor is refused.
+        resolve().is_some_and(|path| {
+            path == root.path()
+                && NativeRoot::open(&path).is_ok_and(|current| {
+                    current.identity() == root.identity()
+                        && documents_destination_clear(root, selected.as_ref())
+                })
+        })
+    };
+    write_rooted(documents, name.as_str(), report, Some(&guard))
+}
+
+/// Reuse the already reviewed fixed Legacy/Enhanced markers and native
+/// ancestor identity policy. The destination pin retains every ordinary
+/// physical ancestor; no game bytes, scan, launch, or compatibility claim.
+fn documents_destination_clear(root: &NativeRoot, selected: Option<&NativeRoot>) -> bool {
+    fn clear(root: &NativeRoot, selected: Option<&NativeRoot>) -> bool {
+        !selected.is_some_and(|game| game.identity() == root.identity())
+            && [
+                "GTA5.exe",
+                "GTA5_Enhanced.exe",
+                "x64a.rpf",
+                "update/update.rpf",
+            ]
+            .into_iter()
+            .all(|name| matches!(root.open_file(name), Ok(None)))
+    }
+    clear(root, selected)
+        && root
+            .path()
+            .ancestors()
+            .skip(1)
+            .all(|path| NativeRoot::open(path).is_ok_and(|ancestor| clear(&ancestor, selected)))
+}
+
+// Private exact rooted writer; the old visual chooser passes no additional
+// scope, the new typed Documents-only wrapper provides the closed guard.
+fn write_rooted(
+    root: &NativeRoot,
+    name: &str,
+    report: &ExportBytes,
+    documents_guard: Option<&dyn Fn(&NativeRoot) -> bool>,
+) -> ReportStatus {
+    // Existing file, case alias, traversal, reserved name, ADS, reparse or invalid
+    // parent is refused by the existing exact read-only path gate.
+    if documents_guard.is_some_and(|guard| !guard(root))
+        || !matches!(root.open_file(name), Ok(None))
+    {
+        return ReportStatus::Refused;
+    }
+    let Ok(directory) = open_parent(root) else {
         return ReportStatus::Refused;
     };
     let Some((volume, id)) = identity(&directory, true) else {
@@ -121,6 +218,7 @@ pub(crate) fn write_new(path: &Path, report: &ExportBytes) -> ReportStatus {
     if !root.identity().matches_native_parts(volume, id)
         || !case_insensitive(&directory)
         || !matches!(root.open_file(name), Ok(None))
+        || documents_guard.is_some_and(|guard| !guard(root))
     {
         return ReportStatus::Refused;
     }
@@ -191,7 +289,7 @@ pub(crate) fn write_new(path: &Path, report: &ExportBytes) -> ReportStatus {
         return ReportStatus::Uncertain;
     }
     drop(file);
-    verify_published(&root, &directory, name, file_identity, report, &mut check)
+    verify_published(root, &directory, name, file_identity, report, &mut check)
 }
 fn verify_published(
     root: &NativeRoot,
@@ -285,6 +383,53 @@ mod tests {
         );
         assert!(!folder.join("new.json").exists());
         fs::remove_dir(&junction).unwrap();
+
+        // Same proven writer, narrower explicit Documents scope. Synthetic
+        // private roots only; no real user Known Folder writes in Rust tests.
+        let docs = dir.join("documents-fixture");
+        fs::create_dir(&docs).unwrap();
+        let root = NativeRoot::open(&docs).unwrap();
+        let name = DocumentName::parse("owned-lab.json").unwrap();
+        let exact = || Some(docs.clone());
+        assert_eq!(
+            write_imported_documents_with_resolver(&root, &name, &report, None, &exact),
+            ReportStatus::Saved
+        );
+        assert_eq!(fs::read(docs.join(name.as_str())).unwrap(), report.bytes());
+        assert_eq!(
+            write_imported_documents_with_resolver(&root, &name, &report, None, &exact),
+            ReportStatus::Refused
+        );
+        let next = DocumentName::parse("other.json").unwrap();
+        let changed = std::cell::Cell::new(false);
+        let redirected = || {
+            if changed.replace(true) {
+                Some(folder.clone())
+            } else {
+                Some(docs.clone())
+            }
+        };
+        assert_eq!(
+            write_imported_documents_with_resolver(&root, &next, &report, None, &redirected),
+            ReportStatus::Refused
+        );
+        assert!(changed.get());
+        let selected = gge_installer::discovery::manual_candidate(&dir).unwrap();
+        assert_eq!(
+            write_imported_documents_with_resolver(&root, &next, &report, Some(&selected), &exact),
+            ReportStatus::Refused
+        );
+        fs::write(dir.join("GTA5.exe"), b"inert marker only").unwrap();
+        assert_eq!(
+            write_imported_documents_with_resolver(&root, &next, &report, None, &exact),
+            ReportStatus::Refused
+        );
+        assert_eq!(
+            fs::read(dir.join("GTA5.exe")).unwrap(),
+            b"inert marker only"
+        );
+        assert!(!docs.join(next.as_str()).exists());
+        assert_eq!(fs::read(docs.join(name.as_str())).unwrap(), report.bytes());
     }
     #[test]
     fn actual_post_create_stream_or_same_byte_name_replacement_is_uncertain_without_deletion() {

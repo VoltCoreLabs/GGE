@@ -132,21 +132,52 @@ public static class GgeModalIdentity {
     static bool ActiveChild(IntPtr hwnd,IntPtr modal,IntPtr owner,uint pid,string kind) {
         return Depth(hwnd,modal,owner,pid)&&Kind(hwnd)==kind&&IsWindowVisible(hwnd)&&IsWindowEnabled(hwnd);
     }
-    static bool ComboOwnsEdit(IntPtr combo,IntPtr edit,IntPtr modal,IntPtr owner,uint pid) {
-        if(!ActiveChild(combo,modal,owner,pid,"combo")||GetParent(edit)!=combo)return false;
-        var info=new ComboInfo{Size=(uint)Marshal.SizeOf<ComboInfo>()};
-        // Actual COMBOBOXINFO hwndItem, not inferred child ordinal or value.
-        return GetComboBoxInfo(combo,ref info)&&info.Combo==combo&&info.Item==edit&&
-            ActiveChild(edit,modal,owner,pid,"edit")&&GetParent(edit)==combo&&
-            ActiveChild(combo,modal,owner,pid,"combo");
+    public sealed class ComboObservation {
+        public IntPtr Inner {get;internal set;} public IntPtr Outer {get;internal set;}
+        public bool InnerExact {get;internal set;} public bool InnerVisible {get;internal set;} public bool InnerEnabled {get;internal set;} public bool DirectEditParent {get;internal set;}
+        public int InnerId {get;internal set;} public int OuterId {get;internal set;} public string OuterClass {get;internal set;}
+        public bool InfoQuery {get;internal set;} public bool InfoComboPresent {get;internal set;} public bool InfoItemPresent {get;internal set;}
+        public bool InfoComboExact {get;internal set;} public bool InfoItemExact {get;internal set;} public bool InfoPositive {get;internal set;}
+        public bool OuterExact {get;internal set;} public bool OuterVisible {get;internal set;} public bool OuterEnabled {get;internal set;} public bool DirectInnerParent {get;internal set;}
+        public bool OuterComboQuery {get;internal set;} public bool OuterEditQuery {get;internal set;} public bool OuterComboExact {get;internal set;} public bool OuterEditExact {get;internal set;} public bool OuterPositive {get;internal set;}
     }
-    static bool OuterOwnsCombo(IntPtr outer,IntPtr combo,IntPtr modal,IntPtr owner,uint pid) {
-        if(!ActiveChild(outer,modal,owner,pid,"comboex")||GetParent(combo)!=outer)return false;
-        // CBEM_GETCOMBOCONTROL returns HWND only, no text/value or pointer buffer.
-        UIntPtr result;
-        return QueryMessage(outer,0x406,UIntPtr.Zero,IntPtr.Zero,QueryFlags,500,out result)!=IntPtr.Zero&&
-            result.ToUInt64()==unchecked((ulong)combo.ToInt64())&&GetParent(combo)==outer&&
-            ActiveChild(outer,modal,owner,pid,"comboex")&&ActiveChild(combo,modal,owner,pid,"combo");
+    static ComboObservation ObserveCombo(IntPtr combo,IntPtr edit,IntPtr modal,IntPtr owner,uint pid) {
+        var r=new ComboObservation{Inner=combo,InnerId=-1,OuterId=-1,OuterClass="unavailable"};
+        var inner=Child(combo,modal,owner,pid);
+        r.InnerId=inner.Id;r.InnerExact=inner.Exact&&inner.Class=="combo"&&Depth(combo,modal,owner,pid);
+        r.InnerVisible=inner.Visible;r.InnerEnabled=inner.Enabled;
+        r.DirectEditParent=r.InnerExact&&Depth(edit,modal,owner,pid)&&GetParent(edit)==combo;
+        if(!r.DirectEditParent)return r;
+        // Split every native predicate so a refusal has an observed cause.
+        // GetComboBoxInfo's actual hwndItem is not a guessed dialog ID.
+        var info=new ComboInfo{Size=(uint)Marshal.SizeOf<ComboInfo>()};
+        r.InfoQuery=GetComboBoxInfo(combo,ref info);
+        r.InfoComboPresent=r.InfoQuery&&info.Combo!=IntPtr.Zero;r.InfoItemPresent=r.InfoQuery&&info.Item!=IntPtr.Zero;
+        r.InfoComboExact=r.InfoQuery&&info.Combo==combo;r.InfoItemExact=r.InfoQuery&&info.Item==edit;
+        r.InfoPositive=r.InfoComboExact&&r.InfoItemExact&&ActiveChild(edit,modal,owner,pid,"edit")&&GetParent(edit)==combo&&ActiveChild(combo,modal,owner,pid,"combo");
+
+        var outer=GetParent(combo);r.Outer=outer;
+        if(outer==modal){r.OuterClass="dialog";return r;}
+        var outside=Child(outer,modal,owner,pid);r.OuterId=outside.Id;r.OuterClass=outside.Class;
+        r.OuterExact=outside.Exact&&outside.Class=="comboex"&&Depth(outer,modal,owner,pid);
+        r.OuterVisible=outside.Visible;r.OuterEnabled=outside.Enabled;
+        r.DirectInnerParent=r.OuterExact&&GetParent(combo)==outer;
+        if(!r.DirectInnerParent||!r.OuterVisible||!r.OuterEnabled)return r;
+        // Modern ComboBoxEx exposes its actual child combo AND edit through
+        // these documented read-only HWND-returning messages. They carry
+        // zero parameters, no remote pointer buffer, no text or value.
+        // https://learn.microsoft.com/en-us/windows/win32/controls/cbem-getcombocontrol
+        // https://learn.microsoft.com/en-us/windows/win32/controls/cbem-geteditcontrol
+        UIntPtr comboResult,editResult;
+        r.OuterComboQuery=QueryMessage(outer,0x406,UIntPtr.Zero,IntPtr.Zero,QueryFlags,500,out comboResult)!=IntPtr.Zero;
+        r.OuterComboExact=r.OuterComboQuery&&comboResult.ToUInt64()==unchecked((ulong)combo.ToInt64());
+        if(!ActiveChild(outer,modal,owner,pid,"comboex")||GetParent(combo)!=outer||GetParent(edit)!=combo)return r;
+        r.OuterEditQuery=QueryMessage(outer,0x407,UIntPtr.Zero,IntPtr.Zero,QueryFlags,500,out editResult)!=IntPtr.Zero;
+        r.OuterEditExact=r.OuterEditQuery&&editResult.ToUInt64()==unchecked((ulong)edit.ToInt64());
+        r.OuterPositive=r.OuterComboExact&&r.OuterEditExact&&ActiveChild(outer,modal,owner,pid,"comboex")&&
+            ActiveChild(combo,modal,owner,pid,"combo")&&ActiveChild(edit,modal,owner,pid,"edit")&&
+            GetParent(combo)==outer&&GetParent(edit)==combo;
+        return r;
     }
     static bool FilenameCaption(string caption) {
         switch(caption) {
@@ -156,14 +187,17 @@ public static class GgeModalIdentity {
         }
     }
     public sealed class NativeEditObservation {
-        public IntPtr Edit {get;internal set;} public IntPtr TabTarget {get;internal set;} public IntPtr Label {get;internal set;}
+        public IntPtr Edit {get;internal set;} public IntPtr TabTarget {get;internal set;} public IntPtr Label {get;internal set;} public IntPtr ForwardTarget {get;internal set;}
+        public ComboObservation Relation {get;internal set;}
         public int EditId {get;internal set;} public int ParentId {get;internal set;} public int TargetId {get;internal set;} public int LabelId {get;internal set;}
         public string ParentClass {get;internal set;} public string TargetClass {get;internal set;}
         public bool Active {get;internal set;} public bool WritableOrdinary {get;internal set;} public bool ComboRelation {get;internal set;} public bool OuterRelation {get;internal set;}
         public bool TabStopExact {get;internal set;} public bool StaticLabelExact {get;internal set;} public bool ExpectedFilenameCaption {get;internal set;} public bool ForwardTabExact {get;internal set;} public bool Positive {get;internal set;}
+        public bool TargetHasTabStop {get;internal set;} public bool ForwardToTarget {get;internal set;} public bool ForwardToInner {get;internal set;} public bool ForwardToEdit {get;internal set;} public string LabelSearch {get;internal set;}
     }
     static NativeEditObservation ObserveEdit(IntPtr edit,IntPtr modal,IntPtr owner,uint pid) {
-        var r=new NativeEditObservation{Edit=edit,EditId=-1,ParentId=-1,TargetId=-1,LabelId=-1,ParentClass="unavailable",TargetClass="unavailable"};
+        var r=new NativeEditObservation{Edit=edit,EditId=-1,ParentId=-1,TargetId=-1,LabelId=-1,ParentClass="unavailable",TargetClass="unavailable",LabelSearch="not-admitted",
+            Relation=new ComboObservation{InnerId=-1,OuterId=-1,OuterClass="unavailable"}};
         var meta=Child(edit,modal,owner,pid);r.EditId=meta.Id;r.ParentId=meta.ParentId;r.ParentClass=meta.ParentClass;
         r.Active=ActiveChild(edit,modal,owner,pid,"edit");
         uint editStyle;
@@ -171,44 +205,61 @@ public static class GgeModalIdentity {
         if(!r.WritableOrdinary)return r;
         var parent=GetParent(edit);var target=edit;
         if(parent!=modal&&Kind(parent)=="combo") {
-            r.ComboRelation=ComboOwnsEdit(parent,edit,modal,owner,pid);if(!r.ComboRelation)return r;
-            target=parent;var outer=GetParent(parent);
-            if(outer!=modal&&Kind(outer)=="comboex"){
-                r.OuterRelation=OuterOwnsCombo(outer,parent,modal,owner,pid);if(!r.OuterRelation)return r;
-                target=outer;
+            r.Relation=ObserveCombo(parent,edit,modal,owner,pid);
+            r.ComboRelation=r.Relation.InfoPositive;r.OuterRelation=r.Relation.OuterPositive;
+            // An actual ComboBoxEx must affirm BOTH exact native children.
+            // No historic ID, ordinal, or sole-edit inference is accepted.
+            if(r.Relation.OuterClass=="comboex"){
+                if(!r.OuterRelation){r.LabelSearch="outer-relation-unproved";return r;}
+                target=r.Relation.Outer;
+            }else{
+                if(!r.ComboRelation){r.LabelSearch="combo-relation-unproved";return r;}
+                target=parent;
             }
-        }else if(parent!=modal&&Kind(parent)=="comboex"){return r;} // no inferred Edit relationship
+        }else if(parent!=modal&&Kind(parent)=="comboex"){r.LabelSearch="direct-outer-edit-unproved";return r;}
         r.TabTarget=target;var targetMeta=Child(target,modal,owner,pid);
         r.TargetId=targetMeta.Id;r.TargetClass=targetMeta.Class;
         uint targetStyle;
-        r.TabStopExact=targetMeta.Exact&&targetMeta.Visible&&targetMeta.Enabled&&Style(target,out targetStyle)&&(targetStyle&TabStop)!=0;
-        if(!r.TabStopExact)return r;
+        r.TargetHasTabStop=Style(target,out targetStyle)&&(targetStyle&TabStop)!=0;
+        if(!targetMeta.Exact||!targetMeta.Visible||!targetMeta.Enabled){r.LabelSearch="target-inactive";return r;}
         var labelParent=GetParent(target);
-        if(labelParent!=modal&&!Depth(labelParent,modal,owner,pid))return r;
+        if(labelParent!=modal&&!Depth(labelParent,modal,owner,pid)){r.LabelSearch="parent-unproved";return r;}
         var sibling=target;var seen=new HashSet<IntPtr>{target};
         for(int i=0;i<128;++i){
             sibling=GetWindow(sibling,3); // GW_HWNDPREV, documented reverse label lookup
-            if(sibling==IntPtr.Zero||!seen.Add(sibling)||!Depth(sibling,modal,owner,pid)||GetParent(sibling)!=labelParent)return r;
+            if(sibling==IntPtr.Zero||!seen.Add(sibling)||!Depth(sibling,modal,owner,pid)||GetParent(sibling)!=labelParent){r.LabelSearch="sibling-end-or-changed";return r;}
             if(Kind(sibling)=="static"){
-                r.Label=sibling;var labelMeta=Child(sibling,modal,owner,pid);r.LabelId=labelMeta.Id;
+                r.LabelSearch="static";r.Label=sibling;var labelMeta=Child(sibling,modal,owner,pid);r.LabelId=labelMeta.Id;
                 r.StaticLabelExact=labelMeta.Exact&&labelMeta.Visible&&GetParent(sibling)==labelParent;
                 r.ExpectedFilenameCaption=r.StaticLabelExact&&FilenameCaption(Caption(sibling,modal,owner,pid,"static"));
                 if(!r.ExpectedFilenameCaption)return r;
-                // The known Static must lead to this exact verified tab target.
-                var next=GetNextDlgTabItem(labelParent,sibling,false);
-                r.ForwardTabExact=next==target&&Depth(next,modal,owner,pid)&&GetParent(target)==labelParent;
+                // The known Static must lead to the actual verified control.
+                // GetNextDlgTabItem can descend WS_EX_CONTROLPARENT; allow an
+                // exact inner Combo/Edit only when the above HWND-returning
+                // native relation proved it, never a generic tab ordinal.
+                var next=GetNextDlgTabItem(labelParent,sibling,false);r.ForwardTarget=next;
+                r.ForwardToTarget=next==target;
+                r.ForwardToInner=r.OuterRelation&&next==parent;
+                r.ForwardToEdit=r.OuterRelation&&next==edit;
+                uint nextStyle;
+                r.TabStopExact=Depth(next,modal,owner,pid)&&IsWindowVisible(next)&&IsWindowEnabled(next)&&Style(next,out nextStyle)&&(nextStyle&TabStop)!=0;
+                r.ForwardTabExact=(r.ForwardToTarget||r.ForwardToInner||r.ForwardToEdit)&&r.TabStopExact&&GetParent(target)==labelParent;
                 if(!r.ForwardTabExact)return r;
-                if(!ActiveChild(edit,modal,owner,pid,"edit")||!Style(edit,out editStyle)||(editStyle&(EditReadOnly|EditPassword|EditMultiline))!=0||
-                    (r.ComboRelation&&!ComboOwnsEdit(parent,edit,modal,owner,pid))||
-                    (r.OuterRelation&&!OuterOwnsCombo(target,parent,modal,owner,pid)))return r;
-                r.Positive=Depth(target,modal,owner,pid)&&Depth(sibling,modal,owner,pid)&&
+                if(!ActiveChild(edit,modal,owner,pid,"edit")||!Style(edit,out editStyle)||(editStyle&(EditReadOnly|EditPassword|EditMultiline))!=0)return r;
+                if(r.OuterRelation||r.ComboRelation){
+                    var again=ObserveCombo(parent,edit,modal,owner,pid);
+                    if(again.Inner!=r.Relation.Inner||again.Outer!=r.Relation.Outer||again.InnerId!=r.Relation.InnerId||again.OuterId!=r.Relation.OuterId||
+                        (r.OuterRelation?!again.OuterPositive:!again.InfoPositive))return r;
+                }
+                r.Positive=Depth(target,modal,owner,pid)&&Depth(sibling,modal,owner,pid)&&Depth(next,modal,owner,pid)&&
                     GetParent(sibling)==labelParent&&GetParent(target)==labelParent&&
-                    GetNextDlgTabItem(labelParent,sibling,false)==target&&FilenameCaption(Caption(sibling,modal,owner,pid,"static"));
+                    GetNextDlgTabItem(labelParent,sibling,false)==next&&IsWindowVisible(next)&&IsWindowEnabled(next)&&
+                    Style(next,out nextStyle)&&(nextStyle&TabStop)!=0&&FilenameCaption(Caption(sibling,modal,owner,pid,"static"));
                 return r;
             }
-            uint siblingStyle;if(!Style(sibling,out siblingStyle)||(siblingStyle&(Group|TabStop))==(Group|TabStop))return r;
+            uint siblingStyle;if(!Style(sibling,out siblingStyle)||(siblingStyle&(Group|TabStop))==(Group|TabStop)){r.LabelSearch="group-or-unproved-style";return r;}
         }
-        return r;
+        r.LabelSearch="bounded-stop";return r;
     }
     public sealed class NativeFilenameObservation {
         public int Visited {get;internal set;} public int EditCount {get;internal set;} public int Visible {get;internal set;} public int ComboCount {get;internal set;} public int ComboExCount {get;internal set;} public int StaticCount {get;internal set;} public int DirectUiCount {get;internal set;} public bool Complete {get;internal set;}
@@ -453,7 +504,9 @@ function Observe-NativeFilename([string]$phase) {
     foreach($edit in $actual.Edits){
         # IDs, classes and closed relationship booleans only. No raw captions,
         # HWNDs, filename Edit values, paths or items are ever emitted.
-        Write-Host "MODAL_NATIVE_EDIT phase=$phase editId=$($edit.EditId) parentId=$($edit.ParentId) parentClass=$($edit.ParentClass) tabTargetId=$($edit.TargetId) tabTargetClass=$($edit.TargetClass) labelId=$($edit.LabelId) active=$($edit.Active) writableOrdinary=$($edit.WritableOrdinary) comboRelation=$($edit.ComboRelation) outerRelation=$($edit.OuterRelation) tabStopExact=$($edit.TabStopExact) staticLabelExact=$($edit.StaticLabelExact) expectedFilenameCaption=$($edit.ExpectedFilenameCaption) forwardTabExact=$($edit.ForwardTabExact) positive=$($edit.Positive)"
+        $relation=$edit.Relation
+        Write-Host "MODAL_NATIVE_COMBO phase=$phase editId=$($edit.EditId) innerId=$($relation.InnerId) innerExact=$($relation.InnerExact) innerVisible=$($relation.InnerVisible) innerEnabled=$($relation.InnerEnabled) directEditParent=$($relation.DirectEditParent) infoQuery=$($relation.InfoQuery) infoComboPresent=$($relation.InfoComboPresent) infoItemPresent=$($relation.InfoItemPresent) infoComboExact=$($relation.InfoComboExact) infoItemExact=$($relation.InfoItemExact) infoPositive=$($relation.InfoPositive) outerId=$($relation.OuterId) outerClass=$($relation.OuterClass) outerExact=$($relation.OuterExact) outerVisible=$($relation.OuterVisible) outerEnabled=$($relation.OuterEnabled) directInnerParent=$($relation.DirectInnerParent) outerComboQuery=$($relation.OuterComboQuery) outerEditQuery=$($relation.OuterEditQuery) outerComboExact=$($relation.OuterComboExact) outerEditExact=$($relation.OuterEditExact) outerPositive=$($relation.OuterPositive)"
+        Write-Host "MODAL_NATIVE_EDIT phase=$phase editId=$($edit.EditId) parentId=$($edit.ParentId) parentClass=$($edit.ParentClass) tabTargetId=$($edit.TargetId) tabTargetClass=$($edit.TargetClass) labelId=$($edit.LabelId) active=$($edit.Active) writableOrdinary=$($edit.WritableOrdinary) comboRelation=$($edit.ComboRelation) outerRelation=$($edit.OuterRelation) targetHasTabStop=$($edit.TargetHasTabStop) tabStopExact=$($edit.TabStopExact) labelSearch=$($edit.LabelSearch) staticLabelExact=$($edit.StaticLabelExact) expectedFilenameCaption=$($edit.ExpectedFilenameCaption) forwardToTarget=$($edit.ForwardToTarget) forwardToInner=$($edit.ForwardToInner) forwardToEdit=$($edit.ForwardToEdit) forwardTabExact=$($edit.ForwardTabExact) positive=$($edit.Positive)"
     }
     Assert-Modal
     Write-Host "MODAL_NATIVE_FILENAME phase=$phase complete=$($actual.Complete) visited=$($actual.Visited) nativeEdits=$($actual.EditCount) visible=$($actual.Visible) combos=$($actual.ComboCount) comboEx=$($actual.ComboExCount) static=$($actual.StaticCount) directUi=$($actual.DirectUiCount) positive=$($actual.Positive.Count)"
@@ -489,8 +542,11 @@ try{
     $nativeButtonAfter=Observe-NativeAffirmative
     $sameNativeFilename=$nativeBefore.Complete -and $nativeAfter.Complete -and $nativeBefore.Positive.Count -eq 1 -and $nativeAfter.Positive.Count -eq 1 -and
         $nativeBefore.Positive[0].Edit -eq $nativeAfter.Positive[0].Edit -and $nativeBefore.Positive[0].TabTarget -eq $nativeAfter.Positive[0].TabTarget -and
-        $nativeBefore.Positive[0].Label -eq $nativeAfter.Positive[0].Label -and $nativeBefore.Positive[0].EditId -eq $nativeAfter.Positive[0].EditId -and
-        $nativeBefore.Positive[0].TargetId -eq $nativeAfter.Positive[0].TargetId -and $nativeBefore.Positive[0].LabelId -eq $nativeAfter.Positive[0].LabelId
+        $nativeBefore.Positive[0].Label -eq $nativeAfter.Positive[0].Label -and $nativeBefore.Positive[0].ForwardTarget -eq $nativeAfter.Positive[0].ForwardTarget -and
+        $nativeBefore.Positive[0].EditId -eq $nativeAfter.Positive[0].EditId -and $nativeBefore.Positive[0].TargetId -eq $nativeAfter.Positive[0].TargetId -and
+        $nativeBefore.Positive[0].LabelId -eq $nativeAfter.Positive[0].LabelId -and
+        $nativeBefore.Positive[0].Relation.Inner -eq $nativeAfter.Positive[0].Relation.Inner -and $nativeBefore.Positive[0].Relation.Outer -eq $nativeAfter.Positive[0].Relation.Outer -and
+        $nativeBefore.Positive[0].Relation.InnerId -eq $nativeAfter.Positive[0].Relation.InnerId -and $nativeBefore.Positive[0].Relation.OuterId -eq $nativeAfter.Positive[0].Relation.OuterId
     $sameNativeButton=$nativeButtonBefore.Positive -and $nativeButtonAfter.Positive -and $nativeButtonBefore.Hwnd -eq $nativeButtonAfter.Hwnd
     Assert-Modal
     Write-Host "MODAL_NATIVE_IDENTITY affirmativePositive=$sameNativeButton filenamePositive=$sameNativeFilename diagnosticOnly=True"

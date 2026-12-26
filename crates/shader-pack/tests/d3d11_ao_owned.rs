@@ -102,9 +102,12 @@ fn fxc() -> PathBuf {
     found.pop().expect("x64 SDK FXC missing").1
 }
 fn build(out: &Path, fxc: &Path, source: &Path) {
+    build_layout(out, fxc, source, "build-ao-owned-lab");
+}
+fn build_layout(out: &Path, fxc: &Path, source: &Path, command: &str) {
     let r = bounded(
         Command::new(env!("CARGO_BIN_EXE_gge-shader-pack"))
-            .args(["build-ao-owned-lab", "--fxc"])
+            .args([command, "--fxc"])
             .arg(fxc)
             .arg("--shaders")
             .arg(source)
@@ -860,6 +863,25 @@ fn actual_ao_fxcs_reflection_and_owned_d32_motion_warp_all_quality() {
         &["OriginalColor", "OwnedAmbient", "ResolvedAo"],
         &["Composite"],
     );
+    // Actual SDK FXC offline entry point for the additional runtime layout.
+    // The existing three verified programs must stay byte-identical.
+    let runtime_dir = scratch.path().join("runtime");
+    build_layout(&runtime_dir, &fxc, &root.join("ao"), "build-ao-runtime-lab");
+    let runtime_pack = gge_shader_pack::verify_ao_runtime_bundle(&runtime_dir).unwrap();
+    assert!(
+        runtime_pack.reconstruct == pack.reconstruct
+            && runtime_pack.temporal == pack.temporal
+            && runtime_pack.composite == pack.composite
+    );
+    assert!(gge_shader_pack::verify_ao_owned_bundle(&runtime_dir).is_err());
+    assert!(gge_shader_pack::verify_ao_runtime_bundle(&a).is_err());
+    let verified = bounded(
+        Command::new(env!("CARGO_BIN_EXE_gge-shader-pack"))
+            .args(["verify-ao-runtime-lab", "--bundle"])
+            .arg(&runtime_dir),
+        "AO runtime bundle offline verify",
+    );
+    assert!(verified.status.success());
     let surface = verify_surface_motion_bundle(&root.join("scene/surface-sm5")).unwrap();
     for q in [Quality::Low, Quality::Balanced, Quality::High] {
         exercise(&pack, &surface, q, &a, &manifest).unwrap();

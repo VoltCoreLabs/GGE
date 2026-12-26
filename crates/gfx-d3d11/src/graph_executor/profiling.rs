@@ -49,7 +49,8 @@ impl Kind {
             // to the old exposure/preview/HUD four-stage schedule.
             PassRecipe::Fullscreen(_)
             | PassRecipe::Compute(_)
-            | PassRecipe::DisplayColorGrade(_) => Self::Unattributed,
+            | PassRecipe::DisplayColorGrade(_)
+            | PassRecipe::DisplayColorLut(_) => Self::Unattributed,
             PassRecipe::ReflectionGeometry(_) | PassRecipe::ContactGeometry(_) => {
                 Self::SingleGeometry
             }

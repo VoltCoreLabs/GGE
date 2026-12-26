@@ -1847,3 +1847,6 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
 
 #[path = "graph_executor/color_grade.rs"]
 mod color_grade;
+
+#[path = "graph_executor/color_lut.rs"]
+mod color_lut;

@@ -16,6 +16,7 @@ pub(super) enum Kind {
     Unattributed,
     HierarchyTrace,
     HierarchyGather,
+    LayeredColor,
     SingleGeometry,
     JointGeometry,
     JointStage(JointDiffuseStage),
@@ -33,6 +34,10 @@ impl Kind {
             PassRecipe::AmbientOcclusionGather(_) => key(2, 0),
             PassRecipe::AmbientOcclusionResolve(_) => key(2, 1),
             PassRecipe::AmbientOcclusionComposite(_) => key(2, 2),
+            PassRecipe::LayeredAmbientComposite(_)
+            | PassRecipe::LayeredDiffuseComposite(_)
+            | PassRecipe::LayeredReflectionTrace(_)
+            | PassRecipe::LayeredReflectionComposite(_) => Self::LayeredColor,
             PassRecipe::ReflectionTrace(_) => key(5, 0),
             PassRecipe::ReflectionHierarchyTrace(_) => Self::HierarchyTrace,
             PassRecipe::ReflectionResolve(_) => key(5, 1),
@@ -52,7 +57,10 @@ impl Kind {
             // to the old exposure/preview/HUD four-stage schedule.
             // Bloom is new independent owned work, not one of the old G01
             // exposure/preview/HUD marker ordinals.
-            PassRecipe::Fullscreen(_)
+            // The one shared producer is aggregate work, never charged to a
+            // single AO/SSR or joint diffuse lane by assumption.
+            PassRecipe::SharedSurfaceGeometry(_)
+            | PassRecipe::Fullscreen(_)
             | PassRecipe::Compute(_)
             | PassRecipe::DisplayColorGrade(_)
             | PassRecipe::DisplayColorLut(_)
@@ -60,7 +68,13 @@ impl Kind {
             | PassRecipe::DepthHierarchyReduce(_)
             | PassRecipe::AmbientOcclusionReducedGather(_)
             | PassRecipe::AmbientOcclusionUpsample(_)
-            | PassRecipe::Bloom(_) => Self::Unattributed,
+            | PassRecipe::Bloom(_)
+            // Excluded from profile_keys during graph attachment, so
+            // schedule registration refuses these before any queries.
+            | PassRecipe::ToneLinearNeutral(_)
+            | PassRecipe::ToneLinearAuto(_)
+            | PassRecipe::LinearEncode(_)
+            | PassRecipe::LinearHudEncode(_) => Self::Unattributed,
             PassRecipe::ReflectionGeometry(_) | PassRecipe::ContactGeometry(_) => {
                 Self::SingleGeometry
             }
@@ -222,6 +236,9 @@ impl<'ctx> GraphProfiler<'ctx> {
                     return Err(ProfileError::UnsupportedRecipe(id, p.id()));
                 }
                 if kind == Kind::HierarchyGather {
+                    return Err(ProfileError::UnsupportedRecipe(id, p.id()));
+                }
+                if kind == Kind::LayeredColor {
                     return Err(ProfileError::UnsupportedRecipe(id, p.id()));
                 }
                 let kind = if let Some(coverage) = coverage.as_mut() {
@@ -574,6 +591,7 @@ impl SelectedCoverage {
             }
             Kind::HierarchyTrace => Kind::HierarchyTrace, // rejected before classification
             Kind::HierarchyGather => Kind::HierarchyGather, // rejected before classification
+            Kind::LayeredColor => Kind::LayeredColor,     // rejected before classification
             Kind::Unattributed => {
                 self.generic += 1;
                 Kind::Unattributed

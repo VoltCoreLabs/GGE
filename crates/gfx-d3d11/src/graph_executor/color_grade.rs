@@ -188,6 +188,7 @@ pub(super) fn check_recipe<'a>(
     plan: &CheckedExecutionPlan,
     pass: &PlannedPass,
     r: ColorGradeRecipe<'a>,
+    recipes: &[PassRecipe<'a>],
 ) -> Result<(ComputeRecipe<'a>, [u32; 3]), GraphError> {
     let error = GraphError::InvalidRecipe(plan.id(), pass.id());
     let [original, out] = pass.ports() else {
@@ -210,7 +211,11 @@ pub(super) fn check_recipe<'a>(
             .find(|r| r.resource.id == p.id)
             .map(|r| r.resource.storage);
         let ok_storage = match role {
-            PortRole::Read => matches!(storage, Some(Storage::Input { .. })),
+            PortRole::Read => {
+                matches!(storage, Some(Storage::Input { .. }))
+                    || (matches!(storage, Some(Storage::Transient | Storage::Retained))
+                        && super::g01_linear_display::tone_writer(plan, p.id, recipes).is_some())
+            }
             PortRole::Write => matches!(storage, Some(Storage::Transient | Storage::Retained)),
         };
         if p.role != role

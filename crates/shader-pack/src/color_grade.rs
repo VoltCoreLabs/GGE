@@ -73,6 +73,18 @@ impl Controls {
     pub fn parameters(self) -> ([f32; 3], f32, f32) {
         (self.gains, self.saturation, self.contrast)
     }
+    /// Encode controls for a planned closed graph whose actual current
+    /// ToneLinear writer will be checked natively. This is bytes ONLY, not
+    /// Evidence of a produced source or an accepted frame. Neutral is Original.
+    pub fn planned_wire(self, extent: [u32; 2]) -> Result<Option<[u8; CONSTANT_BYTES]>, Refusal> {
+        if self.is_neutral() {
+            return Ok(None);
+        }
+        if !extent_valid(extent) {
+            return Err(Refusal::Extent);
+        }
+        Ok(Some(encode_wire(self, extent)))
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Work {
@@ -91,28 +103,30 @@ impl Work {
         self.controls
     }
     pub fn wire(self) -> [u8; CONSTANT_BYTES] {
-        let ([r, g, b], s, c) = self.controls.parameters();
-        let [w, h] = self.source.extent;
-        let words = [
-            r.to_bits(),
-            g.to_bits(),
-            b.to_bits(),
-            s.to_bits(),
-            c.to_bits(),
-            0,
-            0,
-            0,
-            w,
-            h,
-            0,
-            0,
-        ];
-        let mut bytes = [0; CONSTANT_BYTES];
-        for (out, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
-            out.copy_from_slice(&word.to_le_bytes());
-        }
-        bytes
+        encode_wire(self.controls, self.source.extent)
     }
+}
+fn encode_wire(controls: Controls, [w, h]: [u32; 2]) -> [u8; CONSTANT_BYTES] {
+    let ([r, g, b], s, c) = controls.parameters();
+    let words = [
+        r.to_bits(),
+        g.to_bits(),
+        b.to_bits(),
+        s.to_bits(),
+        c.to_bits(),
+        0,
+        0,
+        0,
+        w,
+        h,
+        0,
+        0,
+    ];
+    let mut bytes = [0; CONSTANT_BYTES];
+    for (out, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        out.copy_from_slice(&word.to_le_bytes());
+    }
+    bytes
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
@@ -243,6 +257,9 @@ mod tests {
         else {
             panic!()
         };
+        assert_eq!(p.planned_wire(source.extent).unwrap(), Some(work.wire()));
+        assert_eq!(Controls::NEUTRAL.planned_wire(source.extent).unwrap(), None);
+        assert_eq!(p.planned_wire([0, 9]), Err(Refusal::Extent));
         let words: [u32; 12] = std::array::from_fn(|i| {
             u32::from_le_bytes(work.wire()[4 * i..4 * i + 4].try_into().unwrap())
         });

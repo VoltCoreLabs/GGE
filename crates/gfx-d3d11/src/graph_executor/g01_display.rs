@@ -42,7 +42,7 @@ fn qualified_fullscreen(r: GraphicsRecipe<'_>) -> bool {
 // Check the actual current next-meter writer and its actual histogram writer.
 // A previous meter, separate valid histogram/resolve from another HDR source,
 // or a generic compatible float texture never becomes this preview authority.
-fn meter_source(
+pub(super) fn meter_source(
     plan: &CheckedExecutionPlan,
     meter: ResourceId,
     recipes: &[PassRecipe<'_>],

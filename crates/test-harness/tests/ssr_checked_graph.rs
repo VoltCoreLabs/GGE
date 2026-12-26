@@ -423,7 +423,10 @@ fn compute(
     cs.unwrap()
 }
 fn geo_shader(device: &ID3D11Device) -> ID3D11PixelShader {
-    let bytes = compile_native(GEOMETRY, s!("PSOwnedGeometry"), s!("ps_5_0"));
+    geo_shader_source(device, GEOMETRY)
+}
+fn geo_shader_source(device: &ID3D11Device, source: &str) -> ID3D11PixelShader {
+    let bytes = compile_native(source, s!("PSOwnedGeometry"), s!("ps_5_0"));
     let (r, desc) = reflection(&bytes);
     assert_eq!(
         (
@@ -620,6 +623,17 @@ fn bindings<'a>(
     ts: [Ticket; 14],
     current: usize,
 ) -> Vec<NativeBinding<'a>> {
+    bindings_with_extra(plan, epoch, submission, base, ts, current, &[])
+}
+fn bindings_with_extra<'a>(
+    plan: &CheckedExecutionPlan,
+    epoch: GraphEpoch,
+    submission: u64,
+    base: &'a Input,
+    ts: [Ticket; 14],
+    current: usize,
+    extra: &[(ResourceId, Ticket)],
+) -> Vec<NativeBinding<'a>> {
     let previous = 1 - current;
     plan.resources()
         .iter()
@@ -698,7 +712,16 @@ fn bindings<'a>(
                         ticket: ts[4 + previous],
                     },
                 ),
-                _ => panic!(),
+                _ => (
+                    None,
+                    Source::Arena {
+                        ticket: extra
+                            .iter()
+                            .find(|pair| pair.0 == p.resource.id)
+                            .expect("exact extra owned resource")
+                            .1,
+                    },
+                ),
             };
             NativeBinding {
                 id: p.resource.id,
@@ -1367,3 +1390,6 @@ fn run_ssr_profile(profiled: bool) {
         p.finish();
     }
 }
+
+#[path = "ssr_checked_graph/hierarchy.rs"]
+mod hierarchy;

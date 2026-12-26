@@ -969,6 +969,84 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::SsrHierarchyOwnedLab => {
+            let program = "ssr_hierarchy_trace_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs: Vec<_> = [
+                ("native_forward_d32_depth", "R32_FLOAT"),
+                ("world_normal_valid", f),
+                ("owned_material_roughness_reflectivity_valid", f),
+                ("owned_unreflected_linear_rgb_alpha", f),
+                ("current_range2", f),
+                ("current_range4", f),
+                ("current_range8", f),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (name, format))| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("projection_near_far_tan_xy", "FLOAT4", 0),
+                ("trace_distance_thickness_strength_reserved", "FLOAT4", 16),
+                ("extent_coarse_refinement", "UINT4", 32),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = [
+                "fresh_reflection_rgb_confidence",
+                "current_hit_texel_metric_z_valid",
+                "omitted_ray_loads_hierarchy_probes_actual_ray_loads_zero",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, name)| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            (
+                "gge.reference.owned-ssr-hierarchy",
+                inputs,
+                outputs,
+                vec![
+                    "compute_b0_48_bytes_t0_to_6_u0_to_2_8x8",
+                    "same_current_forward_d32_and_sealed_three_level_metric_ranges",
+                    "discrete_exact_per_candidate_projection_strict_front_negative_only",
+                    "fallback_original_depth_loads_and_five_refinement",
+                    "cold_only_no_mixed_warm_history_no_inferred_sky",
+                    "actual_load_counts_not_gpu_time",
+                ],
+                "compute_no_viewport",
+                "forward_metric_discrete_reflection",
+                0,
+                0,
+            )
+        }
         Layout::SsrOwnedLab => {
             let trace = "ssr_trace_cs";
             let resolve = "ssr_temporal_cs";
@@ -1606,6 +1684,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::AoOwnedLab
                     | Layout::DepthHierarchyOwnedLab
                     | Layout::SsrOwnedLab
+                    | Layout::SsrHierarchyOwnedLab
                     | Layout::DiffuseOwnedLab
                     | Layout::ContactOwnedLab
                     | Layout::WeatherLightLab
@@ -1699,7 +1778,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 applicability: "owned_lab_bounded_diffuse_taps_plus_three_visibility_probes".into(),
                 levels: vec!["low_8".into(), "balanced_16".into(), "high_32".into()],
             }
-        } else if matches!(layout, Layout::SsrOwnedLab) {
+        } else if matches!(layout, Layout::SsrOwnedLab | Layout::SsrHierarchyOwnedLab) {
             Quality {
                 applicability: "owned_lab_bounded_coarse_steps_plus_five_refinement".into(),
                 levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],

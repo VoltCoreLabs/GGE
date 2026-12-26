@@ -61,6 +61,8 @@ pub enum Domain {
     ReflectionHit,
     /// SSR history weight, prior receiver pixel XY and rejection reason.
     ReflectionDiagnostic,
+    /// Actual hierarchical SSR omitted/probed/loaded counts; internal only.
+    ReflectionTraceCounts,
     /// Explicit nonnegative direct-only HDR source, W=1 validity.
     DirectDiffuseRadiance,
     /// Owned diffuse albedo RGB and W=1 validity, paired with geometry.
@@ -199,6 +201,7 @@ impl Shape {
                 | Domain::ReflectionSignal
                 | Domain::ReflectionHit
                 | Domain::ReflectionDiagnostic
+                | Domain::ReflectionTraceCounts
         )
     }
     pub const fn is_gi_domain(self) -> bool {
@@ -652,7 +655,7 @@ pub fn compile(
                         | Storage::PreviousHistory { .. }
                         | Storage::NextHistory
                 ),
-                Domain::ReflectionDiagnostic => {
+                Domain::ReflectionDiagnostic | Domain::ReflectionTraceCounts => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

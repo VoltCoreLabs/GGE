@@ -31,9 +31,14 @@ use windows::{
 
 mod cloud_temporal;
 mod depth_hierarchy;
+mod ssr_hierarchy;
 pub use depth_hierarchy::{
     DEPTH_HIERARCHY_CONSTANT_BYTES, DepthHierarchyConstants, DepthHierarchyControlError,
     DepthHierarchyRecipe,
+};
+pub use ssr_hierarchy::{
+    SsrHierarchyConstants, SsrHierarchyError, SsrHierarchyQuality, SsrHierarchyRecipe,
+    SsrHierarchyWork,
 };
 mod contact;
 mod fog;
@@ -187,6 +192,8 @@ pub enum PassRecipe<'a> {
     ReflectionGeometry(GraphicsRecipe<'a>),
     /// Explicit current geometry/material/base to fresh reflection + hit history.
     ReflectionTrace(ComputeRecipe<'a>),
+    /// Exact current depth hierarchy-assisted cold SSR trace.
+    ReflectionHierarchyTrace(SsrHierarchyRecipe<'a>),
     /// Cold/warm dual receiver+hit, paired history with fixed optional slots.
     ReflectionResolve(ComputeRecipe<'a>),
     /// Same explicit original base/material and actual resolved reflection only.
@@ -226,6 +233,7 @@ pub enum PassRecipe<'a> {
 impl PassRecipe<'_> {
     fn key(self) -> (PlanId, PassId) {
         match self {
+            Self::ReflectionHierarchyTrace(r) => (r.plan, r.pass),
             Self::MaterialLighting(r) => (r.plan, r.pass),
             Self::DepthHierarchySeed(r) | Self::DepthHierarchyReduce(r) => (r.plan, r.pass),
             Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
@@ -695,6 +703,7 @@ pub struct GraphExecutor<'a> {
     // G07 exact current controls are checked before any active-frame admission.
     fog_controls: Vec<(PlanId, PassId, &'a FogConstants)>,
     depth_hierarchy_controls: Vec<depth_hierarchy::Registration<'a>>,
+    ssr_hierarchy_controls: Vec<ssr_hierarchy::Registration<'a>>,
     // G11 exact current controls are checked before any active-frame admission.
     weather_controls: Vec<(PlanId, PassId, &'a WeatherConstants)>,
     water_controls: Vec<(PlanId, PassId, &'a WaterConstants)>,
@@ -1063,13 +1072,23 @@ fn check_reflection_recipe(
             if writer(hit.id).map(|x| x.id()) != Some(trace.id())
                 || !matches!(
                     registered_for(trace.id()),
-                    Some(PassRecipe::ReflectionTrace(_))
+                    Some(PassRecipe::ReflectionTrace(_) | PassRecipe::ReflectionHierarchyTrace(_))
                 )
             {
                 return Err(error);
             }
-            let [td, tn, tm, _, _, _] = trace.ports() else {
-                return Err(error);
+            let (td, tn, tm) = match trace.ports() {
+                [td, tn, tm, _, _, _] => (td, tn, tm),
+                [td, tn, tm, _, _, _, _, _, _, _]
+                    if previous.is_none()
+                        && matches!(
+                            registered_for(trace.id()),
+                            Some(PassRecipe::ReflectionHierarchyTrace(_))
+                        ) =>
+                {
+                    (td, tn, tm)
+                }
+                _ => return Err(error),
             };
             if [td.id, tn.id, tm.id] != [depth.id, normal.id, material.id] {
                 return Err(error);
@@ -1140,7 +1159,7 @@ fn check_reflection_recipe(
             let trace = writer(rp[0].id).ok_or(error)?;
             if !matches!(
                 registered_for(trace.id()),
-                Some(PassRecipe::ReflectionTrace(_))
+                Some(PassRecipe::ReflectionTrace(_) | PassRecipe::ReflectionHierarchyTrace(_))
             ) || trace.ports().get(3).map(|x| x.id) != Some(base.id)
             {
                 return Err(error);
@@ -1227,6 +1246,7 @@ impl<'a> GraphExecutor<'a> {
         let mut diffuse_lineages = Vec::new();
         let mut fog_controls = Vec::new();
         let mut depth_hierarchy_controls = Vec::new();
+        let mut ssr_hierarchy_controls = Vec::new();
         let mut contact_lineages = Vec::new();
         let mut weather_controls = Vec::new();
         let mut water_controls = Vec::new();
@@ -1274,6 +1294,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::AmbientOcclusionResolve(_)
                         | PassRecipe::AmbientOcclusionComposite(_)
                         | PassRecipe::ReflectionTrace(_)
+                        | PassRecipe::ReflectionHierarchyTrace(_)
                         | PassRecipe::ReflectionResolve(_)
                         | PassRecipe::ReflectionComposite(_)
                         | PassRecipe::DiffuseGather(_)
@@ -1482,6 +1503,24 @@ impl<'a> GraphExecutor<'a> {
                             groups,
                             clear_histogram: false,
                             null_read_tail,
+                        });
+                    }
+                    PassRecipe::ReflectionHierarchyTrace(r) => {
+                        let (recipe, groups, registration) =
+                            ssr_hierarchy::check_recipe(&device, plan, pass, r, recipes)?;
+                        if ssr_hierarchy_controls.iter().any(
+                            |prior: &ssr_hierarchy::Registration<'_>| {
+                                prior.plan == registration.plan
+                            },
+                        ) {
+                            return Err(err);
+                        }
+                        ssr_hierarchy_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
                         });
                     }
                     PassRecipe::ReflectionTrace(r)
@@ -1745,6 +1784,22 @@ impl<'a> GraphExecutor<'a> {
                 return Err(GraphError::RecipeCount);
             }
         }
+        // The execution family has a shared history schema. A hierarchical
+        // cold trace cannot feed an existing warm SSR history variant.
+        if !ssr_hierarchy_controls.is_empty() {
+            for plan in &plans {
+                for pass in plan.passes() {
+                    if pass.ports().len() == 13
+                        && recipes.iter().any(|r| {
+                            matches!(r, PassRecipe::ReflectionResolve(_))
+                                && r.key() == (plan.id(), pass.id())
+                        })
+                    {
+                        return Err(GraphError::InvalidRecipe(plan.id(), pass.id()));
+                    }
+                }
+            }
+        }
         if checked.len() != recipes.len() {
             return Err(GraphError::RecipeCount);
         }
@@ -1769,6 +1824,7 @@ impl<'a> GraphExecutor<'a> {
                 .collect(),
             fog_controls,
             depth_hierarchy_controls,
+            ssr_hierarchy_controls,
             weather_controls,
             water_controls,
             material_controls,
@@ -1797,6 +1853,9 @@ impl<'a> GraphExecutor<'a> {
         submission: u64,
         projection: gge_core::frame_graph::depth_hierarchy::DepthProjection,
     ) -> Result<(), DepthHierarchyControlError> {
+        if self.ssr_hierarchy_controls.iter().any(|r| r.plan == plan) {
+            return Err(DepthHierarchyControlError::PairedPreparationRequired);
+        }
         let registration = self
             .depth_hierarchy_controls
             .iter()
@@ -2559,7 +2618,8 @@ impl<'a> GraphExecutor<'a> {
                                 let mut lease = unsafe { PassScope::attach(self.context) }?;
                                 perform(&mut lease)
                             }
-                            profiling::Kind::SingleGeometry
+                            profiling::Kind::HierarchyTrace
+                            | profiling::Kind::SingleGeometry
                             | profiling::Kind::JointGeometry
                             | profiling::Kind::JointStage(_) => Err(GraphError::ProfilingSchedule),
                         }

@@ -14,6 +14,7 @@ use std::num::NonZeroU64;
 pub(super) enum Kind {
     Measured(PassKey),
     Unattributed,
+    HierarchyTrace,
     SingleGeometry,
     JointGeometry,
     JointStage(JointDiffuseStage),
@@ -32,6 +33,7 @@ impl Kind {
             PassRecipe::AmbientOcclusionResolve(_) => key(2, 1),
             PassRecipe::AmbientOcclusionComposite(_) => key(2, 2),
             PassRecipe::ReflectionTrace(_) => key(5, 0),
+            PassRecipe::ReflectionHierarchyTrace(_) => Self::HierarchyTrace,
             PassRecipe::ReflectionResolve(_) => key(5, 1),
             PassRecipe::ReflectionComposite(_) => key(5, 2),
             PassRecipe::ContactTrace(_) => key(6, 0),
@@ -198,6 +200,9 @@ impl<'ctx> GraphProfiler<'ctx> {
                     .find(|r| r.0 == id && r.1 == p.id())
                     .map(|r| r.2)
                     .ok_or(ProfileError::UnsupportedRecipe(id, p.id()))?;
+                if kind == Kind::HierarchyTrace {
+                    return Err(ProfileError::UnsupportedRecipe(id, p.id()));
+                }
                 let kind = if let Some(coverage) = coverage.as_mut() {
                     coverage.classify(kind)
                 } else {
@@ -546,6 +551,7 @@ impl SelectedCoverage {
                 self.geometry += 1;
                 Kind::Unattributed
             }
+            Kind::HierarchyTrace => Kind::HierarchyTrace, // rejected before classification
             Kind::Unattributed => {
                 self.generic += 1;
                 Kind::Unattributed

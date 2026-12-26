@@ -73,6 +73,7 @@ pub enum Layout {
     AoOwnedLab,
     DepthHierarchyOwnedLab,
     SsrOwnedLab,
+    SsrHierarchyOwnedLab,
     DiffuseOwnedLab,
     ContactOwnedLab,
     WeatherLightLab,
@@ -97,6 +98,7 @@ impl Layout {
             Self::AoOwnedLab => "gge.d3d11.ao-owned-lab.v1",
             Self::DepthHierarchyOwnedLab => "gge.d3d11.depth-hierarchy-owned-lab.v1",
             Self::SsrOwnedLab => "gge.d3d11.ssr-owned-lab.v1",
+            Self::SsrHierarchyOwnedLab => "gge.d3d11.ssr-hierarchy-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
@@ -235,6 +237,14 @@ impl Layout {
                     version: 0x0005_0050,
                 },
             ],
+            Self::SsrHierarchyOwnedLab => &[ShaderSpec {
+                id: "ssr_hierarchy_trace_cs",
+                source: "ssr_hierarchy_trace_cs.hlsl",
+                entry: "CSSsrHierarchyTrace",
+                profile: "cs_5_0",
+                file: "ssr_hierarchy_trace_cs.dxbc",
+                version: 0x0005_0050,
+            }],
             Self::SsrOwnedLab => &[
                 ShaderSpec {
                     id: "ssr_trace_cs",
@@ -782,6 +792,13 @@ pub struct DepthHierarchyPack {
 pub fn verify_depth_hierarchy_bundle(dir: &Path) -> Result<DepthHierarchyPack, PackError> {
     let [seed, reduce] = read_fixed(dir, Layout::DepthHierarchyOwnedLab)?;
     Ok(DepthHierarchyPack { seed, reduce })
+}
+
+/// Exact separate development hierarchical trace program, paired with the
+/// existing checked depth and SSR resolve/composite bundles.
+pub fn verify_ssr_hierarchy_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [trace] = read_fixed(dir, Layout::SsrHierarchyOwnedLab)?;
+    Ok(trace)
 }
 
 fn read_fixed<const N: usize>(dir: &Path, layout: Layout) -> Result<[Box<[u8]>; N], PackError> {

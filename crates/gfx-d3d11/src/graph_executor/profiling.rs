@@ -14,6 +14,7 @@ use std::num::NonZeroU64;
 pub(super) enum Kind {
     Measured(PassKey),
     Unattributed,
+    HierarchyGather,
     SingleGeometry,
     JointGeometry,
     JointStage(JointDiffuseStage),
@@ -56,6 +57,7 @@ impl Kind {
             // label both as one effect. No splitting by host toggles or timing.
             PassRecipe::DiffuseGeometry(_) => Self::JointGeometry,
             PassRecipe::DiffuseGather(_) => Self::JointStage(JointDiffuseStage::Gather),
+            PassRecipe::DiffuseHierarchyGather(_) => Self::HierarchyGather,
             PassRecipe::DiffuseResolve(_) => Self::JointStage(JointDiffuseStage::Resolve),
             PassRecipe::DiffuseComposite(_) => Self::JointStage(JointDiffuseStage::Composite),
         }
@@ -198,6 +200,9 @@ impl<'ctx> GraphProfiler<'ctx> {
                     .find(|r| r.0 == id && r.1 == p.id())
                     .map(|r| r.2)
                     .ok_or(ProfileError::UnsupportedRecipe(id, p.id()))?;
+                if kind == Kind::HierarchyGather {
+                    return Err(ProfileError::UnsupportedRecipe(id, p.id()));
+                }
                 let kind = if let Some(coverage) = coverage.as_mut() {
                     coverage.classify(kind)
                 } else {
@@ -546,6 +551,7 @@ impl SelectedCoverage {
                 self.geometry += 1;
                 Kind::Unattributed
             }
+            Kind::HierarchyGather => Kind::HierarchyGather, // rejected before classification
             Kind::Unattributed => {
                 self.generic += 1;
                 Kind::Unattributed

@@ -885,6 +885,51 @@ fn actual_diffuse_fxcs_reflection_and_owned_d32_motion_warp_all_quality() {
     let b = scratch.path().join("b");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
     let compiler = fxc();
+    let hierarchy = scratch.path().join("hierarchical-diffuse");
+    let built = bounded(
+        Command::new(env!("CARGO_BIN_EXE_gge-shader-pack"))
+            .args(["build-diffuse-hierarchy-owned-lab", "--fxc"])
+            .arg(&compiler)
+            .arg("--shaders")
+            .arg(root.join("gi"))
+            .arg("--out")
+            .arg(&hierarchy),
+        "hierarchical diffuse developer SDK FXC build",
+    );
+    assert!(
+        built.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let hierarchy = gge_shader_pack::verify_diffuse_hierarchy_bundle(&hierarchy).unwrap();
+    reflect(
+        &hierarchy,
+        Some((
+            "DiffuseFrame",
+            &[
+                ("Projection", D3D_SVT_FLOAT),
+                ("Settings", D3D_SVT_FLOAT),
+                ("ExtentKernel", D3D_SVT_UINT),
+            ],
+        )),
+        &[
+            "DeviceDepth",
+            "WorldNormal",
+            "DirectRadiance",
+            "DiffuseAlbedo",
+            "ExplicitSky",
+            "Range2",
+            "Range4",
+            "Range8",
+        ],
+        &[
+            "FreshBounce",
+            "FreshSky",
+            "GatherDiagnostic",
+            "VisibilityCounts",
+        ],
+    );
     build(&a, &compiler, &root.join("gi"));
     build(&b, &compiler, &root.join("gi"));
     let p = verify_diffuse_owned_bundle(&a).unwrap();

@@ -31,9 +31,14 @@ use windows::{
 
 mod cloud_temporal;
 mod depth_hierarchy;
+mod diffuse_hierarchy;
 pub use depth_hierarchy::{
     DEPTH_HIERARCHY_CONSTANT_BYTES, DepthHierarchyConstants, DepthHierarchyControlError,
     DepthHierarchyRecipe,
+};
+pub use diffuse_hierarchy::{
+    DiffuseHierarchyConstants, DiffuseHierarchyError, DiffuseHierarchyQuality,
+    DiffuseHierarchyRecipe, DiffuseHierarchyWork,
 };
 mod contact;
 mod fog;
@@ -195,6 +200,8 @@ pub enum PassRecipe<'a> {
     DiffuseGeometry(GraphicsRecipe<'a>),
     /// Exact bounded direct-only bounce and separate visible sky gathering.
     DiffuseGather(ComputeRecipe<'a>),
+    /// Exact current depth hierarchy-assisted cold joint diffuse gather.
+    DiffuseHierarchyGather(DiffuseHierarchyRecipe<'a>),
     /// Independent cold/warm bounce and sky lane history with exact shared geometry.
     DiffuseResolve(ComputeRecipe<'a>),
     /// Explicit original base plus both resolved lanes from the same resolve.
@@ -226,6 +233,7 @@ pub enum PassRecipe<'a> {
 impl PassRecipe<'_> {
     fn key(self) -> (PlanId, PassId) {
         match self {
+            Self::DiffuseHierarchyGather(r) => (r.plan, r.pass),
             Self::MaterialLighting(r) => (r.plan, r.pass),
             Self::DepthHierarchySeed(r) | Self::DepthHierarchyReduce(r) => (r.plan, r.pass),
             Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
@@ -695,6 +703,7 @@ pub struct GraphExecutor<'a> {
     // G07 exact current controls are checked before any active-frame admission.
     fog_controls: Vec<(PlanId, PassId, &'a FogConstants)>,
     depth_hierarchy_controls: Vec<depth_hierarchy::Registration<'a>>,
+    diffuse_hierarchy_controls: Vec<diffuse_hierarchy::Registration<'a>>,
     // G11 exact current controls are checked before any active-frame admission.
     weather_controls: Vec<(PlanId, PassId, &'a WeatherConstants)>,
     water_controls: Vec<(PlanId, PassId, &'a WaterConstants)>,
@@ -1227,6 +1236,7 @@ impl<'a> GraphExecutor<'a> {
         let mut diffuse_lineages = Vec::new();
         let mut fog_controls = Vec::new();
         let mut depth_hierarchy_controls = Vec::new();
+        let mut diffuse_hierarchy_controls = Vec::new();
         let mut contact_lineages = Vec::new();
         let mut weather_controls = Vec::new();
         let mut water_controls = Vec::new();
@@ -1277,6 +1287,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::ReflectionResolve(_)
                         | PassRecipe::ReflectionComposite(_)
                         | PassRecipe::DiffuseGather(_)
+                        | PassRecipe::DiffuseHierarchyGather(_)
                         | PassRecipe::DiffuseResolve(_)
                         | PassRecipe::DiffuseComposite(_)
                         | PassRecipe::ContactTrace(_)
@@ -1501,6 +1512,24 @@ impl<'a> GraphExecutor<'a> {
                             groups,
                             clear_histogram: false,
                             null_read_tail,
+                        });
+                    }
+                    PassRecipe::DiffuseHierarchyGather(r) => {
+                        let (recipe, groups, registration) =
+                            diffuse_hierarchy::check_recipe(&device, plan, pass, r, recipes)?;
+                        if diffuse_hierarchy_controls.iter().any(
+                            |prior: &diffuse_hierarchy::Registration<'_>| {
+                                prior.plan == registration.plan
+                            },
+                        ) {
+                            return Err(err);
+                        }
+                        diffuse_hierarchy_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
                         });
                     }
                     PassRecipe::DiffuseGather(r)
@@ -1745,6 +1774,22 @@ impl<'a> GraphExecutor<'a> {
                 return Err(GraphError::RecipeCount);
             }
         }
+        // The execution family has a shared history schema. A hierarchical
+        // cold gather cannot feed an existing warm diffuse history variant.
+        if !diffuse_hierarchy_controls.is_empty() {
+            for plan in &plans {
+                for pass in plan.passes() {
+                    if pass.ports().len() == 14
+                        && recipes.iter().any(|r| {
+                            matches!(r, PassRecipe::DiffuseResolve(_))
+                                && r.key() == (plan.id(), pass.id())
+                        })
+                    {
+                        return Err(GraphError::InvalidRecipe(plan.id(), pass.id()));
+                    }
+                }
+            }
+        }
         if checked.len() != recipes.len() {
             return Err(GraphError::RecipeCount);
         }
@@ -1769,6 +1814,7 @@ impl<'a> GraphExecutor<'a> {
                 .collect(),
             fog_controls,
             depth_hierarchy_controls,
+            diffuse_hierarchy_controls,
             weather_controls,
             water_controls,
             material_controls,
@@ -1797,6 +1843,13 @@ impl<'a> GraphExecutor<'a> {
         submission: u64,
         projection: gge_core::frame_graph::depth_hierarchy::DepthProjection,
     ) -> Result<(), DepthHierarchyControlError> {
+        if self
+            .diffuse_hierarchy_controls
+            .iter()
+            .any(|r| r.plan == plan)
+        {
+            return Err(DepthHierarchyControlError::PairedPreparationRequired);
+        }
         let registration = self
             .depth_hierarchy_controls
             .iter()
@@ -2559,7 +2612,8 @@ impl<'a> GraphExecutor<'a> {
                                 let mut lease = unsafe { PassScope::attach(self.context) }?;
                                 perform(&mut lease)
                             }
-                            profiling::Kind::SingleGeometry
+                            profiling::Kind::HierarchyGather
+                            | profiling::Kind::SingleGeometry
                             | profiling::Kind::JointGeometry
                             | profiling::Kind::JointStage(_) => Err(GraphError::ProfilingSchedule),
                         }

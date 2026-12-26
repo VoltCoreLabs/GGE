@@ -853,6 +853,87 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::DiffuseHierarchyOwnedLab => {
+            let program = "diffuse_hierarchy_gather_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs: Vec<_> = [
+                ("native_forward_d32_depth", "R32_FLOAT"),
+                ("world_normal_valid", f),
+                ("exact_owned_direct_radiance_only", f),
+                ("explicit_diffuse_albedo", f),
+                ("explicit_sky_radiance_mask", f),
+                ("current_range2", f),
+                ("current_range4", f),
+                ("current_range8", f),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (name, format))| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("projection_near_far_tan_xy", "FLOAT4", 0),
+                ("metric_radius_thickness_bounce_sky_strength", "FLOAT4", 16),
+                ("extent_directions_rings", "UINT4", 32),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = [
+                "fresh_diffuse_bounce_rgb_support",
+                "fresh_sky_rgb_support",
+                "bounce_support_sky_support_blocked_zero",
+                "omitted_visibility_loads_hierarchy_probes_actual_visibility_loads_zero",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, name)| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            (
+                "gge.reference.owned-diffuse-hierarchy",
+                inputs,
+                outputs,
+                vec![
+                    "compute_b0_48_bytes_t0_to_7_u0_to_3_8x8",
+                    "same_current_forward_d32_and_sealed_three_level_metric_ranges",
+                    "exact_three_interior_discrete_projections_strict_front_opaque_proof",
+                    "fallback_original_depth_explicit_sky_thickness",
+                    "independent_bounce_sky_support_blocked_unchanged",
+                    "cold_only_no_mixed_warm_history_no_inferred_sky",
+                    "actual_load_counts_not_gpu_time",
+                ],
+                "compute_no_viewport",
+                "forward_metric_diffuse_segment_visibility",
+                0,
+                0,
+            )
+        }
         Layout::DiffuseOwnedLab => {
             let gather = "diffuse_gather_cs";
             let resolve = "diffuse_temporal_cs";
@@ -1607,6 +1688,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::DepthHierarchyOwnedLab
                     | Layout::SsrOwnedLab
                     | Layout::DiffuseOwnedLab
+                    | Layout::DiffuseHierarchyOwnedLab
                     | Layout::ContactOwnedLab
                     | Layout::WeatherLightLab
                     | Layout::FogOwnedLab
@@ -1694,7 +1776,10 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 applicability: "owned_lab_bounded_contact_coarse_steps_four_refinement".into(),
                 levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
             }
-        } else if matches!(layout, Layout::DiffuseOwnedLab) {
+        } else if matches!(
+            layout,
+            Layout::DiffuseOwnedLab | Layout::DiffuseHierarchyOwnedLab
+        ) {
             Quality {
                 applicability: "owned_lab_bounded_diffuse_taps_plus_three_visibility_probes".into(),
                 levels: vec!["low_8".into(), "balanced_16".into(), "high_32".into()],

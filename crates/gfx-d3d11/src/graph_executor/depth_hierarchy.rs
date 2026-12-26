@@ -17,6 +17,7 @@ pub enum DepthHierarchyControlError {
     ForeignContext,
     ForeignOwner,
     UnknownPlan,
+    PairedPreparationRequired,
     StaleSubmission,
     Native(i32),
     MissingBuffer,

@@ -73,6 +73,8 @@ pub enum Domain {
     DiffuseSkySignal,
     /// Independent bounce/sky support and blocked-candidate counts.
     DiffuseGatherDiagnostic,
+    /// Actual omitted/probed/loaded joint diffuse visibility operations; internal only.
+    DiffuseVisibilityCounts,
     /// Previous receiver pixel XY and independent lane rejection reasons.
     DiffuseTemporalDiagnostic,
     /// Explicit same-frame background radiance for the owned fog producer.
@@ -210,6 +212,7 @@ impl Shape {
                 | Domain::DiffuseBounceSignal
                 | Domain::DiffuseSkySignal
                 | Domain::DiffuseGatherDiagnostic
+                | Domain::DiffuseVisibilityCounts
                 | Domain::DiffuseTemporalDiagnostic
         )
     }
@@ -677,7 +680,9 @@ pub fn compile(
                         | Storage::PreviousHistory { .. }
                         | Storage::NextHistory
                 ),
-                Domain::DiffuseGatherDiagnostic | Domain::DiffuseTemporalDiagnostic => {
+                Domain::DiffuseGatherDiagnostic
+                | Domain::DiffuseTemporalDiagnostic
+                | Domain::DiffuseVisibilityCounts => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

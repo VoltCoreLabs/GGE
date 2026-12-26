@@ -74,6 +74,7 @@ pub enum Layout {
     DepthHierarchyOwnedLab,
     SsrOwnedLab,
     DiffuseOwnedLab,
+    DiffuseHierarchyOwnedLab,
     ContactOwnedLab,
     WeatherLightLab,
     FogOwnedLab,
@@ -98,6 +99,7 @@ impl Layout {
             Self::DepthHierarchyOwnedLab => "gge.d3d11.depth-hierarchy-owned-lab.v1",
             Self::SsrOwnedLab => "gge.d3d11.ssr-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
+            Self::DiffuseHierarchyOwnedLab => "gge.d3d11.diffuse-hierarchy-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
@@ -209,6 +211,14 @@ impl Layout {
                     version: 0x0005_0050,
                 },
             ],
+            Self::DiffuseHierarchyOwnedLab => &[ShaderSpec {
+                id: "diffuse_hierarchy_gather_cs",
+                source: "diffuse_hierarchy_gather_cs.hlsl",
+                entry: "CSDiffuseHierarchyGather",
+                profile: "cs_5_0",
+                file: "diffuse_hierarchy_gather_cs.dxbc",
+                version: 0x0005_0050,
+            }],
             Self::DiffuseOwnedLab => &[
                 ShaderSpec {
                     id: "diffuse_gather_cs",
@@ -782,6 +792,13 @@ pub struct DepthHierarchyPack {
 pub fn verify_depth_hierarchy_bundle(dir: &Path) -> Result<DepthHierarchyPack, PackError> {
     let [seed, reduce] = read_fixed(dir, Layout::DepthHierarchyOwnedLab)?;
     Ok(DepthHierarchyPack { seed, reduce })
+}
+
+/// Exact separate development hierarchical joint diffuse gather program, paired
+/// with the existing checked depth and diffuse resolve/composite bundles.
+pub fn verify_diffuse_hierarchy_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [gather] = read_fixed(dir, Layout::DiffuseHierarchyOwnedLab)?;
+    Ok(gather)
 }
 
 fn read_fixed<const N: usize>(dir: &Path, layout: Layout) -> Result<[Box<[u8]>; N], PackError> {

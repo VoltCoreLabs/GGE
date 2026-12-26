@@ -118,3 +118,14 @@ regression remain unverified.
 ссылки, псевдонимы, ADS и коллизии отклоняются. Не создаёт каталоги. После сбоя
 записи возможен неполный новый файл, который не удаляется автоматически.
 Отдельный подлинный GPU-отчёт ещё не подключён к интерфейсу. Не доказательство GTA.
+
+**Saved-vs-original comparison.** Open the existing “Saved JSON / original JSON”
+view to see a typed read-only comparison for the current confirmed local
+revision. The immutable original is on the left, the saved value on the right;
+only differences are listed. All existing schema/common fields, eleven effect
+requests and seven v2 effect parameters are covered. Fields missing from v1
+are explicitly unavailable (not “off”); schema-presence changes are separately
+counted. Budget/VRAM numbers are requested values, not measurements. An
+unconfirmed, busy, invalid or failed latest local receipt hides the comparison.
+Unsaved editor text, runtime intent and applied/game state are never substituted.
+The existing JSON view, reset, restore, Save and other actions are unchanged.

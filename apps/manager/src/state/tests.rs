@@ -184,6 +184,27 @@ fn valid_local_receipt_is_exact_bound_and_never_applied() {
     );
     // Native constructor is typed and takes no path or generic operation string.
     assert!(format!("{req:?}").contains("expected_revision: 7"));
+    crate::preset_compare::assert_pair_fixture();
+    let mut manager = with_local(ManagerState::default());
+    let confirmed = crate::preset_compare::Comparison::current(&manager).unwrap();
+    assert!(confirmed.rows(true).next().is_none());
+    manager.local_draft.text = "{invalid unsaved draft".into();
+    manager.local_draft.dirty = true;
+    assert_eq!(
+        crate::preset_compare::Comparison::current(&manager),
+        Some(confirmed.clone())
+    );
+    let ticket = manager.begin_local().unwrap();
+    assert!(crate::preset_compare::Comparison::current(&manager).is_none());
+    manager.finish_local(ticket, Err(LocalError::Invalid), false);
+    assert!(manager.local_snapshot.is_some());
+    assert!(crate::preset_compare::Comparison::current(&manager).is_none());
+    let ticket = manager.begin_local().unwrap();
+    manager.finish_local(ticket, Ok(s), false);
+    assert_eq!(
+        crate::preset_compare::Comparison::current(&manager),
+        Some(confirmed)
+    );
 }
 #[test]
 fn custom_profile_fixtures_require_canonical_v4_and_rfc_variant() {

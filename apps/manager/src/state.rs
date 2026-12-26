@@ -306,6 +306,21 @@ impl ManagerState {
             advanced_status: self.advanced.status,
         }
     }
+    /// Only the latest successful local observation may project saved versus
+    /// original. A retained UI snapshot after a failed action remains visible
+    /// elsewhere but is not a fresh comparison receipt.
+    pub(crate) fn confirmed_saved_comparison_snapshot(&self) -> Option<&LocalSnapshot> {
+        if self.local_busy()
+            || !matches!(
+                self.local_message,
+                LocalMessage::Loaded | LocalMessage::Saved | LocalMessage::Unchanged
+            )
+        {
+            return None;
+        }
+        let snapshot = self.local_snapshot.as_ref()?;
+        (snapshot.revision > 0 && valid_local(snapshot)).then_some(snapshot)
+    }
     pub(crate) fn local_editor_enabled(&self) -> bool {
         !self.local_busy()
             && self

@@ -947,6 +947,20 @@ impl Desktop {
             .child(row().child(self.button("game-install",self.label("Установить","Install"),false,|_,_|{},cx))
               .child(self.button("status-refresh",self.label("Обновить статус","Refresh status"),!d.busy(),Self::refresh_status,cx)))
     }
+    fn saved_comparison_panel(&self) -> impl IntoElement {
+        let comparison = crate::preset_compare::Comparison::current(&self.state);
+        let unavailable = comparison.is_none();
+        let title = self.label(
+            "Сохранённый пресет и неизменяемый оригинал",
+            "Saved preset vs immutable original",
+        );
+        div().id("preset-compare-panel").accessibility_id("preset-compare-panel").role(Role::Group).aria_label(title)
+            .flex().flex_col().gap_1().child(title)
+            .child(self.label("Только подтверждённые сохранённые значения: оригинал → сохранённый. Черновик, применённые эффекты и замеры сюда не входят. Отсутствие поля v1 не означает выключенный эффект.","Confirmed saved values only: original → saved. No draft, applied effects or measured performance. An absent v1 field does not mean an effect is off."))
+            .when_some(comparison,|el,comparison|el.child(status("preset-compare-status",comparison.status(self.english)))
+                .children(comparison.rows(self.english).map(|(id,label)|status(id,label))))
+            .when(unavailable,|el|el.child(status("preset-compare-status",self.label("Сравнение недоступно: нужна текущая подтверждённая локальная квитанция.","Comparison unavailable: a current confirmed local receipt is required."))))
+    }
     fn preset_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.state.local_busy();
         let snapshot = self.state.local_snapshot.as_ref();
@@ -994,6 +1008,7 @@ impl Desktop {
                     .child(self.button("preset-exports",self.label("Сохранённый JSON / исходный JSON","Saved JSON / original JSON"),true,|this,_|this.show_local_exports = !this.show_local_exports,cx))
                     .when(self.show_local_exports,|el|el.child(readonly_json("local-current",self.label("Сохранённый JSON (экспорт)","Saved JSON (export)"),s.current_json.as_deref().unwrap_or(""),self.english,cx,self))
                        .child(readonly_json("local-original",self.label("Исходный JSON (сравнение)","Original JSON (compare)"),s.original_json.as_deref().unwrap_or(""),self.english,cx,self))
+                       .child(self.saved_comparison_panel())
                        .child(self.button("preset-use-saved",self.label("Заменить черновик сохранённым JSON","Replace draft with saved JSON"),!busy&&s.current_json.is_some(),Self::use_saved,cx)))
                     .child(field_label(if self.state.local_draft.dirty{self.label("JSON · Несохранённый черновик","JSON · Unsaved draft")}else{self.label("JSON для локального сохранения или импорта","JSON for local save or import")}))
                     .child(self.local_editor.clone())

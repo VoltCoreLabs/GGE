@@ -5,13 +5,13 @@ use crate::evidence_input::{R, Root};
 use gge_shader_pack::{Layout, verify_cloud_temporal_bundle};
 #[cfg(test)]
 use std::{fs, path::PathBuf};
-use std::{io::Cursor, path::Path};
+use std::{fs::File, io::Cursor, path::Path};
 const MANIFEST_LIMIT: usize = 128 * 1024;
 const PROGRAM_LIMIT: usize = 16 * 1024 * 1024;
 /// Inspect exact captured PNG chunk set, then bounded real decoder checks CRC
 /// and exact RGBA8 data. No alternate animation, trailing bytes, ICC or text
 /// decompression accepted from this fixed exporter.
-fn decode_png(bytes: &[u8], tick: u64) -> R<Vec<u8>> {
+pub(crate) fn decode_png(bytes: &[u8], tick: u64) -> R<Vec<u8>> {
     if bytes.len() < 8 || bytes.len() > PNG_LIMIT || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return Err("capture PNG signature/bound".into());
     }
@@ -96,7 +96,38 @@ fn decode_png(bytes: &[u8], tick: u64) -> R<Vec<u8>> {
 pub(crate) fn run(capture: &Path, bundle: &Path) -> R<Report> {
     let cap = Root::open(capture)?;
     let trusted = Root::open(bundle)?;
-    if cap.path() == trusted.path() {
+    Ok(verify_pinned(&cap, &trusted, |_, _| Ok(()))?.report)
+}
+
+// Exact checked summary retained so the separate preview exporter can keep
+// the same pinned input directories and recheck them after its readback.
+pub(crate) struct Verified<'a> {
+    pub(crate) report: Report,
+    capture: &'a Root,
+    summaries: [(&'static str, Vec<u8>, usize); 5],
+    _bundle_files: [File; 3],
+}
+impl Verified<'_> {
+    pub(crate) fn recheck(&self) -> R<()> {
+        self.capture.inventory(&policy::names())?;
+        for (name, old, limit) in &self.summaries {
+            if self.capture.read(name, *limit)? != *old {
+                return Err("capture summary changed during verification".into());
+            }
+        }
+        Ok(())
+    }
+}
+/// Same strict read-only verifier, retaining the pinned caller root and
+/// original summary. The optional observer sees a PNG only after that
+/// frame's raw and decoded pixels pass every existing guard. It must not
+/// publish output before the full sequence and summary recheck succeed.
+pub(crate) fn verify_pinned<'a>(
+    cap: &'a Root,
+    trusted: &Root,
+    mut observe: impl FnMut(usize, &[u8]) -> R<()>,
+) -> R<Verified<'a>> {
+    if cap.path() == trusted.path() || cap.same_directory(trusted)? {
         return Err("capture and verified shader bundle must be distinct".into());
     }
     let specs = Layout::CloudTemporalLab.specs();
@@ -108,9 +139,9 @@ pub(crate) fn run(capture: &Path, bundle: &Path) -> R<Report> {
     trusted.inventory(&bundle_names)?;
     // Retain original exact read-only handles while existing checked bundle
     // verifier loads actual DXBC/manifest. Compare all bytes independently.
-    let (_manifest_handle, manifest_bytes) = trusted.file("manifest.json", MANIFEST_LIMIT)?;
-    let (_march_handle, march_bytes) = trusted.file(specs[0].file, PROGRAM_LIMIT)?;
-    let (_resolve_handle, resolve_bytes) = trusted.file(specs[1].file, PROGRAM_LIMIT)?;
+    let (manifest_handle, manifest_bytes) = trusted.file("manifest.json", MANIFEST_LIMIT)?;
+    let (march_handle, march_bytes) = trusted.file(specs[0].file, PROGRAM_LIMIT)?;
+    let (resolve_handle, resolve_bytes) = trusted.file(specs[1].file, PROGRAM_LIMIT)?;
     let pack = verify_cloud_temporal_bundle(trusted.path())?;
     if pack.manifest.as_ref() != manifest_bytes
         || pack.march.as_ref() != march_bytes
@@ -146,26 +177,28 @@ pub(crate) fn run(capture: &Path, bundle: &Path) -> R<Report> {
             decode_png(&png, tick as u64).map_err(|e| format!("frame {tick} PNG: {e}"))?;
         policy::verify_pixels(row, &raw, &png, &decoded)
             .map_err(|e| format!("frame {tick} pixels: {e}"))?;
+        observe(tick, &png)?;
     }
     // Final inventory and all summary bytes rechecked; input is explicitly
     // trusted private offline capture, not a transaction against same-user
     // concurrent rewriting of already closed per-frame file handles.
-    cap.inventory(&expected)?;
-    for (name, old, limit) in [
-        ("complete.txt", &complete, 4096),
-        ("capture.csv", &metadata, 16384),
-        ("frames.csv", &frames, REPORT_LIMIT),
-        ("gpu-queries.csv", &queries, REPORT_LIMIT),
-        ("manifest.json", &recorded_manifest, MANIFEST_LIMIT),
-    ] {
-        if cap.read(name, limit)? != *old {
-            return Err("capture summary changed during verification".into());
-        }
-    }
-    if report.frames.len() != FRAMES {
+    let verified = Verified {
+        report,
+        capture: cap,
+        summaries: [
+            ("complete.txt", complete, 4096),
+            ("capture.csv", metadata, 16384),
+            ("frames.csv", frames, REPORT_LIMIT),
+            ("gpu-queries.csv", queries, REPORT_LIMIT),
+            ("manifest.json", recorded_manifest, MANIFEST_LIMIT),
+        ],
+        _bundle_files: [manifest_handle, march_handle, resolve_handle],
+    };
+    verified.recheck()?;
+    if verified.report.frames.len() != FRAMES {
         return Err("incomplete final capture verification".into());
     }
-    Ok(report)
+    Ok(verified)
 }
 
 #[cfg(test)]

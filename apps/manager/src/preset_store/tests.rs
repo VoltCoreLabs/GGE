@@ -187,7 +187,7 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
         canonical
             .to_str()
             .unwrap()
-            .strip_prefix(r"\?\")
+            .strip_prefix(r"\\?\")
             .unwrap_or(canonical.to_str().unwrap()),
     );
     let documents = folder.join("fixture-documents");
@@ -213,7 +213,7 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
     let export = files.begin_export(binding.clone()).unwrap();
     assert!(files.admit_write(export, Some(&binding)));
     let output = documents.join("saved.json");
-    let written = write_preset_new(&output, &documents, &exported);
+    let written = write_preset_new(&output, &documents, None, &exported);
     assert_eq!(written, ReportStatus::Saved);
     files.finish_export(export, Some(&binding), written);
     assert_eq!(files.status(), Status::Saved);
@@ -223,15 +223,56 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
         exported.bytes()
     );
     assert_eq!(
-        write_preset_new(&output, &documents, &exported),
+        write_preset_new(&output, &documents, None, &exported),
         ReportStatus::Refused
     );
     let outside = folder.join("outside.json");
     assert_eq!(
-        write_preset_new(&outside, &documents, &exported),
+        write_preset_new(&outside, &documents, None, &exported),
         ReportStatus::Refused
     );
     assert!(!outside.exists());
+    let game = folder.join("fixture-game");
+    let redirected = game.join("redirected-documents");
+    fs::create_dir(&game).unwrap();
+    fs::create_dir(&redirected).unwrap();
+    // An explicitly selected inert root is denied by actual identity, even
+    // before marker evidence. A descendant is denied by ancestor identity.
+    let candidate = gge_installer::discovery::manual_candidate(&game).unwrap();
+    for target in [&game, &redirected] {
+        let path = target.join("refused.json");
+        assert_eq!(
+            write_preset_new(&path, target, Some(&candidate), &exported),
+            ReportStatus::Refused
+        );
+        assert!(!path.exists());
+    }
+    // A redirected KnownFolder at or below an unselected game-shaped root
+    // must also refuse before creating any file. Marker bytes stay untouched.
+    fs::write(game.join("GTA5.exe"), b"owned inert marker").unwrap();
+    for target in [&game, &redirected] {
+        let path = target.join("marker-refused.json");
+        assert_eq!(
+            write_preset_new(&path, target, None, &exported),
+            ReportStatus::Refused
+        );
+        assert!(!path.exists());
+    }
+    assert_eq!(
+        fs::read(game.join("GTA5.exe")).unwrap(),
+        b"owned inert marker"
+    );
+    let replaced = folder.join("selected-root");
+    fs::create_dir(&replaced).unwrap();
+    let old_candidate = gge_installer::discovery::manual_candidate(&replaced).unwrap();
+    fs::rename(&replaced, folder.join("prior-selected-root")).unwrap();
+    fs::create_dir(&replaced).unwrap();
+    let uncertain = documents.join("changed-selection.json");
+    assert_eq!(
+        write_preset_new(&uncertain, &documents, Some(&old_candidate), &exported),
+        ReportStatus::Refused
+    );
+    assert!(!uncertain.exists());
 
     let stale = files.begin_import(binding.clone()).unwrap();
     assert!(files.admit_read(stale, Some(&binding)));

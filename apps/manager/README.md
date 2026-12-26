@@ -184,7 +184,10 @@ For a saved selected profile, choose **Save current JSON to new file** or
 **Save original JSON to new file** independently of an unsaved draft. The
 filename must be directly in the actual current-user Documents Known Folder;
 the retained native parent and create-new writer refuse an existing name,
-alias, reparse point or unsafe path. The file is the exact validated saved
+alias, reparse point or unsafe path. A redirected Documents folder at or below
+an explicitly selected game root, or an ancestor with a fixed GTA executable
+or archive marker (including ambiguous/inaccessible checks), is refused before
+creation. No game content is read by this conservative path check. The file is the exact validated saved
 preset schema including its display name, not a store ID, path or runtime
 receipt. Unconfirmed publication leaves any possible file in place, never
 overwrites or retries automatically. A catalogue change before write admission

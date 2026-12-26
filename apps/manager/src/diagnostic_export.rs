@@ -93,6 +93,7 @@ pub(crate) fn write_new(path: &Path, report: &ExportBytes) -> ReportStatus {
         path,
         report.bytes(),
         gge_ipc::diagnostics::MAX_DIAGNOSTIC_BYTES,
+        WriteScope::Diagnostic,
     )
 }
 
@@ -102,17 +103,54 @@ pub(crate) fn write_new(path: &Path, report: &ExportBytes) -> ReportStatus {
 pub(crate) fn write_preset_new(
     path: &Path,
     documents: &Path,
+    selected_game: Option<&gge_installer::discovery::Candidate>,
     preset: &crate::preset_files::PresetFile,
 ) -> ReportStatus {
     if path.parent() != Some(documents) {
         return ReportStatus::Refused;
     }
-    write_closed(path, preset.bytes(), gge_presets::MAX_DOCUMENT_BYTES)
+    write_closed(
+        path,
+        preset.bytes(),
+        gge_presets::MAX_DOCUMENT_BYTES,
+        WriteScope::Preset(selected_game),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum WriteScope<'a> {
+    Diagnostic,
+    Preset(Option<&'a gge_installer::discovery::Candidate>),
+}
+
+/// The retained NativeRoot already holds every ordinary physical ancestor
+/// (no reparse/volume crossing). Re-open only those exact ancestor names for
+/// fixed known-shape probes and native-identity comparison. No game bytes,
+/// process, inventory recursion, unrelated file content or compatibility
+/// claim. Any present/ambiguous name or inaccessible ancestor refuses.
+fn preset_destination_clear(root: &NativeRoot, selected: Option<&NativeRoot>) -> bool {
+    fn clear(root: &NativeRoot, selected: Option<&NativeRoot>) -> bool {
+        !selected.is_some_and(|game| game.identity() == root.identity())
+            && [
+                "GTA5.exe",
+                "GTA5_Enhanced.exe",
+                "x64a.rpf",
+                "update/update.rpf",
+            ]
+            .into_iter()
+            .all(|name| matches!(root.open_file(name), Ok(None)))
+    }
+    clear(root, selected)
+        && root
+            .path()
+            .ancestors()
+            .skip(1)
+            .all(|path| NativeRoot::open(path).is_ok_and(|ancestor| clear(&ancestor, selected)))
 }
 
 // Private mechanical writer, accessible only through the two typed and
 // independently bounded wrappers above.
-fn write_closed(path: &Path, bytes: &[u8], max: usize) -> ReportStatus {
+fn write_closed(path: &Path, bytes: &[u8], max: usize, scope: WriteScope<'_>) -> ReportStatus {
     let Some(parent) = path.parent().filter(|p| p.parent().is_some()) else {
         return ReportStatus::Refused;
     };
@@ -131,6 +169,20 @@ fn write_closed(path: &Path, bytes: &[u8], max: usize) -> ReportStatus {
     let Ok(root) = NativeRoot::open(parent) else {
         return ReportStatus::Refused;
     };
+    // If a game root was explicitly selected, keep its actual native identity
+    // pinned through the write. A missing/unverified selected root is not
+    // treated as disjoint. The destination's own pinned ancestors are retained.
+    let selected = match scope {
+        WriteScope::Preset(Some(candidate)) => match NativeRoot::open(candidate.local_path()) {
+            Ok(game) if candidate.matches_observed_root(&game) => Some(game),
+            _ => return ReportStatus::Refused,
+        },
+        _ => None,
+    };
+    if matches!(scope, WriteScope::Preset(_)) && !preset_destination_clear(&root, selected.as_ref())
+    {
+        return ReportStatus::Refused;
+    }
     // Existing file, case alias, traversal, reserved name, ADS, reparse or invalid
     // parent is refused by the existing exact read-only path gate.
     if !matches!(root.open_file(name), Ok(None)) {
@@ -145,6 +197,8 @@ fn write_closed(path: &Path, bytes: &[u8], max: usize) -> ReportStatus {
     if !root.identity().matches_native_parts(volume, id)
         || !case_insensitive(&directory)
         || !matches!(root.open_file(name), Ok(None))
+        || (matches!(scope, WriteScope::Preset(_))
+            && !preset_destination_clear(&root, selected.as_ref()))
     {
         return ReportStatus::Refused;
     }

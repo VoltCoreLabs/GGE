@@ -705,6 +705,19 @@ impl Desktop {
         }?;
         PresetFile::from_saved(text)
     }
+    /// Only the actual explicitly selected candidate; no automatic discovery
+    /// or path scan. A busy/ambiguous selection is not evidence of disjointness.
+    fn preset_export_game_root(
+        &self,
+    ) -> Result<Option<std::sync::Arc<gge_installer::discovery::Candidate>>, ()> {
+        if self.diagnostics.busy() {
+            return Err(());
+        }
+        match self.diagnostics.selected() {
+            Some(index) => self.diagnostics.candidate(index).map(Some).ok_or(()),
+            None => Ok(None),
+        }
+    }
     fn save_preset_file(&mut self, source: SavedSource, cx: &mut Context<Self>) {
         let Some(binding) = self.state.preset_file_binding() else {
             return;
@@ -713,6 +726,15 @@ impl Desktop {
             return;
         };
         let Some(ticket) = self.preset_files.begin_export(binding) else {
+            return;
+        };
+        let game_binding = self.diagnostics.binding();
+        let Ok(game_root) = self.preset_export_game_root() else {
+            self.preset_files.finish_export(
+                ticket,
+                self.state.preset_file_binding().as_ref(),
+                ReportStatus::Refused,
+            );
             return;
         };
         let Ok(directory) = known_folder(&FOLDERID_Documents) else {
@@ -734,9 +756,19 @@ impl Desktop {
                 Ok(Ok(Some(path))) => {
                     let allowed = entity
                         .update(cx, |this, cx| {
-                            let exact = this
-                                .saved_preset_file(source)
-                                .is_some_and(|current| current.bytes() == file.bytes());
+                            let same_game =
+                                match (this.preset_export_game_root(), game_root.as_ref()) {
+                                    (Ok(None), None) => true,
+                                    (Ok(Some(current)), Some(expected)) => {
+                                        std::sync::Arc::ptr_eq(&current, expected)
+                                    }
+                                    _ => false,
+                                };
+                            let exact = this.diagnostics.binding() == game_binding
+                                && same_game
+                                && this
+                                    .saved_preset_file(source)
+                                    .is_some_and(|current| current.bytes() == file.bytes());
                             let allowed = exact
                                 && this
                                     .preset_files
@@ -755,7 +787,12 @@ impl Desktop {
                                 {
                                     return ReportStatus::Refused;
                                 }
-                                crate::diagnostic_export::write_preset_new(&path, &directory, &file)
+                                crate::diagnostic_export::write_preset_new(
+                                    &path,
+                                    &directory,
+                                    game_root.as_deref(),
+                                    &file,
+                                )
                             })
                             .await
                     } else {
@@ -1586,7 +1623,7 @@ impl Desktop {
         let title = self.label("Файлы пресетов JSON", "Preset JSON files");
         div().id("preset-file-panel").accessibility_id("preset-file-panel").role(Role::Group).aria_label(title)
             .flex().flex_col().gap_1().child(title)
-            .child(self.label("Выбор файла — только проверка, черновик и выбранный профиль не меняются. Импорт добавляет новый отдельный профиль. Новый экспорт — только имя файла в папке Документы; перезапись запрещена. JSON включает имя пресета, но не путь или идентификаторы хранилища.", "Choosing a file only validates it; the draft and selected profile stay unchanged. Import adds a separate new profile. New exports must be filenames directly in Documents; overwrite is refused. JSON includes the preset name but no path or store identifiers."))
+            .child(self.label("Выбор файла — только проверка, черновик и выбранный профиль не меняются. Импорт добавляет новый отдельный профиль. Новый экспорт — только имя файла в папке Документы; перезапись, выбранная или имеющая признаки игры папка и неоднозначные предки отклоняются. JSON включает имя пресета, но не путь или идентификаторы хранилища.", "Choosing a file only validates it; the draft and selected profile stay unchanged. Import adds a separate new profile. New exports must be filenames directly in Documents; overwrite and any selected/known game-shaped destination or ambiguous ancestor are refused. JSON includes the preset name but no path or store identifiers."))
             .child(status("preset-file-status",self.preset_files.status().label(self.english)))
             .child(row().child(self.button("preset-file-open",self.label("Выбрать JSON пресета","Choose preset JSON"),binding.is_some()&&!file_busy,Self::choose_preset_file,cx))
                 .child(self.button("preset-file-save-current",self.label("Сохранить текущий JSON в новый файл","Save current JSON to new file"),!file_busy&&self.saved_preset_file(SavedSource::Current).is_some(),|this,cx|this.save_preset_file(SavedSource::Current,cx),cx))

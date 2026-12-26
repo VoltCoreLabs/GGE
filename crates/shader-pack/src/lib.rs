@@ -21,6 +21,7 @@ pub mod exposure;
 pub mod fog;
 pub mod material;
 pub mod preview;
+pub mod sharpen;
 pub mod ssr;
 pub mod water;
 pub mod weather_light;
@@ -81,6 +82,7 @@ pub enum Layout {
     MaterialOwnedLab,
     CloudShadowLab,
     ColorGradeOwnedLab,
+    SharpenOwnedLab,
 }
 
 impl Layout {
@@ -105,6 +107,7 @@ impl Layout {
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
+            Self::SharpenOwnedLab => "gge.d3d11.sharpen-owned-lab.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -150,6 +153,14 @@ impl Layout {
                 entry: "CSCloudShadow",
                 profile: "cs_5_0",
                 file: "cloud_shadow_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::SharpenOwnedLab => &[ShaderSpec {
+                id: "owned_sharpen_cs",
+                source: "owned_sharpen_cs.hlsl",
+                entry: "CSOwnedSharpen",
+                profile: "cs_5_0",
+                file: "owned_sharpen_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::ColorGradeOwnedLab => &[ShaderSpec {
@@ -741,6 +752,12 @@ pub struct WaterOwnedPack {
 pub fn verify_water_owned_bundle(dir: &Path) -> Result<WaterOwnedPack, PackError> {
     let [water] = read_fixed(dir, Layout::WaterOwnedLab)?;
     Ok(WaterOwnedPack { water })
+}
+
+/// Exact first-party owned display-linear sharpen program, not publisher authentication.
+pub fn verify_sharpen_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [sharpen] = read_fixed(dir, Layout::SharpenOwnedLab)?;
+    Ok(sharpen)
 }
 
 /// Exact first-party owned display-linear grade bundle. Integrity is not publisher

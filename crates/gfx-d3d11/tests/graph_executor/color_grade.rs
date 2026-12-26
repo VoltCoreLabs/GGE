@@ -13,7 +13,7 @@ use std::{ffi::CStr, fs, io::Write as _, path::PathBuf};
 
 const GRADE: PlanId = PlanId(17);
 const PASS: PassId = PassId(17);
-const GRADE_SHAPE: Shape = Shape {
+pub(super) const GRADE_SHAPE: Shape = Shape {
     domain: Domain::DisplayLinearRec709,
     ..SHAPE
 };
@@ -66,16 +66,25 @@ fn grade_plan(active: bool, shape: Shape) -> CheckedExecutionPlan {
     )
     .unwrap()
 }
-fn compiled_verified(d: &ID3D11Device) -> ID3D11ComputeShader {
+// Shared by the two actual owned display-linear fixtures. Each caller still
+// supplies the exact source, entry, closed layout and named bundle verifier.
+pub(super) fn verified_program(
+    source: &[u8],
+    source_name: PCSTR,
+    entry: PCSTR,
+    layout: Layout,
+    prefix: &str,
+    verify: fn(&std::path::Path) -> Result<Box<[u8]>, gge_shader_pack::PackError>,
+) -> Box<[u8]> {
     let (mut code, mut diagnostic) = (None, None);
     if let Err(e) = unsafe {
         D3DCompile(
-            HLSL_GRADE.as_ptr().cast(),
-            HLSL_GRADE.len(),
-            s!("gge-owned-color-grade.hlsl"),
+            source.as_ptr().cast(),
+            source.len(),
+            source_name,
             None,
             None::<&ID3DInclude>,
-            s!("CSOwnedColorGrade"),
+            entry,
             s!("cs_5_0"),
             D3DCOMPILE_ENABLE_STRICTNESS
                 | D3DCOMPILE_OPTIMIZATION_LEVEL3
@@ -92,7 +101,7 @@ fn compiled_verified(d: &ID3D11Device) -> ID3D11ComputeShader {
             ))
             .into_owned()
         });
-        panic!("actual owned grade SM5 compile {e:?} {detail:?}");
+        panic!("actual owned {prefix} SM5 compile {e:?} {detail:?}");
     }
     let code = code.unwrap();
     let bytes = unsafe {
@@ -100,17 +109,17 @@ fn compiled_verified(d: &ID3D11Device) -> ID3D11ComputeShader {
     };
     // Fresh, test-owned directory, the identical bytes used for manifest
     // verification, actual reflection and native CreateComputeShader.
-    struct Bundle(PathBuf);
+    struct Bundle(PathBuf, &'static str);
     impl Drop for Bundle {
         fn drop(&mut self) {
-            for name in ["owned_color_grade_cs.dxbc", "manifest.json"] {
+            for name in [self.1, "manifest.json"] {
                 let _ = fs::remove_file(self.0.join(name));
             }
             let _ = fs::remove_dir(&self.0);
         }
     }
     let path = std::env::temp_dir().join(format!(
-        "gge-color-grade-{}-{}",
+        "gge-{prefix}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -118,19 +127,33 @@ fn compiled_verified(d: &ID3D11Device) -> ID3D11ComputeShader {
             .as_nanos()
     ));
     fs::create_dir(&path).unwrap();
-    let bundle = Bundle(path);
-    fs::File::create_new(bundle.0.join("owned_color_grade_cs.dxbc"))
+    let [spec] = layout.specs() else {
+        panic!("exactly one program")
+    };
+    let bundle = Bundle(path, spec.file);
+    fs::File::create_new(bundle.0.join(spec.file))
         .unwrap()
         .write_all(bytes)
         .unwrap();
-    let manifest = offline_manifest(&bundle.0, Layout::ColorGradeOwnedLab).unwrap();
+    let manifest = offline_manifest(&bundle.0, layout).unwrap();
     fs::File::create_new(bundle.0.join("manifest.json"))
         .unwrap()
         .write_all(&manifest)
         .unwrap();
-    let verified = verify_color_grade_owned_bundle(&bundle.0).unwrap();
+    let verified = verify(&bundle.0).unwrap();
     assert_eq!(&*verified, bytes);
 
+    verified
+}
+fn compiled_verified(d: &ID3D11Device) -> ID3D11ComputeShader {
+    let verified = verified_program(
+        HLSL_GRADE,
+        s!("gge-owned-color-grade.hlsl"),
+        s!("CSOwnedColorGrade"),
+        Layout::ColorGradeOwnedLab,
+        "color-grade",
+        verify_color_grade_owned_bundle,
+    );
     let mut raw = std::ptr::null_mut();
     unsafe {
         D3DReflect(
@@ -236,13 +259,13 @@ fn oracle(p: [f32; 4], controls: grade::Controls) -> [f64; 4] {
         f64::from(p[3]),
     ]
 }
-fn exact(a: &[[f32; 4]], b: &[[f32; 4]]) -> bool {
+pub(super) fn exact(a: &[[f32; 4]], b: &[[f32; 4]]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
             .all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits))
 }
-fn consume(
+pub(super) fn consume(
     d: &ID3D11Device,
     c: &ID3D11DeviceContext,
     receipt: &gge_gfx_d3d11::graph_executor::NativeFrameReceipt<'_>,
@@ -260,12 +283,31 @@ fn consume(
         d.GetDeviceRemovedReason().unwrap();
     }
 }
-fn proof(frame: FrameKey, source: View) -> grade::Evidence {
+pub(super) fn proof(frame: FrameKey, source: View) -> grade::Evidence {
     grade::Evidence {
         frame,
         source,
         stage: grade::Stage::OwnedPostToneMapDisplayLinearRec709,
     }
+}
+pub(super) fn chart() -> [[f32; 4]; (W * H) as usize] {
+    [
+        [0., 0., 0., -0.],
+        [1., 1., 1., 1.],
+        [0.5, 0.5, 0.5, 0.7],
+        [0.1, 0.1, 0.1, 0.3],
+        [0.85, 0.85, 0.85, 0.9],
+        [1., 0., 0., 0.2],
+        [0., 1., 0., 0.4],
+        [0., 0., 1., 0.6],
+        [0.9, 0.45, 0.05, 0.8],
+        [0.17, 0.63, 0.95, 0.1],
+        [0.6, 0.95, 0.6, 0.35],
+        [f32::from_bits(1), 0.2, 0.95, 0.],
+        [-f32::from_bits(1), 0.3, 0.5, 0.25],
+        [0.8, 1.001, 0.4, 0.75],
+        [0.6, 0.2, 0.4, -0.01],
+    ]
 }
 #[test]
 fn actual_owned_grade_verified_graph_raw_identity_and_gamut() {
@@ -321,23 +363,7 @@ fn actual_owned_grade_verified_graph_raw_identity_and_gamut() {
     let ep = epoch(1);
     let original = texture(&d);
     let consumer = texture(&d);
-    let chart = [
-        [0., 0., 0., -0.],
-        [1., 1., 1., 1.],
-        [0.5, 0.5, 0.5, 0.7],
-        [0.1, 0.1, 0.1, 0.3],
-        [0.85, 0.85, 0.85, 0.9],
-        [1., 0., 0., 0.2],
-        [0., 1., 0., 0.4],
-        [0., 0., 1., 0.6],
-        [0.9, 0.45, 0.05, 0.8],
-        [0.17, 0.63, 0.95, 0.1],
-        [0.6, 0.95, 0.6, 0.35],
-        [f32::from_bits(1), 0.2, 0.95, 0.],
-        [-f32::from_bits(1), 0.3, 0.5, 0.25],
-        [0.8, 1.001, 0.4, 0.75],
-        [0.6, 0.2, 0.4, -0.01],
-    ];
+    let chart = chart();
     assert_eq!(chart.len(), (W * H) as usize);
     upload(&c, &original, &chart);
     let source = View {

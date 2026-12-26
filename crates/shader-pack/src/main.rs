@@ -10,7 +10,7 @@ use std::process::{Command, ExitCode};
 use tempfile::Builder;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const USAGE: &str = "usage: gge-shader-pack <build|build-scene-depth|build-surface-motion|build-lit-water|build-preview-sdr|build-exposure|build-cloud-reference|build-cloud-weather-reference|build-cloud-temporal-lab|build-ao-owned-lab|build-ssr-owned-lab|build-diffuse-owned-lab|build-contact-owned-lab|build-weather-light-lab|build-fog-owned-lab|build-water-owned-lab|build-material-owned-lab|build-cloud-shadow-lab> --fxc <absolute SDK fxc.exe> --shaders <source dir> --out <NEW directory> | <verify|verify-scene-depth|verify-surface-motion|verify-lit-water|verify-preview-sdr|verify-exposure|verify-cloud-reference|verify-cloud-weather-reference|verify-cloud-temporal-lab|verify-ao-owned-lab|verify-ssr-owned-lab|verify-diffuse-owned-lab|verify-contact-owned-lab|verify-weather-light-lab|verify-fog-owned-lab|verify-water-owned-lab|verify-material-owned-lab|verify-cloud-shadow-lab> --bundle <directory>";
+const USAGE: &str = "usage: gge-shader-pack <build|build-scene-depth|build-surface-motion|build-lit-water|build-preview-sdr|build-exposure|build-cloud-reference|build-cloud-weather-reference|build-cloud-temporal-lab|build-ao-owned-lab|build-ao-spatial-owned-lab|build-ssr-owned-lab|build-diffuse-owned-lab|build-contact-owned-lab|build-weather-light-lab|build-fog-owned-lab|build-water-owned-lab|build-material-owned-lab|build-cloud-shadow-lab> --fxc <absolute SDK fxc.exe> --shaders <source dir> --out <NEW directory> | <verify|verify-scene-depth|verify-surface-motion|verify-lit-water|verify-preview-sdr|verify-exposure|verify-cloud-reference|verify-cloud-weather-reference|verify-cloud-temporal-lab|verify-ao-owned-lab|verify-ao-spatial-owned-lab|verify-ssr-owned-lab|verify-diffuse-owned-lab|verify-contact-owned-lab|verify-weather-light-lab|verify-fog-owned-lab|verify-water-owned-lab|verify-material-owned-lab|verify-cloud-shadow-lab> --bundle <directory>";
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     File::create_new(path)?.write_all(bytes)?;
@@ -96,6 +96,8 @@ fn command(name: &OsString) -> Option<(bool, Layout)> {
         "verify-diffuse-owned-lab" => Some((false, Layout::DiffuseOwnedLab)),
         "build-ssr-owned-lab" => Some((true, Layout::SsrOwnedLab)),
         "verify-ssr-owned-lab" => Some((false, Layout::SsrOwnedLab)),
+        "build-ao-spatial-owned-lab" => Some((true, Layout::AoSpatialOwnedLab)),
+        "verify-ao-spatial-owned-lab" => Some((false, Layout::AoSpatialOwnedLab)),
         "build-ao-owned-lab" => Some((true, Layout::AoOwnedLab)),
         "verify-ao-owned-lab" => Some((false, Layout::AoOwnedLab)),
         "build-cloud-temporal-lab" => Some((true, Layout::CloudTemporalLab)),

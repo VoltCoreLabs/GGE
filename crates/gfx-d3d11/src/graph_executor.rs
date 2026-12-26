@@ -171,7 +171,9 @@ pub enum PassRecipe<'a> {
     AmbientOcclusionGather(ComputeRecipe<'a>),
     /// Exact cold/warm G02 temporal resolve, including explicit null optional tail.
     AmbientOcclusionResolve(ComputeRecipe<'a>),
-    /// Explicit owned HDR and diffuse ambient contribution, resolved AO only.
+    /// Exact current resolved AO and its own metric positions/normals, presentation only.
+    AmbientOcclusionSpatial(ComputeRecipe<'a>),
+    /// Explicit owned HDR and diffuse ambient contribution, resolved or spatial AO.
     AmbientOcclusionComposite(ComputeRecipe<'a>),
     /// Exact owned SSR geometry: normal/motion/material MRT and final D32.
     ReflectionGeometry(GraphicsRecipe<'a>),
@@ -223,6 +225,7 @@ impl PassRecipe<'_> {
             | Self::ExposureResolve(r)
             | Self::AmbientOcclusionGather(r)
             | Self::AmbientOcclusionResolve(r)
+            | Self::AmbientOcclusionSpatial(r)
             | Self::AmbientOcclusionComposite(r)
             | Self::ReflectionTrace(r)
             | Self::ReflectionResolve(r)
@@ -874,16 +877,18 @@ fn check_ao_recipe(
             }
             (64, tail)
         }
-        PassRecipe::AmbientOcclusionComposite(_) => {
-            let [base, ambient, resolved, out] = p else {
+        PassRecipe::AmbientOcclusionSpatial(_) => {
+            let [resolved, pos, normal, out] = p else {
                 return Err(error);
             };
-            if !read(base, Domain::SceneLinearRec709)
-                || !read(ambient, Domain::DiffuseAmbient)
-                || !read(resolved, Domain::AmbientOcclusionFactor)
-                || !write(out, Domain::SceneLinearRec709)
-                || !matches!(storage(ambient.id), Some(Storage::Input { .. }))
+            if !read(resolved, Domain::AmbientOcclusionFactor)
+                || !read(pos, Domain::MetricViewPosition)
+                || !read(normal, Domain::WorldNormalAndValid)
+                || !write(out, Domain::AmbientOcclusionSpatialFactor)
                 || !next(resolved.id)
+                || !scratch(pos.id)
+                || !next(normal.id)
+                || !scratch(out.id)
             {
                 return Err(error);
             }
@@ -891,7 +896,53 @@ fn check_ao_recipe(
             if !matches!(
                 registered_for(resolve.id()),
                 Some(PassRecipe::AmbientOcclusionResolve(_))
-            ) {
+            ) || resolve.ports().get(1).map(|p| p.id) != Some(pos.id)
+                || resolve.ports().get(2).map(|p| p.id) != Some(normal.id)
+            {
+                return Err(error);
+            }
+            // The new presentation-only result must actually feed exactly
+            // one closed ambient composite, never an orphan/unmeasured pass.
+            let consumers = plan
+                .passes()
+                .iter()
+                .filter(|consumer| {
+                    matches!(
+                        registered_for(consumer.id()),
+                        Some(PassRecipe::AmbientOcclusionComposite(_))
+                    ) && consumer
+                        .ports()
+                        .get(2)
+                        .is_some_and(|p| p.role == PortRole::Read && p.id == out.id)
+                })
+                .count();
+            if consumers != 1 {
+                return Err(error);
+            }
+            (0, 0)
+        }
+        PassRecipe::AmbientOcclusionComposite(_) => {
+            let [base, ambient, resolved, out] = p else {
+                return Err(error);
+            };
+            if !read(base, Domain::SceneLinearRec709)
+                || !read(ambient, Domain::DiffuseAmbient)
+                || !write(out, Domain::SceneLinearRec709)
+                || !matches!(storage(ambient.id), Some(Storage::Input { .. }))
+            {
+                return Err(error);
+            }
+            let producer = writer(resolved.id).ok_or(error)?;
+            let valid = match registered_for(producer.id()) {
+                Some(PassRecipe::AmbientOcclusionResolve(_)) => {
+                    read(resolved, Domain::AmbientOcclusionFactor) && next(resolved.id)
+                }
+                Some(PassRecipe::AmbientOcclusionSpatial(_)) => {
+                    read(resolved, Domain::AmbientOcclusionSpatialFactor) && scratch(resolved.id)
+                }
+                _ => false,
+            };
+            if !valid {
                 return Err(error);
             }
             (0, 0)
@@ -1257,6 +1308,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::ExposureResolve(_)
                         | PassRecipe::AmbientOcclusionGather(_)
                         | PassRecipe::AmbientOcclusionResolve(_)
+                        | PassRecipe::AmbientOcclusionSpatial(_)
                         | PassRecipe::AmbientOcclusionComposite(_)
                         | PassRecipe::ReflectionTrace(_)
                         | PassRecipe::ReflectionResolve(_)
@@ -1437,6 +1489,7 @@ impl<'a> GraphExecutor<'a> {
                     }
                     PassRecipe::AmbientOcclusionGather(r)
                     | PassRecipe::AmbientOcclusionResolve(r)
+                    | PassRecipe::AmbientOcclusionSpatial(r)
                     | PassRecipe::AmbientOcclusionComposite(r) => {
                         let (groups, null_read_tail) = check_ao_recipe(
                             &device,
@@ -1731,6 +1784,8 @@ impl<'a> GraphExecutor<'a> {
             recipes: checked,
             profile_keys: recipes
                 .iter()
+                // The old closed G02 marker schedule does not include the new filter.
+                .filter(|r| !matches!(r, PassRecipe::AmbientOcclusionSpatial(_)))
                 .map(|r| {
                     let (plan, pass) = r.key();
                     (plan, pass, profiling::Kind::for_recipe(*r))

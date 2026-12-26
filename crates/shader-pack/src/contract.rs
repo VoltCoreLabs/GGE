@@ -1018,6 +1018,52 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::AoSpatialOwnedLab => {
+            let program = "ao_spatial_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-ao-spatial-denoise",
+                vec![
+                    resource("actual_current_resolved_ao", 0),
+                    resource("same_current_resolve_metric_position_valid", 1),
+                    resource("same_current_resolve_world_normal_valid", 2),
+                ],
+                vec![port(
+                    "current_spatial_visibility_center_metadata",
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )],
+                vec![
+                    "bounded_3x3_symmetric_normalized_metric_spatial_filter",
+                    "strict_depth_plane_distance_normal_support_rejection",
+                    "preserve_exact_neutral_and_unsupported_center_no_sky_or_history",
+                    "current_center_support_validity_and_reserved_raw_preservation",
+                    "presentation_only_private_factor_not_temporal_history",
+                    "no_optional_cb_sampler_or_new_lighting_decomposition",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "old_ao_bundle_and_unfiltered_path_unchanged",
+                    "no_game_inputs_or_real_performance_claim",
+                ],
+                "compute_no_viewport",
+                "actual_current_metric_position_normal",
+                0,
+                0,
+            )
+        }
         Layout::AoOwnedLab => {
             let march = "ao_reconstruct_cs";
             let resolve = "ao_temporal_cs";
@@ -1539,6 +1585,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::CloudWeatherReference
                     | Layout::CloudTemporalLab
                     | Layout::AoOwnedLab
+                    | Layout::AoSpatialOwnedLab
                     | Layout::SsrOwnedLab
                     | Layout::DiffuseOwnedLab
                     | Layout::ContactOwnedLab

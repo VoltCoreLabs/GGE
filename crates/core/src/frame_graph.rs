@@ -44,6 +44,8 @@ pub enum Domain {
     DiffuseAmbient,
     /// Visibility, accepted support, validity, reserved; never scene color.
     AmbientOcclusionFactor,
+    /// Presentation-only spatially filtered current AO; never temporal history.
+    AmbientOcclusionSpatialFactor,
     /// Reconstructed metric view-space XYZ and validity for owned forward depth.
     MetricViewPosition,
     /// AO history weight, prior pixel X/Y and closed rejection reason.
@@ -183,6 +185,7 @@ impl Shape {
             self.domain,
             Domain::DiffuseAmbient
                 | Domain::AmbientOcclusionFactor
+                | Domain::AmbientOcclusionSpatialFactor
                 | Domain::MetricViewPosition
                 | Domain::AmbientOcclusionDiagnostic
         )
@@ -611,7 +614,9 @@ pub fn compile(
                         | Storage::PreviousHistory { .. }
                         | Storage::NextHistory
                 ),
-                Domain::MetricViewPosition | Domain::AmbientOcclusionDiagnostic => {
+                Domain::MetricViewPosition
+                | Domain::AmbientOcclusionDiagnostic
+                | Domain::AmbientOcclusionSpatialFactor => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

@@ -15,6 +15,7 @@ pub use effects::{
 };
 pub mod capability;
 pub mod catalog;
+pub mod frametime;
 pub mod owned_intent;
 pub mod quality_profiles;
 

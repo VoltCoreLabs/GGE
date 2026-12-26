@@ -119,3 +119,20 @@ profile names, config, raw logs, unknown fields or path arguments. The actual
 localized UI, explicit user export action/safe destination, real per-effect
 recorder and P04.2/P02.6 dependencies remain future work; this is not completed
 P04.4 or native/physical/game evidence.
+
+### Explicit standalone diagnostic import (reported source, not verification of execution)
+
+`diagnostics::ImportedLabReport::parse_stdout` accepts only the v1 compact
+canonical envelope emitted by normal `owned_diagnostics --warp` or
+`--hardware`, optionally terminated with a single LF or CRLF. Maximum JSON
+size 256 KiB; up to 512 ordered unique typed rows/pass ordinals. Only the closed
+reported lab or explicit unavailable projection is imported. It recomputes
+exact integer tick/Hz interval nanoseconds, per-effect counts/states and the
+entire allowlist serializer output and requires **byte equality**. Duplicate
+object keys, unknown fields, forged timing/counts, noncanonical numbers, any
+live session or build claim, invalid adapter/failure/row and private additions
+are refused. This is structural validation, never authentication or proof that
+any reported native measurement occurred. The optional `--common-bracket`
+wrapper is a different aggregate-scope receipt and is refused, not silently
+unwrapped or treated as a per-effect estimate. Runtime, game, FPS, GPU memory
+and actual game effects are not inferred. No path or I/O belongs to this codec.

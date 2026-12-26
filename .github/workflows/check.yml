@@ -92,6 +92,36 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Exact native qualification observer build failed.' }
           $release = 'target/x86_64-pc-windows-msvc/release'
           ./scripts/verify-native-authenticode.ps1 -ManagerExe "$release/gge-manager.exe" -SetupExe "$release/Setup.exe" -QualifierExe "$release/examples/qualify_native_release.exe"
+      - name: Verify native Manager imports actual standalone owned WARP report
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $release = (Get-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release').FullName
+          $manager = Get-Item -LiteralPath (Join-Path $release 'gge-manager.exe')
+          $managerSha = (Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          . ./scripts/native-sdk-tools.ps1
+          $fxc = Get-GgeSdkTool 'fxc.exe'
+          $managerReceipt = Read-GgeManagerEvidence $release $managerSha $fxc
+          if ($managerReceipt.executable_sha256 -cne $managerSha) { throw 'Manager differs from verified release build evidence.' }
+          $metadata = & cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw 'Locked recorder metadata failed.' }
+          $package = @((ConvertFrom-Json -InputObject ($metadata -join "`n") -Depth 32).packages | Where-Object name -CEQ 'gge-test-harness')
+          $manifest = Join-Path (Join-Path (Join-Path (Get-Location).Path 'crates') 'test-harness') 'Cargo.toml'
+          if ($package.Count -ne 1 -or [IO.Path]::GetFullPath($package[0].manifest_path) -ine $manifest) { throw 'Expected one exact recorder package.' }
+          $recorderPath = Join-Path (Join-Path $release 'examples') 'owned_diagnostics.exe'
+          $artifacts = @(& cargo build --locked --release -p gge-test-harness --example owned_diagnostics --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics | ForEach-Object {
+            $event = ConvertFrom-Json -InputObject $_ -Depth 32
+            if ($event.reason -ceq 'compiler-artifact' -and $event.package_id -ceq $package[0].id -and $event.target.name -ceq 'owned_diagnostics' -and @($event.target.kind).Count -eq 1 -and $event.target.kind[0] -ceq 'example') { $event }
+          })
+          if ($LASTEXITCODE -ne 0 -or $artifacts.Count -ne 1 -or !$artifacts[0].executable -or [IO.Path]::GetFullPath($artifacts[0].executable) -ine $recorderPath) { throw 'Exact native recorder build artifact not observed.' }
+          $recorder = Get-Item -LiteralPath $recorderPath
+          $recorderSha = (Get-FileHash -LiteralPath $recorder.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($recorder.PSIsContainer -or $recorder.Length -le 0 -or ($recorder.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Invalid actual recorder artifact.' }
+          Write-Output "PASS actual locked recorder example build receipt: sha256=$recorderSha"
+          if ((Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $managerSha) { throw 'Manager changed while building the recorder.' }
+          ./apps/manager/tests/native-lab-import-smoke.ps1 -ManagerExe $manager.FullName -RecorderExe $recorder.FullName
+          if ((Get-FileHash -LiteralPath $recorder.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $recorderSha -or (Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $managerSha) { throw 'Manager or recorder changed during the native import witness.' }
+          [void](Read-GgeManagerEvidence $release $managerSha $fxc)
       - name: Verify actual native Manager local preset UIA and canonical persisted bytes
         shell: pwsh
         timeout-minutes: 8

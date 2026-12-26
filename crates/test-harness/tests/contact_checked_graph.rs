@@ -2,6 +2,8 @@
 //! Actual owned WARP G06 checked graph: D32/normal/motion/receiver-caster MRT,
 //! exact directional trace/temporal/direct-only composite and paired history.
 //! No game, physical GPU timings, released shader compiler or owner ACK claim.
+#[path = "contact_checked_graph/disk.rs"]
+mod disk;
 #[path = "native_profile_support/mod.rs"]
 mod native_profile_support;
 use gge_core::{execution_plan::*, frame_graph::*};
@@ -365,7 +367,16 @@ fn compute(
     let expanded = source.replacen(inc, COMMON, 1);
     assert!(!expanded.contains("#include"));
     let bytes = compile_native(&expanded, entry, s!("cs_5_0"));
-    let (r, desc) = reflection(&bytes);
+    compute_bytes(device, &bytes, reads, writes, cb_size)
+}
+fn compute_bytes(
+    device: &ID3D11Device,
+    bytes: &[u8],
+    reads: &[&str],
+    writes: &[&str],
+    cb_size: Option<u32>,
+) -> ID3D11ComputeShader {
+    let (r, desc) = reflection(bytes);
     assert_eq!(
         (desc.Version, desc.ConstantBuffers, desc.BoundResources),
         (
@@ -429,7 +440,7 @@ fn compute(
     let mut cs = None;
     unsafe {
         device
-            .CreateComputeShader(&bytes, None::<&ID3D11ClassLinkage>, Some(&mut cs))
+            .CreateComputeShader(bytes, None::<&ID3D11ClassLinkage>, Some(&mut cs))
             .unwrap();
     }
     cs.unwrap()
@@ -876,7 +887,15 @@ struct RaySample {
     t: f64,
 }
 fn sample(origin: [f64; 3], t: f64, s: &Surface<'_>) -> Option<RaySample> {
-    let p: [f64; 3] = std::array::from_fn(|k| origin[k] + f64::from(LIGHT[k]) * t);
+    sample_direction(origin, LIGHT.map(f64::from), t, s)
+}
+fn sample_direction(
+    origin: [f64; 3],
+    direction: [f64; 3],
+    t: f64,
+    s: &Surface<'_>,
+) -> Option<RaySample> {
+    let p: [f64; 3] = std::array::from_fn(|k| origin[k] + direction[k] * t);
     if p[2] < f64::from(NEAR) || p[2] >= f64::from(FAR) {
         return None;
     }
@@ -1541,5 +1560,10 @@ fn run_contact_profile(profiled: bool) {
     if let Some(p) = profile.as_mut() {
         assert_eq!(p.pending(), 0);
         p.finish();
+    }
+    if !profiled {
+        drop(profile);
+        drop(graph);
+        disk::run(&d, &c, inputs, &recipes);
     }
 }

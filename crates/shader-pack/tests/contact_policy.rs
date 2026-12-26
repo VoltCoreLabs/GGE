@@ -132,6 +132,84 @@ fn additive_exact_abi_known_light_mask_and_history_admission() {
     b.geometry.camera_cut = false;
     b.settings.to_light = [0.6, 0., -0.8];
     assert_eq!(active(b, Some(a), inputs(b)).history(), History::Settings);
+
+    // Optional finite angular disk is a distinct planned ABI, not a new
+    // named test or a fabricated already-produced native source receipt.
+    use gge_shader_pack::contact_disk::{self, LightDisk, Route};
+    assert_eq!(
+        Layout::ContactDiskOwnedLab.abi(),
+        "gge.d3d11.contact-disk-owned-lab.v1"
+    );
+    assert_eq!(
+        Layout::ContactDiskOwnedLab.specs()[0].entry,
+        "CSContactDisk"
+    );
+    let mut f = frame(2, [0.; 3], Quality::Balanced);
+    let disk = LightDisk {
+        tangent: [1., 0., 0.],
+        tangent_radius: 0.125,
+    };
+    let zero = LightDisk {
+        tangent: [f32::NAN; 3],
+        tangent_radius: 0.,
+    };
+    assert_eq!(contact_disk::plan(false, f, disk), Ok(Route::Original));
+    for radius in [0., -0., f32::from_bits(1)] {
+        assert_eq!(
+            contact_disk::plan(
+                true,
+                f,
+                LightDisk {
+                    tangent_radius: radius,
+                    ..zero
+                }
+            ),
+            Ok(Route::Directional(f.trace_constants().unwrap()))
+        );
+    }
+    assert!(
+        contact_disk::plan(true, f, disk).is_err(),
+        "no silent Balanced downgrade"
+    );
+    f.settings.quality = Quality::Low;
+    let Route::Disk(wire) = contact_disk::plan(true, f, disk).unwrap() else {
+        panic!("active exact disk wire")
+    };
+    assert_eq!(&wire[..64], &f.trace_constants().unwrap());
+    assert_eq!(
+        wire[64..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect::<Vec<_>>(),
+        [1f32.to_bits(), 0, 0, 0.125f32.to_bits()]
+    );
+    let mut tiny = f;
+    tiny.settings.strength = f32::from_bits(1);
+    assert_eq!(contact_disk::plan(true, tiny, disk), Ok(Route::Original));
+    tiny.settings.strength = f32::from_bits(0x80000001);
+    assert!(contact_disk::plan(true, tiny, disk).is_err());
+    for bad in [
+        LightDisk {
+            tangent: f.settings.to_light,
+            ..disk
+        },
+        LightDisk {
+            tangent_radius: f32::from_bits(0x80000001),
+            ..disk
+        },
+        LightDisk {
+            tangent_radius: f32::INFINITY,
+            ..disk
+        },
+        LightDisk {
+            tangent_radius: 0.25,
+            ..disk
+        },
+    ] {
+        assert!(contact_disk::plan(true, f, bad).is_err());
+    }
 }
 struct Owned {
     d: Vec<f32>,

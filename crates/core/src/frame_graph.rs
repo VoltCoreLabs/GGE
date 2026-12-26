@@ -90,6 +90,10 @@ pub enum Domain {
     ContactMask,
     /// Internal directional visibility, metric path, validity and reserved zero.
     ContactShadowSignal,
+    /// Cold finite angular disk contact visibility, private presentation only.
+    ContactDiskSignal,
+    /// Actual bounded disk-ray coarse/refined/accepted/attempted counts.
+    ContactDiskDiagnostic,
     /// Discrete blocker texel XY, metric depth and validity.
     ContactBlocker,
     /// Actual coarse/refinement counts and blocker witness.
@@ -226,6 +230,8 @@ impl Shape {
             Domain::ContactDirectComponent
                 | Domain::ContactMask
                 | Domain::ContactShadowSignal
+                | Domain::ContactDiskSignal
+                | Domain::ContactDiskDiagnostic
                 | Domain::ContactBlocker
                 | Domain::ContactTraceDiagnostic
                 | Domain::ContactTemporalDiagnostic
@@ -699,7 +705,10 @@ pub fn compile(
                         | Storage::PreviousHistory { .. }
                         | Storage::NextHistory
                 ),
-                Domain::ContactTraceDiagnostic | Domain::ContactTemporalDiagnostic => {
+                Domain::ContactTraceDiagnostic
+                | Domain::ContactTemporalDiagnostic
+                | Domain::ContactDiskSignal
+                | Domain::ContactDiskDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

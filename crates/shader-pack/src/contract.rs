@@ -673,6 +673,88 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::ContactDiskOwnedLab => {
+            let program = "contact_disk_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                )
+            };
+            let output = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-contact-angular-disk",
+                vec![
+                    resource("actual_current_native_d32_receiver_caster", "R32_FLOAT", 0),
+                    resource("actual_current_world_normal_valid", f, 1),
+                    resource("explicit_receiver_caster_mask", f, 2),
+                    resource("explicit_owned_known_disk_direct_component", f, 3),
+                    resource("owned_original_linear_base", f, 4),
+                    field("near_far_tan_half_fov_xy", "FLOAT4", 0),
+                    field("known_toward_light_unit_xyz_strength", "FLOAT4", 16),
+                    field("metric_reach_thickness_reserved_zero", "FLOAT4", 32),
+                    field("extent_exact_16_coarse_4_refine", "UINT4", 48),
+                    field(
+                        "known_disk_unit_tangent_xyz_angular_radius_tangent",
+                        "FLOAT4",
+                        64,
+                    ),
+                ],
+                vec![
+                    output(
+                        "private_current_disk_visibility_min_effective_blocker_distance_valid",
+                        0,
+                    ),
+                    output(
+                        "actual_coarse_refinement_accepted_blocker_rays_attempted_rays",
+                        1,
+                    ),
+                ],
+                vec![
+                    "explicit_oriented_finite_angular_light_disk_no_inferred_environment",
+                    "four_equal_symmetric_samples_fixed_denominator_even_unknown_or_offscreen",
+                    "bounded_16_coarse_one_four_probe_refinement_per_ray",
+                    "actual_qualified_distinct_opaque_caster_and_metric_band",
+                    "known_direct_only_composite_raw_other_light_alpha",
+                    "private_current_80_byte_controls_exact_native_submission",
+                    "cold_only_no_directional_history_or_world_shadow_map",
+                    "off_or_zero_strength_original_effective_zero_radius_old_directional",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "no_game_inputs_or_real_performance_claim",
+                ],
+                "compute_no_viewport",
+                "actual_metric_forward_receiver_caster",
+                0,
+                0,
+            )
+        }
         Layout::ContactOwnedLab => {
             let trace = "contact_trace_cs";
             let resolve = "contact_temporal_cs";
@@ -1542,6 +1624,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::SsrOwnedLab
                     | Layout::DiffuseOwnedLab
                     | Layout::ContactOwnedLab
+                    | Layout::ContactDiskOwnedLab
                     | Layout::WeatherLightLab
                     | Layout::FogOwnedLab
                     | Layout::WaterOwnedLab

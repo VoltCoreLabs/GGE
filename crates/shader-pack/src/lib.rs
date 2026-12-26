@@ -13,6 +13,7 @@ pub mod ao;
 pub mod cloud;
 pub mod cloud_shadow;
 pub mod contact;
+pub mod contact_disk;
 mod contract;
 pub mod diffuse;
 mod dxbc;
@@ -74,6 +75,7 @@ pub enum Layout {
     SsrOwnedLab,
     DiffuseOwnedLab,
     ContactOwnedLab,
+    ContactDiskOwnedLab,
     WeatherLightLab,
     FogOwnedLab,
     WaterOwnedLab,
@@ -97,6 +99,7 @@ impl Layout {
             Self::SsrOwnedLab => "gge.d3d11.ssr-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
+            Self::ContactDiskOwnedLab => "gge.d3d11.contact-disk-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
@@ -179,6 +182,14 @@ impl Layout {
                 entry: "CSWeatherLight",
                 profile: "cs_5_0",
                 file: "weather_light_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::ContactDiskOwnedLab => &[ShaderSpec {
+                id: "contact_disk_cs",
+                source: "contact_disk_cs.hlsl",
+                entry: "CSContactDisk",
+                profile: "cs_5_0",
+                file: "contact_disk_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::ContactOwnedLab => &[
@@ -700,6 +711,12 @@ pub fn verify_contact_owned_bundle(dir: &Path) -> Result<ContactOwnedPack, PackE
         temporal,
         composite,
     })
+}
+
+/// Exact optional finite angular owned contact disk program, separate from the hard route.
+pub fn verify_contact_disk_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [disk] = read_fixed(dir, Layout::ContactDiskOwnedLab)?;
+    Ok(disk)
 }
 
 /// Exact checked development program for explicit owned weather lighting.

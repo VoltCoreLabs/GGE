@@ -31,6 +31,10 @@ use windows::{
 
 mod cloud_temporal;
 mod contact;
+mod contact_disk;
+pub use contact_disk::{
+    CONTACT_DISK_CONSTANT_BYTES, ContactDiskConstants, ContactDiskControlError, ContactDiskRecipe,
+};
 mod fog;
 mod g01_display;
 mod profiling;
@@ -71,6 +75,7 @@ pub enum GraphError {
     Native(i32),
     InvalidRecipe(PlanId, PassId),
     InvalidWaterControls(PlanId, PassId),
+    InvalidContactDiskControls(PlanId, PassId),
     RecipeCount,
     BindingCount,
     BindingRole(ResourceId),
@@ -195,6 +200,8 @@ pub enum PassRecipe<'a> {
     ContactGeometry(GraphicsRecipe<'a>),
     /// Exact directional contact shadow trace using known direct component.
     ContactTrace(ComputeRecipe<'a>),
+    /// Cold finite angular light disk with private current eighty-byte controls.
+    ContactDiskTrace(ContactDiskRecipe<'a>),
     /// Exact dual receiver/blocker cold/warm temporal resolve.
     ContactResolve(ComputeRecipe<'a>),
     /// Direct-only attenuation, same original, direct/mask and resolved shadow.
@@ -241,6 +248,7 @@ impl PassRecipe<'_> {
             | Self::DiffuseGeometry(r)
             | Self::ContactGeometry(r) => (r.plan, r.pass),
             Self::FogVolume(r) => (r.plan, r.pass),
+            Self::ContactDiskTrace(r) => (r.plan, r.pass),
             Self::WeatherLight(r) => (r.plan, r.pass),
             Self::CloudShadow(r) => (r.plan, r.pass),
         }
@@ -683,6 +691,7 @@ pub struct GraphExecutor<'a> {
     profile_keys: Vec<(PlanId, PassId, profiling::Kind)>,
     // G07 exact current controls are checked before any active-frame admission.
     fog_controls: Vec<(PlanId, PassId, &'a FogConstants)>,
+    contact_disk_controls: Vec<(PlanId, PassId, &'a ContactDiskConstants)>,
     // G11 exact current controls are checked before any active-frame admission.
     weather_controls: Vec<(PlanId, PassId, &'a WeatherConstants)>,
     water_controls: Vec<(PlanId, PassId, &'a WaterConstants)>,
@@ -1214,6 +1223,7 @@ impl<'a> GraphExecutor<'a> {
         let mut reflection_lineages = Vec::new();
         let mut diffuse_lineages = Vec::new();
         let mut fog_controls = Vec::new();
+        let mut contact_disk_controls = Vec::new();
         let mut contact_lineages = Vec::new();
         let mut weather_controls = Vec::new();
         let mut water_controls = Vec::new();
@@ -1268,6 +1278,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::ContactResolve(_)
                         | PassRecipe::ContactComposite(_)
                         | PassRecipe::FogVolume(_)
+                        | PassRecipe::ContactDiskTrace(_)
                         | PassRecipe::WeatherLight(_)
                         | PassRecipe::WaterWetness(_)
                         | PassRecipe::MaterialLighting(_)
@@ -1490,6 +1501,18 @@ impl<'a> GraphExecutor<'a> {
                             groups,
                             clear_histogram: false,
                             null_read_tail,
+                        });
+                    }
+                    PassRecipe::ContactDiskTrace(r) => {
+                        let (recipe, groups) = contact_disk::check_recipe(
+                            context, &device, epoch, plan, pass, r, recipes,
+                        )?;
+                        contact_disk_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
                         });
                     }
                     PassRecipe::FogVolume(r) => {
@@ -1731,12 +1754,15 @@ impl<'a> GraphExecutor<'a> {
             recipes: checked,
             profile_keys: recipes
                 .iter()
+                // The old closed directional G06 schedule cannot label the new disk route.
+                .filter(|r| !matches!(r, PassRecipe::ContactDiskTrace(_)))
                 .map(|r| {
                     let (plan, pass) = r.key();
                     (plan, pass, profiling::Kind::for_recipe(*r))
                 })
                 .collect(),
             fog_controls,
+            contact_disk_controls,
             weather_controls,
             water_controls,
             material_controls,
@@ -1960,6 +1986,12 @@ impl<'a> GraphExecutor<'a> {
         // different extent. The private control upload proof is exact to the
         // admitted current submission, and is checked before any bindings or
         // graph frame are admitted. OFF has no registered fog recipe.
+        // A current exact disk control upload is mandatory before any binding or frame admission.
+        for &(plan_id, pass_id, controls) in &self.contact_disk_controls {
+            if plan_id == id && !controls.is_current(epoch, submission) {
+                return Err(GraphError::InvalidContactDiskControls(plan_id, pass_id));
+            }
+        }
         for &(plan_id, pass_id, controls) in &self.fog_controls {
             if plan_id == id && !controls.is_current(epoch, submission) {
                 return Err(GraphError::InvalidFogControls(plan_id, pass_id));

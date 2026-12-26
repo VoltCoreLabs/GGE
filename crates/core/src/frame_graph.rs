@@ -34,6 +34,12 @@ pub enum Domain {
     /// Explicit immutable unit RGB 3D LUT atlas, x=r+g*N, y=b, N=2..33.
     /// Input only; this is never display color or a graph export.
     DisplayLutAtlas,
+    /// Internal ceil-half HDR bloom extraction (RGB, reserved zero).
+    BloomBrightHalf,
+    /// Internal normalized horizontal half-resolution bloom (RGB, reserved zero).
+    BloomHorizontalHalf,
+    /// Internal normalized vertical half-resolution bloom (RGB, reserved zero).
+    BloomVerticalHalf,
     WorldNormalAndValid,
     /// xy = previousUV-currentUV, Y down; z/w validity/rejection.
     UvMotionStatus,
@@ -69,6 +75,8 @@ pub enum Domain {
     ReflectionHit,
     /// SSR history weight, prior receiver pixel XY and rejection reason.
     ReflectionDiagnostic,
+    /// Actual hierarchical SSR omitted/probed/loaded counts; internal only.
+    ReflectionTraceCounts,
     /// Explicit nonnegative direct-only HDR source, W=1 validity.
     DirectDiffuseRadiance,
     /// Owned diffuse albedo RGB and W=1 validity, paired with geometry.
@@ -81,6 +89,8 @@ pub enum Domain {
     DiffuseSkySignal,
     /// Independent bounce/sky support and blocked-candidate counts.
     DiffuseGatherDiagnostic,
+    /// Actual omitted/probed/loaded joint diffuse visibility operations; internal only.
+    DiffuseVisibilityCounts,
     /// Previous receiver pixel XY and independent lane rejection reasons.
     DiffuseTemporalDiagnostic,
     /// Explicit same-frame background radiance for the owned fog producer.
@@ -194,6 +204,12 @@ impl Shape {
     pub const fn is_display_grade_domain(self) -> bool {
         matches!(self.domain, Domain::DisplayLinearRec709)
     }
+    pub const fn is_bloom_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::BloomBrightHalf | Domain::BloomHorizontalHalf | Domain::BloomVerticalHalf
+        )
+    }
     pub const fn is_g01_display_domain(self) -> bool {
         matches!(self.domain, Domain::G01SceneDisplay | Domain::G01HudDisplay)
     }
@@ -214,6 +230,7 @@ impl Shape {
                 | Domain::ReflectionSignal
                 | Domain::ReflectionHit
                 | Domain::ReflectionDiagnostic
+                | Domain::ReflectionTraceCounts
         )
     }
     pub const fn is_gi_domain(self) -> bool {
@@ -225,6 +242,7 @@ impl Shape {
                 | Domain::DiffuseBounceSignal
                 | Domain::DiffuseSkySignal
                 | Domain::DiffuseGatherDiagnostic
+                | Domain::DiffuseVisibilityCounts
                 | Domain::DiffuseTemporalDiagnostic
         )
     }
@@ -338,6 +356,16 @@ impl Shape {
                 && self.format == Format::Rgba32Float
                 && (1..=depth_hierarchy::MAX_DEPTH_AXIS / 2).contains(&self.width)
                 && (1..=depth_hierarchy::MAX_DEPTH_AXIS / 2).contains(&self.height);
+        }
+        if self.is_bloom_domain() {
+            return self.samples == 1
+                && self.format == Format::Rgba32Float
+                && (1..=2048).contains(&self.width)
+                && (1..=2048).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 67585);
         }
         if self.is_g01_display_domain() {
             return self.samples == 1
@@ -652,6 +680,10 @@ pub fn compile(
         {
             return Err(PlanError::InternalOnly(r.id));
         }
+        if r.shape.is_bloom_domain() && !matches!(r.storage, Storage::Transient | Storage::Retained)
+        {
+            return Err(PlanError::InternalOnly(r.id));
+        }
         if r.shape.is_g01_display_domain() {
             let allowed = match r.shape.domain {
                 Domain::G01SceneDisplay => {
@@ -698,7 +730,7 @@ pub fn compile(
                         | Storage::PreviousHistory { .. }
                         | Storage::NextHistory
                 ),
-                Domain::ReflectionDiagnostic => {
+                Domain::ReflectionDiagnostic | Domain::ReflectionTraceCounts => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,
@@ -723,7 +755,9 @@ pub fn compile(
                         | Storage::PreviousHistory { .. }
                         | Storage::NextHistory
                 ),
-                Domain::DiffuseGatherDiagnostic | Domain::DiffuseTemporalDiagnostic => {
+                Domain::DiffuseGatherDiagnostic
+                | Domain::DiffuseTemporalDiagnostic
+                | Domain::DiffuseVisibilityCounts => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,
@@ -908,6 +942,7 @@ pub fn compile(
         }
         if res[&id].shape.is_histogram()
             || res[&id].shape.is_display_lut_atlas()
+            || res[&id].shape.is_bloom_domain()
             || res[&id].shape.domain == Domain::G01HudDisplay
             || res[&id].shape.is_depth_hierarchy()
             || res[&id].shape.is_ao_domain()

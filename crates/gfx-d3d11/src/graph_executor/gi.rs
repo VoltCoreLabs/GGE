@@ -213,13 +213,23 @@ pub(super) fn check_recipe(
             if writer(fresh_sky.id).map(|x| x.id()) != Some(gather.id())
                 || !matches!(
                     registered_for(gather.id()),
-                    Some(PassRecipe::DiffuseGather(_))
+                    Some(PassRecipe::DiffuseGather(_) | PassRecipe::DiffuseHierarchyGather(_))
                 )
             {
                 return Err(error);
             }
-            let [gd, gn, _, ga, _, _, _, _] = gather.ports() else {
-                return Err(error);
+            let (gd, gn, ga) = match gather.ports() {
+                [gd, gn, _, ga, _, _, _, _] => (gd, gn, ga),
+                [gd, gn, _, ga, _, _, _, _, _, _, _, _]
+                    if previous.is_none()
+                        && matches!(
+                            registered_for(gather.id()),
+                            Some(PassRecipe::DiffuseHierarchyGather(_))
+                        ) =>
+                {
+                    (gd, gn, ga)
+                }
+                _ => return Err(error),
             };
             if [gd.id, gn.id, ga.id] != [depth.id, normal.id, albedo.id] {
                 return Err(error);

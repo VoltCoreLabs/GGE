@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::Path;
 
 pub mod ao;
+pub mod bloom;
 pub mod cloud;
 pub mod cloud_shadow;
 pub mod color_grade;
@@ -117,7 +118,9 @@ pub enum Layout {
     DepthHierarchyOwnedLab,
     AoReducedOwnedLab,
     SsrOwnedLab,
+    SsrHierarchyOwnedLab,
     DiffuseOwnedLab,
+    DiffuseHierarchyOwnedLab,
     ContactOwnedLab,
     WeatherLightLab,
     FogOwnedLab,
@@ -126,6 +129,7 @@ pub enum Layout {
     CloudShadowLab,
     ColorGradeOwnedLab,
     ColorLutOwnedLab,
+    BloomOwnedLab,
 }
 
 impl Layout {
@@ -145,7 +149,9 @@ impl Layout {
             Self::DepthHierarchyOwnedLab => "gge.d3d11.depth-hierarchy-owned-lab.v1",
             Self::AoReducedOwnedLab => "gge.d3d11.ao-reduced-owned-lab.v1",
             Self::SsrOwnedLab => "gge.d3d11.ssr-owned-lab.v1",
+            Self::SsrHierarchyOwnedLab => "gge.d3d11.ssr-hierarchy-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
+            Self::DiffuseHierarchyOwnedLab => "gge.d3d11.diffuse-hierarchy-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
@@ -154,6 +160,7 @@ impl Layout {
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
             Self::ColorLutOwnedLab => "gge.d3d11.color-lut-owned-lab.v1",
+            Self::BloomOwnedLab => "gge.d3d11.bloom-owned-lab.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -217,6 +224,40 @@ impl Layout {
                 file: "owned_color_grade_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::BloomOwnedLab => &[
+                ShaderSpec {
+                    id: "bloom_extract_cs",
+                    source: "owned_bloom_cs.hlsl",
+                    entry: "CSBloomExtract",
+                    profile: "cs_5_0",
+                    file: "bloom_extract_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "bloom_horizontal_cs",
+                    source: "owned_bloom_cs.hlsl",
+                    entry: "CSBloomHorizontal",
+                    profile: "cs_5_0",
+                    file: "bloom_horizontal_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "bloom_vertical_cs",
+                    source: "owned_bloom_cs.hlsl",
+                    entry: "CSBloomVertical",
+                    profile: "cs_5_0",
+                    file: "bloom_vertical_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "bloom_compose_cs",
+                    source: "owned_bloom_cs.hlsl",
+                    entry: "CSBloomCompose",
+                    profile: "cs_5_0",
+                    file: "bloom_compose_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::MaterialOwnedLab => &[ShaderSpec {
                 id: "material_lighting_cs",
                 source: "material_lighting_cs.hlsl",
@@ -275,6 +316,14 @@ impl Layout {
                     version: 0x0005_0050,
                 },
             ],
+            Self::DiffuseHierarchyOwnedLab => &[ShaderSpec {
+                id: "diffuse_hierarchy_gather_cs",
+                source: "diffuse_hierarchy_gather_cs.hlsl",
+                entry: "CSDiffuseHierarchyGather",
+                profile: "cs_5_0",
+                file: "diffuse_hierarchy_gather_cs.dxbc",
+                version: 0x0005_0050,
+            }],
             Self::DiffuseOwnedLab => &[
                 ShaderSpec {
                     id: "diffuse_gather_cs",
@@ -301,6 +350,14 @@ impl Layout {
                     version: 0x0005_0050,
                 },
             ],
+            Self::SsrHierarchyOwnedLab => &[ShaderSpec {
+                id: "ssr_hierarchy_trace_cs",
+                source: "ssr_hierarchy_trace_cs.hlsl",
+                entry: "CSSsrHierarchyTrace",
+                profile: "cs_5_0",
+                file: "ssr_hierarchy_trace_cs.dxbc",
+                version: 0x0005_0050,
+            }],
             Self::SsrOwnedLab => &[
                 ShaderSpec {
                     id: "ssr_trace_cs",
@@ -858,6 +915,25 @@ pub fn verify_color_grade_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackErro
     Ok(grade)
 }
 
+/// Exact first-party owned HDR bloom program set; integrity is not publisher
+/// authentication or native reflection of arbitrary bytecode.
+#[derive(Debug)]
+pub struct BloomOwnedPack {
+    pub extract: Box<[u8]>,
+    pub horizontal: Box<[u8]>,
+    pub vertical: Box<[u8]>,
+    pub compose: Box<[u8]>,
+}
+pub fn verify_bloom_owned_bundle(dir: &Path) -> Result<BloomOwnedPack, PackError> {
+    let [extract, horizontal, vertical, compose] = read_fixed(dir, Layout::BloomOwnedLab)?;
+    Ok(BloomOwnedPack {
+        extract,
+        horizontal,
+        vertical,
+        compose,
+    })
+}
+
 /// Exact checked owned material lighting development program.
 #[derive(Debug)]
 pub struct MaterialOwnedPack {
@@ -898,6 +974,20 @@ pub struct AoReducedPack {
 pub fn verify_ao_reduced_bundle(dir: &Path) -> Result<AoReducedPack, PackError> {
     let [gather, upsample] = read_fixed(dir, Layout::AoReducedOwnedLab)?;
     Ok(AoReducedPack { gather, upsample })
+}
+
+/// Exact separate development hierarchical trace program, paired with the
+/// existing checked depth and SSR resolve/composite bundles.
+pub fn verify_ssr_hierarchy_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [trace] = read_fixed(dir, Layout::SsrHierarchyOwnedLab)?;
+    Ok(trace)
+}
+
+/// Exact separate development hierarchical joint diffuse gather program, paired
+/// with the existing checked depth and diffuse resolve/composite bundles.
+pub fn verify_diffuse_hierarchy_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [gather] = read_fixed(dir, Layout::DiffuseHierarchyOwnedLab)?;
+    Ok(gather)
 }
 
 fn read_fixed<const N: usize>(dir: &Path, layout: Layout) -> Result<[Box<[u8]>; N], PackError> {

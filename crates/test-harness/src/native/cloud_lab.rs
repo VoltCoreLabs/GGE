@@ -1,5 +1,6 @@
 //! Explicit standalone, process-owned D3D11 cloud harness. No game access, hooks, external contexts,
 //! SDK invocation at runtime, or production trust claim. This module owns every bound object.
+mod adaptive;
 mod capture;
 mod coverage;
 mod defence;
@@ -373,7 +374,7 @@ impl Resources {
             e(&self.geometry[slot])?,
         ];
         temporal::validate_views(input.extent, Pass::March, &march).map_err(refused)?;
-        let mut resolve = vec![
+        let resolve = [
             e(&input.background)?,
             e(input.rays()?)?,
             e(&self.fresh_scatter)?,
@@ -383,17 +384,21 @@ impl Resources {
             e(&self.diagnostic)?,
         ];
         if history {
-            resolve.extend([e(&self.resolved[1 - slot])?, e(&self.geometry[1 - slot])?]);
+            let extended = [
+                resolve[0],
+                resolve[1],
+                resolve[2],
+                resolve[3],
+                resolve[4],
+                resolve[5],
+                resolve[6],
+                e(&self.resolved[1 - slot])?,
+                e(&self.geometry[1 - slot])?,
+            ];
+            temporal::validate_views(input.extent, Pass::ResolveHistory, &extended)
+        } else {
+            temporal::validate_views(input.extent, Pass::ResolveFresh, &resolve)
         }
-        temporal::validate_views(
-            input.extent,
-            if history {
-                Pass::ResolveHistory
-            } else {
-                Pass::ResolveFresh
-            },
-            &resolve,
-        )
         .map_err(refused)
     }
 }
@@ -422,6 +427,43 @@ fn dispatch<const N: usize>(
         ctx.CSSetShader(None::<&ID3D11ComputeShader>, None);
     }
 }
+// Only the explicitly owned Lab can submit these two real private passes. The
+// previous per-pass receipt stream and the optional aggregate owner are mutually
+// exclusive; a caller cannot nest the two timer implementations.
+trait WorkTiming {
+    fn admit_frame(&self, frame: u64) -> Result<(), String>;
+    fn poll_frame(&mut self) -> Result<(), String>;
+    fn original(&mut self, frame: u64, source: &ID3D11Texture2D) -> Result<(), String>;
+    fn passes(
+        &mut self,
+        frame: u64,
+        output: &ID3D11Texture2D,
+        march: impl FnOnce() -> Result<(), String>,
+        resolve: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String>;
+}
+impl WorkTiming for Timings<'_> {
+    fn admit_frame(&self, frame: u64) -> Result<(), String> {
+        Timings::admit_frame(self, frame)
+    }
+    fn poll_frame(&mut self) -> Result<(), String> {
+        Timings::poll_frame(self)
+    }
+    fn original(&mut self, frame: u64, _source: &ID3D11Texture2D) -> Result<(), String> {
+        self.off(frame)
+    }
+    fn passes(
+        &mut self,
+        frame: u64,
+        _output: &ID3D11Texture2D,
+        march: impl FnOnce() -> Result<(), String>,
+        resolve: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.march(frame, march)?;
+        self.resolve(frame, resolve)
+    }
+}
+
 struct Lab<'a> {
     device: &'a ID3D11Device,
     ctx: &'a ID3D11DeviceContext,
@@ -473,6 +515,16 @@ impl<'a> Lab<'a> {
         scene: &Scene,
         timing: &mut Timings<'_>,
     ) -> Result<Receipt, String> {
+        self.render_with(enabled, current, scene, timing)
+    }
+
+    fn render_with(
+        &mut self,
+        enabled: bool,
+        current: CoveredFrame,
+        scene: &Scene,
+        timing: &mut impl WorkTiming,
+    ) -> Result<Receipt, String> {
         let frame = current.frame;
         // Reject stale attempts before any state/upload/query/callback. Gaps are allowed but
         // old sequence numbers can never retarget the lab or mutate submitted scratch.
@@ -498,7 +550,7 @@ impl<'a> Lab<'a> {
             .upload(self.ctx, frame.extent, &scene.source)?;
         let action = temporal::select_covered(enabled, current, previous).map_err(refused)?;
         let CoveredAction::Active(plan) = action else {
-            timing.off(frame.sequence)?;
+            timing.original(frame.sequence, &inputs.background.tex)?;
             return Ok(Receipt {
                 texture: inputs.background.tex.clone(),
                 plan: None,
@@ -594,28 +646,32 @@ impl<'a> Lab<'a> {
                 0,
             );
         }
-        timing.march(frame.sequence, || {
-            dispatch(
-                self.ctx,
-                &res.march,
-                &res.march_cb,
-                march_in,
-                march_out,
-                frame.extent,
-            );
-            Ok(())
-        })?;
-        timing.resolve(frame.sequence, || {
-            dispatch(
-                self.ctx,
-                &res.resolve,
-                &res.resolve_cb,
-                resolve_in,
-                resolve_out,
-                frame.extent,
-            );
-            Ok(())
-        })?;
+        timing.passes(
+            frame.sequence,
+            &res.composite.tex,
+            || {
+                dispatch(
+                    self.ctx,
+                    &res.march,
+                    &res.march_cb,
+                    march_in,
+                    march_out,
+                    frame.extent,
+                );
+                Ok(())
+            },
+            || {
+                dispatch(
+                    self.ctx,
+                    &res.resolve,
+                    &res.resolve_cb,
+                    resolve_in,
+                    resolve_out,
+                    frame.extent,
+                );
+                Ok(())
+            },
+        )?;
         // SAFETY: query the actual owned device after both accepted submissions, never adopt
         // history if the driver reports device removal.
         checked("cloud GetDeviceRemovedReason", unsafe {
@@ -1024,6 +1080,23 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     let driver = if software { "warp" } else { "hardware" };
     let name = String::from_utf16_lossy(info.Description.split(|&v| v == 0).next().unwrap_or(&[]));
     let mut lab = Lab::new(&device, &ctx, &pack);
+    if let Some(budget) = options.cloud_adaptive {
+        let receipt = adaptive::run(&mut lab, budget, quality, software)?;
+        if let Some(audit) = audit {
+            audit.verify()?;
+        }
+        checked("cloud adaptive final device status", unsafe {
+            device.GetDeviceRemovedReason()
+        })?;
+        print!("{receipt}");
+        println!(
+            "PASS owned cloud adaptive driver={driver} adapter={name:?} software_adapter={software} feature_level={:#x} requested_quality_steps={} manifest_sha256={}",
+            level.0,
+            quality.steps(),
+            gge_shader_pack::sha256_hex(&pack.manifest)
+        );
+        return Ok(());
+    }
     let mut timing = if coverage.is_some() {
         Timings::deferred(&ctx)
     } else {

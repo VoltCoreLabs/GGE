@@ -142,3 +142,51 @@ source identity when disabled/empty. `--export-cloud` explicitly captures the
 fixed 1800-frame (60 seconds at scripted 30 Hz) sequence and raw per-pass query
 receipts in a new private local directory. No GTA access or physical-GPU/FPS
 claim from WARP; see the linked capture contract and remaining acceptance gates.
+
+### Explicit standalone adaptive cloud owner (P04.2)
+
+```powershell
+cargo run --release --locked -p gge-test-harness -- --cloud-lab --cloud-bundle "$bundle" --cloud-quality high --cloud-adaptive adaptive 1500000 32 240
+```
+
+The four operands are `adaptive|manual|off`, an integral aggregate budget in
+nanoseconds (1–1,000,000,000), an integral **logical owned allocation** cap in
+MiB (1–2³²−1), and 1–512 actual owner frames. `--cloud-quality` chooses the
+initial and maximum qualified sample tier: low/Performance=16,
+balanced/Balanced=32, high/Quality=64; Ultra is not admitted. No preset is
+written. This is separate from coverage/profile/capture and creates no
+per-pass query rings. Use `--warp` for explicitly software-owned validation;
+WARP and Manual never adopt automatic tier changes. OFF copies the exact
+original to its distinct consumer with no cloud resources, queries or passes.
+
+A fixed known source and camera at a fixed extent (24×16 WARP, 256×144 hardware)
+are reused with an independent, explicitly paced 30 Hz producer schedule. The
+first eight actual active frames are unmeasured warmup, with the same actual
+owned resources. The single native `OwnedBudget` interval begins after
+uploads and ends after the real march, resolve and distinct F4 consumer copy.
+Every actual owner boundary submits/health-checks the consumer independently
+of query readiness; no query wait or slot-driven Flush, no readback in the
+interval. The oldest DONOTFLUSH result retains its exact frame, quality
+revision, raw ticks/frequency and policy decision. Full, invalid, unavailable,
+pending, discarded and retired evidence are not numeric substitutes. An
+explicit control-path DXGI observation is process usage/budget only; texture
+and CB descriptions give separate logical byte counts, not measured VRAM.
+Since sample tiers do not resize these resources, memory-pressure proposals
+are explicitly refused rather than reported as memory savings.
+
+A genuine hardware timing proposal can only affect a later owner boundary:
+render the selected native sample tier with the same verified program, reject
+prior temporal history on a quality change, copy into the actual distinct
+consumer, check device health, then settle the exact proposal with the actual
+new revision. Refuse unchanged when inside one second of the last adopted
+change; the existing Controller still enforces its streak/cooldown and
+headroom rules. Failed or uncertain boundaries terminate the owner without
+adopting a quality change. Final readback verifies the actual native producer,
+consumer, and independent existing pixel oracle. Teardown drains diagnostics
+for at most 100 ms; no proposal without a later owner boundary is adopted.
+
+This is not a game controller, display-FPS or GPU performance comparison,
+physical memory savings, or per-effect summed timing. No hardware quality
+transition claim until observed in an explicitly authorized real lab run.
+Full P04.2 per-effect priorities, spatial resolution/optional-effect
+actuators, smoothing calibration and actual gameplay integration remain open.

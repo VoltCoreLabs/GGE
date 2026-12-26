@@ -1062,3 +1062,6 @@ fn actual_caught_nested_producer_and_consumer_unwind_revoke_generation_and_devic
 
 #[path = "owned_lifecycle/stress.rs"]
 mod stress;
+
+#[path = "owned_lifecycle/borrowed_color.rs"]
+mod borrowed_color;

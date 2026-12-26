@@ -36,3 +36,6 @@ pub mod graph_executor;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod owned_lifecycle;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod owned_color_bridge;

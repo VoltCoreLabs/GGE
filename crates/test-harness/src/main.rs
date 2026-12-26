@@ -19,7 +19,7 @@ mod surface_model;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "gge-test-harness [--warp] [--debug-layer] [--offscreen-only] [--export-scene <NEW_ABSOLUTE_DIRECTORY>]\ngge-test-harness --ipc-owned [--warp]\ngge-test-harness --ipc-owned-exposure [--warp] [--profile-active 1..32]\n--ipc-owned-exposure: standalone owned synthetic HDR Auto exposure, no HUD/game/display; Ctrl+C stops.\n--ipc-owned: explicit standalone owned offscreen D3D11 submission peer, no GTA access; Ctrl+C stops.\nOpt-in: write three RGBA8/sRGB PNGs under a trusted local parent with no concurrent changes. Requires a new directory; existing files are not overwritten.\ngge-test-harness --cloud-lab --cloud-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--warp] [--debug-layer] [--cloud-quality low|balanced|high] [--cloud-coverage <0..1> | --export-cloud <NEW_ABSOLUTE_DIRECTORY>]\nCloud lab: explicit synthetic sky/opaque rays. --cloud-coverage scales the known weather mask in a separate short non-export run; export writes 1800 captured 256x144 raw linear frames + PNG at scripted 30 Hz (about 1.1 GB raw); no GTA.\nDefault: Windows x64 hardware D3D11. --warp explicitly selects software. No silent fallback. Default also exercises a hidden owned HWND; --offscreen-only runs no window test.";
+const USAGE: &str = "gge-test-harness [--warp] [--debug-layer] [--offscreen-only] [--export-scene <NEW_ABSOLUTE_DIRECTORY>]\ngge-test-harness --ipc-owned [--warp]\ngge-test-harness --ipc-owned-exposure [--warp] [--profile-active 1..32]\n--ipc-owned-exposure: standalone owned synthetic HDR Auto exposure, no HUD/game/display; Ctrl+C stops.\n--ipc-owned: explicit standalone owned offscreen D3D11 submission peer, no GTA access; Ctrl+C stops.\nOpt-in: write three RGBA8/sRGB PNGs under a trusted local parent with no concurrent changes. Requires a new directory; existing files are not overwritten.\ngge-test-harness --cloud-lab --cloud-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--warp] [--debug-layer] [--cloud-quality low|balanced|high] [--cloud-coverage <0..1> | --export-cloud <NEW_ABSOLUTE_DIRECTORY> | --cloud-adaptive <adaptive|manual|off> <target-ns> <owned-limit-MiB> <frames>]\nCloud lab: explicit synthetic sky/opaque rays. --cloud-adaptive is a bounded standalone aggregate budget experiment (1..512 frames, no game or FPS). --cloud-coverage scales the known weather mask in a separate short non-export run; export writes 1800 captured 256x144 raw linear frames + PNG at scripted 30 Hz (about 1.1 GB raw); no GTA.\nDefault: Windows x64 hardware D3D11. --warp explicitly selects software. No silent fallback. Default also exercises a hidden owned HWND; --offscreen-only runs no window test.";
 
 #[derive(Default)]
 struct Options {
@@ -32,9 +32,66 @@ struct Options {
     export_cloud: Option<std::path::PathBuf>,
     cloud_quality: Option<String>,
     cloud_coverage: Option<f64>,
+    cloud_adaptive: Option<CloudBudgetOptions>,
     debug: bool,
     offscreen_only: bool,
     export_scene: Option<std::path::PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CloudBudgetMode {
+    Adaptive,
+    Manual,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CloudBudgetOptions {
+    mode: CloudBudgetMode,
+    target_ns: std::num::NonZeroU64,
+    owned_limit: std::num::NonZeroU64,
+    frames: u64,
+}
+
+impl CloudBudgetOptions {
+    fn parse(args: &mut impl Iterator<Item = std::ffi::OsString>) -> Result<Self, String> {
+        let mode = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+            Some("adaptive") => CloudBudgetMode::Adaptive,
+            Some("manual") => CloudBudgetMode::Manual,
+            Some("off") => CloudBudgetMode::Off,
+            _ => return Err("--cloud-adaptive requires adaptive, manual or off".into()),
+        };
+        // Closed integral engineering units, no floating-point budget rounding.
+        fn positive(
+            args: &mut impl Iterator<Item = std::ffi::OsString>,
+            max: u64,
+            label: &str,
+        ) -> Result<std::num::NonZeroU64, String> {
+            let raw = args.next().ok_or_else(|| format!("missing {label}"))?;
+            let token = raw.to_str().ok_or_else(|| format!("invalid {label}"))?;
+            let n = token
+                .parse::<std::num::NonZeroU64>()
+                .map_err(|_| format!("invalid {label}"))?;
+            if n.get() > max || n.to_string() != token {
+                return Err(format!("invalid {label}"));
+            }
+            Ok(n)
+        }
+        let target_ns = positive(
+            args,
+            gge_core::adaptive_budget::MAX_TARGET_NS,
+            "cloud aggregate budget ns",
+        )?;
+        let mib = positive(args, u32::MAX as u64, "cloud logical MiB limit")?;
+        let owned_limit = std::num::NonZeroU64::new(mib.get() << 20).expect("bounded positive MiB");
+        let frames = positive(args, 512, "cloud frame count")?.get();
+        Ok(Self {
+            mode,
+            target_ns,
+            owned_limit,
+            frames,
+        })
+    }
 }
 
 fn entry() -> Result<(), String> {
@@ -94,6 +151,9 @@ fn entry() -> Result<(), String> {
                     .ok_or("invalid cloud coverage; expected finite value in [0,1]")?;
                 options.cloud_coverage = Some(coverage);
             }
+            Some("--cloud-adaptive") if options.cloud_adaptive.is_none() => {
+                options.cloud_adaptive = Some(CloudBudgetOptions::parse(&mut args)?);
+            }
             Some("--debug-layer") if !options.debug => options.debug = true,
             Some("--offscreen-only") if !options.offscreen_only => options.offscreen_only = true,
             Some("--export-scene") if options.export_scene.is_none() => {
@@ -110,6 +170,11 @@ fn entry() -> Result<(), String> {
         }
     }
     if options.cloud_lab {
+        if options.cloud_adaptive.is_some()
+            && (options.cloud_coverage.is_some() || options.export_cloud.is_some())
+        {
+            return Err("--cloud-adaptive is separate from coverage and capture".into());
+        }
         if options.cloud_coverage.is_some() && options.export_cloud.is_some() {
             return Err("--cloud-coverage cannot be combined with --export-cloud".into());
         }
@@ -127,6 +192,7 @@ fn entry() -> Result<(), String> {
         || options.export_cloud.is_some()
         || options.cloud_quality.is_some()
         || options.cloud_coverage.is_some()
+        || options.cloud_adaptive.is_some()
     {
         return Err("cloud options require --cloud-lab".into());
     }

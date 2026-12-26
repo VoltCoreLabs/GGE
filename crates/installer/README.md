@@ -323,3 +323,26 @@ source pinning (either actual drift refusal or native sharing/access refusal
 with post-pin stream creation proved). No test trust path is exported in production. This slice is not
 Setup.exe payload wiring, a trusted commercial package, an actual installation,
 clean consumer Windows verification or P03.3 acceptance.
+
+### Selected-root graphics conflict summary (read-only)
+
+The existing selected-root P03.1 preflight and transaction-gate observation
+use the **same 11 fixed names** as before (`d3d11.dll`, `dxgi.dll`,
+`dinput8.dll`, `d3d9.dll`, `ReShade.ini`, `ReShadePreset.ini`, `enblocal.ini`,
+`enbseries.ini`, `ScriptHookV.dll`, `reshade-shaders`, `enbseries`). No additional
+scan, content inspection of those mod-marker files, load, or mutation is
+introduced. `Inspection::graphics_conflicts()` projects the exact observations
+into graphics proxy names (which cannot identify ENB or ReShade), ReShade and
+ENB naming hints, other loader naming hints, and a separate `gge` namespace
+state. Each fixed name retains its actual state and grouped present, definitely
+absent and unknown counts. Unknown includes locked, aliases/links, empty
+ordinary marker files, nonregular, unavailable or incomplete observations.
+Existing nonmissing marker blockers and ownership refusals are preserved.
+Only a complete Legacy-shaped selected root (ordinary expected file presence,
+no Enhanced hint), all 11 exact names definitely absent and the `gge` namespace
+absent can say *no known names observed*. This is not a full mod inventory,
+commercial build, loader identity, game-active state, compatibility clearance,
+or transaction token. A replaced/unavailable root, non-Legacy or incomplete
+root, unknown marker or present/unproven GGE namespace remains Unknown even
+when actual positive naming hints are also visible. No third-party file is
+removed, replaced or disabled; game installation remains unavailable.

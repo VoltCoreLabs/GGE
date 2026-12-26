@@ -1,5 +1,5 @@
-//! Hosted-only read-only qualification observer for two explicitly selected
-//! byte-identical release copies. No signing, trust changes, launch or writer.
+//! Existing hosted read-only exact release-copy observer plus explicit SDK-free
+//! consumer preflight. No signing, trust changes, target launch or writer.
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Role {
@@ -78,19 +78,30 @@ fn run() -> Result<(), String> {
     use gge_installer::{
         native::{
             NativeRoot,
-            authenticode::{ArtifactRole, Disposition, ExpectedArtifact, qualify},
+            authenticode::{
+                ArtifactRole, Disposition, ExpectedArtifact, qualify, qualify_consumer,
+            },
         },
         preflight::Sha256,
     };
     use serde::Serialize;
     use std::io::Write as _;
-    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
-        || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
-    {
-        return Err("hosted Windows release fixture only".into());
-    }
     let mut args = std::env::args_os().skip(1);
-    let path = std::path::PathBuf::from(args.next().ok_or("missing selected fixture root")?);
+    let first = args
+        .next()
+        .ok_or("missing selected artifact root or mode")?;
+    let consumer = first == "--consumer-preflight";
+    if !consumer
+        && (std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted"))
+    {
+        return Err("hosted Windows release fixture only; explicitly select --consumer-preflight for read-only consumer observation".into());
+    }
+    let path = std::path::PathBuf::from(if consumer {
+        args.next().ok_or("missing selected consumer root")?
+    } else {
+        first
+    });
     let next = |args: &mut std::iter::Skip<std::env::ArgsOs>| -> Result<String, String> {
         args.next()
             .ok_or_else(|| "missing exact expected value".to_owned())?
@@ -111,7 +122,19 @@ fn run() -> Result<(), String> {
     let root = NativeRoot::open(&path).map_err(|e| format!("fixture root refused: {e:?}"))?;
     let expected = ExpectedArtifact::new(role, version, bytes, Sha256(digest))
         .map_err(|e| format!("expected artifact refused: {e:?}"))?;
-    let observed = qualify(&root, expected).map_err(|e| format!("qualification refused: {e:?}"))?;
+    let (observed, manifest) = if consumer {
+        let report = qualify_consumer(&root, expected)
+            .map_err(|e| format!("consumer qualification refused: {e:?}"))?;
+        (
+            report.artifact,
+            Some((report.manifest, report.embedded_certificate_table_present)),
+        )
+    } else {
+        (
+            qualify(&root, expected).map_err(|e| format!("qualification refused: {e:?}"))?,
+            None,
+        )
+    };
     #[derive(Serialize)]
     struct Receipt {
         schema_version: u32,
@@ -141,6 +164,86 @@ fn run() -> Result<(), String> {
         Disposition::PublisherNotApproved => "publisher_not_approved",
         Disposition::ApprovedPublisherObservedOffline => "approved_publisher_observed_offline",
     };
+    if let Some((manifest, embedded_certificate_table_present)) = manifest {
+        #[derive(Serialize)]
+        struct ManifestReceipt {
+            resource_type: u16,
+            resource_id: u16,
+            language: u16,
+            bytes: u32,
+            sha256: String,
+            execution_level: &'static str,
+            ui_access: bool,
+        }
+        #[derive(Serialize)]
+        struct ConsumerReceipt {
+            schema_version: u32,
+            artifact_role: String,
+            qualification_scope: &'static str,
+            artifact_scope_id: String,
+            version: [u16; 4],
+            bytes: String,
+            sha256: String,
+            manifest: ManifestReceipt,
+            embedded_certificate_table_present: bool,
+            verify_status: i32,
+            close_status: i32,
+            signer_certificate_sha256: Option<String>,
+            secondary_signatures: Option<u32>,
+            disposition: &'static str,
+            cache_only: bool,
+            production_publisher_approved: bool,
+            install_authorized: bool,
+        }
+        let publisher_approved = embedded_certificate_table_present
+            && observed.disposition == Disposition::ApprovedPublisherObservedOffline;
+        let receipt = ConsumerReceipt {
+            schema_version: 2,
+            artifact_role: role_text,
+            qualification_scope: "explicit_sdk_free_read_only_consumer_observation",
+            artifact_scope_id: encode_hex(&observed.identity.scope_id().0),
+            version: observed.version.0,
+            bytes: observed.bytes.to_string(),
+            sha256: encode_hex(&observed.digest),
+            manifest: ManifestReceipt {
+                resource_type: 24,
+                resource_id: 1,
+                language: manifest.language,
+                bytes: manifest.bytes,
+                sha256: encode_hex(&manifest.sha256),
+                execution_level: "asInvoker",
+                ui_access: false,
+            },
+            embedded_certificate_table_present,
+            verify_status: observed.native.verify_status,
+            close_status: observed.native.close_status,
+            signer_certificate_sha256: observed
+                .native
+                .signer_certificate_sha256
+                .as_ref()
+                .map(|id| encode_hex(id)),
+            secondary_signatures: observed.native.secondary_signatures,
+            disposition,
+            cache_only: true,
+            production_publisher_approved: publisher_approved,
+            install_authorized: false,
+        };
+        let encoded = serde_json::to_vec(&receipt).map_err(|_| "receipt encoding failed")?;
+        let mut out = std::io::stdout().lock();
+        out.write_all(&encoded)
+            .and_then(|_| out.write_all(b"\n"))
+            .and_then(|_| out.flush())
+            .map_err(|_| "receipt output failed".to_owned())?;
+        // Unlike the existing v1 hosted observation, the consumer mode
+        // returns a refusal exit for unsigned, unknown, unapproved or failed
+        // native trust. Even the future approved publisher observation is
+        // never installation authorization; no publisher is approved today.
+        return if publisher_approved {
+            Ok(())
+        } else {
+            Err("consumer release publisher not approved; installation unauthorized".into())
+        };
+    }
     // Report exact observed native status, never convert a nonzero LONG into
     // success or infer a signature, approval or installation authorization.
     let receipt = Receipt {

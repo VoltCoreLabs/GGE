@@ -142,3 +142,45 @@ source identity when disabled/empty. `--export-cloud` explicitly captures the
 fixed 1800-frame (60 seconds at scripted 30 Hz) sequence and raw per-pass query
 receipts in a new private local directory. No GTA access or physical-GPU/FPS
 claim from WARP; see the linked capture contract and remaining acceptance gates.
+
+### Opt-in analytic G02 AO owner
+
+Use the separate trusted offline `build-ao-runtime-lab` four-program bundle
+described in [AO shader README](../../shaders/ao/README.md), then start
+`gge-test-harness --ipc-owned-ao --ao-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--warp]`.
+The old three-program lab bundle is not accepted. The explicit current
+native D32/normal/motion producer is the existing analytic chart, with
+fixed independently owned scene/ambient inputs and checked cold
+geometry/gather/resolve/ambient composition. Runtime v2 master/AO/strength
+is the only requested effect consumed. Real distinct F4 consumer copy,
+Flush and device health precede IPC frame/config adoption; only known
+request refusal leaves the prior owner usable. Native/consumer uncertainty
+stops the owner. Every OFF frame has zero optional draw/dispatch and exact
+original color. No runtime compile, imported scene, GTA capability, HUD,
+physical GPU timing or display/FPS claim. This development-only peer uses
+the same exclusive endpoint: stop baseline or exposure peers first.
+
+The explicit `--with-auto-exposure` modifier on the AO owner selects one
+combined G02 → G01 checked graph. No other mode accepts the modifier or
+changes its behavior. Both validated v2 AO and Auto gates are independently
+checked before any native work. Active Neutral or a positive unrepresentable
+AO strength refuses the entire candidate. Master/disabled/zero routes
+select the actual original or exactly the requested available reference
+passes; all game capability rows remain unavailable/unapplied.
+
+Six immutable variants: OFF original F4; AO-only F4; original HDR Auto
+cold/warm; actual AO-result HDR Auto cold/warm. The same complete history
+schema contains two independent meter keys and distinct physical meter/
+histogram backings, because a meter from the original HDR stream is never
+the meter for the AO-composed HDR stream. AO remains cold; exposure may
+use the exact preceding accepted same-stream meter only with unchanged
+active AO strength. Route/strength changes start cold. The fixed, explicitly
+synthetic 33x25 chart cycles three known luminance palettes (not game time,
+weather or hardware quality); current original pixels are submitted and
+ambient updated only when AO is active. The combined histogram directly
+reads the actual same-frame AO composition when both are enabled, and
+its matching preview reads the same HDR source and current meter.
+Exact distinct F4 or RGBA8 consumer copy + Flush + native device health
+precedes the single RuntimeOwner frame/revision acceptance. Optional
+readback is post-accept diagnostic only; no live waits, HUD, timing,
+display or GTA/physical claim. No second IPC peer or intermediate ACK.

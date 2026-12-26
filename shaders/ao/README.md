@@ -85,3 +85,41 @@ Native execution must be verified by Windows CI; physical GPU measurements, temp
 visual comparison, qualified real-game inputs/stage, actual render-graph/state integration
 and end-user visual/FPS/quality validation remain separate prerequisites. No screenshots,
 hardware measurements, gameplay or release bytecode are fabricated or shipped here.
+
+### Explicit standalone owned runtime bundle (development only)
+
+The original three-program `gge.d3d11.ao-owned-lab.v1` remains unchanged.
+The separate `gge.d3d11.ao-runtime-lab.v1` adds the original analytic
+`owned_geometry_ps.hlsl` from the checked native fixture, producing actual
+D32 + normal/motion MRT. Build only on Windows using the trusted SDK FXC
+and the exact first-party source directory; no existing output is overwritten.
+
+```powershell
+cargo run --locked -p gge-shader-pack -- build-ao-runtime-lab --fxc 'C:\absolute\SDK\fxc.exe' --shaders shaders/ao --out target/ao-runtime-new
+cargo run --locked -p gge-shader-pack -- verify-ao-runtime-lab --bundle target/ao-runtime-new
+cargo run --locked -p gge-test-harness -- --ipc-owned-ao --ao-bundle target/ao-runtime-new --warp
+```
+
+This opt-in owner accepts one explicitly trusted offline development bundle.
+The ready receipt reports SHA-256 of the exact verified manifest used for the
+four in-memory blobs. Manifest hashes and SM5 checks do not authenticate a publisher or prove the
+shader algorithm. Only this opt-in owner lazily loads the actual system-directory D3DCompiler 47
+reflection DLL by its exact absolute path and SYSTEM32-only dependency search.
+Its actual loaded module path is checked, and only the documented D3DReflect
+export is resolved; absence refuses, no SDK/compiler fallback. Reflection qualifies the exact
+loaded geometry PS MRT/depth/b0 and each CS's typed slots, constants and
+8x8 groups before creating native shaders; no runtime shader compilation,
+SDK lookup, fallback program, or game trust. The fullscreen VS is the
+existing embedded verified reference program. OFF/zero uses the original
+private scene-linear texture. Active v2 AO uses independent fixed 33x25
+analytic geometry, projection, radius/bias and Balanced 8x2 kernel, exact
+positive normal binary32 requested strength; every active frame is COLD
+(no prior or inferred motion/history). No positive-underflow silent bypass,
+no global quality-tier-to-camera inference. Actual checked geometry draw +
+gather/resolve/composite then distinct same-format native consumer
+CopyResource + Flush + device health precedes RuntimeOwner adoption. This is
+a submission boundary, not GPU completion/display/game/FPS proof. All game
+capabilities remain unavailable/unapplied; other requested effects are not
+applied. Ctrl+C stops the exclusive existing fixed same-user endpoint.
+Ordinary baseline/exposure owners and Manager UIA are separate unchanged
+modes; do not run two peers simultaneously.

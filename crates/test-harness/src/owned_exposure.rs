@@ -178,44 +178,50 @@ impl ExposureProgram {
     /// Exactly the two validated three-pass plans. A separate HUD consumer may
     /// extend its own checked plan, but cannot change these recipes or slots.
     pub fn recipes(&self) -> [PassRecipe<'_>; 6] {
-        let hist = |plan| ComputeRecipe {
-            plan,
-            pass: PassId(10),
-            shader: &self.hist,
-            classes: &[],
-            constants: &[],
-            samplers: &[],
-            threads: [16, 16],
-        };
-        let resolve = |plan, pass, shader| ComputeRecipe {
-            plan,
-            pass: PassId(pass),
-            shader,
-            classes: &[],
-            constants: &self.cb,
-            samplers: &[],
-            threads: [1, 1],
-        };
-        let preview = |plan| GraphicsRecipe {
-            plan,
-            pass: PassId(30),
-            vertex: &self.vs,
-            vertex_classes: &[],
-            vertex_constants: &[],
-            vertex_samplers: &[],
-            vertex_reads: 0,
-            pixel: &self.preview,
-            pixel_classes: &[],
-            pixel_constants: &[],
-            pixel_samplers: &[],
-        };
+        let [a, b, c] = self.recipes_for(COLD, [PassId(10), PassId(20), PassId(30)], false);
+        let [d, e, f] = self.recipes_for(WARM, [PassId(10), PassId(21), PassId(30)], true);
+        [a, b, c, d, e, f]
+    }
+    // Same fixed verified shader/state/slot program; only the trusted
+    // owned graph's compile-time plan/pass IDs and reset/adapt selection vary.
+    pub(crate) fn recipes_for(
+        &self,
+        plan: PlanId,
+        ids: [PassId; 3],
+        warm: bool,
+    ) -> [PassRecipe<'_>; 3] {
         [
-            PassRecipe::LuminanceHistogram(hist(COLD)),
-            PassRecipe::ExposureResolve(resolve(COLD, 20, &self.reset)),
-            PassRecipe::ExposurePreview(preview(COLD)),
-            PassRecipe::LuminanceHistogram(hist(WARM)),
-            PassRecipe::ExposureResolve(resolve(WARM, 21, &self.adapt)),
-            PassRecipe::ExposurePreview(preview(WARM)),
+            PassRecipe::LuminanceHistogram(ComputeRecipe {
+                plan,
+                pass: ids[0],
+                shader: &self.hist,
+                classes: &[],
+                constants: &[],
+                samplers: &[],
+                threads: [16, 16],
+            }),
+            PassRecipe::ExposureResolve(ComputeRecipe {
+                plan,
+                pass: ids[1],
+                shader: if warm { &self.adapt } else { &self.reset },
+                classes: &[],
+                constants: &self.cb,
+                samplers: &[],
+                threads: [1, 1],
+            }),
+            PassRecipe::ExposurePreview(GraphicsRecipe {
+                plan,
+                pass: ids[2],
+                vertex: &self.vs,
+                vertex_classes: &[],
+                vertex_constants: &[],
+                vertex_samplers: &[],
+                vertex_reads: 0,
+                pixel: &self.preview,
+                pixel_classes: &[],
+                pixel_constants: &[],
+                pixel_samplers: &[],
+            }),
         ]
     }
 }

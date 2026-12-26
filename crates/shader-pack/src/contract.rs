@@ -153,6 +153,54 @@ fn cb(name: &str, format: &str, offset_bytes: u16, active: bool) -> Port {
 }
 
 pub(super) fn expected(layout: Layout) -> Effect {
+    if matches!(layout, Layout::AoRuntimeLab) {
+        let mut effect = expected(Layout::AoOwnedLab);
+        effect.effect_id = "gge.reference.ao-runtime-lab".into();
+        effect.inputs.extend([
+            port(
+                "owned_geometry_extent_variant",
+                "UINT4",
+                Binding::ProgramConstantField {
+                    stage: "pixel".into(),
+                    program: "owned_geometry_ps".into(),
+                    slot: 0,
+                    offset_bytes: 0,
+                },
+            ),
+            port(
+                "vertex_id",
+                "UINT32",
+                Binding::SystemValue {
+                    stage: "vertex".into(),
+                    semantic: "SV_VertexID".into(),
+                },
+            ),
+        ]);
+        effect.outputs.extend([
+            port(
+                "analytic_world_normal_valid",
+                "R32G32B32A32_FLOAT",
+                Binding::RenderTarget { slot: 0 },
+            ),
+            port(
+                "analytic_motion_status",
+                "R32G32B32A32_FLOAT",
+                Binding::RenderTarget { slot: 1 },
+            ),
+            port("analytic_depth", "D32_FLOAT", Binding::DepthStencil {}),
+        ]);
+        effect.requirements.topology = "triangle_list_then_compute".into();
+        effect.requirements.viewport = "origin_zero_target_extent".into();
+        effect.requirements.depth = "owned_fullscreen_depth_write".into();
+        effect
+            .requirements
+            .capabilities
+            .push("analytic_geometry_ps_b0_16_bytes_mrt_and_depth".into());
+        effect
+            .dependencies
+            .push("gge.d3d11.copy.v1:fullscreen_vs".into());
+        return effect;
+    }
     let base_rt = || port("color", "R8G8B8A8_UNORM", Binding::RenderTarget { slot: 0 });
     let (id, inputs, outputs, caps, viewport, depth, stride, b0) = match layout {
         Layout::Copy => (
@@ -1018,7 +1066,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
-        Layout::AoOwnedLab => {
+        Layout::AoRuntimeLab | Layout::AoOwnedLab => {
             let march = "ao_reconstruct_cs";
             let resolve = "ao_temporal_cs";
             let composite = "ao_ambient_composite_cs";

@@ -338,8 +338,45 @@ try{
     Assert-Profile (Profile $v11 $alpha.id) $alphaOriginal $renamed
     Assert-Profile (Profile $v11 $duplicate.id) $dup $dup
     Assert-Profile (Profile $v11 $imported.id) $legacy $legacy
+    # The V1 raw import draft was retained from the previous profile/revision.
+    # Prove the old render really is stale before the explicit same-byte rebind.
+    [void](Wait-Ui {
+        param($doc)
+        $staleNode=Find-Id $doc 'preset-stale'
+        $saveNode=Find-Id $doc 'preset-save'
+        if($null -ne $staleNode -and $null -ne $saveNode -and
+           $staleNode.Current.ProcessId -eq $script:process.Id -and $saveNode.Current.ProcessId -eq $script:process.Id -and
+           $staleNode.Current.Name -ceq 'Draft is stale or invalid. It remains in the editor.' -and !$saveNode.Current.IsEnabled){return $true}
+    } 'revision11 stale retained draft and disabled Save')
     Invoke-Control 'preset-use-saved' 'Replace draft with saved JSON'
-    Invoke-Control 'preset-migrate' 'Migrate selected'
+    $preMigrate=Read-Store 11
+    Assert-Active $preMigrate $imported.id 6
+    Assert-Profile (Profile $preMigrate $imported.id) $legacy $legacy
+    # Value alone is insufficient: it can be identical on both generations.
+    # Wait for the accepted current-bound render, then invoke its exact Migrate
+    # control once, not a control collected before UseSaved settled.
+    $migrateControl=Wait-Ui {
+        param($doc)
+        $editorNode=Find-Id $doc 'preset-editor'
+        $saveNode=Find-Id $doc 'preset-save'
+        $migrateNode=Find-Id $doc 'preset-migrate'
+        $statusNode=Find-Id $doc 'preset-status'
+        $receiptNode=Find-Id $doc 'preset-local-receipt'
+        foreach($node in @($editorNode,$saveNode,$migrateNode,$statusNode,$receiptNode)){
+            if($null -eq $node -or $node.Current.ProcessId -ne $script:process.Id){return $null}
+        }
+        if($null -ne (Find-Id $doc 'preset-stale') -or $null -ne (Find-Id $doc 'stale-action') -or
+           !$saveNode.Current.IsEnabled -or !$migrateNode.Current.IsEnabled -or
+           $saveNode.Current.Name -cne 'Save selected' -or $migrateNode.Current.Name -cne 'Migrate selected' -or
+           $statusNode.Current.Name -cne 'Local revision saved' -or
+           $receiptNode.Current.Name -cne 'Revision: 11 · Local receipt: File synced and publication visible' -or
+           $editorNode.Current.ControlType -ne [Windows.Automation.ControlType]::Edit -or
+           $migrateNode.Current.ControlType -ne [Windows.Automation.ControlType]::Button){return $null}
+        $valuePattern=$editorNode.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+        if(!$valuePattern.Current.IsReadOnly -and $valuePattern.Current.Value -ceq $legacy){return $migrateNode}
+    } 'revision11 current bound saved draft and fresh enabled Migrate'
+    Assert-CurrentControl $migrateControl
+    $migrateControl.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     $v12=Wait-Revision 12
     Assert-Active $v12 $imported.id 6
     $migrated=$natural.Replace('"preset_name":"Natural"','"preset_name":"UIA Imported"')

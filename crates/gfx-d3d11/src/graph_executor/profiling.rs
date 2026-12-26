@@ -44,7 +44,10 @@ impl Kind {
             PassRecipe::WaterWetness(_) => key(9, 0),
             PassRecipe::MaterialLighting(_) => key(10, 0),
             PassRecipe::WeatherLight(_) => key(11, 0),
-            PassRecipe::Fullscreen(_) | PassRecipe::Compute(_) => Self::Unattributed,
+            PassRecipe::Fullscreen(_)
+            | PassRecipe::Compute(_)
+            | PassRecipe::DepthHierarchySeed(_)
+            | PassRecipe::DepthHierarchyReduce(_) => Self::Unattributed,
             PassRecipe::ReflectionGeometry(_) | PassRecipe::ContactGeometry(_) => {
                 Self::SingleGeometry
             }

@@ -486,11 +486,22 @@ fn read_words(
     expected: DXGI_FORMAT,
     words: u32,
 ) -> Vec<u32> {
+    read_words_extent(d, c, t, expected, words, EXTENT)
+}
+fn read_words_extent(
+    d: &ID3D11Device,
+    c: &ID3D11DeviceContext,
+    t: &ID3D11Texture2D,
+    expected: DXGI_FORMAT,
+    words: u32,
+    extent: [u32; 2],
+) -> Vec<u32> {
+    let [width, height] = extent;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe {
         t.GetDesc(&mut desc);
     }
-    assert_eq!([desc.Width, desc.Height], EXTENT);
+    assert_eq!([desc.Width, desc.Height], extent);
     assert_eq!(desc.Format, expected);
     let mut stage = None;
     unsafe {
@@ -522,13 +533,13 @@ fn read_words(
         }
     }
     let _guard = Unmap(c, &stage);
-    assert!(!map.pData.is_null() && map.RowPitch >= W * words * 4);
+    assert!(!map.pData.is_null() && map.RowPitch >= width * words * 4);
     let mut result = Vec::new();
-    for y in 0..H {
+    for y in 0..height {
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 map.pData.cast::<u8>().add((y * map.RowPitch) as usize),
-                (W * words * 4) as usize,
+                (width * words * 4) as usize,
             )
         };
         result.extend(
@@ -1308,3 +1319,6 @@ fn actual_profiled_single_g07_closed_marker_and_owner_consumer() {
 
 #[path = "fog_graph_intent/mod.rs"]
 mod intent_fixture;
+
+#[path = "depth_hierarchy_graph/mod.rs"]
+mod depth_hierarchy_graph;

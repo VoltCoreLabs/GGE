@@ -71,6 +71,7 @@ pub enum Layout {
     CloudWeatherReference,
     CloudTemporalLab,
     AoOwnedLab,
+    DepthHierarchyOwnedLab,
     SsrOwnedLab,
     DiffuseOwnedLab,
     ContactOwnedLab,
@@ -94,6 +95,7 @@ impl Layout {
             Self::CloudWeatherReference => "gge.d3d11.cloud-weather-reference.v1",
             Self::CloudTemporalLab => "gge.d3d11.cloud-temporal-lab.v1",
             Self::AoOwnedLab => "gge.d3d11.ao-owned-lab.v1",
+            Self::DepthHierarchyOwnedLab => "gge.d3d11.depth-hierarchy-owned-lab.v1",
             Self::SsrOwnedLab => "gge.d3d11.ssr-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
@@ -282,6 +284,24 @@ impl Layout {
                     entry: "CSAoAmbientComposite",
                     profile: "cs_5_0",
                     file: "ao_ambient_composite_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
+            Self::DepthHierarchyOwnedLab => &[
+                ShaderSpec {
+                    id: "depth_hierarchy_seed_cs",
+                    source: "depth_hierarchy_seed_cs.hlsl",
+                    entry: "CSDepthHierarchySeed",
+                    profile: "cs_5_0",
+                    file: "depth_hierarchy_seed_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "depth_hierarchy_reduce_cs",
+                    source: "depth_hierarchy_reduce_cs.hlsl",
+                    entry: "CSDepthHierarchyReduce",
+                    profile: "cs_5_0",
+                    file: "depth_hierarchy_reduce_cs.dxbc",
                     version: 0x0005_0050,
                 },
             ],
@@ -750,6 +770,18 @@ pub struct CloudShadowPack {
 pub fn verify_cloud_shadow_bundle(dir: &Path) -> Result<CloudShadowPack, PackError> {
     let [shadow] = read_fixed(dir, Layout::CloudShadowLab)?;
     Ok(CloudShadowPack { shadow })
+}
+
+/// Fixed trusted-development shared depth hierarchy. The verified bytes are
+/// handed to the explicit owned adapter; integrity metadata is not publisher
+/// identity or proof of arbitrary bytecode semantics.
+pub struct DepthHierarchyPack {
+    pub seed: Box<[u8]>,
+    pub reduce: Box<[u8]>,
+}
+pub fn verify_depth_hierarchy_bundle(dir: &Path) -> Result<DepthHierarchyPack, PackError> {
+    let [seed, reduce] = read_fixed(dir, Layout::DepthHierarchyOwnedLab)?;
+    Ok(DepthHierarchyPack { seed, reduce })
 }
 
 fn read_fixed<const N: usize>(dir: &Path, layout: Layout) -> Result<[Box<[u8]>; N], PackError> {

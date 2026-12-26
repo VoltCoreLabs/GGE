@@ -550,13 +550,23 @@ impl ExecutionSession {
             .find(|h| h.key == key)
             .copied()
     }
-    pub fn begin_frame<'a>(
-        &'a mut self,
+    /// Read-only logical owner/plan/submission preflight for a narrowly scoped
+    /// native setup update; this does not admit a frame, verify native loans,
+    /// consume a submission or authorize a pass. `begin_frame` rechecks it.
+    pub fn preflight_submission(
+        &self,
         id: PlanId,
         epoch: GraphEpoch,
         submission: u64,
-        bindings: &'a [FrameBinding],
-    ) -> Result<ExecutionFrame<'a>, ExecutionError> {
+    ) -> Result<(), ExecutionError> {
+        self.qualify_submission(id, epoch, submission).map(|_| ())
+    }
+    fn qualify_submission(
+        &self,
+        id: PlanId,
+        epoch: GraphEpoch,
+        submission: u64,
+    ) -> Result<usize, ExecutionError> {
         self.check_idle()?;
         if epoch != self.epoch {
             return Err(ExecutionError::ForeignEpoch);
@@ -564,11 +574,19 @@ impl ExecutionSession {
         if self.last_submission.is_some_and(|last| submission <= last) {
             return Err(ExecutionError::NonMonotonicSubmission);
         }
-        let plan_index = self
-            .plans
+        self.plans
             .iter()
             .position(|p| p.id == id)
-            .ok_or(ExecutionError::UnknownPlan(id))?;
+            .ok_or(ExecutionError::UnknownPlan(id))
+    }
+    pub fn begin_frame<'a>(
+        &'a mut self,
+        id: PlanId,
+        epoch: GraphEpoch,
+        submission: u64,
+        bindings: &'a [FrameBinding],
+    ) -> Result<ExecutionFrame<'a>, ExecutionError> {
+        let plan_index = self.qualify_submission(id, epoch, submission)?;
         let plan = &self.plans[plan_index];
         if bindings.len() != plan.resources.len() {
             return Err(ExecutionError::BindingCount);

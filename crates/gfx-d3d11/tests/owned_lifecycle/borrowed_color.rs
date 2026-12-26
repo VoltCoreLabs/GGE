@@ -199,7 +199,7 @@ fn actual_owned_borrowed_final_color_identity_bridge_and_generation_retirement()
                                         );
                                         // Deliberately retain a test-only identity witness, never
                                         // accepted as a later original. No alias mutation or use
-                                        // during draw; immediate malformed-input rejection below.
+                                        // during draw; malformed-input rejection below.
                                         wrong_original = Some((
                                             selected.texture().clone(),
                                             selected.srv().clone(),
@@ -223,11 +223,41 @@ fn actual_owned_borrowed_final_color_identity_bridge_and_generation_retirement()
                             );
                             pixels(device, context, &original.texture, color);
                             assert_eq!(snapshot(context), before);
+                            // Same-generation master OFF immediately after the
+                            // real private identity draw: no optional work and
+                            // exact current original, not the prior copied target.
+                            let status = generation
+                                .submit(frame(&original, token, 3), Choice::Off, |receipt| {
+                                    assert!(receipt.logical().bypass());
+                                    assert_eq!(receipt.logical().submission(), 3);
+                                    let selected = receipt.exports().next().unwrap();
+                                    assert_eq!(
+                                        identity(selected.texture()),
+                                        identity(&original.texture)
+                                    );
+                                    assert_eq!(snapshot(context), before);
+                                    Ok::<_, ()>(present(
+                                        device,
+                                        context,
+                                        &chain,
+                                        selected.texture(),
+                                        extent,
+                                        color,
+                                    ))
+                                })
+                                .unwrap();
+                            present_statuses.push(status);
+                            assert_eq!(
+                                (generation.issued_draws(), generation.issued_dispatches()),
+                                (1, 0)
+                            );
+                            pixels(device, context, &original.texture, color);
+                            assert_eq!(snapshot(context), before);
                             let (alias_texture, alias_srv) = wrong_original.unwrap();
                             let alias = ColorFrame {
                                 texture: &alias_texture,
                                 srv: &alias_srv,
-                                ..frame(&original, token, 3)
+                                ..frame(&original, token, 4)
                             };
                             assert!(matches!(
                                 generation.submit(alias, Choice::Off, |_| panic!(
@@ -445,12 +475,12 @@ fn actual_owned_borrowed_final_color_identity_bridge_and_generation_retirement()
                     Err(BridgeError::ShutDown)
                 ));
                 assert_eq!(snapshot(context), before);
-                assert_eq!(present_statuses.len(), 3);
+                assert_eq!(present_statuses.len(), 4);
             })
             .unwrap();
         })
         .unwrap();
     let mut stdout = std::io::stdout().lock();
-    writeln!(stdout,"OWNED_BORROWED_COLOR_OK owner_present_statuses={:?} accepted_off=2 reference_copies=1 declined_reference=1 same_size_resize=1 applied_effects=0 game=0",present_statuses.iter().map(|hr|hr.0).collect::<Vec<_>>()).unwrap();
+    writeln!(stdout,"OWNED_BORROWED_COLOR_OK owner_present_statuses={:?} accepted_off=3 reference_copies=1 declined_reference=1 same_size_resize=1 applied_effects=0 game=0",present_statuses.iter().map(|hr|hr.0).collect::<Vec<_>>()).unwrap();
     stdout.flush().unwrap();
 }

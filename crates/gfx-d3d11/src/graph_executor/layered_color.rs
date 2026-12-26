@@ -128,7 +128,65 @@ impl Lineage<'_, '_> {
         }
         self.surface(depth.id, normal.id, Some(albedo.id))
     }
+    /// The one actual AO→GI output is not retaggable as an arbitrary HDR
+    /// source. Resolve its exact producers and sealed common surface.
+    fn layered_surface(&self, id: ResourceId) -> Result<Surface, GraphError> {
+        let diffuse = self.writer(id)?;
+        let [adjusted, bounce, sky, out] = diffuse.ports() else {
+            return Err(self.error);
+        };
+        if !matches!(
+            self.recipe(diffuse)?,
+            PassRecipe::LayeredDiffuseComposite(_)
+        ) || out.id != id
+        {
+            return Err(self.error);
+        }
+        let ambient = self.writer(adjusted.id)?;
+        let [_, _, ao_resolved, adjusted_out] = ambient.ports() else {
+            return Err(self.error);
+        };
+        if !matches!(
+            self.recipe(ambient)?,
+            PassRecipe::LayeredAmbientComposite(_)
+        ) || adjusted_out.id != adjusted.id
+        {
+            return Err(self.error);
+        }
+        let a = self.ao_surface(ao_resolved.id)?;
+        if a != self.diffuse_surface(bounce.id, sky.id)? {
+            return Err(self.error);
+        }
+        Ok(a)
+    }
 }
+/// The actual reflection trace reads the exact layered producer's HDR,
+/// D32, normal and explicitly authored material on the SAME current surface.
+pub(super) fn check_reflection_source(
+    plan: &CheckedExecutionPlan,
+    pass: &PlannedPass,
+    registered: &[PassRecipe<'_>],
+) -> Result<(), GraphError> {
+    let error = GraphError::InvalidRecipe(plan.id(), pass.id());
+    let [depth, normal, material, base, _, _] = pass.ports() else {
+        return Err(error);
+    };
+    let l = Lineage {
+        plan,
+        recipes: registered,
+        error,
+    };
+    let shared = l.surface(depth.id, normal.id, None)?;
+    let geometry = l.writer(depth.id)?;
+    if shared != l.layered_surface(base.id)?
+        || geometry.ports().get(2).map(|p| p.id) != Some(material.id)
+        || l.writer(material.id)?.id() != geometry.id()
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub(super) fn check_recipe(
     device: &ID3D11Device,
     plan: &CheckedExecutionPlan,
@@ -207,7 +265,8 @@ pub(super) fn check_recipe(
     Ok([extent[0].div_ceil(8), extent[1].div_ceil(8), 1])
 }
 /// This first layered family has exactly one ordered pair per active plan and
-/// exclusively cold AO/GI history. Old unlayered families are not changed.
+/// exclusively cold AO/GI history. If the optional final reflection pair
+/// is selected it also requires cold SSR. Old unlayered families are unchanged.
 pub(super) fn check_family(
     plans: &[CheckedExecutionPlan],
     recipes: &[PassRecipe<'_>],
@@ -215,12 +274,21 @@ pub(super) fn check_family(
     let any = recipes.iter().any(|r| {
         matches!(
             r,
-            PassRecipe::LayeredAmbientComposite(_) | PassRecipe::LayeredDiffuseComposite(_)
+            PassRecipe::LayeredAmbientComposite(_)
+                | PassRecipe::LayeredDiffuseComposite(_)
+                | PassRecipe::LayeredReflectionTrace(_)
+                | PassRecipe::LayeredReflectionComposite(_)
         )
     });
     if !any {
         return Ok(());
     }
+    let any_reflection = recipes.iter().any(|r| {
+        matches!(
+            r,
+            PassRecipe::LayeredReflectionTrace(_) | PassRecipe::LayeredReflectionComposite(_)
+        )
+    });
     for plan in plans {
         let ambient = recipes
             .iter()
@@ -230,7 +298,22 @@ pub(super) fn check_family(
             .iter()
             .filter(|r| matches!(r,PassRecipe::LayeredDiffuseComposite(v) if v.plan==plan.id()))
             .count();
-        if ambient != diffuse || ambient > 1 {
+        let trace = recipes
+            .iter()
+            .filter(|r| matches!(r, PassRecipe::LayeredReflectionTrace(v) if v.plan == plan.id()))
+            .count();
+        let composite = recipes
+            .iter()
+            .filter(
+                |r| matches!(r, PassRecipe::LayeredReflectionComposite(v) if v.plan == plan.id()),
+            )
+            .count();
+        if ambient != diffuse
+            || ambient > 1
+            || trace != composite
+            || trace > 1
+            || (trace != 0 && ambient != 1)
+        {
             return Err(GraphError::RecipeCount);
         }
         for p in plan.passes() {
@@ -238,7 +321,10 @@ pub(super) fn check_family(
                 r.key() == (plan.id(), p.id())
                     && ((matches!(r, PassRecipe::AmbientOcclusionResolve(_))
                         && p.ports().len() != 5)
-                        || (matches!(r, PassRecipe::DiffuseResolve(_)) && p.ports().len() != 8))
+                        || (matches!(r, PassRecipe::DiffuseResolve(_)) && p.ports().len() != 8)
+                        || (any_reflection
+                            && matches!(r, PassRecipe::ReflectionResolve(_))
+                            && p.ports().len() != 7))
             }) {
                 return Err(GraphError::InvalidRecipe(plan.id(), p.id()));
             }

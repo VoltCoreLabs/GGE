@@ -32,9 +32,10 @@ impl Kind {
             PassRecipe::AmbientOcclusionGather(_) => key(2, 0),
             PassRecipe::AmbientOcclusionResolve(_) => key(2, 1),
             PassRecipe::AmbientOcclusionComposite(_) => key(2, 2),
-            PassRecipe::LayeredAmbientComposite(_) | PassRecipe::LayeredDiffuseComposite(_) => {
-                Self::LayeredColor
-            }
+            PassRecipe::LayeredAmbientComposite(_)
+            | PassRecipe::LayeredDiffuseComposite(_)
+            | PassRecipe::LayeredReflectionTrace(_)
+            | PassRecipe::LayeredReflectionComposite(_) => Self::LayeredColor,
             PassRecipe::ReflectionTrace(_) => key(5, 0),
             PassRecipe::ReflectionResolve(_) => key(5, 1),
             PassRecipe::ReflectionComposite(_) => key(5, 2),

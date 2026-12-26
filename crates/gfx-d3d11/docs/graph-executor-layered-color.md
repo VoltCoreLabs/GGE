@@ -1,9 +1,10 @@
-# Closed owned AO → joint diffuse internal radiance pair
+# Closed owned AO → joint diffuse → SSR radiance path
 
-This prerequisite is deliberately not a gameplay effect admission or final
-composited scene. It reuses the **existing** native AO ambient-composite and
-joint diffuse-composite shader bytecode/ABI, with two more restrictive graph
-recipes and exact internal color roles.
+The original two-stage prerequisite still only qualifies an internal source.
+The optional dependent reflection completion now produces an actual final
+owned HDR texture, not gameplay effect admission. All stages reuse the
+**existing** native shader bytecode/ABI with more restrictive graph recipes
+and exact internal color roles.
 
 1. `LayeredAmbientComposite` reads the exact current original scene-linear
    input, its separately authored diffuse ambient subset and the resolved
@@ -37,8 +38,9 @@ the original. Never derive them from rendered RGB. This is the existing
 trusted owned source/bytecode contract tightened for the layered pair;
 native resource/shape/identity/lineage admission does not inspect arbitrary
 GPU image content, and these roles do not certify every pixel's validity
-or effect application. Invalid individual AO/layer inputs retain the original
-program's established fallback. Unknown source decomposition cannot be
+or effect application. The same actual bounded-source contract must hold for
+every active frame, not just during graph registration. Invalid individual
+AO/layer inputs retain the original program's established fallback. Unknown source decomposition cannot be
 admitted by this owner contract. No hot-path CPU readback or extra shader
 compilation in the native graph.
 
@@ -51,11 +53,40 @@ true OFF. It exports only the exact original input; actual two intermediate
 pixels are inspected privately. The new mixed profiling schedule refuses
 rather than inventing individual/budget timing. No native run is claimed
 merely from authoring a test. No new release ABI, runtime FXC, game authority,
-physical GPU/FPS comparison or final artifact/composition claim.
+physical GPU/FPS comparison. For this original-only pair, no final artifact
+or composition export is claimed.
 
-A future separately reviewed SSR stage can consume the *exact*
-`AoDiffuseLinear` output only through a dedicated typed current reflection
-trace and trace-matched final composition of that same source, material and
-shared geometry. It cannot retag this intermediate as generic scene HDR,
-feed back prior reflection, or claim combined radiance before actual consumer
-admission. This candidate intentionally does not add that SSR path.
+## Exact dependent reflection completion
+
+- `LayeredReflectionTrace` uses the original SSR trace ABI, reading precisely
+  the actual current `AoDiffuseLinear` output produced by the single approved
+  layered AO→GI pair. Its D32, normal and explicitly authored reflection
+  material must come from the same exact current `SharedSurfaceGeometry`
+  producer as the two earlier lanes. It does not read the unadjusted original,
+  an arbitrary imported HDR, or any previous reflection/composited scene.
+- Existing `ReflectionResolve` is admitted on this trace only in its exact
+  cold form, including explicit null previous-history SRV tail. The layered
+  reflection family refuses any mixed warm SSR variant as well as mixed
+  warm AO/GI. No intermediate color history is introduced.
+- `LayeredReflectionComposite` uses the original SSR composite ABI. It
+  reads the exact same current internal base and material as that actual
+  trace and its actual cold resolved reflection. Only this real final shader
+  write is an ordinary `SceneLinearRec709` result, to a distinct private
+  scratch texture and the plan's sole declared export. No separately exported
+  intermediate, generic conversion, identity relabel or arbitrary external
+  output authority. Each participating plan registers exactly one complete
+  layered pair and, if selected, exactly one complete reflection pair.
+  Existing unlayered and original-only layered routes remain unchanged.
+
+The optional dependent native fixture reuses the original-only fixture's
+known authored chart, geometry, controls and full earlier AO/GI oracle. It
+adds the actual three original SSR dispatches, verifies actual discrete hit
+coordinates/metric depth and exact RGB from the *modified current* layered
+texel (including nonvacuously modified hit sources), independently compares
+every final reflection-composite pixel, and checks raw original alpha. It
+requires the actual final export backing distinct from both source and
+intermediate, a separate native consumer CopyResource→Flush→device-health
+boundary and bit-exact consumer pixels. OFF still returns the exact original
+without any optional dispatch and preserves old private/consumer data.
+Native execution is authored, not claimed; no actual runtime IPC response,
+game integration, applied effects, physical timing or FPS are asserted.

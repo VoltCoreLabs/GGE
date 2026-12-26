@@ -189,10 +189,16 @@ pub enum PassRecipe<'a> {
     ReflectionGeometry(GraphicsRecipe<'a>),
     /// Explicit current geometry/material/base to fresh reflection + hit history.
     ReflectionTrace(ComputeRecipe<'a>),
+    /// Existing SSR trace over the exact current AO→GI internal source and
+    /// the very same actual SharedSurfaceGeometry depth/normal/material.
+    LayeredReflectionTrace(ComputeRecipe<'a>),
     /// Cold/warm dual receiver+hit, paired history with fixed optional slots.
     ReflectionResolve(ComputeRecipe<'a>),
     /// Same explicit original base/material and actual resolved reflection only.
     ReflectionComposite(ComputeRecipe<'a>),
+    /// Existing SSR composite reading the exact same layered trace source,
+    /// material and cold resolved reflection; distinct actual scene output.
+    LayeredReflectionComposite(ComputeRecipe<'a>),
     /// Exact owned diffuse geometry: normal/motion/albedo MRT and final D32.
     DiffuseGeometry(GraphicsRecipe<'a>),
     /// Exact bounded direct-only bounce and separate visible sky gathering.
@@ -239,8 +245,10 @@ impl PassRecipe<'_> {
             | Self::LayeredAmbientComposite(r)
             | Self::LayeredDiffuseComposite(r)
             | Self::ReflectionTrace(r)
+            | Self::LayeredReflectionTrace(r)
             | Self::ReflectionResolve(r)
             | Self::ReflectionComposite(r)
+            | Self::LayeredReflectionComposite(r)
             | Self::DiffuseGather(r)
             | Self::DiffuseResolve(r)
             | Self::DiffuseComposite(r)
@@ -1005,20 +1013,32 @@ fn check_reflection_recipe(
             .ok_or(error)
     };
     let (constant_bytes, tail) = match selected {
-        PassRecipe::ReflectionTrace(_) => {
+        PassRecipe::ReflectionTrace(_) | PassRecipe::LayeredReflectionTrace(_) => {
+            let layered = matches!(selected, PassRecipe::LayeredReflectionTrace(_));
             let [depth, normal, material, base, fresh, hit] = p else {
                 return Err(error);
             };
             if !read(depth, Domain::DeviceDepthLess)
                 || !read(normal, Domain::WorldNormalAndValid)
                 || !read(material, Domain::ReflectionMaterial)
-                || !read(base, Domain::SceneLinearRec709)
+                || !read(
+                    base,
+                    if layered {
+                        Domain::AoDiffuseLinear
+                    } else {
+                        Domain::SceneLinearRec709
+                    },
+                )
                 || !write(fresh, Domain::ReflectionSignal)
                 || !write(hit, Domain::ReflectionHit)
                 || !next(depth.id)
                 || !next(normal.id)
                 || !next(material.id)
-                || !input(base.id)
+                || !(if layered {
+                    scratch(base.id)
+                } else {
+                    input(base.id)
+                })
                 || !scratch(fresh.id)
                 || !next(hit.id)
             {
@@ -1033,6 +1053,9 @@ fn check_reflection_recipe(
                 )
             {
                 return Err(error);
+            }
+            if layered {
+                layered_color::check_reflection_source(plan, pass, registered)?;
             }
             (48, 0)
         }
@@ -1064,10 +1087,14 @@ fn check_reflection_recipe(
             }
             let trace = writer(fresh.id).ok_or(error)?;
             if writer(hit.id).map(|x| x.id()) != Some(trace.id())
-                || !matches!(
+                || !(matches!(
                     registered_for(trace.id()),
                     Some(PassRecipe::ReflectionTrace(_))
-                )
+                ) || (previous.is_none()
+                    && matches!(
+                        registered_for(trace.id()),
+                        Some(PassRecipe::LayeredReflectionTrace(_))
+                    )))
             {
                 return Err(error);
             }
@@ -1115,15 +1142,26 @@ fn check_reflection_recipe(
             }
             (64, tail)
         }
-        PassRecipe::ReflectionComposite(_) => {
+        PassRecipe::ReflectionComposite(_) | PassRecipe::LayeredReflectionComposite(_) => {
+            let layered = matches!(selected, PassRecipe::LayeredReflectionComposite(_));
             let [base, material, resolved, out] = p else {
                 return Err(error);
             };
-            if !read(base, Domain::SceneLinearRec709)
-                || !read(material, Domain::ReflectionMaterial)
+            if !read(
+                base,
+                if layered {
+                    Domain::AoDiffuseLinear
+                } else {
+                    Domain::SceneLinearRec709
+                },
+            ) || !read(material, Domain::ReflectionMaterial)
                 || !read(resolved, Domain::ReflectionSignal)
                 || !write(out, Domain::SceneLinearRec709)
-                || !input(base.id)
+                || !(if layered {
+                    scratch(base.id) && scratch(out.id) && plan.exports().eq([out.id])
+                } else {
+                    input(base.id)
+                })
                 || !next(material.id)
                 || !next(resolved.id)
             {
@@ -1141,11 +1179,19 @@ fn check_reflection_recipe(
                 return Err(error);
             }
             let trace = writer(rp[0].id).ok_or(error)?;
-            if !matches!(
-                registered_for(trace.id()),
-                Some(PassRecipe::ReflectionTrace(_))
-            ) || trace.ports().get(3).map(|x| x.id) != Some(base.id)
-            {
+            let trace_matches = if layered {
+                rp.len() == 7
+                    && matches!(
+                        registered_for(trace.id()),
+                        Some(PassRecipe::LayeredReflectionTrace(_))
+                    )
+            } else {
+                matches!(
+                    registered_for(trace.id()),
+                    Some(PassRecipe::ReflectionTrace(_))
+                )
+            };
+            if !trace_matches || trace.ports().get(3).map(|x| x.id) != Some(base.id) {
                 return Err(error);
             }
             (0, 0)
@@ -1282,8 +1328,10 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::LayeredAmbientComposite(_)
                         | PassRecipe::LayeredDiffuseComposite(_)
                         | PassRecipe::ReflectionTrace(_)
+                        | PassRecipe::LayeredReflectionTrace(_)
                         | PassRecipe::ReflectionResolve(_)
                         | PassRecipe::ReflectionComposite(_)
+                        | PassRecipe::LayeredReflectionComposite(_)
                         | PassRecipe::DiffuseGather(_)
                         | PassRecipe::DiffuseResolve(_)
                         | PassRecipe::DiffuseComposite(_)
@@ -1492,8 +1540,10 @@ impl<'a> GraphExecutor<'a> {
                         });
                     }
                     PassRecipe::ReflectionTrace(r)
+                    | PassRecipe::LayeredReflectionTrace(r)
                     | PassRecipe::ReflectionResolve(r)
-                    | PassRecipe::ReflectionComposite(r) => {
+                    | PassRecipe::ReflectionComposite(r)
+                    | PassRecipe::LayeredReflectionComposite(r) => {
                         let (groups, null_read_tail) = check_reflection_recipe(
                             &device,
                             plan,
@@ -1842,6 +1892,10 @@ impl<'a> GraphExecutor<'a> {
     /// executions are not inside this lease. The caller acknowledges `issue Dispatch` is not GPU completion: any readback
     /// or display is a separately authorized owner operation. Resource errors or
     /// a failed scoped pass poison the CPU frame; no partial history/export receipt.
+    /// For layered color, the exact bounded original/decomposition safety
+    /// contract of attach_mixed applies to each active current submission.
+    /// A final layered reflection export is a native result loan, not an
+    /// independently proven consumer submission or applied-game state.
     pub unsafe fn execute_frame<'frame>(
         &'frame mut self,
         id: PlanId,

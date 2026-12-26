@@ -363,11 +363,19 @@ fn upload(c: &ID3D11DeviceContext, t: &Tex, pixels: &[[f32; 4]]) {
     unsafe { c.UpdateSubresource(&t.texture, 0, None, pixels.as_ptr().cast(), W * 16, 0) };
 }
 fn read(d: &ID3D11Device, c: &ID3D11DeviceContext, source: &ID3D11Texture2D) -> Vec<[f32; 4]> {
+    read_extent(d, c, source, [W, H])
+}
+fn read_extent(
+    d: &ID3D11Device,
+    c: &ID3D11DeviceContext,
+    source: &ID3D11Texture2D,
+    [w, h]: [u32; 2],
+) -> Vec<[f32; 4]> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { source.GetDesc(&mut desc) };
     assert_eq!(
         (desc.Width, desc.Height, desc.Format),
-        (W, H, DXGI_FORMAT_R32G32B32A32_FLOAT)
+        (w, h, DXGI_FORMAT_R32G32B32A32_FLOAT)
     );
     let mut staging = None;
     unsafe {
@@ -401,13 +409,13 @@ fn read(d: &ID3D11Device, c: &ID3D11DeviceContext, source: &ID3D11Texture2D) -> 
         ctx: c,
         tex: &staging,
     };
-    assert!(!m.pData.is_null() && m.RowPitch >= W * 16);
-    let mut result = Vec::with_capacity((W * H) as usize);
-    for y in 0..H {
+    assert!(!m.pData.is_null() && m.RowPitch >= w * 16);
+    let mut result = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 m.pData.cast::<u8>().add((y * m.RowPitch) as usize),
-                (W * 16) as usize,
+                (w * 16) as usize,
             )
         };
         for px in bytes.as_chunks::<16>().0 {
@@ -1844,3 +1852,6 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (3, 2));
     assert_eq!(arena.stats(), stats);
 }
+
+#[path = "graph_executor/bloom.rs"]
+mod bloom;

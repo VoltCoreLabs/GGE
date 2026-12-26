@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::Path;
 
 pub mod ao;
+pub mod bloom;
 pub mod cloud;
 pub mod cloud_shadow;
 pub mod contact;
@@ -79,6 +80,7 @@ pub enum Layout {
     WaterOwnedLab,
     MaterialOwnedLab,
     CloudShadowLab,
+    BloomOwnedLab,
 }
 
 impl Layout {
@@ -102,6 +104,7 @@ impl Layout {
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
+            Self::BloomOwnedLab => "gge.d3d11.bloom-owned-lab.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -149,6 +152,40 @@ impl Layout {
                 file: "cloud_shadow_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::BloomOwnedLab => &[
+                ShaderSpec {
+                    id: "bloom_extract_cs",
+                    source: "owned_bloom_cs.hlsl",
+                    entry: "CSBloomExtract",
+                    profile: "cs_5_0",
+                    file: "bloom_extract_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "bloom_horizontal_cs",
+                    source: "owned_bloom_cs.hlsl",
+                    entry: "CSBloomHorizontal",
+                    profile: "cs_5_0",
+                    file: "bloom_horizontal_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "bloom_vertical_cs",
+                    source: "owned_bloom_cs.hlsl",
+                    entry: "CSBloomVertical",
+                    profile: "cs_5_0",
+                    file: "bloom_vertical_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "bloom_compose_cs",
+                    source: "owned_bloom_cs.hlsl",
+                    entry: "CSBloomCompose",
+                    profile: "cs_5_0",
+                    file: "bloom_compose_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::MaterialOwnedLab => &[ShaderSpec {
                 id: "material_lighting_cs",
                 source: "material_lighting_cs.hlsl",
@@ -730,6 +767,25 @@ pub struct WaterOwnedPack {
 pub fn verify_water_owned_bundle(dir: &Path) -> Result<WaterOwnedPack, PackError> {
     let [water] = read_fixed(dir, Layout::WaterOwnedLab)?;
     Ok(WaterOwnedPack { water })
+}
+
+/// Exact first-party owned HDR bloom program set; integrity is not publisher
+/// authentication or native reflection of arbitrary bytecode.
+#[derive(Debug)]
+pub struct BloomOwnedPack {
+    pub extract: Box<[u8]>,
+    pub horizontal: Box<[u8]>,
+    pub vertical: Box<[u8]>,
+    pub compose: Box<[u8]>,
+}
+pub fn verify_bloom_owned_bundle(dir: &Path) -> Result<BloomOwnedPack, PackError> {
+    let [extract, horizontal, vertical, compose] = read_fixed(dir, Layout::BloomOwnedLab)?;
+    Ok(BloomOwnedPack {
+        extract,
+        horizontal,
+        vertical,
+        compose,
+    })
 }
 
 /// Exact checked owned material lighting development program.

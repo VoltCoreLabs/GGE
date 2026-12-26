@@ -364,6 +364,99 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::BloomOwnedLab => {
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |program: &str, name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |program: &str, name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |program: &str, name| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )
+            };
+            let mut in_ports = vec![
+                resource("bloom_extract_cs", "owned_pre_tone_map_hdr_original", 0),
+                resource(
+                    "bloom_horizontal_cs",
+                    "extracted_ceil_half_bright_rgb_reserved_zero",
+                    0,
+                ),
+                resource("bloom_vertical_cs", "horizontal_half_rgb_reserved_zero", 0),
+                resource("bloom_compose_cs", "same_owned_hdr_original", 0),
+                resource("bloom_compose_cs", "vertical_half_rgb_reserved_zero", 1),
+            ];
+            for program in [
+                "bloom_extract_cs",
+                "bloom_horizontal_cs",
+                "bloom_vertical_cs",
+                "bloom_compose_cs",
+            ] {
+                in_ports.push(field(
+                    program,
+                    "threshold_knee_strength_reserved",
+                    "FLOAT4",
+                    0,
+                ));
+                in_ports.push(field(program, "full_extent_radius_reserved", "UINT4", 16));
+            }
+            (
+                "gge.reference.owned-hdr-natural-bloom",
+                in_ports,
+                vec![
+                    uav(
+                        "bloom_extract_cs",
+                        "extracted_ceil_half_bright_rgb_reserved_zero",
+                    ),
+                    uav("bloom_horizontal_cs", "horizontal_half_rgb_reserved_zero"),
+                    uav("bloom_vertical_cs", "vertical_half_rgb_reserved_zero"),
+                    uav(
+                        "bloom_compose_cs",
+                        "bounded_hdr_original_plus_bloom_original_alpha",
+                    ),
+                ],
+                vec![
+                    "explicit_owned_pre_tone_map_scene_linear_rec709_hdr",
+                    "finite_unit_alpha_hdr_rgb_0_to_64_rec709_soft_knee",
+                    "ceil_half_exact_in_bounds_2x2_extraction",
+                    "normalized_separable_triangular_half_radius_1_to_3_edge_clamp",
+                    "center_aligned_bilinear_half_upsample_bounded_add",
+                    "off_or_zero_strength_original_no_optional_work",
+                    "raw_alpha_inactive_channel_and_unqualified_pixel_fallback",
+                    "same_original_and_exact_current_four_stage_lineage",
+                    "compute_b0_32_bytes_8x8_full_extent_at_most_262144_pixels",
+                    "no_tone_mapping_transfer_hud_or_game_authority",
+                ],
+                "compute_no_viewport",
+                "none",
+                0,
+                0,
+            )
+        }
         Layout::MaterialOwnedLab => {
             let program = "material_lighting_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -1547,6 +1640,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::WaterOwnedLab
                     | Layout::MaterialOwnedLab
                     | Layout::CloudShadowLab
+                    | Layout::BloomOwnedLab
             ) {
                 "compute_only"
             } else if matches!(layout, Layout::AutoExposure) {
@@ -1589,6 +1683,28 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 ("max_ev", 6., 0., 12., "stops"),
                 ("brighten_half_life", 1., 0.01, 16., "seconds"),
                 ("darken_half_life", 0.25, 0.01, 16., "seconds"),
+            ]
+            .into_iter()
+            .map(|(name, default, min, max, unit)| Tunable {
+                name: name.into(),
+                default,
+                min,
+                max,
+                unit: unit.into(),
+            })
+            .collect()
+        } else if matches!(layout, Layout::BloomOwnedLab) {
+            [
+                ("threshold", 1., 0.25, 16., "relative_hdr_luminance"),
+                (
+                    "knee",
+                    0.5,
+                    0.,
+                    16.,
+                    "hdr_luminance_zero_or_at_least_1_over_256_at_most_threshold",
+                ),
+                ("strength", 0., 0., 0.5, "relative_bloom_addition"),
+                ("half_radius", 2., 1., 3., "integer_half_pixels"),
             ]
             .into_iter()
             .map(|(name, default, min, max, unit)| Tunable {

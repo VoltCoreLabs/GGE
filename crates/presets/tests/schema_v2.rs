@@ -549,7 +549,7 @@ fn reset_one_effect_is_a_local_copy_without_touching_other_intent() {
     // One typed edit affects exactly its existing JSON field, and reset restores
     // just that field, even when the baseline is v1. Reuse this codec fixture.
     use gge_presets::{
-        DayPhase, EffectQuality, QualityTier, ToneMapping, WeatherKind,
+        BudgetMode, DayPhase, EffectQuality, QualityTier, ToneMapping, WeatherKind,
         parameter_edit::{Setting, Value as FieldValue},
     };
     let edits = [
@@ -564,6 +564,30 @@ fn reset_one_effect_is_a_local_copy_without_touching_other_intent() {
             FieldValue::Tier(QualityTier::Ultra),
             "/quality/tier",
             json!("ultra"),
+        ),
+        (
+            Setting::Look,
+            FieldValue::Look(Look::Cinematic),
+            "/look",
+            json!("cinematic"),
+        ),
+        (
+            Setting::BudgetMode,
+            FieldValue::BudgetMode(BudgetMode::Manual),
+            "/quality/mode",
+            json!("manual"),
+        ),
+        (
+            Setting::TargetExtraGpuMs,
+            FieldValue::GpuMs(1.25),
+            "/quality/target_extra_gpu_ms",
+            json!(1.25),
+        ),
+        (
+            Setting::MaxVramMib,
+            FieldValue::VramMib(2048),
+            "/quality/max_vram_mib",
+            json!(2048),
         ),
         (
             Setting::ToneMapping,
@@ -641,6 +665,54 @@ fn reset_one_effect_is_a_local_copy_without_touching_other_intent() {
     assert_eq!(
         p.with_setting(Setting::Master, FieldValue::Fraction(0.5))
             .err(),
+        Some(Error::InvalidEffectParameter)
+    );
+    let gpu = Setting::TargetExtraGpuMs;
+    let vram = Setting::MaxVramMib;
+    for (setting, text, value) in [
+        (gpu, "1.25", FieldValue::GpuMs(1.25)),
+        (gpu, "5e-324", FieldValue::GpuMs(f64::from_bits(1))),
+        (gpu, "1000", FieldValue::GpuMs(1000.0)),
+        (vram, "1", FieldValue::VramMib(1)),
+        (vram, "4294967295", FieldValue::VramMib(u32::MAX)),
+    ] {
+        assert_eq!(setting.parse_numeric_text(text), Some(value));
+        let changed = p.with_setting(setting, value).unwrap();
+        let reread = Preset::from_json(&changed.to_json().unwrap()).unwrap();
+        assert_eq!(reread.setting(setting), Some(value));
+    }
+    for text in [
+        "", "0", "-1", "1000.01", "1e-9999", "1e9999", "NaN", "inf", "1,25", " 1", "1 ms",
+    ] {
+        assert_eq!(gpu.parse_numeric_text(text), None, "{text}");
+    }
+    for text in [
+        "",
+        "0",
+        "-1",
+        "1.5",
+        "+1",
+        "4294967296",
+        "1e2",
+        " 1",
+        "1 MiB",
+    ] {
+        assert_eq!(vram.parse_numeric_text(text), None, "{text}");
+    }
+    assert_eq!(gpu.parse_numeric_text(&"1".repeat(65)), None);
+    assert_eq!(Setting::Tier.parse_numeric_text("1"), None);
+    for value in [0.0, -1.0, 1000.01, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            p.with_setting(gpu, FieldValue::GpuMs(value)).err(),
+            Some(Error::InvalidBudget)
+        );
+    }
+    assert_eq!(
+        p.with_setting(vram, FieldValue::VramMib(0)).err(),
+        Some(Error::InvalidMemoryLimit)
+    );
+    assert_eq!(
+        p.with_setting(gpu, FieldValue::VramMib(1)).err(),
         Some(Error::InvalidEffectParameter)
     );
     assert!(baseline.setting(Setting::Master).is_none());

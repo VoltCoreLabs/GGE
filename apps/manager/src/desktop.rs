@@ -51,6 +51,92 @@ fn known_folder(folder: &windows_sys::core::GUID) -> Result<PathBuf, LocalError>
 }
 
 actions!(manager, [TabNext, TabPrevious]);
+
+/// Uncommitted numeric input belongs to exactly one currently eligible JSON
+/// draft. Raw editor changes and every authoritative load retire the old input,
+/// even if the numeric value happens to be the same.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum NumericSource {
+    Local(state::LocalOrigin),
+    Runtime(state::Target),
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct NumericBinding {
+    source: NumericSource,
+    draft_generation: u64,
+    raw_edit_generation: u64,
+}
+struct NumericEditors {
+    fields: [Entity<Editor>; 2],
+    binding: Option<NumericBinding>,
+    generation: u64,
+}
+impl NumericEditors {
+    const SETTINGS: [Setting; 2] = [Setting::TargetExtraGpuMs, Setting::MaxVramMib];
+
+    fn new(scope: Scope, cx: &mut Context<Desktop>) -> Self {
+        let ids = match scope {
+            Scope::Local => [
+                "preset-parameter-gpu-budget-input",
+                "preset-parameter-vram-budget-input",
+            ],
+            Scope::Runtime => [
+                "lab-parameter-gpu-budget-input",
+                "lab-parameter-vram-budget-input",
+            ],
+        };
+        let fields = [
+            cx.new(|cx| Editor::new(ids[0], "Extra GPU budget, ms", false, 64, cx)),
+            cx.new(|cx| Editor::new(ids[1], "VRAM limit, MiB", false, 10, cx)),
+        ];
+        for field in &fields {
+            cx.observe(field, |_, _, cx| cx.notify()).detach();
+        }
+        Self {
+            fields,
+            binding: None,
+            generation: 0,
+        }
+    }
+    fn field(&self, setting: Setting) -> Option<&Entity<Editor>> {
+        Self::SETTINGS
+            .iter()
+            .position(|&s| s == setting)
+            .map(|i| &self.fields[i])
+    }
+    fn sync(
+        &mut self,
+        source: Option<(NumericBinding, gge_presets::Preset)>,
+        english: bool,
+        cx: &mut Context<Desktop>,
+    ) {
+        let next = source.as_ref().map(|(key, _)| key.clone());
+        if self.binding != next {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .expect("numeric input generation exhausted");
+            self.binding = next;
+            for (field, setting) in self.fields.iter().zip(Self::SETTINGS) {
+                let text = source
+                    .as_ref()
+                    .and_then(|(_, preset)| preset.setting(setting))
+                    .and_then(parameter_controls::numeric_text)
+                    .unwrap_or_default();
+                field.update(cx, |field, cx| field.load(&text, self.generation, cx));
+            }
+        }
+        for (field, setting) in self.fields.iter().zip(Self::SETTINGS) {
+            field.update(cx, |field, cx| {
+                field.configure(
+                    parameter_controls::field(setting, english).name,
+                    self.binding.is_some(),
+                    cx,
+                )
+            });
+        }
+    }
+}
 struct Desktop {
     state: ManagerState,
     focus: FocusHandle,
@@ -59,6 +145,8 @@ struct Desktop {
     rollback: Entity<Editor>,
     local_editor: Entity<Editor>,
     runtime_editor: Entity<Editor>,
+    local_numeric: NumericEditors,
+    runtime_numeric: NumericEditors,
     local_effect: gge_presets::EffectId,
     runtime_effect: gge_presets::EffectId,
     show_local_exports: bool,
@@ -75,7 +163,7 @@ struct ButtonBinding {
     authority: state::ActionBinding,
     local_effect: gge_presets::EffectId,
     runtime_effect: gge_presets::EffectId,
-    editors: [u64; 4],
+    editors: [u64; 8],
     diagnostics: (u64, bool, Option<usize>),
     advanced_open: bool,
     imported_lab: (u64, LabStatus),
@@ -116,6 +204,8 @@ impl Desktop {
                 cx,
             )
         });
+        let local_numeric = NumericEditors::new(Scope::Local, cx);
+        let runtime_numeric = NumericEditors::new(Scope::Runtime, cx);
         cx.observe(&name, |_, _, cx| cx.notify()).detach();
         cx.observe(&rollback, |_, _, cx| cx.notify()).detach();
         cx.observe(&local_editor, |this, editor, cx| {
@@ -144,6 +234,8 @@ impl Desktop {
             rollback,
             local_editor,
             runtime_editor,
+            local_numeric,
+            runtime_numeric,
             local_effect: gge_presets::EffectId::G01,
             runtime_effect: gge_presets::EffectId::G01,
             show_local_exports: false,
@@ -172,7 +264,7 @@ impl Desktop {
             )
         });
     }
-    fn configure_editors(&self, cx: &mut Context<Self>) {
+    fn configure_editors(&mut self, cx: &mut Context<Self>) {
         let enabled = !self.state.local_busy();
         let rollback = enabled
             && self
@@ -214,6 +306,51 @@ impl Desktop {
                 cx,
             )
         });
+        let local = self.numeric_source(Scope::Local, cx);
+        let runtime = self.numeric_source(Scope::Runtime, cx);
+        self.local_numeric.sync(local, self.english, cx);
+        self.runtime_numeric.sync(runtime, self.english, cx);
+    }
+    fn numeric_source(
+        &self,
+        scope: Scope,
+        cx: &Context<Self>,
+    ) -> Option<(NumericBinding, gge_presets::Preset)> {
+        let view = self.state.parameter_view(scope).ok()?;
+        if !view.writable() {
+            return None;
+        }
+        let binding = match scope {
+            Scope::Local => {
+                let draft = &self.state.local_draft;
+                if self.local_editor.read(cx).text != draft.text {
+                    return None;
+                }
+                NumericBinding {
+                    source: NumericSource::Local(draft.origin.clone()?),
+                    draft_generation: draft.generation,
+                    raw_edit_generation: self.local_editor.read(cx).edit_generation(),
+                }
+            }
+            Scope::Runtime => {
+                let draft = &self.state.runtime.draft;
+                if self.runtime_editor.read(cx).text != draft.text {
+                    return None;
+                }
+                NumericBinding {
+                    source: NumericSource::Runtime(draft.origin.clone()?),
+                    draft_generation: draft.generation,
+                    raw_edit_generation: self.runtime_editor.read(cx).edit_generation(),
+                }
+            }
+        };
+        Some((binding, view.preset))
+    }
+    fn numeric_editors(&self, scope: Scope) -> &NumericEditors {
+        match scope {
+            Scope::Local => &self.local_numeric,
+            Scope::Runtime => &self.runtime_numeric,
+        }
     }
     fn button_binding(&self, cx: &Context<Self>) -> ButtonBinding {
         ButtonBinding {
@@ -225,6 +362,10 @@ impl Desktop {
                 self.rollback.read(cx).edit_generation(),
                 self.local_editor.read(cx).edit_generation(),
                 self.runtime_editor.read(cx).edit_generation(),
+                self.local_numeric.fields[0].read(cx).edit_generation(),
+                self.local_numeric.fields[1].read(cx).edit_generation(),
+                self.runtime_numeric.fields[0].read(cx).edit_generation(),
+                self.runtime_numeric.fields[1].read(cx).edit_generation(),
             ],
             diagnostics: self.diagnostics.binding(),
             advanced_open: self.show_advanced_diagnostics,
@@ -1062,9 +1203,17 @@ impl Desktop {
         if !writable {
             group = group.child(Reason::Builtin.label(self.english));
         }
-        let settings = [Setting::Master, Setting::Tier, Setting::Enabled(effect)]
-            .into_iter()
-            .chain(Setting::parameters(effect).iter().copied());
+        let settings = [
+            Setting::Master,
+            Setting::Tier,
+            Setting::Look,
+            Setting::BudgetMode,
+            Setting::TargetExtraGpuMs,
+            Setting::MaxVramMib,
+            Setting::Enabled(effect),
+        ]
+        .into_iter()
+        .chain(Setting::parameters(effect).iter().copied());
         for setting in settings {
             let Some(value) = view.preset.setting(setting) else {
                 continue;
@@ -1092,6 +1241,38 @@ impl Desktop {
                 )
                 .child(field.description);
             let mut options = row();
+            if writable && let Some(input) = self.numeric_editors(scope).field(setting) {
+                let parsed = setting.parse_numeric_text(&input.read(cx).text);
+                let bound = self
+                    .numeric_editors(scope)
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| {
+                        self.numeric_source(scope, cx)
+                            .is_some_and(|(current, _)| current == *binding)
+                    });
+                field_row = field_row.child(input.clone()).child(self.label(
+                    "Введите точное число и внесите в черновик. Незавершённый ввод сбрасывается при изменении исходного черновика.",
+                    "Enter an exact number and set it in the draft. Pending input reloads when the source draft changes.",
+                ));
+                if parsed.is_none() {
+                    field_row = field_row.child(self.label(
+                        "Некорректное число: проверьте диапазон и единицы.",
+                        "Invalid number: check the range and units.",
+                    ));
+                }
+                options = options.child(self.button(
+                    format!("{id}-set"),
+                    format!(
+                        "{}: {}",
+                        field.name,
+                        self.label("Внести в черновик", "Set draft value")
+                    ),
+                    bound && parsed.is_some_and(|v| v != value),
+                    move |this, cx| this.set_numeric_parameter(scope, setting, cx),
+                    cx,
+                ));
+            }
             for (index, &choice) in parameter_controls::choices(value).iter().enumerate() {
                 let choice_label = format!(
                     "{}: {}{}",
@@ -1144,6 +1325,23 @@ impl Desktop {
         }
         group
     }
+    fn set_numeric_parameter(&mut self, scope: Scope, setting: Setting, cx: &mut Context<Self>) {
+        let editors = self.numeric_editors(scope);
+        // Recheck the exact numeric-input source as well as the existing
+        // rendered ButtonBinding. An old editor may never retarget itself to
+        // a new profile/revision or modify a raw draft that has since changed.
+        let value = self.numeric_source(scope, cx).and_then(|(key, _)| {
+            (editors.binding.as_ref() == Some(&key))
+                .then(|| editors.field(setting))
+                .flatten()
+                .and_then(|input| setting.parse_numeric_text(&input.read(cx).text))
+        });
+        if let Some(value) = value {
+            self.change_parameter(scope, setting, Some(value), cx);
+        } else {
+            self.stale_action = true;
+        }
+    }
     fn change_parameter(
         &mut self,
         scope: Scope,
@@ -1153,6 +1351,14 @@ impl Desktop {
     ) {
         if self.state.edit_parameter(scope, setting, value) {
             self.sync_editors(cx);
+            // Even a no-op reset restores the current numeric entry, never
+            // leaves an invalid/pending value masquerading as reset.
+            if value.is_none() && NumericEditors::SETTINGS.contains(&setting) {
+                match scope {
+                    Scope::Local => self.local_numeric.binding = None,
+                    Scope::Runtime => self.runtime_numeric.binding = None,
+                }
+            }
         } else {
             self.stale_action = true;
         }

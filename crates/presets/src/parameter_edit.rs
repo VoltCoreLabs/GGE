@@ -1,13 +1,17 @@
 //! Typed editing of existing v2 intent only. Neither compatibility nor application is inferred.
 use super::{
-    DayPhase, Document, EffectId, EffectQuality, Error, Preset, QualityTier, ToneMapping,
-    WeatherKind, validate_common,
+    BudgetMode, DayPhase, Document, EffectId, EffectQuality, Error, Look, Preset, QualityTier,
+    ToneMapping, WeatherKind, validate_common,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Setting {
     Master,
     Tier,
+    Look,
+    BudgetMode,
+    TargetExtraGpuMs,
+    MaxVramMib,
     Enabled(EffectId),
     ToneMapping,
     AoIntensity,
@@ -22,6 +26,10 @@ pub enum Setting {
 pub enum Value {
     Bool(bool),
     Tier(QualityTier),
+    Look(Look),
+    BudgetMode(BudgetMode),
+    GpuMs(f64),
+    VramMib(u32),
     ToneMapping(ToneMapping),
     Fraction(f64),
     Quality(EffectQuality),
@@ -30,6 +38,30 @@ pub enum Value {
 }
 
 impl Setting {
+    /// Bounded ASCII numeric input for the existing two budget fields. A
+    /// decimal point or exponent is allowed for GPU milliseconds; VRAM is
+    /// integral MiB. The same document validator still checks every edit.
+    pub fn parse_numeric_text(self, text: &str) -> Option<Value> {
+        if text.is_empty() || text.len() > 64 {
+            return None;
+        }
+        match self {
+            Self::TargetExtraGpuMs
+                if text.bytes().all(|b| {
+                    b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-')
+                }) =>
+            {
+                let v: f64 = text.parse().ok()?;
+                (v.is_finite() && v > 0.0 && v <= 1_000.0).then_some(Value::GpuMs(v))
+            }
+            Self::MaxVramMib if text.len() <= 10 && text.bytes().all(|b| b.is_ascii_digit()) => {
+                let v: u32 = text.parse().ok()?;
+                (v > 0).then_some(Value::VramMib(v))
+            }
+            _ => None,
+        }
+    }
+
     pub const fn parameters(effect: EffectId) -> &'static [Self] {
         match effect {
             EffectId::G01 => &[Self::ToneMapping],
@@ -53,6 +85,10 @@ impl Preset {
         Some(match setting {
             Setting::Master => Value::Bool(doc.master_enabled),
             Setting::Tier => Value::Tier(doc.quality.tier),
+            Setting::Look => Value::Look(doc.look),
+            Setting::BudgetMode => Value::BudgetMode(doc.quality.mode),
+            Setting::TargetExtraGpuMs => Value::GpuMs(doc.quality.target_extra_gpu_ms),
+            Setting::MaxVramMib => Value::VramMib(doc.quality.max_vram_mib),
             Setting::Enabled(effect) => Value::Bool(e.requested(effect)),
             Setting::ToneMapping => Value::ToneMapping(e.post.tone_mapping),
             Setting::AoIntensity => Value::Fraction(e.ao.intensity),
@@ -74,6 +110,10 @@ impl Preset {
         match (setting, value) {
             (Setting::Master, Value::Bool(v)) => doc.master_enabled = v,
             (Setting::Tier, Value::Tier(v)) => doc.quality.tier = v,
+            (Setting::Look, Value::Look(v)) => doc.look = v,
+            (Setting::BudgetMode, Value::BudgetMode(v)) => doc.quality.mode = v,
+            (Setting::TargetExtraGpuMs, Value::GpuMs(v)) => doc.quality.target_extra_gpu_ms = v,
+            (Setting::MaxVramMib, Value::VramMib(v)) => doc.quality.max_vram_mib = v,
             (Setting::Enabled(effect), Value::Bool(v)) => match effect {
                 EffectId::G01 => e.post.enabled = v,
                 EffectId::G02 => e.ao.enabled = v,

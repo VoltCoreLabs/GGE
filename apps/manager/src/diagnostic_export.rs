@@ -1,0 +1,371 @@
+//! An explicit user-selected new JSON file, not a general writer. Keep exact
+//! existing parent identity pinned; create only one leaf, never replace, rename,
+//! delete or create directories. Post-create failure preserves the artifact.
+use crate::advanced_diagnostics::{ExportBytes, ReportStatus};
+use gge_installer::native::NativeRoot;
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    mem::size_of,
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::Path,
+};
+use windows_sys::{
+    Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
+            FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+        },
+    },
+    Win32::{
+        Foundation::{
+            GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE,
+            OBJ_DONT_REPARSE, UNICODE_STRING,
+        },
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_CASE_SENSITIVE_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+            FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_TRAVERSE, FileCaseSensitiveInfo, FileIdInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx, SYNCHRONIZE,
+        },
+        System::IO::IO_STATUS_BLOCK,
+    },
+};
+fn handle(file: &File) -> HANDLE {
+    file.as_raw_handle().cast()
+}
+
+fn identity(file: &File, directory: bool) -> Option<(u64, [u8; 16])> {
+    let mut standard = BY_HANDLE_FILE_INFORMATION::default();
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: held live handle and exact writable repr(C) output buffers.
+    if unsafe { GetFileInformationByHandle(handle(file), &mut standard) } == 0
+        || unsafe {
+            GetFileInformationByHandleEx(
+                handle(file),
+                FileIdInfo,
+                (&mut id as *mut FILE_ID_INFO).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        } == 0
+    {
+        return None;
+    }
+    let attributes = standard.dwFileAttributes;
+    if attributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (attributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
+        || (!directory && standard.nNumberOfLinks != 1)
+        || id.FileId.Identifier == [0; 16]
+    {
+        return None;
+    }
+    Some((id.VolumeSerialNumber, id.FileId.Identifier))
+}
+fn case_insensitive(file: &File) -> bool {
+    let mut info = FILE_CASE_SENSITIVE_INFO::default();
+    // SAFETY: live directory handle and exact repr(C) output buffer.
+    (unsafe {
+        GetFileInformationByHandleEx(
+            handle(file),
+            FileCaseSensitiveInfo,
+            (&mut info as *mut FILE_CASE_SENSITIVE_INFO).cast(),
+            size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+        )
+    } != 0)
+        && info.Flags == 0
+}
+
+fn open_parent(root: &NativeRoot) -> std::io::Result<File> {
+    OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root.path())
+}
+pub(crate) fn write_new(path: &Path, report: &ExportBytes) -> ReportStatus {
+    let Some(parent) = path.parent().filter(|p| p.parent().is_some()) else {
+        return ReportStatus::Refused;
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return ReportStatus::Refused;
+    };
+    if path.extension().and_then(|s| s.to_str()) != Some("json")
+        || !path.is_absolute()
+        || name.contains(['/', '\\', ':', '\0'])
+        || !(1..=255).contains(&name.encode_utf16().count())
+        || report.bytes().is_empty()
+        || report.bytes().len() > gge_ipc::diagnostics::MAX_DIAGNOSTIC_BYTES
+    {
+        return ReportStatus::Refused;
+    }
+    let Ok(root) = NativeRoot::open(parent) else {
+        return ReportStatus::Refused;
+    };
+    // Existing file, case alias, traversal, reserved name, ADS, reparse or invalid
+    // parent is refused by the existing exact read-only path gate.
+    if !matches!(root.open_file(name), Ok(None)) {
+        return ReportStatus::Refused;
+    }
+    let Ok(directory) = open_parent(&root) else {
+        return ReportStatus::Refused;
+    };
+    let Some((volume, id)) = identity(&directory, true) else {
+        return ReportStatus::Refused;
+    };
+    if !root.identity().matches_native_parts(volume, id)
+        || !case_insensitive(&directory)
+        || !matches!(root.open_file(name), Ok(None))
+    {
+        return ReportStatus::Refused;
+    }
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    let n = (wide.len() * 2) as u16;
+    wide.push(0);
+    let unicode = UNICODE_STRING {
+        Length: n,
+        MaximumLength: n + 2,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let attr = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: handle(&directory),
+        ObjectName: &unicode,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ..Default::default()
+    };
+    let mut raw = std::ptr::null_mut();
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: one validated component under the retained exact parent; no
+    // overwrite/open-existing/EA/optional allocation and no write/delete share.
+    let status = unsafe {
+        NtCreateFile(
+            &mut raw,
+            GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+            &attr,
+            &mut iosb,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            0,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    let valid = !raw.is_null() && raw != INVALID_HANDLE_VALUE;
+    if !valid {
+        return if status < 0 {
+            ReportStatus::Refused
+        } else {
+            ReportStatus::Uncertain
+        };
+    }
+    // SAFETY: unique owned HANDLE returned from NtCreateFile, closed on every exit.
+    let mut file = unsafe { File::from_raw_handle(raw.cast()) };
+    if status != 0 || iosb.Information != 2 {
+        return ReportStatus::Uncertain;
+    }
+    let Some(file_identity) = identity(&file, false) else {
+        return ReportStatus::Uncertain;
+    };
+    if file_identity.0 != volume {
+        return ReportStatus::Uncertain;
+    }
+    let mut check = vec![0u8; report.bytes().len()];
+    if file.write_all(report.bytes()).is_err()
+        || file.sync_all().is_err()
+        || file.seek(SeekFrom::Start(0)).is_err()
+        || file.read_exact(&mut check).is_err()
+        || check != report.bytes()
+        || file
+            .metadata()
+            .map_or(true, |m| m.len() != report.bytes().len() as u64)
+        || identity(&file, false) != Some(file_identity)
+    {
+        return ReportStatus::Uncertain;
+    }
+    drop(file);
+    verify_published(&root, &directory, name, file_identity, report, &mut check)
+}
+fn verify_published(
+    root: &NativeRoot,
+    directory: &File,
+    name: &str,
+    file_identity: (u64, [u8; 16]),
+    report: &ExportBytes,
+    check: &mut [u8],
+) -> ReportStatus {
+    // Reopen with restrictive read sharing under the original pinned root;
+    // a replaced name, changed data, named stream or extra hard link is not success.
+    let Ok(Some(mut pinned)) = root.open_file(name) else {
+        return ReportStatus::Uncertain;
+    };
+    if !pinned
+        .identity()
+        .matches_native_parts(file_identity.0, file_identity.1)
+        || pinned.len() != report.bytes().len() as u64
+        || pinned.verify_no_named_streams().is_err()
+        || pinned.read_exact(check).is_err()
+        || check != report.bytes()
+        || pinned.verify_no_named_streams().is_err()
+        || identity(directory, true)
+            .is_none_or(|(volume, id)| !root.identity().matches_native_parts(volume, id))
+        || !case_insensitive(directory)
+    {
+        return ReportStatus::Uncertain;
+    }
+    ReportStatus::Saved
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{advanced_diagnostics::fixture_report, state::Target};
+    use std::{fs, path::PathBuf, process::Command};
+    #[test]
+    fn actual_new_report_file_is_exact_and_never_adopts_or_overwrites_existing_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = temp.path().canonicalize().unwrap();
+        let dir = PathBuf::from(
+            canonical
+                .to_str()
+                .unwrap()
+                .strip_prefix(r"\\?\")
+                .unwrap_or(canonical.to_str().unwrap()),
+        );
+        let folder = dir.join("Cyrillic отчёт");
+        fs::create_dir(&folder).unwrap();
+        let report = fixture_report(Target {
+            session: "0123456789abcdef0123456789abcdef".into(),
+            revision: "1".into(),
+        })
+        .export();
+        let path = folder.join("report.json");
+        assert_eq!(write_new(&path, &report), ReportStatus::Saved);
+        assert_eq!(fs::read(&path).unwrap(), report.bytes());
+        for other in [
+            "report.json",
+            "REPORT.json",
+            "report.json:other",
+            "NUL.json",
+            "bad.txt",
+        ] {
+            assert_eq!(
+                write_new(&folder.join(other), &report),
+                ReportStatus::Refused,
+                "{other}"
+            );
+        }
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        assert_eq!(fs::read(&path).unwrap(), report.bytes());
+        let hard = folder.join("alias.json");
+        fs::hard_link(&path, &hard).unwrap();
+        assert_eq!(write_new(&hard, &report), ReportStatus::Refused);
+        assert_eq!(fs::read(&hard).unwrap(), report.bytes());
+        assert_eq!(
+            write_new(&folder.join("missing").join("new.json"), &report),
+            ReportStatus::Refused
+        );
+        let junction = dir.join("junction");
+        let out = Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&folder)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            write_new(&junction.join("new.json"), &report),
+            ReportStatus::Refused
+        );
+        assert!(!folder.join("new.json").exists());
+        fs::remove_dir(&junction).unwrap();
+    }
+    #[test]
+    fn actual_post_create_stream_or_same_byte_name_replacement_is_uncertain_without_deletion() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = temp.path().canonicalize().unwrap();
+        let folder = PathBuf::from(
+            canonical
+                .to_str()
+                .unwrap()
+                .strip_prefix(r"\\?\")
+                .unwrap_or(canonical.to_str().unwrap()),
+        );
+        let report = fixture_report(Target {
+            session: "0123456789abcdef0123456789abcdef".into(),
+            revision: "1".into(),
+        })
+        .export();
+        let path = folder.join("received.json");
+        assert_eq!(write_new(&path, &report), ReportStatus::Saved);
+        let root = NativeRoot::open(&folder).unwrap();
+        let directory = open_parent(&root).unwrap();
+        let file_identity = identity(&File::open(&path).unwrap(), false).unwrap();
+        let mut check = vec![0; report.bytes().len()];
+        assert_eq!(
+            verify_published(
+                &root,
+                &directory,
+                "received.json",
+                file_identity,
+                &report,
+                &mut check
+            ),
+            ReportStatus::Saved
+        );
+
+        let stream = folder.join("received.json:fixture");
+        fs::write(&stream, b"foreign stream witness").unwrap();
+        assert!(
+            root.open_file("received.json")
+                .unwrap()
+                .unwrap()
+                .verify_no_named_streams()
+                .is_err()
+        );
+        assert_eq!(
+            verify_published(
+                &root,
+                &directory,
+                "received.json",
+                file_identity,
+                &report,
+                &mut check
+            ),
+            ReportStatus::Uncertain
+        );
+        assert_eq!(write_new(&path, &report), ReportStatus::Refused);
+        assert_eq!(fs::read(&path).unwrap(), report.bytes());
+        assert_eq!(fs::read(&stream).unwrap(), b"foreign stream witness");
+        // Preserve the actual original (including ADS); replace only the name in this fixture.
+        let original = folder.join("original.json");
+        fs::rename(&path, &original).unwrap();
+        fs::write(&path, report.bytes()).unwrap();
+        let replacement = identity(&File::open(&path).unwrap(), false).unwrap();
+        assert_ne!(replacement, file_identity);
+        assert_eq!(
+            verify_published(
+                &root,
+                &directory,
+                "received.json",
+                file_identity,
+                &report,
+                &mut check
+            ),
+            ReportStatus::Uncertain
+        );
+        assert_eq!(write_new(&path, &report), ReportStatus::Refused);
+        assert_eq!(fs::read(&path).unwrap(), report.bytes());
+        assert_eq!(fs::read(&original).unwrap(), report.bytes());
+        assert_eq!(
+            fs::read(folder.join("original.json:fixture")).unwrap(),
+            b"foreign stream witness"
+        );
+    }
+}

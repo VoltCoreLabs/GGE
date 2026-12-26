@@ -211,11 +211,11 @@ fn target(t: &Target) -> Result<(SessionId, u64), BridgeError> {
 fn label(value: Option<u64>) -> Option<String> {
     value.map(|n| n.to_string())
 }
-fn issue(
+fn issue_exchange(
     epoch: Option<SessionId>,
     command: Command,
     mutating: bool,
-) -> Result<Response, BridgeError> {
+) -> Result<(Request, Response), BridgeError> {
     let id = request_id()?;
     let request = Request::new(id, epoch, command).map_err(|e| protocol_error(e, false))?;
     let response = transport::request(&request).map_err(|e| transport_error(e, mutating))?;
@@ -223,7 +223,29 @@ fn issue(
     if let Reply::Error { code } = response.reply() {
         return Err(remote_error(*code));
     }
-    Ok(response)
+    Ok((request, response))
+}
+fn issue(
+    epoch: Option<SessionId>,
+    command: Command,
+    mutating: bool,
+) -> Result<Response, BridgeError> {
+    issue_exchange(epoch, command, mutating).map(|(_, response)| response)
+}
+pub(crate) fn collect_diagnostics(
+    target: crate::state::Target,
+) -> Result<crate::advanced_diagnostics::AdvancedReport, BridgeError> {
+    let epoch = session(&target.session)?;
+    let revision = decimal(&target.revision)?;
+    let observed = |command| {
+        let pair = issue_exchange(Some(epoch), command, false)?;
+        same_snapshot(&pair.1, epoch, revision)?;
+        Ok::<_, BridgeError>(pair)
+    };
+    let status = observed(Command::GetStatus)?;
+    let caps = observed(Command::GetCapabilities)?;
+    let metrics = observed(Command::GetMetrics)?;
+    crate::advanced_diagnostics::AdvancedReport::from_exchanges(target, &status, &caps, &metrics)
 }
 fn same_snapshot(
     response: &Response,

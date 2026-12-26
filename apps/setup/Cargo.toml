@@ -11,6 +11,7 @@ description = "Native per-user GGE Manager-only development setup"
 default = []
 native-ui = ["dep:gpui", "dep:gpui_platform_windows", "dep:accesskit"]
 bundle-manager = ["native-ui"]
+bundle-legacy-release = ["bundle-manager"]
 
 [[bin]]
 name = "gge-setup"
@@ -39,4 +40,5 @@ sha2 = "=0.11.3"
 embed-resource = "=3.0.12"
 
 [target.'cfg(windows)'.build-dependencies]
+gge-installer = { path = "../../crates/installer" }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

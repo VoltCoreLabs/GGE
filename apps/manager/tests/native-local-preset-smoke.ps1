@@ -1,0 +1,405 @@
+# Actual native local preset UIA, disposable GitHub-hosted Windows ONLY.
+# The fixed KnownFolder app ID must be absent. No game/peer/runtime actions.
+# A separate existing-only Rust observer validates canonical persisted records.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$ManagerExe,
+    [Parameter(Mandatory)][string]$InspectorExe
+)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+if(!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted'){throw 'Hosted Windows local preset fixture only.'}
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+. (Join-Path $PSScriptRoot '../../../scripts/owned-native-uia.ps1')
+$root=(Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../..')).FullName
+$release=Join-Path $root 'target/x86_64-pc-windows-msvc/release'
+function ExactArtifact([string]$path,[string]$relative){
+    $item=Get-Item -LiteralPath $path
+    $expected=Join-Path $release $relative
+    if($item.FullName -ine $expected -or $item.PSIsContainer -or $item.Length -le 0 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw "Expected exact built release fixture artifact: $relative"}
+    return $item
+}
+$manager=ExactArtifact $ManagerExe 'gge-manager.exe'
+$inspector=ExactArtifact $InspectorExe 'examples/preset_ui_inspect.exe'
+$managerSha=(Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash
+$inspectorSha=(Get-FileHash -LiteralPath $inspector.FullName -Algorithm SHA256).Hash
+$local=[Environment]::GetFolderPath('LocalApplicationData')
+$localItem=Get-Item -LiteralPath $local
+if(!$localItem.PSIsContainer -or ($localItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+   $localItem.FullName -ine [IO.Path]::GetFullPath($env:LOCALAPPDATA)){throw 'Exact known folder must match the independent observer environment.'}
+$app=Join-Path $localItem.FullName 'io.voltcorelabs.gge.manager'
+if(Test-Path -LiteralPath $app){throw 'Preset UIA requires a previously absent fixed app-data directory; no existing store adopted or moved.'}
+$history=Join-Path $app 'gge-preset-history-v1'
+$profileOwner=Join-Path $app 'gge-preset-owner-v1'
+$script:storeId=$null
+$script:knownFiles=@{}
+$script:knownIdentities=@{}
+$script:process=$null
+$startupLog=$null
+$smokeFailed=$false
+$script:hwnd=0L
+$script:english=$false
+$script:successful=$false
+$clipBefore=Get-Clipboard -Raw
+$desc=[Windows.Automation.TreeScope]::Descendants
+function IdCondition([string]$id){[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$id)}
+function Find-Id($doc,[string]$id){
+    $items=$doc.FindAll($desc,(IdCondition $id))
+    if($items.Count -gt 1){throw "Ambiguous owned GPUI control: $id"}
+    if($items.Count -eq 1){return $items[0]}
+    return $null
+}
+function Assert-Process {
+    Assert-GgeUiaProcess $script:process $manager.FullName
+}
+function Read-Document {
+    Assert-Process
+    $windows=@(Get-OwnedUiaRoots $script:process $manager.FullName $script:hwnd)
+    $docs=@()
+    foreach($window in $windows){
+        $doc=Find-OwnedDocument $window.Root 'manager-main'
+        if($null -eq $doc){continue}
+        $docs += [pscustomobject]@{Doc=$doc;Hwnd=$window.Hwnd}
+    }
+    if($docs.Count -gt 1){throw 'Ambiguous owned Manager workspace.'}
+    if($docs.Count -eq 0){return $null}
+    $doc=$docs[0].Doc
+    $offline=Find-Id $doc 'engine-status'
+    $lab=Find-Id $doc 'lab-status'
+    $install=Find-Id $doc 'game-install'
+    $expectedEngine=if($script:english){'Engine disconnected'}else{'Движок не подключён'}
+    $expectedLab=if($script:english){'No lab connection.'}else{'Нет соединения со стендом.'}
+    if($null -eq $offline -or $null -eq $lab -or $null -eq $install -or
+       $offline.Current.Name -cne $expectedEngine -or $lab.Current.Name -cne $expectedLab){return $null}
+    if($install.Current.IsEnabled -or $null -ne (Find-Id $doc 'lab-session') -or $null -ne (Find-Id $doc 'lab-ack')){throw 'Local-only fixture obtained unexpected game/runtime authority.'}
+    if($script:hwnd -eq 0){$script:hwnd=$docs[0].Hwnd}
+    return $doc
+}
+function Wait-Ui([scriptblock]$Predicate,[string]$Description,[int]$Seconds=15){
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        try{
+            $doc=Read-Document
+            if($null -ne $doc){
+                $value=& $Predicate $doc
+                if($null -ne $value -and $value -ne $false){return $value}
+            }
+        }catch [Windows.Automation.ElementNotAvailableException]{}
+        Start-Sleep -Milliseconds 100
+    }while($timer.Elapsed.TotalSeconds -lt $Seconds)
+    Show-OwnedUiaFailure $script:process $manager.FullName $script:hwnd "manager-main preset receipt"
+    throw "Timeout waiting for exact owned UIA receipt: $Description"
+}
+function Get-Control([string]$Id,[string]$Name='',[switch]$Enabled){
+    Wait-Ui {
+        param($doc)
+        $item=Find-Id $doc $Id
+        if($null -ne $item -and $item.Current.ProcessId -eq $script:process.Id -and (!$Name -or $item.Current.Name -ceq $Name) -and (!$Enabled -or $item.Current.IsEnabled)){return $item}
+    } "$Id $Name"
+}
+function Assert-CurrentControl($item){
+    Assert-Process
+    if(![GgeOwnedNativeWindows]::Owns([IntPtr]$script:hwnd,[uint32]$script:process.Id) -or
+       ![GgeOwnedNativeWindows]::IsWindowVisible([IntPtr]$script:hwnd) -or
+       $item.Current.ProcessId -ne $script:process.Id -or !$item.Current.IsEnabled){throw 'Owned local preset control authority changed.'}
+}
+function Invoke-Control([string]$Id,[string]$Name=''){
+    $item=Get-Control $Id $Name -Enabled
+    if($item.Current.ControlType -ne [Windows.Automation.ControlType]::Button){throw "Expected native UIA button: $Id"}
+    Assert-CurrentControl $item
+    $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+function Set-Editor([string]$Id,[string]$Text){
+    $item=Get-Control $Id '' -Enabled
+    if($item.Current.ControlType -ne [Windows.Automation.ControlType]::Edit){throw "Expected native UIA editor: $Id"}
+    $value=$item.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    if($value.Current.IsReadOnly){throw "Unexpected read-only editor: $Id"}
+    Assert-CurrentControl $item
+    $value.SetValue($Text)
+    [void](Wait-Ui {
+        param($doc)
+        $fresh=Find-Id $doc $Id
+        if($null -ne $fresh -and $fresh.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq $Text){return $true}
+    } "$Id exact native editable value")
+}
+function Assert-Disabled([string]$Id) {
+    $item=Get-Control $Id
+    if($item.Current.IsEnabled){throw "Expected disabled action: $Id"}
+}
+function ExactFiles([int]$revision) {
+    if($revision -lt 1 -or $revision -gt 16){throw 'Unexpected fixture revision bound.'}
+    foreach($dir in @($app,$history)){
+        $item=Get-Item -LiteralPath $dir
+        if(!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Fixture directory changed/refused.'}
+        if(@(Get-Item -LiteralPath $dir -Stream * | Where-Object Stream -CNE ':$DATA').Count -ne 0){throw 'Unexpected named stream on fixture directory; preserve all.'}
+    }
+    $top=@(Get-ChildItem -LiteralPath $app -Force | Sort-Object Name -CaseSensitive)
+    if(($top.Name -join '|') -cne 'gge-preset-history-v1|gge-preset-owner-stage-001.gge|gge-preset-owner-v1'){throw 'Unexpected app-data contents; preserve all.'}
+    $wanted=@('owner')+@(1..$revision | ForEach-Object {'rev-{0:d3}.gge' -f $_})+@(1..$revision | ForEach-Object {'stage-{0:d3}.gge' -f $_})
+    $actual=@(Get-ChildItem -LiteralPath $history -Force | Sort-Object Name -CaseSensitive)
+    if(($actual.Name -join '|') -cne ($wanted -join '|')){throw 'Unexpected store history contents; preserve all.'}
+    $files=@{}
+    foreach($path in @($profileOwner,(Join-Path $app 'gge-preset-owner-stage-001.gge'))+@($actual.FullName)){
+        $item=Get-Item -LiteralPath $path
+        if($item.PSIsContainer -or $item.Length -le 0 -or $item.Length -gt 256KB -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Unexpected fixture record.'}
+        $streams=@(Get-Item -LiteralPath $path -Stream * )
+        if($streams.Count -ne 1 -or $streams[0].Stream -cne ':$DATA'){throw 'Unexpected named stream on fixture record; preserve all.'}
+        $files[$item.FullName]=(Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+    }
+    foreach($path in $script:knownFiles.Keys){
+        if(!$files.ContainsKey($path) -or $files[$path] -cne $script:knownFiles[$path]){throw 'Previously published record changed; preserve all.'}
+    }
+    return $files
+}
+function Read-Store([int]$revision,[switch]$AfterExit){
+    $files=ExactFiles $revision
+    $raw=[Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($profileOwner))
+    if($raw -cnotmatch '^GGE managed preset owner 1\n([0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15})\n\z'){throw 'Invalid exact native owner receipt.'}
+    $id=$Matches[1]
+    if($null -eq $script:storeId){$script:storeId=$id}
+    if($id -cne $script:storeId){throw 'Store owner changed.'}
+    if(!$AfterExit){Assert-Process}
+    $observed=& $inspector.FullName $script:storeId
+    if($LASTEXITCODE -ne 0 -or @($observed).Count -ne 1 -or $observed.Length -gt 256KB){throw 'Read-only existing canonical store observer failed.'}
+    $view=$observed | ConvertFrom-Json -Depth 16
+    if($view.schema_version -ne 1 -or $view.store_id -cne $script:storeId -or $view.revision -ne $revision -or
+       @($view.profiles).Count -lt 3 -or @($view.profiles).Count -gt 7){throw 'Exact persisted catalogue observation mismatch.'}
+    # The independent observer pins actual by-handle identities. Stage names
+    # are not debris: the accepted native store intentionally publishes hardlinks.
+    # All pairs must have exactly two native links, the history marker one.
+    $identities=@{}
+    foreach($row in @($view.files)){
+        if($row.relative -cnotmatch '^(?:gge-preset-owner-v1|gge-preset-owner-stage-001\.gge|gge-preset-history-v1/(?:owner|(?:rev|stage)-[0-9]{3}\.gge))$' -or
+           $row.native_id -cnotmatch '^[0-9a-f]{16}:[0-9a-f]{32}$' -or $row.sha256 -cnotmatch '^[0-9a-f]{64}$'){
+            throw 'Invalid native fixture file observation.'
+        }
+        $path=Join-Path $app $row.relative
+        $expectedLinks=if($row.relative -ceq 'gge-preset-history-v1/owner'){1}else{2}
+        if(!$files.ContainsKey($path) -or $identities.ContainsKey($path) -or $row.links -ne $expectedLinks -or
+           $row.sha256 -cne $files[$path].ToLowerInvariant()){
+            throw 'Native file identity/link-count/hash receipt differs from exact named inventory.'
+        }
+        $identities[$path]="$($row.native_id)|$($row.links)"
+    }
+    if($identities.Count -ne $files.Count){throw 'Native receipt omitted an exact owner/stage/revision name.'}
+    foreach($path in $script:knownIdentities.Keys){
+        if(!$identities.ContainsKey($path) -or $identities[$path] -cne $script:knownIdentities[$path]){throw 'Previously observed native identity changed; preserve all.'}
+    }
+    $script:knownFiles=$files
+    $script:knownIdentities=$identities
+    [void](ExactFiles $revision)
+    return $view
+}
+function Wait-Revision([int]$Revision,[string]$Status='Local revision saved'){
+    [void](Wait-Ui {
+        param($doc)
+        $statusControl=Find-Id $doc 'preset-status'
+        $receipt=Find-Id $doc 'preset-local-receipt'
+        $open=Find-Id $doc 'preset-open'
+        if($null -ne $statusControl -and $null -ne $receipt -and $null -ne $open -and $open.Current.IsEnabled -and
+           $statusControl.Current.Name -ceq $Status -and $receipt.Current.Name -ceq
+           "Revision: $Revision · Local receipt: $(if($Status -ceq 'Local revision saved'){'File synced and publication visible'}else{'—'})"){return $true}
+    } "revision=$Revision $Status")
+    return Read-Store $Revision
+}
+function Profile($view,[string]$id){
+    $rows=@($view.profiles|Where-Object id -CEQ $id)
+    if($rows.Count -ne 1){throw "Expected exact unique profile $id"}
+    return $rows[0]
+}
+function NamedCustom($view,[string]$name){
+    $rows=@($view.profiles|Where-Object {$_.name -ceq $name -and !$_.builtin})
+    if($rows.Count -ne 1 -or $rows[0].id -cnotmatch '^custom:[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$'){throw "Expected exact new canonical custom profile: $name"}
+    return $rows[0]
+}
+function Assert-Profile($row,[string]$Original,[string]$Current){
+    if($row.original_json -cne $Original -or $row.current_json -cne $Current){throw "Canonical original/current bytes changed unexpectedly: $($row.name)"}
+}
+function Assert-Active($view,[string]$id,[int]$Count){
+    if($view.active_profile -cne $id -or @($view.profiles).Count -ne $Count){throw "Unexpected active profile/catalogue size: $id"}
+    $selected=Get-Control "profile-$id"
+    if($selected.Current.IsEnabled -or !$selected.Current.Name.Contains(' ✓')){throw 'Exact selected profile button was not rendered.'}
+    foreach($old in $script:builtins){
+        $now=Profile $view $old.id
+        if(!$now.builtin){throw 'Built-in profile ceased to be immutable.'}
+        Assert-Profile $now $old.original_json $old.current_json
+    }
+}
+function Copy-Json([string]$id,[string]$expected){
+    $sentinel="gge-ui-preset-clipboard-$([Guid]::NewGuid().ToString('N'))"
+    Set-Clipboard -Value $sentinel
+    Invoke-Control $id 'Copy JSON'
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        if((Get-Clipboard -Raw) -ceq $expected){return}
+        Start-Sleep -Milliseconds 100
+    }while($timer.Elapsed.TotalSeconds -lt 8)
+    throw "Actual native Copy JSON returned different bytes: $id"
+}
+function RawPayload([int]$revision){
+    $file=Join-Path $history ('rev-{0:d3}.gge' -f $revision)
+    $bytes=[IO.File]::ReadAllBytes($file)
+    $header=[Text.Encoding]::ASCII.GetBytes("GGE local preset 1`n$script:storeId`n$revision`n")
+    if($bytes.Length -le $header.Length -or [Convert]::ToBase64String($bytes,0,$header.Length) -cne [Convert]::ToBase64String($header)){throw 'Exact raw revision header mismatch.'}
+    return [Convert]::ToBase64String($bytes,$header.Length,$bytes.Length-$header.Length)
+}
+try{
+    if([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)){throw 'Hosted runner temp unavailable.'}
+    $startupLog=New-GgeUiaStartupLog $env:RUNNER_TEMP
+    $script:process=Start-Process -FilePath $manager.FullName -PassThru -WindowStyle Normal -RedirectStandardError $startupLog.Stderr
+    Assert-Process
+    [void](Wait-Ui {param($doc) $s=Find-Id $doc 'preset-status';if($null -ne $s -and $s.Current.Name -ceq 'Нет локальной версии'){return $true}} 'fresh RU offline' 35)
+    if(Test-Path -LiteralPath $app){throw 'Manager initialized profile store without explicit action.'}
+    Invoke-Control 'language' 'Switch to English'
+    $script:english=$true
+    [void](Wait-Ui {param($doc) $s=Find-Id $doc 'preset-status';if($null -ne $s -and $s.Current.Name -ceq 'No local revision'){return $true}} 'same-window EN offline')
+    Invoke-Control 'preset-open' 'Open / initialize'
+    $v1=Wait-Revision 1
+    $script:builtins=@($v1.profiles | Where-Object builtin)
+    if($script:builtins.Count -ne 3){throw 'Expected three immutable built-in profiles.'}
+    Assert-Active $v1 'builtin:natural' 3
+    $natural=(Profile $v1 'builtin:natural').current_json
+    Assert-Disabled 'preset-save'
+    Set-Editor 'preset-name' 'UIA Alpha'
+    Invoke-Control 'preset-create' 'Create'
+    $v2=Wait-Revision 2
+    $alpha=NamedCustom $v2 'UIA Alpha'
+    Assert-Active $v2 'builtin:natural' 4
+    $alphaOriginal=$natural.Replace('"preset_name":"Natural"','"preset_name":"UIA Alpha"')
+    if($alphaOriginal -ceq $natural){throw 'Expected canonical name substitution.'}
+    Assert-Profile $alpha $alphaOriginal $alphaOriginal
+    Invoke-Control "profile-$($alpha.id)"
+    $v3=Wait-Revision 3
+    Assert-Active $v3 $alpha.id 4
+    Assert-Profile (Profile $v3 $alpha.id) $alphaOriginal $alphaOriginal
+    Set-Editor 'preset-name' 'UIA Renamed'
+    Invoke-Control 'preset-rename' 'Rename'
+    $v4=Wait-Revision 4
+    Assert-Active $v4 $alpha.id 4
+    $renamed=$alphaOriginal.Replace('"preset_name":"UIA Alpha"','"preset_name":"UIA Renamed"')
+    Assert-Profile (Profile $v4 $alpha.id) $alphaOriginal $renamed
+    # Invalid actual editor value must not admit save/import or create a record.
+    Set-Editor 'preset-editor' '{'
+    Assert-Disabled 'preset-save'
+    Assert-Disabled 'preset-import'
+    $unchanged=Read-Store 4
+    Assert-Active $unchanged $alpha.id 4
+    Assert-Profile (Profile $unchanged $alpha.id) $alphaOriginal $renamed
+    $changed=$renamed.Replace('"target_extra_gpu_ms":1.5','"target_extra_gpu_ms":1.25').Replace('"intensity":0.0','"intensity":0.25')
+    if($changed -ceq $renamed -or !$changed.Contains('"target_extra_gpu_ms":1.25') -or !$changed.Contains('"intensity":0.25')){throw 'Expected distinct valid local-only fixture settings.'}
+    Set-Editor 'preset-editor' $changed
+    Invoke-Control 'preset-save' 'Save selected'
+    $v5=Wait-Revision 5
+    Assert-Active $v5 $alpha.id 4
+    Assert-Profile (Profile $v5 $alpha.id) $alphaOriginal $changed
+    $raw5=RawPayload 5
+    Invoke-Control 'preset-exports' 'Saved JSON / original JSON'
+    Copy-Json 'local-current-copy' $changed
+    Copy-Json 'local-original-copy' $alphaOriginal
+    Invoke-Control 'preset-effects-G02' 'G02'
+    [void](Get-Control 'preset-effects-G02' 'G02 ✓')
+    Invoke-Control 'preset-reset-effect' 'Reset effect'
+    $v6=Wait-Revision 6
+    Assert-Active $v6 $alpha.id 4
+    $resetEffect=$changed.Replace('"intensity":0.25','"intensity":0.0')
+    Assert-Profile (Profile $v6 $alpha.id) $alphaOriginal $resetEffect
+    Invoke-Control 'preset-reset' 'Reset selected'
+    $v7=Wait-Revision 7
+    Assert-Active $v7 $alpha.id 4
+    Assert-Profile (Profile $v7 $alpha.id) $alphaOriginal $renamed
+    Set-Editor 'preset-name' 'UIA Duplicate'
+    Invoke-Control 'preset-duplicate' 'Duplicate'
+    $v8=Wait-Revision 8
+    $duplicate=NamedCustom $v8 'UIA Duplicate'
+    if($duplicate.id -ceq $alpha.id){throw 'Duplicate reused original profile ID.'}
+    Assert-Active $v8 $alpha.id 5
+    $dup=$renamed.Replace('"preset_name":"UIA Renamed"','"preset_name":"UIA Duplicate"')
+    Assert-Profile (Profile $v8 $alpha.id) $alphaOriginal $renamed
+    Assert-Profile $duplicate $dup $dup
+    Invoke-Control "profile-$($duplicate.id)"
+    $v9=Wait-Revision 9
+    Assert-Active $v9 $duplicate.id 5
+    Assert-Profile (Profile $v9 $alpha.id) $alphaOriginal $renamed
+    Assert-Profile (Profile $v9 $duplicate.id) $dup $dup
+    $legacy='{"schema_version":1,"preset_name":"UIA Imported","look":"natural","master_enabled":false,"quality":{"tier":"balanced","mode":"adaptive","target_extra_gpu_ms":1.5,"max_vram_mib":400}}'
+    Set-Editor 'preset-editor' $legacy
+    Invoke-Control 'preset-import' 'Import as new'
+    $v10=Wait-Revision 10
+    $imported=NamedCustom $v10 'UIA Imported'
+    Assert-Active $v10 $duplicate.id 6
+    if($imported.schema_version -ne 1){throw 'Import silently migrated the original schema.'}
+    Assert-Profile (Profile $v10 $alpha.id) $alphaOriginal $renamed
+    Assert-Profile (Profile $v10 $duplicate.id) $dup $dup
+    Assert-Profile $imported $legacy $legacy
+    Invoke-Control "profile-$($imported.id)"
+    $v11=Wait-Revision 11
+    Assert-Active $v11 $imported.id 6
+    Assert-Profile (Profile $v11 $alpha.id) $alphaOriginal $renamed
+    Assert-Profile (Profile $v11 $duplicate.id) $dup $dup
+    Assert-Profile (Profile $v11 $imported.id) $legacy $legacy
+    Invoke-Control 'preset-use-saved' 'Replace draft with saved JSON'
+    Invoke-Control 'preset-migrate' 'Migrate selected'
+    $v12=Wait-Revision 12
+    Assert-Active $v12 $imported.id 6
+    $migrated=$natural.Replace('"preset_name":"Natural"','"preset_name":"UIA Imported"')
+    Assert-Profile (Profile $v12 $alpha.id) $alphaOriginal $renamed
+    Assert-Profile (Profile $v12 $duplicate.id) $dup $dup
+    Assert-Profile (Profile $v12 $imported.id) $legacy $migrated
+    Set-Editor 'preset-revision' '5'
+    Invoke-Control 'preset-rollback' 'Restore as a new separate revision'
+    $v13=Wait-Revision 13
+    Assert-Active $v13 $alpha.id 4
+    Assert-Profile (Profile $v13 $alpha.id) $alphaOriginal $changed
+    if((RawPayload 13) -cne $raw5){throw 'Rollback did not publish the exact historical payload as new revision.'}
+    # Actual recovery read and export: no new revision and no mutation.
+    Invoke-Control 'preset-recovery' 'Read last valid copy'
+    [void](Wait-Ui {param($doc) $s=Find-Id $doc 'preset-status';if($null -ne $s -and $s.Current.Name -ceq 'Last valid local copy (read only)'){return $true}} 'read-only recovery')
+    Copy-Json 'recovery-current-copy' $changed
+    Copy-Json 'recovery-original-copy' $alphaOriginal
+    $recoveryView=Read-Store 13
+    if($recoveryView.active_profile -cne $alpha.id -or @($recoveryView.profiles).Count -ne 4){throw 'Read-only recovery changed persisted catalogue.'}
+    foreach($old in $script:builtins){Assert-Profile (Profile $recoveryView $old.id) $old.original_json $old.current_json}
+    Assert-Profile (Profile $recoveryView $alpha.id) $alphaOriginal $changed
+    $recoverySelected=Get-Control "recovery-$($alpha.id)"
+    if($recoverySelected.Current.IsEnabled -or !$recoverySelected.Current.Name.Contains(' ✓')){throw 'Wrong selected read-only recovery profile.'}
+    Invoke-Control 'preset-open' 'Open / initialize'
+    $final=Wait-Revision 13 'Local revision loaded'
+    Assert-Active $final $alpha.id 4
+    Assert-Profile (Profile $final $alpha.id) $alphaOriginal $changed
+    if((Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash -cne $managerSha -or
+       (Get-FileHash -LiteralPath $inspector.FullName -Algorithm SHA256).Hash -cne $inspectorSha){throw 'Fixture executable changed.'}
+    $script:successful=$true
+    Write-Output 'PASS actual native local catalogue UIA: 13 contiguous immutable stage/final pairs, create/select/rename/invalid-save refusal/save/copy/reset-effect/reset/duplicate/import-v1/migrate/rollback exact raw payload/read-only recovery/reopen, offline same HWND; no peer/game action.'
+}catch{
+    $smokeFailed=$true
+    Show-GgeUiaStartupLog $startupLog
+    throw
+}finally{
+    try{
+        Stop-GgeUiaProcess $script:process $manager.FullName
+        Remove-GgeUiaStartupLog $startupLog
+        if($script:successful){
+            # Reopen the exact existing store after the Manager is gone: every
+            # old native ID/link count and raw hash must still match before deletion.
+            $post=Read-Store 13 -AfterExit
+            if($post.active_profile -cne $alpha.id -or @($post.profiles).Count -ne 4){throw 'Unexpected persisted catalogue after Manager exit.'}
+            Assert-Profile (Profile $post $alpha.id) $alphaOriginal $changed
+            $confirmed=ExactFiles 13
+            if($confirmed.Count -ne $script:knownFiles.Count){throw 'Unexpected fixture after Manager exit; preserve.'}
+            # Only exact known, individually verified files, no recursive cleanup.
+            foreach($path in $script:knownFiles.Keys){[IO.File]::Delete($path)}
+            [IO.Directory]::Delete($history,$false)
+            [IO.Directory]::Delete($app,$false)
+            if(Test-Path -LiteralPath $app){throw 'Fixture directory cleanup not proven.'}
+            Write-Output 'PASS exact own hosted fixture cleanup, fixed profile directory absent again.'
+        }elseif(Test-Path -LiteralPath $app){
+            Write-Warning 'Incomplete native UIA fixture preserved on disposable runner; no deletion of unproven data.'
+        }
+    }catch{
+        if(!$smokeFailed){throw}
+        Write-Warning "Owned local preset cleanup refused: $($_.Exception.GetType().FullName). Original proof failure retained."
+    }finally{
+        if($null -eq $clipBefore){Set-Clipboard -Value ''}else{Set-Clipboard -Value $clipBefore}
+    }
+}

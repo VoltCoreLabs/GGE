@@ -472,6 +472,35 @@ impl Setup {
         }
     }
 }
+impl Setup {
+    fn game_package_line(&self) -> Option<String> {
+        use crate::game_bundle::GamePackage;
+        match crate::game_bundle::compiled() {
+            GamePackage::ManagerOnly => None,
+            GamePackage::Rejected => Some(
+                self.text(
+                    "Встроенный пакет отклонён. Действия установки недоступны.",
+                    "Embedded release rejected. Setup actions unavailable.",
+                )
+                .to_string(),
+            ),
+            GamePackage::Verified {
+                version,
+                manifest_sha256,
+                assets,
+                total_bytes,
+            } => Some(format!(
+                "{} {version}; SHA-256 {manifest_sha256}; {} {assets}, {total_bytes} B. {}",
+                self.text("Подписанный пакет проверен:", "Signed release verified:"),
+                self.text("Файлы:", "Assets:"),
+                self.text(
+                    "Установка игры недоступна.",
+                    "Game installation unavailable."
+                )
+            )),
+        }
+    }
+}
 fn line(id: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
     let value = value.into();
     div()
@@ -528,6 +557,7 @@ impl Render for Setup {
                         .child(self.button("setup-confirm",self.text("Подтвердить","Confirm"),!self.busy,Self::confirm,cx))
                         .child(self.button("setup-cancel",self.text("Отмена","Cancel"),!self.busy,Self::cancel,cx)))))
                 .when(self.notice.is_some(),|el|el.child(line("setup-result",self.notice_text())))
+                .when_some(self.game_package_line(), |el, text| el.child(line("setup-game-release", text)))
                 .child(div().text_sm().text_color(rgb(0x9eb5b4)).child(self.text("Только менеджер. Не устанавливает GTA V, графический мод или драйвер. Настройки и пресеты пользователя не изменяются.","Manager only. Does not install GTA V, graphics mod or drivers. User settings and presets remain untouched.")))
                 .child(div().text_sm().text_color(rgb(0x9eb5b4)).child(self.text("Незавершённая операция сохраняется для проверки; автоматический откат не заявлен.","Interrupted work is preserved for inspection; automatic rollback is not claimed."))))
     }
@@ -539,6 +569,9 @@ pub fn run() -> std::process::ExitCode {
         [arg] if arg == "--uninstall" => true,
         _ => return std::process::ExitCode::FAILURE,
     };
+    // Verify once before UI dispatch; the optional large payload is never
+    // hashed on render callbacks or converted into a game installation action.
+    let _ = crate::game_bundle::compiled();
     let Ok(platform) = gpui_platform_windows::WindowsPlatform::new(false) else {
         let _ = writeln!(
             std::io::stderr().lock(),

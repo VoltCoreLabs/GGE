@@ -1,7 +1,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod advanced_diagnostics;
+#[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
+mod diagnostic_export;
 #[cfg(windows)]
 mod diagnostics;
 #[cfg(windows)]

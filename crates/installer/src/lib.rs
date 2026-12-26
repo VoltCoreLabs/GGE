@@ -4,6 +4,7 @@
 //! commercial build and trusted signing key are not yet available. No game launch.
 #![deny(unsafe_code)]
 pub mod discovery;
+pub mod embedded;
 #[cfg(windows)]
 pub mod inspect;
 #[cfg(windows)]

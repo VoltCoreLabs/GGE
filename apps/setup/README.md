@@ -35,3 +35,52 @@ Uninstall удаляет только подтверждённый Manager, св
 ## Проверки
 
 Windows-тесты `cargo test --locked -p gge-setup --all-targets --features native-ui` проверяют нативные операции на изолированных временных каталогах и собственных fixture-ключах HKCU. `tests/native-setup-smoke.ps1` предназначен **только для disposable GitHub-hosted Windows CI**: реальный release Setup через UIA выполняет Install → Repair → Uninstall → Reinstall, проверяет установленный Manager и хеши, сохранность пользовательских/посторонних данных и удаление собственных регистраций. Фиксированная цепочка HKCU проверяется до запуска, на Ready, при запросе Install и после Cancel без создания ключей fixture-ом; только реальная подтверждённая установка должна создать отсутствовавший конечный ARP-ключ и собственную запись. На созданном Setup общем ключе отдельные точные тестовые значение/соседняя запись проверяются через Repair, Uninstall и Reinstall; ранее существовавший общий ключ наблюдается только для чтения. После удаления убираются исключительно собственные fixture-маркеры, общий ключ остаётся. Режим `-LeaveInstalledForManagerSmoke` оставляет проверенный Manager для отдельной UI-проверки; `-UninstallOnly` выполняет последующее подтверждаемое удаление. Эти сценарии являются обязательными gates, а не заявлением об уже пройденном Windows CI. Не проверены установка GTA, потребительская Windows без SDK, публичная подпись и коммерческий выпуск.
+
+### Отдельная заготовка подписанного Legacy-пакета (P03.3, ограниченный scope)
+
+Обычный Manager-only build и его нативные CI/UIA проверки не меняются. Явный Legacy flavour требует Manager, предварительно собранный через `scripts/build-native-manager.ps1` с точной renderer event receipt (`-ManagerAlreadyBuilt`), exact local source spelling, no links and disjoint source vs writable target/toolchain cache/absolute canonical effective TEMP, TMP (and TMPDIR if set) before Cargo or output creation. If Windows exposes a short TEMP alias, choose a separate exact local temporary directory for the build environment. The read-only Windows [SUBST](https://learn.microsoft.com/windows-server/administration/windows-commands/subst) listing and [mountvol /L](https://learn.microsoft.com/windows-server/administration/windows-commands/mountvol) volume identities refuse substituted drives and ambiguous alternate drive letters on one physical volume. These are finite preflight observations, not protection against a hostile same-user remount after the check.
+Явный вариант `bundle-legacy-release` также требует реальный Manager PE и
+дополнительный **уже подписанный** каталог release package. Он не загружает
+пакет, не подписывает его, не извлекает игровые файлы на диск и не запускает игру.
+
+```powershell
+./scripts/build-manager-setup.ps1 -ManagerAlreadyBuilt `
+  -LegacyReleaseRoot 'C:\absolute\signed-release' `
+  -LegacyReleaseVersion '1.2.3' `
+  -LegacyManifestSha256 '<64 lowercase hexadecimal SHA-256>'
+```
+
+Этот явный вариант проверяет ожидаемые version и SHA-256 аутентифицированного
+канонического manifest, открывает точный Windows NativeRoot, удерживает и повторно
+проверяет полный инвентарь, читает только подписанные байты, собирает bounded
+`GGEEMBED` и повторно проверяет весь immutable envelope. Build.rs не создаёт
+payload до прохождения production trust проверки; production signing catalogue
+**пуст**, поэтому сейчас вариант отклоняет даже корректно подписанные тестовые
+пакеты. Нет CLI для ключа, trust override, fixture feature или fallback в
+Manager-only. Fixture signing key остаётся только в unit-test scope installer.
+Неверный ожидаемый version/manifest, изменённый payload, extra/ADS/alias, чужой
+ключ, неверная подпись и неподтверждённый каталог отклоняются.
+
+Каждая явная попытка сборки создаёт **новый** каталог
+`target/legacy-release/attempt-<unique-id>/x86_64-pc-windows-msvc/release/Setup.exe`.
+Предыдущие Cargo cache/OUT_DIR, Setup или gge-setup.exe не переиспользуются и
+не перезаписываются, неудачная попытка остаётся для проверки. Повторный запуск
+raw Cargo с существующим target cache не является новым release qualification.
+Максимум game envelope 256 MiB проверяется по аутентифицированным длинам до
+резервирования/стрима, суммарные payload 384 MiB, готовый Setup PE 512 MiB
+(существующий предел maintenance executable). Стандартный
+Manager-only alias и установленные файлы этим сборочным вариантом не меняются.
+При запуске потенциального Legacy flavour повторно проверяется точный
+компилированный envelope/hash/версия/manifest SHA; окно показывает только
+read-only подтверждённый package receipt и явное «установка игры недоступна».
+Отказ embedded verifier блокирует Manager setup session, а не игнорируется.
+Manager-only maintenance может хранить собственный точный Setup executable в
+своём app-data, но нет нового writer в game directory. Авторизация реальной
+установки, подключение проверенного P03.2 transaction engine, полный Setup release,
+публичная подпись и clean consumer Windows остаются отдельными незакрытыми воротами.
+
+После обычной Manager-only native сборки отдельный hosted-only проверочный сценарий
+`./apps/setup/tests/legacy-package-refusal.ps1` строит отказ с canonical manifest,
+неизвестным ключом и нулевой подписью, требует точный production `NoTrustedKey`,
+отсутствие нового Legacy executable и неизменные source/Manager-only SHA-256.
+Он также проверяет отказы для реальных перекрывающихся source/target, actual substituted drive и source/TEMP до Cargo с неизменным инвентарём. Он не запускает инсталлятор и не является проходом полноценной release сборки.

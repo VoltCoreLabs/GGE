@@ -286,6 +286,32 @@ fn actual_manager_owned_warp_pipe_ack_capture_and_separate_durable_cas() {
     assert!(current.master_requested);
     let g01 = current.effects.iter().find(|e| e.id == "G01").unwrap();
     assert!(g01.requested && g01.effective && !g01.applied);
+    let target = crate::state::Target {
+        session: epoch.clone(),
+        revision: "1".into(),
+    };
+    let diagnostic = collect_diagnostics(target.clone()).unwrap();
+    assert_eq!(diagnostic.target, target);
+    assert!(diagnostic.master_requested);
+    assert!(diagnostic.status_frame.is_some() && diagnostic.metrics_frame.is_some());
+    assert!(diagnostic.submitted_frames > 0 && diagnostic.cpu_submit_ns.is_some());
+    assert_eq!(diagnostic.effects.len(), 11);
+    assert!(
+        diagnostic
+            .effects
+            .iter()
+            .any(|e| e.id == "G01" && e.requested && e.effective)
+    );
+    let export = diagnostic.export();
+    assert!(!export.text().contains(&epoch));
+    assert!(matches!(
+        collect_diagnostics(crate::state::Target {
+            session: epoch.clone(),
+            revision: "0".into()
+        }),
+        Err(BridgeError::Conflict)
+    ));
+
     assert!(matches!(
         apply(apply_req(&epoch, "0", &desired)),
         Err(BridgeError::Conflict)

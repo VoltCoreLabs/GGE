@@ -1,6 +1,7 @@
 //! Native state machine shared by every GPUI control. A deadline abandons authority,
 //! not the actual worker. Exact tickets and the shared local lease remain held until
 //! native settlement, and stale workers can never retarget a dirty editor.
+use crate::advanced_diagnostics::{Advanced, AdvancedReport, ExportBytes, ReportStatus};
 use crate::preset_store::{LocalError, LocalSnapshot, ProfileRow, RecoveryExport};
 use crate::runtime_live::{BridgeError, LocalPersist, RuntimeAck, RuntimeSnapshot, SaveOutcome};
 use gge_ipc::protocol::ConfigDocument;
@@ -49,10 +50,15 @@ pub(crate) enum RuntimeAction {
     Apply,
     Reset(EffectId),
     Capture,
+    Diagnostics,
+    ExportDiagnostics,
 }
 impl RuntimeAction {
     fn is_mutation(self) -> bool {
-        !matches!(self, Self::Connect | Self::Refresh)
+        !matches!(
+            self,
+            Self::Connect | Self::Refresh | Self::Diagnostics | Self::ExportDiagnostics
+        )
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -262,6 +268,7 @@ pub(crate) struct ActionBinding {
     runtime_draft_generation: u64,
     local_busy: bool,
     runtime_busy: bool,
+    advanced_status: ReportStatus,
 }
 #[derive(Default)]
 pub(crate) struct ManagerState {
@@ -269,6 +276,7 @@ pub(crate) struct ManagerState {
     pub recovery: Option<RecoveryExport>,
     pub local_draft: Draft<LocalOrigin>,
     pub runtime: RuntimeState,
+    pub(crate) advanced: Advanced,
     local_request: Requests,
     runtime_request: Requests,
     local_lease: bool,
@@ -295,6 +303,7 @@ impl ManagerState {
             runtime_draft_generation: self.runtime.draft.generation,
             local_busy: self.local_busy(),
             runtime_busy: self.runtime_busy(),
+            advanced_status: self.advanced.status,
         }
     }
     pub(crate) fn local_editor_enabled(&self) -> bool {
@@ -446,6 +455,8 @@ impl ManagerState {
             || action == RuntimeAction::Refresh && self.runtime.current.is_none()
             || action.is_mutation() && self.runtime.target().is_none()
             || action == RuntimeAction::Apply && !self.runtime.can_apply()
+            || action == RuntimeAction::Diagnostics && self.runtime.target().is_none()
+            || action == RuntimeAction::ExportDiagnostics && !self.can_export_diagnostics()
         {
             return None;
         }
@@ -457,6 +468,15 @@ impl ManagerState {
         if action == RuntimeAction::Capture {
             self.local_lease = true;
         }
+        if action == RuntimeAction::Diagnostics {
+            self.advanced.clear(ReportStatus::Collecting);
+            return Some(ticket);
+        }
+        if action == RuntimeAction::ExportDiagnostics {
+            self.advanced.status = ReportStatus::Choosing;
+            return Some(ticket);
+        }
+        self.advanced.clear(ReportStatus::NotRead);
         self.runtime_message = if action.is_mutation() {
             RuntimeMessage::Pending
         } else {
@@ -469,6 +489,11 @@ impl ManagerState {
             return false;
         };
         let action = active.runtime.expect("runtime action");
+        if action == RuntimeAction::ExportDiagnostics {
+            self.advanced.clear(ReportStatus::Uncertain);
+            return true;
+        }
+        self.advanced.clear(ReportStatus::Unavailable);
         self.runtime.disconnect();
         self.runtime_message = RuntimeMessage::Error(if action.is_mutation() {
             BridgeError::Uncertain
@@ -482,6 +507,13 @@ impl ManagerState {
     }
     pub(crate) fn disconnect(&mut self) {
         let active = self.runtime_request.active;
+        self.advanced.clear(
+            if active.is_some_and(|a| a.runtime == Some(RuntimeAction::ExportDiagnostics)) {
+                ReportStatus::Uncertain
+            } else {
+                ReportStatus::NotRead
+            },
+        );
         self.runtime_request.invalidate();
         self.runtime.disconnect();
         if active.is_some_and(|a| a.runtime == Some(RuntimeAction::Capture)) {
@@ -500,6 +532,82 @@ impl ManagerState {
             self.local_lease = false;
         }
         current.then_some(action)
+    }
+    pub(crate) fn finish_diagnostics(
+        &mut self,
+        ticket: Ticket,
+        target: &Target,
+        result: Result<AdvancedReport, BridgeError>,
+    ) {
+        if self.finish_runtime(ticket) != Some(RuntimeAction::Diagnostics) {
+            return;
+        }
+        match result {
+            Ok(report)
+                if self.runtime.target().as_ref() == Some(target) && &report.target == target =>
+            {
+                self.advanced.report = Some(report);
+                self.advanced.status = ReportStatus::Ready;
+            }
+            result => {
+                self.advanced.clear(ReportStatus::Unavailable);
+                self.runtime.disconnect();
+                self.runtime_message =
+                    RuntimeMessage::Error(result.err().unwrap_or(BridgeError::Conflict));
+            }
+        }
+    }
+    pub(crate) fn can_export_diagnostics(&self) -> bool {
+        !self.runtime_busy()
+            && self
+                .advanced
+                .report
+                .as_ref()
+                .is_some_and(|r| self.runtime.target().as_ref() == Some(&r.target))
+    }
+    pub(crate) fn copy_diagnostics(&mut self) -> Option<ExportBytes> {
+        if !self.can_export_diagnostics() {
+            return None;
+        }
+        let bytes = self.advanced.report.as_ref()?.export();
+        self.advanced.status = ReportStatus::CopyRequested;
+        Some(bytes)
+    }
+    pub(crate) fn begin_diagnostic_write(&mut self, ticket: Ticket) -> Option<ExportBytes> {
+        if !self.runtime_request.current(ticket)
+            || self.runtime_request.active?.runtime != Some(RuntimeAction::ExportDiagnostics)
+            || self.advanced.status != ReportStatus::Choosing
+        {
+            return None;
+        }
+        let report = self.advanced.report.as_ref()?;
+        if self.runtime.target().as_ref() != Some(&report.target) {
+            return None;
+        }
+        let bytes = report.export();
+        self.advanced.status = ReportStatus::Writing;
+        Some(bytes)
+    }
+    pub(crate) fn finish_diagnostic_export(&mut self, ticket: Ticket, outcome: ReportStatus) {
+        if self.finish_runtime(ticket) != Some(RuntimeAction::ExportDiagnostics) {
+            return;
+        }
+        // Only a writer admitted for this exact ticket may report a completed save.
+        let valid = match self.advanced.status {
+            ReportStatus::Choosing => {
+                matches!(outcome, ReportStatus::Canceled | ReportStatus::Refused)
+            }
+            ReportStatus::Writing => matches!(
+                outcome,
+                ReportStatus::Saved | ReportStatus::Refused | ReportStatus::Uncertain
+            ),
+            _ => false,
+        };
+        self.advanced.status = if valid {
+            outcome
+        } else {
+            ReportStatus::Uncertain
+        };
     }
     pub(crate) fn finish_query(
         &mut self,

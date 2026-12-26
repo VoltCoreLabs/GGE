@@ -1,4 +1,5 @@
 //! Native Manager shell. This window never attaches to a game process.
+use crate::advanced_diagnostics::ReportStatus;
 use crate::diagnostics::{self, Diagnostics};
 use crate::editor::{self, Editor};
 use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveTarget};
@@ -13,14 +14,18 @@ use std::io::Write as _;
 use std::os::windows::ffi::OsStringExt as _;
 use std::path::PathBuf;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_Documents, FOLDERID_LocalAppData, SHGetKnownFolderPath,
+};
 
 fn local_data_root() -> Result<PathBuf, LocalError> {
+    known_folder(&FOLDERID_LocalAppData)
+}
+fn known_folder(folder: &windows_sys::core::GUID) -> Result<PathBuf, LocalError> {
     let mut raw = std::ptr::null_mut();
     // SAFETY: fixed Windows Known Folder identifier; null token denotes the current user.
     // The returned allocation is owned by CoTaskMemFree, including error cases.
-    let hr =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, std::ptr::null_mut(), &mut raw) };
+    let hr = unsafe { SHGetKnownFolderPath(folder, 0, std::ptr::null_mut(), &mut raw) };
     let result = if hr < 0 || raw.is_null() {
         Err(LocalError::Unavailable)
     } else {
@@ -56,6 +61,7 @@ struct Desktop {
     show_local_exports: bool,
     show_local_gates: bool,
     show_runtime_metrics: bool,
+    show_advanced_diagnostics: bool,
     show_details: bool,
     diagnostics: Diagnostics,
     stale_action: bool,
@@ -67,6 +73,7 @@ struct ButtonBinding {
     runtime_effect: gge_presets::EffectId,
     editors: [u64; 4],
     diagnostics: (u64, bool, Option<usize>),
+    advanced_open: bool,
 }
 impl Desktop {
     fn label(&self, ru: &'static str, en: &'static str) -> &'static str {
@@ -137,6 +144,7 @@ impl Desktop {
             show_local_exports: false,
             show_local_gates: false,
             show_runtime_metrics: false,
+            show_advanced_diagnostics: false,
             show_details: false,
             diagnostics: Diagnostics::default(),
             stale_action: false,
@@ -213,6 +221,7 @@ impl Desktop {
                 self.runtime_editor.read(cx).edit_generation(),
             ],
             diagnostics: self.diagnostics.binding(),
+            advanced_open: self.show_advanced_diagnostics,
         }
     }
     fn run_bound<F>(&mut self, binding: &ButtonBinding, action: &F, cx: &mut Context<Self>)
@@ -685,6 +694,81 @@ impl Desktop {
         })
         .detach();
     }
+    fn read_advanced_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.state.runtime.target() else {
+            return;
+        };
+        let Some(ticket) = self.state.begin_runtime(RuntimeAction::Diagnostics) else {
+            return;
+        };
+        let expected = target.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { runtime_live::collect_diagnostics(target) });
+        self.runtime_deadline(ticket, 26, cx);
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.state.finish_diagnostics(ticket, &expected, result);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn copy_advanced_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if let Some(report) = self.state.copy_diagnostics() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(report.text().to_owned()));
+        }
+    }
+    fn save_advanced_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let Ok(directory) = known_folder(&FOLDERID_Documents) else {
+            if self.state.can_export_diagnostics() {
+                self.state.advanced.status = ReportStatus::Refused;
+            }
+            return;
+        };
+        let Some(ticket) = self.state.begin_runtime(RuntimeAction::ExportDiagnostics) else {
+            return;
+        };
+        let prompt = cx.prompt_for_new_path(&directory, Some("gge-diagnostics.json"));
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            let outcome = match prompt.await {
+                Ok(Ok(Some(path))) => {
+                    let report = entity
+                        .update(cx, |this, cx| {
+                            let report = this.state.begin_diagnostic_write(ticket);
+                            if report.is_some() {
+                                this.runtime_deadline(ticket, 16, cx);
+                                cx.notify();
+                            }
+                            report
+                        })
+                        .ok()
+                        .flatten();
+                    match report {
+                        Some(report) => {
+                            executor
+                                .spawn(async move {
+                                    crate::diagnostic_export::write_new(&path, &report)
+                                })
+                                .await
+                        }
+                        None => ReportStatus::Canceled,
+                    }
+                }
+                Ok(Ok(None)) => ReportStatus::Canceled,
+                _ => ReportStatus::Refused,
+            };
+            let _ = entity.update(cx, |this, cx| {
+                this.state.finish_diagnostic_export(ticket, outcome);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn runtime_deadline(&mut self, ticket: state::Ticket, secs: u64, cx: &mut Context<Self>) {
         let timer = cx
             .background_executor()
@@ -886,7 +970,7 @@ impl Desktop {
                 .child(self.button("preset-recovery",self.label("Читать последнюю валидную копию","Read last valid copy"),!busy,|this,cx|this.recover_local(None,cx),cx)))
             .child(status("preset-status",self.state.local_status(self.english)))
             .when_some(snapshot,|el,s|{
-                let mut el=el.child(format!("{}: {} · {}: {}",self.label("Ревизия","Revision"),s.revision,self.label("Локальная квитанция","Local receipt"),match s.durability{Some("file_synced_and_visible")=>self.label("Файл синхронизирован, публикация видима","File synced and publication visible"),Some("file_and_directory_synced")=>self.label("Файл и каталог синхронизированы","File and directory synced"),_=>"—"}));
+                let mut el=el.child(status("preset-local-receipt",format!("{}: {} · {}: {}",self.label("Ревизия","Revision"),s.revision,self.label("Локальная квитанция","Local receipt"),match s.durability{Some("file_synced_and_visible")=>self.label("Файл синхронизирован, публикация видима","File synced and publication visible"),Some("file_and_directory_synced")=>self.label("Файл и каталог синхронизированы","File and directory synced"),_=>"—"})));
                 if s.mode=="legacy"{el=el.child(self.label("Старый одиночный пресет. Миграция только по вашему запросу.","Legacy single preset. Migration only on your request."))
                     .child(self.button("preset-init-catalog",self.label("Мигрировать в каталог","Migrate to catalogue"),!busy,|this,cx|this.change_local(Operation::InitializeCatalog,cx),cx));}
                 if catalog{el=el.child(field_label(self.label("Выбранный профиль","Selected profile")))
@@ -932,6 +1016,89 @@ impl Desktop {
         } else {
             self.label("Нет", "No")
         }
+    }
+    fn advanced_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let available = self.state.runtime.target().is_some() && !self.state.runtime_busy();
+        let export = self.state.can_export_diagnostics();
+        let report = self.state.advanced.report.as_ref();
+        let unavailable = self.label("Недоступно", "Unavailable");
+        let text = match self.state.advanced.status {
+            ReportStatus::NotRead => self.label(
+                "Нет свежего отчёта. Явно прочитайте стенд.",
+                "No current report. Explicitly read the lab.",
+            ),
+            ReportStatus::Collecting => self.label(
+                "Чтение трёх коррелированных ответов…",
+                "Reading three correlated replies…",
+            ),
+            ReportStatus::Ready => self.label(
+                "Отчёт собственного стенда готов.",
+                "Owned-lab report ready.",
+            ),
+            ReportStatus::CopyRequested => self.label(
+                "Запрошено копирование очищенного отчёта.",
+                "Redacted report copy requested.",
+            ),
+            ReportStatus::Unavailable => self.label(
+                "Нет согласованных данных; подключитесь и сверяйте состояние.",
+                "No coherent data; reconnect and compare state.",
+            ),
+            ReportStatus::Choosing => self.label(
+                "Выберите новую папку и имя JSON.",
+                "Choose a new JSON destination.",
+            ),
+            ReportStatus::Writing => self.label(
+                "Проверяем и сохраняем новый файл…",
+                "Verifying and saving a new file…",
+            ),
+            ReportStatus::Saved => self.label(
+                "Новый файл сохранён и проверен.",
+                "New file saved and verified.",
+            ),
+            ReportStatus::Canceled => self.label("Выбор файла отменён.", "File choice canceled."),
+            ReportStatus::Refused => self.label(
+                "Запись отклонена; существующие файлы не заменены.",
+                "Write refused; existing files not replaced.",
+            ),
+            ReportStatus::Uncertain => self.label(
+                "Запись не подтверждена. Возможен неполный новый файл; проверьте его явно.",
+                "Write unconfirmed. A partial new file may exist; inspect it explicitly.",
+            ),
+        };
+        let frame = |value: Option<u64>| {
+            value
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| unavailable.to_owned())
+        };
+        panel().id("advanced-panel").role(Role::Group).aria_label(self.label("Расширенная диагностика","Advanced diagnostics"))
+            .child(self.button("advanced-toggle",self.label("Расширенная диагностика","Advanced diagnostics"),true,|this,_|this.show_advanced_diagnostics= !this.show_advanced_diagnostics,cx))
+            .when(self.show_advanced_diagnostics, |el| el
+                .child(self.label("Только проверенные данные собственного стенда; JSON не содержит идентификаторов сессии, запросов, профилей, конфигурации или путей. Нет автоматического экспорта.", "Only checked owned-lab data; JSON excludes session and request IDs, profiles, configuration and paths. No automatic export."))
+                .child(self.button("advanced-read",self.label("Прочитать диагностический отчёт","Read diagnostic report"),available,Self::read_advanced_diagnostics,cx))
+                .child(status("advanced-status",text))
+                .when_some(report, |el, r| {
+                    let summary = format!("{}: {} · {}: {} · {}: {} · {}: {} · CPU submit, ns: {} · Master: {}",
+                        self.label("Ревизия runtime","Runtime revision"),r.target.revision,
+                        self.label("Кадр состояния","Status frame"),frame(r.status_frame),
+                        self.label("Кадр метрик","Metrics frame"),frame(r.metrics_frame),
+                        self.label("Отправлено кадров","Frames submitted"),r.submitted_frames,
+                        frame(r.cpu_submit_ns),self.yes_no(r.master_requested));
+                    el.child(div().id("advanced-observation").accessibility_id("advanced-observation").role(Role::Group).aria_label(summary.clone()).child(summary))
+                        .children(r.effects.iter().map(|row|{
+                            let label=format!("{} · {}: {} · {}: {} · {} · {}: {}",
+                                row.id,self.label("Запрошено","Requested"),self.yes_no(row.requested),
+                                self.label("После master","After master"),self.yes_no(row.effective),
+                                self.label("Недоступно: нет подтверждённого эффекта","Unavailable: no confirmed effect"),
+                                self.label("Игровые эффекты применены","Game effects applied"),self.yes_no(false));
+                            let id=SharedString::from(format!("advanced-effect-{}",row.id));
+                            div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).child(label)
+                        }))
+                })
+                .child(self.label("GPU per-effect / FPS / VRAM: недоступно (отдельный замер не собран)", "GPU per-effect / FPS / VRAM: unavailable (separate measurement not collected)"))
+                .child(row()
+                    .child(self.button("advanced-copy",self.label("Копировать очищенный JSON","Copy redacted JSON"),export,Self::copy_advanced_diagnostics,cx))
+                    .child(self.button("advanced-save",self.label("Сохранить новый JSON","Save new JSON"),export,Self::save_advanced_diagnostics,cx)))
+            )
     }
     fn runtime_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let runtime = &self.state.runtime;
@@ -1002,7 +1169,7 @@ impl Render for Desktop {
                 .child(status("engine-status",self.label("Движок не подключён","Engine disconnected")))
                 .when(self.stale_action,|el|el.child(status("stale-action",self.label("Состояние изменилось. Действие отклонено, сначала проверьте текущий выбор.","State changed. Action refused; review the current selection first."))))
                 .child(self.game_panel(cx))
-                .child(self.runtime_panel(cx)).child(self.preset_panel(cx))
+                .child(self.runtime_panel(cx)).child(self.preset_panel(cx)).child(self.advanced_panel(cx))
                 .child(self.button("check-details",self.label("Что проверяет менеджер?","What does the manager check?"),true,|this,_|this.show_details = !this.show_details,cx))
                 .when(self.show_details,|el|el.child(self.label("Локальный статус менеджера не означает подключение к игре. Менеджер не меняет файлы игры. Отдельно можно явно подключиться к собственному стенду; это не подтверждает FPS или активные игровые эффекты.","Local Manager status does not mean a game connection. The Manager does not change game files. A separate owned lab connection can be requested explicitly; this does not establish game FPS or active game effects."))))
     }

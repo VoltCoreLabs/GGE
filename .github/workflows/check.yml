@@ -80,6 +80,42 @@ jobs:
           if ($setupHash.Hash -cne (Get-FileHash -LiteralPath $source.FullName -Algorithm SHA256).Hash) { throw 'Setup.exe alias differs from the native build.' }
           $managerHash
           $setupHash
+      - name: Verify actual Legacy release packaging refuses unapproved trust and overlapping sources
+        shell: pwsh
+        timeout-minutes: 20
+        run: ./apps/setup/tests/legacy-package-refusal.ps1
+      - name: Observe actual unsigned native release copy Authenticode status offline
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          cargo build --locked --release -p gge-installer --example qualify_native_release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Exact native qualification observer build failed.' }
+          $release = 'target/x86_64-pc-windows-msvc/release'
+          ./scripts/verify-native-authenticode.ps1 -ManagerExe "$release/gge-manager.exe" -SetupExe "$release/Setup.exe" -QualifierExe "$release/examples/qualify_native_release.exe"
+      - name: Verify actual native Manager local preset UIA and canonical persisted bytes
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $release = (Get-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release').FullName
+          $manager = Get-Item -LiteralPath (Join-Path $release 'gge-manager.exe')
+          $managerSha = (Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          . ./scripts/native-sdk-tools.ps1
+          $fxc = Get-GgeSdkTool 'fxc.exe'
+          $receipt = Read-GgeManagerEvidence $release $managerSha $fxc
+          if ($receipt.executable_sha256 -cne $managerSha) { throw 'Manager differs from verified release build evidence.' }
+          $metadata = Get-Content -Raw -LiteralPath 'apps/manager/Cargo.toml'
+          $version = [regex]::Match($metadata, '(?m)^version = "(?<v>[0-9]+\.[0-9]+\.[0-9]+)"$')
+          if (!$version.Success -or $manager.VersionInfo.ProductName -cne 'GGE Manager' -or
+              $manager.VersionInfo.OriginalFilename -cne 'gge-manager.exe' -or
+              $manager.VersionInfo.FileVersion -cne "$($version.Groups['v'].Value).0" -or
+              $manager.VersionInfo.ProductVersion -cne "$($version.Groups['v'].Value).0") { throw 'Exact release Manager PE identity refused.' }
+          & cargo build --locked --release -p gge-presets --example preset_ui_inspect --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Native read-only preset inspector build failed.' }
+          $observer = Get-Item -LiteralPath (Join-Path $release 'examples/preset_ui_inspect.exe')
+          if ((Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $managerSha) {
+            throw 'Manager changed while building the independent inspector.'
+          }
+          ./apps/manager/tests/native-local-preset-smoke.ps1 -ManagerExe $manager.FullName -InspectorExe $observer.FullName
       - name: Verify actual native Setup install and repair on hosted Windows
         id: setup_install
         shell: pwsh
@@ -99,6 +135,12 @@ jobs:
         run: |
           $installed = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VoltCoreLabs.GGE.NativeSetup/Manager/gge-manager.exe'
           ./apps/manager/tests/native-live-smoke.ps1 -ManagerExe $installed -HarnessExe ./target/x86_64-pc-windows-msvc/release/gge-test-harness.exe -InstalledManager
+      - name: Verify installed Manager advanced diagnostics and explicit redacted export
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $installed = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VoltCoreLabs.GGE.NativeSetup/Manager/gge-manager.exe'
+          ./apps/manager/tests/native-diagnostics-smoke.ps1 -ManagerExe $installed -HarnessExe ./target/x86_64-pc-windows-msvc/release/gge-test-harness.exe -InstalledManager
       - name: Verify actual Setup uninstall and user data preservation
         if: ${{ always() && steps.setup_install.outcome == 'success' }}
         shell: pwsh

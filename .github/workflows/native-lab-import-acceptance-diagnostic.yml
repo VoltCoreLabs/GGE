@@ -1,0 +1,67 @@
+name: Owned native lab import acceptance diagnostic (stage 19 only)
+on:
+  push:
+    branches: [gge-diagnostic/owned-lab-import-acceptance]
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    name: Exact owned native Manager importer stage 19 only
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out exact diagnostic source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify pinned Rust and actual Windows SDK FXC
+        shell: pwsh
+        run: |
+          $version = & rustc --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^rustc 1\.100\.1 ') { throw 'Expected Rust 1.100.1.' }
+          if (Test-Path Env:GPUI_SHADERS_DIR) { throw 'Precompiled GPUI shader override forbidden.' }
+          if (Test-Path Env:GGE_FXC) { throw 'Preselected GGE_FXC override forbidden.' }
+          . ./scripts/native-sdk-tools.ps1
+          $fxc = Get-GgeSdkTool 'fxc.exe'
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+          "GGE_FXC=$($fxc.FullName)" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output "PASS genuine Windows SDK FXC: version=$($fxc.VersionInfo.FileVersion)"
+          Get-FileHash -LiteralPath $fxc.FullName -Algorithm SHA256
+      - name: Verify locked native source graph
+        shell: pwsh
+        run: ./scripts/verify-native-ui.ps1
+      - name: Build exact locked native x64 Manager and SDK evidence
+        shell: pwsh
+        run: ./scripts/build-native-manager.ps1
+      - name: Verify native Manager imports actual standalone owned WARP report
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $release = (Get-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release').FullName
+          $manager = Get-Item -LiteralPath (Join-Path $release 'gge-manager.exe')
+          $managerSha = (Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          . ./scripts/native-sdk-tools.ps1
+          $fxc = Get-GgeSdkTool 'fxc.exe'
+          $managerReceipt = Read-GgeManagerEvidence $release $managerSha $fxc
+          if ($managerReceipt.executable_sha256 -cne $managerSha) { throw 'Manager differs from verified release build evidence.' }
+          $metadata = & cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw 'Locked recorder metadata failed.' }
+          $package = @((ConvertFrom-Json -InputObject ($metadata -join "`n") -Depth 32).packages | Where-Object name -CEQ 'gge-test-harness')
+          $manifest = Join-Path (Join-Path (Join-Path (Get-Location).Path 'crates') 'test-harness') 'Cargo.toml'
+          if ($package.Count -ne 1 -or [IO.Path]::GetFullPath($package[0].manifest_path) -ine $manifest) { throw 'Expected one exact recorder package.' }
+          $recorderPath = Join-Path (Join-Path $release 'examples') 'owned_diagnostics.exe'
+          $artifacts = @(& cargo build --locked --release -p gge-test-harness --example owned_diagnostics --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics | ForEach-Object {
+            $event = ConvertFrom-Json -InputObject $_ -Depth 32
+            if ($event.reason -ceq 'compiler-artifact' -and $event.package_id -ceq $package[0].id -and $event.target.name -ceq 'owned_diagnostics' -and @($event.target.kind).Count -eq 1 -and $event.target.kind[0] -ceq 'example') { $event }
+          })
+          if ($LASTEXITCODE -ne 0 -or $artifacts.Count -ne 1 -or !$artifacts[0].executable -or [IO.Path]::GetFullPath($artifacts[0].executable) -ine $recorderPath) { throw 'Exact native recorder build artifact not observed.' }
+          $recorder = Get-Item -LiteralPath $recorderPath
+          $recorderSha = (Get-FileHash -LiteralPath $recorder.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($recorder.PSIsContainer -or $recorder.Length -le 0 -or ($recorder.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Invalid actual recorder artifact.' }
+          Write-Output "PASS actual locked recorder example build receipt: sha256=$recorderSha"
+          if ((Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $managerSha) { throw 'Manager changed while building the recorder.' }
+          ./apps/manager/tests/native-lab-import-smoke.ps1 -ManagerExe $manager.FullName -RecorderExe $recorder.FullName
+          if ((Get-FileHash -LiteralPath $recorder.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $recorderSha -or (Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $managerSha) { throw 'Manager or recorder changed during the native import witness.' }
+          [void](Read-GgeManagerEvidence $release $managerSha $fxc)

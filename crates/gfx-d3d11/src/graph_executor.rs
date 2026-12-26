@@ -33,6 +33,7 @@ mod cloud_temporal;
 mod contact;
 mod fog;
 mod g01_display;
+mod layered_color;
 mod profiling;
 mod shared_surface;
 pub use cloud_temporal::{
@@ -174,6 +175,12 @@ pub enum PassRecipe<'a> {
     AmbientOcclusionResolve(ComputeRecipe<'a>),
     /// Explicit owned HDR and diffuse ambient contribution, resolved AO only.
     AmbientOcclusionComposite(ComputeRecipe<'a>),
+    /// Existing AO composite bytecode over the owner's exact bounded original
+    /// [0,64] HDR and explicit ambient subset, only to the closed internal layer.
+    LayeredAmbientComposite(ComputeRecipe<'a>),
+    /// Existing diffuse composite bytecode adds newly resolved, not already
+    /// included, bounce/sky over the exact preceding ambient-adjusted layer.
+    LayeredDiffuseComposite(ComputeRecipe<'a>),
     /// One actual current owned normal/motion/reflection-material/diffuse-albedo
     /// MRT tuple and final D32 for the existing AO, SSR and joint diffuse readers.
     /// No game/source discovery or conversion of previously exported textures.
@@ -229,6 +236,8 @@ impl PassRecipe<'_> {
             | Self::AmbientOcclusionGather(r)
             | Self::AmbientOcclusionResolve(r)
             | Self::AmbientOcclusionComposite(r)
+            | Self::LayeredAmbientComposite(r)
+            | Self::LayeredDiffuseComposite(r)
             | Self::ReflectionTrace(r)
             | Self::ReflectionResolve(r)
             | Self::ReflectionComposite(r)
@@ -1197,6 +1206,12 @@ impl<'a> GraphExecutor<'a> {
     /// extent, PS writes every declared RTV and optional D32 depth, no discard,
     /// uninitialized target reads, undisclosed slots or arbitrary geometry. The
     /// fixed states created here allow overwrite only, not host blending/stencil.
+    /// For the layered AO→diffuse pair the legitimate owner additionally
+    /// attests the actual current original finite raw nonnegative RGB <=64
+    /// and straight alpha, explicit ambient subset <= original (W=0),
+    /// separate direct/known-sky sources and that the new indirect terms are
+    /// not already included in that original. Shapes/COM identity alone
+    /// cannot authorize those semantics; unknown sources are not admitted.
     pub unsafe fn attach_mixed(
         context: &'a ID3D11DeviceContext,
         epoch: GraphEpoch,
@@ -1264,6 +1279,8 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::AmbientOcclusionGather(_)
                         | PassRecipe::AmbientOcclusionResolve(_)
                         | PassRecipe::AmbientOcclusionComposite(_)
+                        | PassRecipe::LayeredAmbientComposite(_)
+                        | PassRecipe::LayeredDiffuseComposite(_)
                         | PassRecipe::ReflectionTrace(_)
                         | PassRecipe::ReflectionResolve(_)
                         | PassRecipe::ReflectionComposite(_)
@@ -1333,6 +1350,7 @@ impl<'a> GraphExecutor<'a> {
                             p.shape.is_histogram()
                                 || p.shape.is_exposure_meter()
                                 || p.shape.is_g01_display_domain()
+                                || p.shape.is_layered_color()
                                 || p.shape.is_ao_domain()
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
@@ -1460,6 +1478,17 @@ impl<'a> GraphExecutor<'a> {
                             groups,
                             clear_histogram: false,
                             null_read_tail,
+                        });
+                    }
+                    PassRecipe::LayeredAmbientComposite(r)
+                    | PassRecipe::LayeredDiffuseComposite(r) => {
+                        let groups =
+                            layered_color::check_recipe(&device, plan, pass, recipe, r, recipes)?;
+                        checked.push(Recipe::Compute {
+                            recipe: r,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
                         });
                     }
                     PassRecipe::ReflectionTrace(r)
@@ -1677,6 +1706,7 @@ impl<'a> GraphExecutor<'a> {
                             p.shape.is_histogram()
                                 || p.shape.is_exposure_meter()
                                 || p.shape.is_g01_display_domain()
+                                || p.shape.is_layered_color()
                                 || p.shape.is_ao_domain()
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
@@ -1725,6 +1755,7 @@ impl<'a> GraphExecutor<'a> {
                 return Err(GraphError::RecipeCount);
             }
         }
+        layered_color::check_family(&plans, recipes)?;
         if checked.len() != recipes.len() {
             return Err(GraphError::RecipeCount);
         }
@@ -2472,7 +2503,8 @@ impl<'a> GraphExecutor<'a> {
                                 let mut lease = unsafe { PassScope::attach(self.context) }?;
                                 perform(&mut lease)
                             }
-                            profiling::Kind::SingleGeometry
+                            profiling::Kind::LayeredColor
+                            | profiling::Kind::SingleGeometry
                             | profiling::Kind::JointGeometry
                             | profiling::Kind::JointStage(_) => Err(GraphError::ProfilingSchedule),
                         }

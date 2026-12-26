@@ -495,3 +495,6 @@ fn actual_owned_one_surface_producer_shared_by_original_ao_ssr_diffuse_readers()
     writeln!(stdout,"OWNED_SHARED_SURFACE_OK geometry_draws=1 original_readers=3 ao_dark={ao_positive} reflection_hits={hits} bounce_pixels={bounce_positive} sky_pixels={sky_positive} blocked={blocked} composed_effects=0").unwrap();
     stdout.flush().unwrap();
 }
+
+#[path = "layered_color.rs"]
+mod layered_color;

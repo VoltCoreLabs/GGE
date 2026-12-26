@@ -680,6 +680,17 @@ fn bindings<'a>(
     ts: [Ticket; 16],
     current: usize,
 ) -> Vec<NativeBinding<'a>> {
+    bindings_with_extra(plan, epoch, submission, inputs, ts, current, &[])
+}
+fn bindings_with_extra<'a>(
+    plan: &CheckedExecutionPlan,
+    epoch: GraphEpoch,
+    submission: u64,
+    inputs: [&'a Input; 3],
+    ts: [Ticket; 16],
+    current: usize,
+    extra: &[(ResourceId, Ticket)],
+) -> Vec<NativeBinding<'a>> {
     let previous = 1 - current;
     plan.resources()
         .iter()
@@ -760,7 +771,16 @@ fn bindings<'a>(
                         ticket: ts[4 + previous],
                     },
                 ),
-                _ => panic!(),
+                _ => (
+                    None,
+                    Source::Arena {
+                        ticket: extra
+                            .iter()
+                            .find(|pair| pair.0 == p.resource.id)
+                            .expect("exact extra owned resource")
+                            .1,
+                    },
+                ),
             };
             NativeBinding {
                 id: p.resource.id,
@@ -1766,3 +1786,6 @@ fn run_joint_diffuse(profiled: bool, intent_only: bool) {
         assert_eq!(state(&c), before);
     }
 }
+
+#[path = "diffuse_checked_graph/hierarchy.rs"]
+mod hierarchy;

@@ -652,6 +652,99 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::BloomOwnedLab => {
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |program: &str, name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |program: &str, name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |program: &str, name| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )
+            };
+            let mut in_ports = vec![
+                resource("bloom_extract_cs", "owned_pre_tone_map_hdr_original", 0),
+                resource(
+                    "bloom_horizontal_cs",
+                    "extracted_ceil_half_bright_rgb_reserved_zero",
+                    0,
+                ),
+                resource("bloom_vertical_cs", "horizontal_half_rgb_reserved_zero", 0),
+                resource("bloom_compose_cs", "same_owned_hdr_original", 0),
+                resource("bloom_compose_cs", "vertical_half_rgb_reserved_zero", 1),
+            ];
+            for program in [
+                "bloom_extract_cs",
+                "bloom_horizontal_cs",
+                "bloom_vertical_cs",
+                "bloom_compose_cs",
+            ] {
+                in_ports.push(field(
+                    program,
+                    "threshold_knee_strength_reserved",
+                    "FLOAT4",
+                    0,
+                ));
+                in_ports.push(field(program, "full_extent_radius_reserved", "UINT4", 16));
+            }
+            (
+                "gge.reference.owned-hdr-natural-bloom",
+                in_ports,
+                vec![
+                    uav(
+                        "bloom_extract_cs",
+                        "extracted_ceil_half_bright_rgb_reserved_zero",
+                    ),
+                    uav("bloom_horizontal_cs", "horizontal_half_rgb_reserved_zero"),
+                    uav("bloom_vertical_cs", "vertical_half_rgb_reserved_zero"),
+                    uav(
+                        "bloom_compose_cs",
+                        "bounded_hdr_original_plus_bloom_original_alpha",
+                    ),
+                ],
+                vec![
+                    "explicit_owned_pre_tone_map_scene_linear_rec709_hdr",
+                    "finite_unit_alpha_hdr_rgb_0_to_64_rec709_soft_knee",
+                    "ceil_half_exact_in_bounds_2x2_extraction",
+                    "normalized_separable_triangular_half_radius_1_to_3_edge_clamp",
+                    "center_aligned_bilinear_half_upsample_bounded_add",
+                    "off_or_zero_strength_original_no_optional_work",
+                    "raw_alpha_inactive_channel_and_unqualified_pixel_fallback",
+                    "same_original_and_exact_current_four_stage_lineage",
+                    "compute_b0_32_bytes_8x8_full_extent_at_most_262144_pixels",
+                    "no_tone_mapping_transfer_hud_or_game_authority",
+                ],
+                "compute_no_viewport",
+                "none",
+                0,
+                0,
+            )
+        }
         Layout::MaterialOwnedLab => {
             let program = "material_lighting_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -1076,6 +1169,87 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::DiffuseHierarchyOwnedLab => {
+            let program = "diffuse_hierarchy_gather_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs: Vec<_> = [
+                ("native_forward_d32_depth", "R32_FLOAT"),
+                ("world_normal_valid", f),
+                ("exact_owned_direct_radiance_only", f),
+                ("explicit_diffuse_albedo", f),
+                ("explicit_sky_radiance_mask", f),
+                ("current_range2", f),
+                ("current_range4", f),
+                ("current_range8", f),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (name, format))| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("projection_near_far_tan_xy", "FLOAT4", 0),
+                ("metric_radius_thickness_bounce_sky_strength", "FLOAT4", 16),
+                ("extent_directions_rings", "UINT4", 32),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = [
+                "fresh_diffuse_bounce_rgb_support",
+                "fresh_sky_rgb_support",
+                "bounce_support_sky_support_blocked_zero",
+                "omitted_visibility_loads_hierarchy_probes_actual_visibility_loads_zero",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, name)| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            (
+                "gge.reference.owned-diffuse-hierarchy",
+                inputs,
+                outputs,
+                vec![
+                    "compute_b0_48_bytes_t0_to_7_u0_to_3_8x8",
+                    "same_current_forward_d32_and_sealed_three_level_metric_ranges",
+                    "exact_three_interior_discrete_projections_strict_front_opaque_proof",
+                    "fallback_original_depth_explicit_sky_thickness",
+                    "independent_bounce_sky_support_blocked_unchanged",
+                    "cold_only_no_mixed_warm_history_no_inferred_sky",
+                    "actual_load_counts_not_gpu_time",
+                ],
+                "compute_no_viewport",
+                "forward_metric_diffuse_segment_visibility",
+                0,
+                0,
+            )
+        }
         Layout::DiffuseOwnedLab => {
             let gather = "diffuse_gather_cs";
             let resolve = "diffuse_temporal_cs";
@@ -1188,6 +1362,84 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 ],
                 "compute_no_viewport",
                 "forward_metric_gather_and_screen_segment_occlusion",
+                0,
+                0,
+            )
+        }
+        Layout::SsrHierarchyOwnedLab => {
+            let program = "ssr_hierarchy_trace_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs: Vec<_> = [
+                ("native_forward_d32_depth", "R32_FLOAT"),
+                ("world_normal_valid", f),
+                ("owned_material_roughness_reflectivity_valid", f),
+                ("owned_unreflected_linear_rgb_alpha", f),
+                ("current_range2", f),
+                ("current_range4", f),
+                ("current_range8", f),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (name, format))| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("projection_near_far_tan_xy", "FLOAT4", 0),
+                ("trace_distance_thickness_strength_reserved", "FLOAT4", 16),
+                ("extent_coarse_refinement", "UINT4", 32),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = [
+                "fresh_reflection_rgb_confidence",
+                "current_hit_texel_metric_z_valid",
+                "omitted_ray_loads_hierarchy_probes_actual_ray_loads_zero",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, name)| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            (
+                "gge.reference.owned-ssr-hierarchy",
+                inputs,
+                outputs,
+                vec![
+                    "compute_b0_48_bytes_t0_to_6_u0_to_2_8x8",
+                    "same_current_forward_d32_and_sealed_three_level_metric_ranges",
+                    "discrete_exact_per_candidate_projection_strict_front_negative_only",
+                    "fallback_original_depth_loads_and_five_refinement",
+                    "cold_only_no_mixed_warm_history_no_inferred_sky",
+                    "actual_load_counts_not_gpu_time",
+                ],
+                "compute_no_viewport",
+                "forward_metric_discrete_reflection",
                 0,
                 0,
             )
@@ -1830,7 +2082,9 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::DepthHierarchyOwnedLab
                     | Layout::AoReducedOwnedLab
                     | Layout::SsrOwnedLab
+                    | Layout::SsrHierarchyOwnedLab
                     | Layout::DiffuseOwnedLab
+                    | Layout::DiffuseHierarchyOwnedLab
                     | Layout::ContactOwnedLab
                     | Layout::WeatherLightLab
                     | Layout::FogOwnedLab
@@ -1839,6 +2093,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::CloudShadowLab
                     | Layout::ColorGradeOwnedLab
                     | Layout::ColorLutOwnedLab
+                    | Layout::BloomOwnedLab
             ) {
                 "compute_only"
             } else if matches!(layout, Layout::AutoExposure) {
@@ -1912,6 +2167,28 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 unit: unit.into(),
             })
             .collect()
+        } else if matches!(layout, Layout::BloomOwnedLab) {
+            [
+                ("threshold", 1., 0.25, 16., "relative_hdr_luminance"),
+                (
+                    "knee",
+                    0.5,
+                    0.,
+                    16.,
+                    "hdr_luminance_zero_or_at_least_1_over_256_at_most_threshold",
+                ),
+                ("strength", 0., 0., 0.5, "relative_bloom_addition"),
+                ("half_radius", 2., 1., 3., "integer_half_pixels"),
+            ]
+            .into_iter()
+            .map(|(name, default, min, max, unit)| Tunable {
+                name: name.into(),
+                default,
+                min,
+                max,
+                unit: unit.into(),
+            })
+            .collect()
         } else {
             vec![]
         },
@@ -1946,12 +2223,15 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 applicability: "owned_lab_bounded_contact_coarse_steps_four_refinement".into(),
                 levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
             }
-        } else if matches!(layout, Layout::DiffuseOwnedLab) {
+        } else if matches!(
+            layout,
+            Layout::DiffuseOwnedLab | Layout::DiffuseHierarchyOwnedLab
+        ) {
             Quality {
                 applicability: "owned_lab_bounded_diffuse_taps_plus_three_visibility_probes".into(),
                 levels: vec!["low_8".into(), "balanced_16".into(), "high_32".into()],
             }
-        } else if matches!(layout, Layout::SsrOwnedLab) {
+        } else if matches!(layout, Layout::SsrOwnedLab | Layout::SsrHierarchyOwnedLab) {
             Quality {
                 applicability: "owned_lab_bounded_coarse_steps_plus_five_refinement".into(),
                 levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],

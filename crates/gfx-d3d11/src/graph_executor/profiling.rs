@@ -14,6 +14,8 @@ use std::num::NonZeroU64;
 pub(super) enum Kind {
     Measured(PassKey),
     Unattributed,
+    HierarchyTrace,
+    HierarchyGather,
     SingleGeometry,
     JointGeometry,
     JointStage(JointDiffuseStage),
@@ -32,6 +34,7 @@ impl Kind {
             PassRecipe::AmbientOcclusionResolve(_) => key(2, 1),
             PassRecipe::AmbientOcclusionComposite(_) => key(2, 2),
             PassRecipe::ReflectionTrace(_) => key(5, 0),
+            PassRecipe::ReflectionHierarchyTrace(_) => Self::HierarchyTrace,
             PassRecipe::ReflectionResolve(_) => key(5, 1),
             PassRecipe::ReflectionComposite(_) => key(5, 2),
             PassRecipe::ContactTrace(_) => key(6, 0),
@@ -47,6 +50,8 @@ impl Kind {
             // The new explicit owned display-linear grade has no existing G01
             // marker identity. Selected per-effect profiling must not attribute it
             // to the old exposure/preview/HUD four-stage schedule.
+            // Bloom is new independent owned work, not one of the old G01
+            // exposure/preview/HUD marker ordinals.
             PassRecipe::Fullscreen(_)
             | PassRecipe::Compute(_)
             | PassRecipe::DisplayColorGrade(_)
@@ -54,7 +59,8 @@ impl Kind {
             | PassRecipe::DepthHierarchySeed(_)
             | PassRecipe::DepthHierarchyReduce(_)
             | PassRecipe::AmbientOcclusionReducedGather(_)
-            | PassRecipe::AmbientOcclusionUpsample(_) => Self::Unattributed,
+            | PassRecipe::AmbientOcclusionUpsample(_)
+            | PassRecipe::Bloom(_) => Self::Unattributed,
             PassRecipe::ReflectionGeometry(_) | PassRecipe::ContactGeometry(_) => {
                 Self::SingleGeometry
             }
@@ -63,6 +69,7 @@ impl Kind {
             // label both as one effect. No splitting by host toggles or timing.
             PassRecipe::DiffuseGeometry(_) => Self::JointGeometry,
             PassRecipe::DiffuseGather(_) => Self::JointStage(JointDiffuseStage::Gather),
+            PassRecipe::DiffuseHierarchyGather(_) => Self::HierarchyGather,
             PassRecipe::DiffuseResolve(_) => Self::JointStage(JointDiffuseStage::Resolve),
             PassRecipe::DiffuseComposite(_) => Self::JointStage(JointDiffuseStage::Composite),
         }
@@ -211,6 +218,12 @@ impl<'ctx> GraphProfiler<'ctx> {
                     .find(|r| r.0 == id && r.1 == p.id())
                     .map(|r| r.2)
                     .ok_or(ProfileError::UnsupportedRecipe(id, p.id()))?;
+                if kind == Kind::HierarchyTrace {
+                    return Err(ProfileError::UnsupportedRecipe(id, p.id()));
+                }
+                if kind == Kind::HierarchyGather {
+                    return Err(ProfileError::UnsupportedRecipe(id, p.id()));
+                }
                 let kind = if let Some(coverage) = coverage.as_mut() {
                     coverage.classify(kind)
                 } else {
@@ -559,6 +572,8 @@ impl SelectedCoverage {
                 self.geometry += 1;
                 Kind::Unattributed
             }
+            Kind::HierarchyTrace => Kind::HierarchyTrace, // rejected before classification
+            Kind::HierarchyGather => Kind::HierarchyGather, // rejected before classification
             Kind::Unattributed => {
                 self.generic += 1;
                 Kind::Unattributed

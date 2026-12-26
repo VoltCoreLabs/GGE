@@ -822,6 +822,45 @@ fn actual_ssr_fxcs_reflection_and_owned_d32_motion_warp_all_quality() {
         &["DeviceDepth", "WorldNormal", "DepthRange", "ReducedAo"],
         &["FreshAo", "ViewPosition"],
     );
+    let hiz = scratch.path().join("hierarchical-ssr");
+    let built = bounded(
+        Command::new(env!("CARGO_BIN_EXE_gge-shader-pack"))
+            .args(["build-ssr-hierarchy-owned-lab", "--fxc"])
+            .arg(&compiler)
+            .arg("--shaders")
+            .arg(root.join("ssr"))
+            .arg("--out")
+            .arg(&hiz),
+        "hierarchical SSR developer SDK FXC build",
+    );
+    assert!(
+        built.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let hiz = gge_shader_pack::verify_ssr_hierarchy_bundle(&hiz).unwrap();
+    reflect(
+        &hiz,
+        Some((
+            "SsrFrame",
+            &[
+                ("Projection", D3D_SVT_FLOAT),
+                ("Metric", D3D_SVT_FLOAT),
+                ("ExtentSteps", D3D_SVT_UINT),
+            ],
+        )),
+        &[
+            "DeviceDepth",
+            "WorldNormal",
+            "OwnedMaterial",
+            "LinearBase",
+            "Range2",
+            "Range4",
+            "Range8",
+        ],
+        &["FreshReflection", "CurrentHit", "TraceCounts"],
+    );
     build(&a, &compiler, &root.join("ssr"));
     build(&b, &compiler, &root.join("ssr"));
     let p = verify_ssr_owned_bundle(&a).unwrap();

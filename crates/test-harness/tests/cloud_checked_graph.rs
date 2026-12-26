@@ -8,7 +8,7 @@ use gge_core::{execution_plan::*, frame_graph::*};
 use gge_gfx_d3d11::{graph_executor::*, resources::*};
 use gge_shader_pack::cloud::{
     Ray, Settings, temporal,
-    weather::{self, Blend, Parameters, Profile},
+    weather::{self, Blend, CoverageScale, Parameters, Profile},
 };
 use std::num::NonZeroU64;
 use windows::{
@@ -661,7 +661,7 @@ fn noise(seed: u32, p: [f64; 3]) -> f64 {
 }
 // Independently integrate an extinction-weighted optical distance. The existing
 // f64 weather reference additionally determines transmittance and radiance.
-fn geometry_reference(p: Parameters, ray: Ray) -> [f64; 4] {
+fn geometry_reference(p: Parameters, coverage: CoverageScale, ray: Ray) -> [f64; 4] {
     let s = p.cloud;
     let d = ray.direction.map(f64::from);
     let o = s.origin.map(f64::from);
@@ -683,7 +683,11 @@ fn geometry_reference(p: Parameters, ray: Ray) -> [f64; 4] {
         }
     }
     let step = (end - begin) / f64::from(s.steps);
-    let [coverage, gain, feather, taper] = p.weather.controls().unwrap().map(f64::from);
+    let mut controls = p.weather.controls().unwrap();
+    // Independently apply the requested normalized multiplier to the single
+    // weather lane, rather than deriving expected coverage from uploaded bytes.
+    controls[0] *= coverage.value();
+    let [coverage, gain, feather, taper] = controls.map(f64::from);
     let (mut optical, mut moment) = (0., 0.);
     for i in 0..s.steps {
         let t = begin + (f64::from(i) + 0.5) * step;
@@ -837,6 +841,7 @@ fn observe(
 fn check(
     o: &Observation,
     p: Parameters,
+    coverage: CoverageScale,
     c: CloudCamera,
     rays: &Image,
     source: &Image,
@@ -849,8 +854,8 @@ fn check(
             direction: [x, y, z],
             opaque_distance: opaque,
         };
-        let expected = weather::reference(p, ray, source[i]).unwrap();
-        let g = geometry_reference(p, ray);
+        let expected = weather::reference_with_coverage(p, coverage, ray, source[i]).unwrap();
+        let g = geometry_reference(p, coverage, ray);
         let mut st = [
             expected.scatter[0],
             expected.scatter[1],
@@ -1180,6 +1185,7 @@ fn actual_warp_cloud_march_and_temporal_graph_preserve_source_and_exact_history(
         let [cloud, accepted, blend, reject] = check(
             &output,
             parameters[i],
+            CoverageScale::FULL,
             cameras[i],
             &ray_charts[i],
             &source,
@@ -1286,7 +1292,15 @@ fn actual_warp_cloud_march_and_temporal_graph_preserve_source_and_exact_history(
     );
     assert!(unsafe { graph.execute_frame(COLD, epoch, 7, Some(&arena), &cold7) }.is_ok());
     let o = observe(&d, &c, &arena, ts, 1);
-    let counts = check(&o, p, cameras[2], &ray_charts[2], &source, None);
+    let counts = check(
+        &o,
+        p,
+        CoverageScale::FULL,
+        cameras[2],
+        &ray_charts[2],
+        &source,
+        None,
+    );
     assert_eq!(&counts[1..], &[0, 0, 0]);
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (8, 0));
     assert_state();
@@ -1722,6 +1736,7 @@ fn metric_z(raw: f32) -> f32 {
 }
 fn check_shadow(
     p: Parameters,
+    coverage: CoverageScale,
     camera: CloudCamera,
     depth: &[f32],
     base: &Image,
@@ -1756,8 +1771,9 @@ fn check_shadow(
             direction: p.cloud.sun_direction,
             opaque_distance: SKY,
         };
-        let expected = weather::reference(receiver, ray, [0., 0., 0., 0.]).unwrap();
-        let bounds = geometry_reference(receiver, ray);
+        let expected =
+            weather::reference_with_coverage(receiver, coverage, ray, [0., 0., 0., 0.]).unwrap();
+        let bounds = geometry_reference(receiver, coverage, ray);
         assert!(bounds[2] > bounds[1]);
         assert!(expected.transmittance < 0.999);
         near(optical[i][0], bounds[1], 3e-3, "shadow entry", i, 0);
@@ -1800,6 +1816,82 @@ fn actual_profiled_combined_cloud_graph_current_native_pixels_and_markers() {
 #[test]
 fn actual_owned_cloud_quality_transition_cold_then_temporal_same_current_shadow() {
     run_combined_cloud_profile(true, true);
+}
+// A real validated v2 document, not a caller's fabricated raw GPU knob.
+fn cloud_preset(coverage: f64) -> gge_presets::Preset {
+    let v2 = gge_presets::Preset::builtin(gge_presets::BuiltinProfile::Natural)
+        .unwrap()
+        .migrate_v2();
+    let mut json: serde_json::Value = serde_json::from_slice(&v2.to_json().unwrap()).unwrap();
+    json["master_enabled"] = serde_json::json!(true);
+    json["effects"]["clouds"] = serde_json::json!({"enabled":true,"coverage":coverage});
+    gge_presets::Preset::from_json(&serde_json::to_vec(&json).unwrap()).unwrap()
+}
+fn covered_shadow_work(
+    planner: &mut gge_shader_pack::cloud_shadow::Planner,
+    volume: temporal::CoveredFrame,
+    inputs: [&Input; 6],
+) -> gge_shader_pack::cloud_shadow::Work {
+    use gge_shader_pack::{ao, cloud_shadow as shadow};
+    let frame = volume.frame;
+    let stamp = ao::Stamp {
+        generation: NonZeroU64::new(frame.generation).unwrap(),
+        frame: NonZeroU64::new(frame.sequence).unwrap(),
+        submission: NonZeroU64::new(frame.sequence).unwrap(),
+    };
+    let geometry = ao::Frame {
+        stamp,
+        extent: frame.extent,
+        space: ao::Space::OwnedForwardPerspectiveFixedAxes,
+        origin: frame.camera.origin,
+        clock_ns: (f64::from(frame.params.cloud.time_seconds) * 1e9) as u64,
+        camera_cut: frame.cut,
+        projection: ao::Projection {
+            near: NEAR,
+            far: FAR,
+            tan_half_fov: frame.camera.tan_half_fov,
+        },
+        settings: ao::Settings {
+            radius_m: 1.,
+            angular_bias: 0.04,
+            strength: 1.,
+            quality: ao::Quality::Low,
+        },
+    };
+    let proven = |i: usize, role, format| shadow::Proven {
+        stamp,
+        role,
+        view: ao::View {
+            resource: NonZeroU64::new(id(&inputs[i].texture) as u64).unwrap(),
+            format,
+            extent: frame.extent,
+            samples: 1,
+            mip: 0,
+            slice: 0,
+        },
+    };
+    let shadow::Action::Apply(work) = planner
+        .plan_covered(
+            true,
+            shadow::Frame {
+                geometry,
+                volume: frame,
+                strength: STRENGTH,
+            },
+            volume,
+            Some(shadow::Inputs {
+                original: proven(0, shadow::Role::Original, ao::Format::Float4),
+                direct: proven(2, shadow::Role::Direct, ao::Format::Float4),
+                depth: proven(3, shadow::Role::Depth, ao::Format::DepthR32Float),
+                normal: proven(4, shadow::Role::Normal, ao::Format::Float4),
+                mask: proven(5, shadow::Role::Mask, ao::Format::Float4),
+            }),
+        )
+        .unwrap()
+    else {
+        panic!("covered owner shadow must be active");
+    };
+    work
 }
 fn run_combined_cloud_profile(profiled: bool, quality_transition: bool) {
     let (d, c) = device();
@@ -2012,7 +2104,9 @@ fn run_combined_cloud_profile(profiled: bool, quality_transition: bool) {
         extra_state();
     }
     let mut prior: Option<Previous> = None;
-    let mut owner_prior: Option<temporal::Frame> = None;
+    let mut owner_prior: Option<temporal::CoveredFrame> = None;
+    let mut shadow_planner = gge_shader_pack::cloud_shadow::Planner::default();
+    let mut full_same_clock: Option<(Image, Image)> = None;
     let mut reference_volume = None;
     let mut successful = 0u64;
     use temporal::Quality as Q;
@@ -2025,6 +2119,9 @@ fn run_combined_cloud_profile(profiled: bool, quality_transition: bool) {
             (8, WARM, 0.5, 1, Q::Balanced, false),
             (9, COLD, 0.625, 0, Q::High, false),
             (10, WARM, 0.75, 1, Q::High, false),
+            // Same actual camera/source/time/quality; only mapped coverage changes.
+            (11, COLD, 0.75, 0, Q::High, false),
+            (12, WARM, 0.875, 1, Q::High, false),
         ]
     } else {
         &[
@@ -2035,7 +2132,7 @@ fn run_combined_cloud_profile(profiled: bool, quality_transition: bool) {
     for &(submission, which, time, current, quality, reject_warm) in cases {
         let mut p = combined_params(camera, time);
         p.cloud.steps = quality.steps();
-        let v = p.constants([W, H]).unwrap();
+        let base_wire = p.constants([W, H]).unwrap();
         let frame = temporal::Frame {
             generation: epoch.resource_generation,
             sequence: submission,
@@ -2051,7 +2148,44 @@ fn run_combined_cloud_profile(profiled: bool, quality_transition: bool) {
             quality,
             cut: false,
         };
-        let r = if quality_transition {
+        let mapped = quality_transition && submission >= 11;
+        let mut current_covered = temporal::CoveredFrame::full(frame);
+        let mut shadow_work = None;
+        let mut v = base_wire;
+        let mut shadow_v = base_wire;
+        let mut shadow_r = recv;
+        let r = if mapped {
+            let temporal::CoveredAction::Active(selected) =
+                gge_test_harness::owned_cloud_intent::clouds(
+                    &cloud_preset(0.45),
+                    Some(frame),
+                    owner_prior,
+                )
+                .unwrap()
+            else {
+                panic!("qualified mapped coverage")
+            };
+            assert_eq!(
+                selected.history(),
+                if which == WARM {
+                    temporal::History::Reproject
+                } else {
+                    temporal::History::Weather
+                }
+            );
+            current_covered = selected.current();
+            v = selected.march_constants().unwrap();
+            let mut independent = base_wire;
+            let effective = p.weather.controls().unwrap()[0] * 0.45f32;
+            independent[128..132].copy_from_slice(&effective.to_le_bytes());
+            assert_eq!(v, independent, "only known weather coverage word changes");
+            let work = covered_shadow_work(&mut shadow_planner, current_covered, inputs);
+            (shadow_v, shadow_r) = work.constants().unwrap();
+            assert_eq!(shadow_v, v, "same exact sealed view/ground-shadow volume");
+            assert_eq!(shadow_r, recv);
+            shadow_work = Some(work);
+            selected.constants().unwrap()
+        } else if quality_transition {
             if let Some(old) = reference_volume {
                 let mut compare = v;
                 compare[12..16].copy_from_slice(&0u32.to_le_bytes());
@@ -2071,7 +2205,7 @@ fn run_combined_cloud_profile(profiled: bool, quality_transition: bool) {
                 quality.steps()
             );
             let temporal::Action::Active(resolve) =
-                temporal::select(true, frame, owner_prior).unwrap()
+                temporal::select(true, frame, owner_prior.map(|p| p.frame)).unwrap()
             else {
                 panic!("qualified explicit lab quality")
             };
@@ -2088,7 +2222,7 @@ fn run_combined_cloud_profile(profiled: bool, quality_transition: bool) {
             if reject_warm {
                 let forged = temporal::Resolve {
                     current: frame,
-                    previous: owner_prior,
+                    previous: owner_prior.map(|p| p.frame),
                     history: temporal::History::Reproject,
                 };
                 assert!(forged.constants().is_err());
@@ -2158,7 +2292,8 @@ fn run_combined_cloud_profile(profiled: bool, quality_transition: bool) {
         };
         unsafe {
             cc.update(&c, epoch, submission, &v, &r, camera).unwrap();
-            sc.update(&c, epoch, submission, &v, &recv).unwrap();
+            sc.update(&c, epoch, submission, &shadow_v, &shadow_r)
+                .unwrap();
         }
         let b = combined_bindings(
             graph.plan(which).unwrap(),
@@ -2195,6 +2330,7 @@ fn run_combined_cloud_profile(profiled: bool, quality_transition: bool) {
         let counts = check(
             &o,
             p,
+            current_covered.coverage,
             camera,
             &ray_values,
             &source,
@@ -2207,17 +2343,57 @@ fn run_combined_cloud_profile(profiled: bool, quality_transition: bool) {
             assert_eq!((counts[1], counts[2]), (0, 0));
         }
         let s = |i| four(&d, &c, texture(&arena, ts[i]));
+        let shadow_results = [s(8), s(9), s(10)];
         assert_eq!(
             check_shadow(
                 p,
+                current_covered.coverage,
                 camera,
                 &depth_values,
                 &source,
                 &direct_values,
-                [&s(8), &s(9), &s(10)]
+                [&shadow_results[0], &shadow_results[1], &shadow_results[2]]
             ),
             depth_values.iter().filter(|x| **x != 1.).count()
         );
+        if quality_transition && submission == 10 {
+            full_same_clock = Some((o.fresh.clone(), shadow_results[0].clone()));
+        }
+        if mapped {
+            let work = shadow_work.expect("same exact typed current shadow work");
+            if submission == 11 {
+                let (full_view, full_shadow) = full_same_clock.as_ref().unwrap();
+                // Current fresh optics (not prior resolved color) and actual
+                // direct-only ground result must change for the same scene.
+                assert!(
+                    o.fresh
+                        .iter()
+                        .zip(full_view)
+                        .any(|(a, b)| a[3] - b[3] > 0.01)
+                );
+                assert!(
+                    shadow_results[0]
+                        .iter()
+                        .zip(full_shadow)
+                        .any(|(a, b)| a[0] - b[0] > 0.001)
+                );
+                let i = depth_values.iter().position(|&z| z != 1.).unwrap();
+                let expected = gge_shader_pack::cloud_shadow::evaluate(
+                    work,
+                    [i as u32 % W, i as u32 / W],
+                    gge_shader_pack::cloud_shadow::Pixel {
+                        base: source[i],
+                        direct: direct_values[i],
+                        depth: depth_values[i],
+                        normal: normal_values[i],
+                        mask: mask_values[i],
+                    },
+                )
+                .unwrap();
+                assert!((expected.optical[2] - f64::from(shadow_results[1][i][2])).abs() < 0.002);
+            }
+            shadow_planner.commit(work).unwrap();
+        }
         prior = Some(Previous {
             camera,
             time,
@@ -2226,7 +2402,7 @@ fn run_combined_cloud_profile(profiled: bool, quality_transition: bool) {
         });
         successful += 1;
         if quality_transition {
-            owner_prior = Some(frame);
+            owner_prior = Some(current_covered);
         }
         for (input, expected) in [
             (&base, &source),
@@ -2241,7 +2417,7 @@ fn run_combined_cloud_profile(profiled: bool, quality_transition: bool) {
         assert_eq!(state(&c), before);
         extra_state();
     }
-    assert_eq!(successful, if quality_transition { 6 } else { 2 });
+    assert_eq!(successful, if quality_transition { 8 } else { 2 });
     assert_eq!(
         (graph.issued_dispatches(), graph.issued_draws()),
         (successful * 3, 0)
@@ -2249,11 +2425,29 @@ fn run_combined_cloud_profile(profiled: bool, quality_transition: bool) {
     if quality_transition {
         let last = owner_prior.unwrap();
         assert!(matches!(
-            temporal::select(false, last, Some(last)).unwrap(),
+            temporal::select(false, last.frame, Some(last.frame)).unwrap(),
             temporal::Action::Original
         ));
+        assert_eq!(
+            gge_test_harness::owned_cloud_intent::clouds(&cloud_preset(0.), None, Some(last))
+                .unwrap(),
+            temporal::CoveredAction::Original
+        );
+        let mut retired = shadow_planner.committed().unwrap().frame();
+        retired.volume.sequence = 13;
+        retired.geometry.stamp.frame = NonZeroU64::new(13).unwrap();
+        retired.geometry.stamp.submission = NonZeroU64::new(13).unwrap();
+        let zero = temporal::CoveredFrame {
+            frame: retired.volume,
+            coverage: CoverageScale::new(0.).unwrap(),
+        };
+        assert_eq!(
+            shadow_planner.plan_covered(true, retired, zero, None),
+            Ok(gge_shader_pack::cloud_shadow::Action::Original)
+        );
+        assert!(shadow_planner.committed().is_none());
     }
-    let off_submission = if quality_transition { 11 } else { 6 };
+    let off_submission = if quality_transition { 13 } else { 6 };
     let settled = all();
     let off = combined_bindings(
         graph.plan(OFF).unwrap(),

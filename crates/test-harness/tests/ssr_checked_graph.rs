@@ -2,8 +2,12 @@
 //! Actual owned WARP G05 checked graph: D32/normal/motion/material MRT,
 //! exact typed SSR trace/resolve/composite and paired native history backings.
 //! No game, physical GPU timings, released shader compiler or owner ACK claim.
+#[path = "ssr_checked_graph/intent.rs"]
+mod intent;
 #[path = "native_profile_support/mod.rs"]
 mod native_profile_support;
+#[path = "owned_intent_support/mod.rs"]
+mod owned_intent_support;
 use gge_core::{execution_plan::*, frame_graph::*};
 use gge_gfx_d3d11::{graph_executor::*, resources::*};
 use std::num::NonZeroU64;
@@ -814,7 +818,7 @@ fn ray_sample(origin: [f64; 3], ray: [f64; 3], t: f64, depth: &[f32]) -> Option<
 // Independently trace the qualified analytic chart from actual native D32,
 // normal/material and known original radiance. All pixels are checked; the
 // two fixed plane geometry intentionally stays away from hit texel boundaries.
-fn oracle_trace(i: usize, s: &Surface<'_>) -> Option<([f64; 4], [f64; 4])> {
+fn oracle_trace(i: usize, s: &Surface<'_>, steps: u32) -> Option<([f64; 4], [f64; 4])> {
     let m = s.material[i].map(f64::from);
     if m[0] >= 0.9 || m[1] == 0. {
         return None;
@@ -835,8 +839,8 @@ fn oracle_trace(i: usize, s: &Surface<'_>) -> Option<([f64; 4], [f64; 4])> {
     let self_xy = [i % W as usize, i / W as usize];
     let mut last = ray_sample(origin, ray, 0., s.depth)?.delta;
     let mut prev_t = 0.;
-    for step in 1..=32 {
-        let t = f64::from(step) * 8. / 32.;
+    for step in 1..=steps {
+        let t = f64::from(step) * 8. / f64::from(steps);
         let q = ray_sample(origin, ray, t, s.depth)?;
         if last < 0. && q.delta >= 0. && q.xy != self_xy {
             let (mut lo, mut hi) = (prev_t, t);
@@ -910,6 +914,23 @@ fn check_frame(
     base: &[[f32; 4]],
     prior: Option<&Observed>,
 ) -> Observed {
+    check_frame_steps(d, c, a, ts, cur, variant, base, prior, 32)
+}
+#[allow(
+    clippy::too_many_arguments,
+    reason = "same independent fixture oracle with explicit trace-step count"
+)]
+fn check_frame_steps(
+    d: &ID3D11Device,
+    c: &ID3D11DeviceContext,
+    a: &OwnedResources,
+    ts: [Ticket; 14],
+    cur: usize,
+    variant: u32,
+    base: &[[f32; 4]],
+    prior: Option<&Observed>,
+    steps: u32,
+) -> Observed {
     let depth = read_floats(d, c, texture(a, ts[cur]), 1);
     let normal = four(d, c, texture(a, ts[2 + cur]));
     let material = four(d, c, texture(a, ts[4 + cur]));
@@ -950,7 +971,7 @@ fn check_frame(
         );
         let valid = variant == 0 || (if floor.is_some() { x < 16 } else { x >= 16 });
         assert_eq!(motion[i], if valid { [0., 0., 1., 4.] } else { [0.; 4] });
-        let Some((color, expected_hit)) = oracle_trace(i, &s) else {
+        let Some((color, expected_hit)) = oracle_trace(i, &s, steps) else {
             misses += 1;
             assert_eq!(fresh[i], [0.; 4]);
             assert_eq!(hit[i], [0.; 4]);
@@ -1067,13 +1088,13 @@ fn check_frame(
 }
 #[test]
 fn actual_owned_ssr_graph_qualified_geometry_dual_history_and_original_off() {
-    run_ssr_profile(false);
+    run_ssr_profile(false, false);
 }
 #[test]
 fn actual_profiled_ssr_graph_current_native_pixels_and_markers() {
-    run_ssr_profile(true);
+    run_ssr_profile(true, false);
 }
-fn run_ssr_profile(profiled: bool) {
+fn run_ssr_profile(profiled: bool, intent_only: bool) {
     gge_shader_pack::verify_fullscreen_slices(META, VS, PS).unwrap();
     let (d, c) = device();
     let initial = base_chart(false);
@@ -1235,6 +1256,23 @@ fn run_ssr_profile(profiled: bool) {
     }
     let before = state(&c);
     assert_eq!(four(&d, &c, &base.texture), initial);
+    if intent_only {
+        intent::run(
+            &d,
+            &c,
+            &arena,
+            ts,
+            epoch,
+            &mut graph,
+            trace_cb[0].as_ref().unwrap(),
+            &base,
+            &host,
+            &initial,
+            &host_pixels,
+            before,
+        );
+        return;
+    }
     let mut prior = None;
     for (submission, which, current, variant) in [(1, COLD, 0, 0), (2, WARM, 1, 0), (3, WARM, 0, 1)]
     {

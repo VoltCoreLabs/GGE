@@ -24,9 +24,12 @@ pub enum Error {
     Uncommitted,
 }
 impl Frame {
-    fn qualify(self) -> Result<temporal::Action, Error> {
+    fn qualify(self, volume: temporal::CoveredFrame) -> Result<temporal::CoveredAction, Error> {
         let g = self.geometry;
         let v = self.volume;
+        if volume.frame != v {
+            return Err(Error::StaleEvidence);
+        }
         let c = v.camera;
         if g.validate().is_err() || !(0. ..=1.).contains(&self.strength) {
             return Err(Error::InvalidSettings);
@@ -45,7 +48,7 @@ impl Frame {
         {
             return Err(Error::StaleEvidence);
         }
-        temporal::select(true, v, None).map_err(|_| Error::InvalidSettings)
+        temporal::select_covered(true, volume, None).map_err(|_| Error::InvalidSettings)
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,10 +127,18 @@ fn qualify(f: Frame, i: Inputs) -> Result<(), Error> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Work {
     frame: Frame,
+    coverage: weather::CoverageScale,
 }
 impl Work {
     pub const fn frame(self) -> Frame {
         self.frame
+    }
+    /// The exact same known volume and effective request can drive the view.
+    pub const fn covered_volume(self) -> temporal::CoveredFrame {
+        temporal::CoveredFrame {
+            frame: self.frame.volume,
+            coverage: self.coverage,
+        }
     }
     /// Exact existing CloudWeatherReference b0, unchanged. Separate receiver
     /// projection/strength at b1 (32B).
@@ -138,7 +149,7 @@ impl Work {
         let cloud = f
             .volume
             .params
-            .constants(g.extent)
+            .constants_with_coverage(g.extent, self.coverage)
             .map_err(|_| Error::InvalidSettings)?;
         let words = [
             p.near.to_bits(),
@@ -182,6 +193,17 @@ impl Planner {
         f: Frame,
         inputs: Option<Inputs>,
     ) -> Result<Action, Error> {
+        self.plan_covered(enabled, f, temporal::CoveredFrame::full(f.volume), inputs)
+    }
+    /// Reuse the *same* covered owner volume as the view march. No inferred
+    /// light/receiver authority, and mismatched volume frame never retagged.
+    pub fn plan_covered(
+        &mut self,
+        enabled: bool,
+        f: Frame,
+        volume: temporal::CoveredFrame,
+        inputs: Option<Inputs>,
+    ) -> Result<Action, Error> {
         let g = f.geometry;
         if self.last_attempt.is_some_and(|p| {
             let p = p.geometry;
@@ -200,15 +222,23 @@ impl Planner {
         if !enabled {
             return Ok(Action::Original);
         }
-        let cloud = f.qualify()?;
-        if cloud == temporal::Action::Original
+        // An explicitly empty request needs no optional geometry/input
+        // validation or dispatch; retire pending/committed authority above.
+        if volume.coverage.is_empty() {
+            return Ok(Action::Original);
+        }
+        let cloud = f.qualify(volume)?;
+        if cloud == temporal::CoveredAction::Original
             || f.strength < f32::MIN_POSITIVE
             || f.volume.params.cloud.sun_direction[1] < f32::MIN_POSITIVE
         {
             return Ok(Action::Original);
         }
         qualify(f, inputs.ok_or(Error::MissingInputs)?)?;
-        let w = Work { frame: f };
+        let w = Work {
+            frame: f,
+            coverage: volume.coverage,
+        };
         self.pending = Some(w);
         Ok(Action::Apply(w))
     }
@@ -337,8 +367,9 @@ pub fn evaluate(w: Work, px: [u32; 2], p: Pixel) -> Result<Sample, Error> {
         return Ok(out);
     };
     params.cloud.origin = origin;
-    let reference = weather::reference(
+    let reference = weather::reference_with_coverage(
         params,
+        w.coverage,
         Ray {
             direction: sun,
             opaque_distance: MAX_DISTANCE,

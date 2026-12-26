@@ -112,7 +112,7 @@ pub struct Frame {
     pub cut: bool,
 }
 impl Frame {
-    fn validate(self) -> Result<[f32; 4], Refusal> {
+    fn validate_with_coverage(self, coverage: weather::CoverageScale) -> Result<[f32; 4], Refusal> {
         if self.generation == 0 || self.sequence == 0 || !extent_valid(self.extent) {
             return Err(Refusal::InvalidViews);
         }
@@ -122,7 +122,22 @@ impl Frame {
         {
             return Err(Refusal::InvalidSettings);
         }
-        self.params.controls()
+        self.params.controls_with_coverage(coverage)
+    }
+}
+/// Intent is attached to the exact owner's frame, separately from known weather.
+/// No inference of geometry, environment or quality from a preset scalar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoveredFrame {
+    pub frame: Frame,
+    pub coverage: weather::CoverageScale,
+}
+impl CoveredFrame {
+    pub const fn full(frame: Frame) -> Self {
+        Self {
+            frame,
+            coverage: weather::CoverageScale::FULL,
+        }
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,19 +172,81 @@ pub enum Action {
 /// invalid submissions, failed dispatch and resource/device recreation must erase this state.
 /// Pure admission: no allocations, queries, bindings or dispatch on the Original path.
 pub fn select(enabled: bool, current: Frame, preceding: Option<Frame>) -> Result<Action, Refusal> {
-    if !enabled {
-        return Ok(Action::Original);
+    Ok(
+        match select_covered(
+            enabled,
+            CoveredFrame::full(current),
+            preceding.map(CoveredFrame::full),
+        )? {
+            CoveredAction::Original => Action::Original,
+            CoveredAction::Active(plan) => Action::Active(Resolve {
+                current: plan.current.frame,
+                previous: plan.previous.map(|p| p.frame),
+                history: plan.history,
+            }),
+        },
+    )
+}
+/// Sealed active admission retains effective coverage with both current and
+/// actual preceding owner frames. Callers cannot retag a selected history.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoveredResolve {
+    current: CoveredFrame,
+    previous: Option<CoveredFrame>,
+    history: History,
+}
+impl CoveredResolve {
+    pub const fn current(self) -> CoveredFrame {
+        self.current
     }
-    let controls = current.validate()?;
-    if current.params.empty(controls) {
-        return Ok(Action::Original);
+    pub const fn previous(self) -> Option<CoveredFrame> {
+        self.previous
+    }
+    pub const fn history(self) -> History {
+        self.history
+    }
+    pub fn march_constants(self) -> Result<[u8; weather::CONSTANT_BYTES], Refusal> {
+        let current = self.current;
+        current
+            .frame
+            .params
+            .constants_with_coverage(current.frame.extent, current.coverage)
+    }
+    pub fn constants(self) -> Result<[u8; RESOLVE_BYTES], Refusal> {
+        // Only a sealed, validated current/prior selection can encode history.
+        encode_resolve(self.current.frame, self.previous.map(|p| p.frame))
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "fixed covered frame admission stays on stack; no per-frame heap allocation"
+)]
+pub enum CoveredAction {
+    Original,
+    Active(CoveredResolve),
+}
+/// Exactly the same native temporal rules, with the *actual effective* four
+/// weather controls on the current and preceding admitted volume. Zero/FTZ
+/// request is Original before optional world inputs or history are examined.
+pub fn select_covered(
+    enabled: bool,
+    current: CoveredFrame,
+    preceding: Option<CoveredFrame>,
+) -> Result<CoveredAction, Refusal> {
+    if !enabled || current.coverage.is_empty() {
+        return Ok(CoveredAction::Original);
+    }
+    let controls = current.frame.validate_with_coverage(current.coverage)?;
+    if current.frame.params.empty(controls) {
+        return Ok(CoveredAction::Original);
     }
     let reason = match preceding {
-        _ if current.cut => History::Cut,
+        _ if current.frame.cut => History::Cut,
         None => History::NoPrevious,
         Some(p) => history_reason(current, controls, p),
     };
-    Ok(Action::Active(Resolve {
+    Ok(CoveredAction::Active(CoveredResolve {
         current,
         previous: if reason == History::Reproject {
             preceding
@@ -179,34 +256,35 @@ pub fn select(enabled: bool, current: Frame, preceding: Option<Frame>) -> Result
         history: reason,
     }))
 }
-fn history_reason(c: Frame, controls: [f32; 4], p: Frame) -> History {
-    if p.generation != c.generation || p.extent != c.extent {
+fn history_reason(c: CoveredFrame, controls: [f32; 4], p: CoveredFrame) -> History {
+    let (c, p_frame) = (c.frame, p.frame);
+    if p_frame.generation != c.generation || p_frame.extent != c.extent {
         return History::Generation;
     }
-    if p.sequence.checked_add(1) != Some(c.sequence) {
+    if p_frame.sequence.checked_add(1) != Some(c.sequence) {
         return History::Sequence;
     }
-    let Ok(old_controls) = p.validate() else {
+    let Ok(old_controls) = p_frame.validate_with_coverage(p.coverage) else {
         return History::Settings;
     };
-    if p.params.empty(old_controls) {
+    if p_frame.params.empty(old_controls) {
         return History::Weather;
     }
-    let dt = c.params.cloud.time_seconds - p.params.cloud.time_seconds;
+    let dt = c.params.cloud.time_seconds - p_frame.params.cloud.time_seconds;
     if !(0. ..=0.25).contains(&dt) {
         return History::Clock;
     }
-    if length(sub(d(c.camera.origin), d(p.camera.origin))) > 40.
-        || dot(d(c.camera.forward), d(p.camera.forward)) < 0.98
-        || dot(d(c.camera.up), d(p.camera.up)) < 0.98
-        || c.camera.tan_half_fov != p.camera.tan_half_fov
+    if length(sub(d(c.camera.origin), d(p_frame.camera.origin))) > 40.
+        || dot(d(c.camera.forward), d(p_frame.camera.forward)) < 0.98
+        || dot(d(c.camera.up), d(p_frame.camera.up)) < 0.98
+        || c.camera.tan_half_fov != p_frame.camera.tan_half_fov
     {
         return History::Camera;
     }
     let mut same = c.params.cloud;
-    same.origin = p.params.cloud.origin;
-    same.time_seconds = p.params.cloud.time_seconds;
-    if same != p.params.cloud || c.quality != p.quality {
+    same.origin = p_frame.params.cloud.origin;
+    same.time_seconds = p_frame.params.cloud.time_seconds;
+    if same != p_frame.params.cloud || c.quality != p_frame.quality {
         return History::Settings;
     }
     // Compare the resolved continuous controls, not arbitrary enum transitions. A small blend
@@ -229,43 +307,44 @@ impl Resolve {
         if self.previous.is_some() && validated.history != History::Reproject {
             return Err(Refusal::InvalidSettings);
         }
-        let c = self.current;
-        let p = validated.previous.unwrap_or(c);
-        let dt = c.params.cloud.time_seconds - p.params.cloud.time_seconds;
-        let weight = if validated.previous.is_some() {
-            HISTORY_WEIGHT
-        } else {
-            0.
-        };
-        let row = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
-        let rows = [
-            row(c.camera.origin, 0.),
-            row(p.camera.origin, p.camera.tan_half_fov[0]),
-            row(p.camera.right, p.camera.tan_half_fov[1]),
-            row(p.camera.up, weight),
-            row(p.camera.forward, 0.),
-            [
-                c.params.cloud.wind[0] * dt,
-                0.,
-                c.params.cloud.wind[1] * dt,
-                0.,
-            ],
-        ];
-        let mut bytes = [0; RESOLVE_BYTES];
-        let words = bytes.as_chunks_mut::<4>().0;
-        for (dst, val) in words[..24].iter_mut().zip(rows.as_flattened()) {
-            *dst = val.to_le_bytes();
-        }
-        for (dst, val) in words[24..].iter_mut().zip([
-            c.extent[0],
-            c.extent[1],
-            u32::from(validated.previous.is_some()),
-            0,
-        ]) {
-            *dst = val.to_le_bytes();
-        }
-        Ok(bytes)
+        encode_resolve(self.current, validated.previous)
     }
+}
+fn encode_resolve(c: Frame, previous: Option<Frame>) -> Result<[u8; RESOLVE_BYTES], Refusal> {
+    let p = previous.unwrap_or(c);
+    let dt = c.params.cloud.time_seconds - p.params.cloud.time_seconds;
+    let weight = if previous.is_some() {
+        HISTORY_WEIGHT
+    } else {
+        0.
+    };
+    let row = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
+    let rows = [
+        row(c.camera.origin, 0.),
+        row(p.camera.origin, p.camera.tan_half_fov[0]),
+        row(p.camera.right, p.camera.tan_half_fov[1]),
+        row(p.camera.up, weight),
+        row(p.camera.forward, 0.),
+        [
+            c.params.cloud.wind[0] * dt,
+            0.,
+            c.params.cloud.wind[1] * dt,
+            0.,
+        ],
+    ];
+    let mut bytes = [0; RESOLVE_BYTES];
+    let words = bytes.as_chunks_mut::<4>().0;
+    for (dst, val) in words[..24].iter_mut().zip(rows.as_flattened()) {
+        *dst = val.to_le_bytes();
+    }
+    for (dst, val) in
+        words[24..]
+            .iter_mut()
+            .zip([c.extent[0], c.extent[1], u32::from(previous.is_some()), 0])
+    {
+        *dst = val.to_le_bytes();
+    }
+    Ok(bytes)
 }
 
 /// March oracle: independent f64 integration of optical depth and depth-weighted moment.
@@ -275,8 +354,16 @@ pub fn march_reference(
     ray: Ray,
     source: [f32; 4],
 ) -> Result<(Sample, [f64; 4]), Refusal> {
-    let sample = weather::reference(params, ray, source)?;
-    let controls = params.controls()?;
+    march_reference_with_coverage(params, weather::CoverageScale::FULL, ray, source)
+}
+pub fn march_reference_with_coverage(
+    params: weather::Parameters,
+    coverage: weather::CoverageScale,
+    ray: Ray,
+    source: [f32; 4],
+) -> Result<(Sample, [f64; 4]), Refusal> {
+    let sample = weather::reference_with_coverage(params, coverage, ray, source)?;
+    let controls = params.controls_with_coverage(coverage)?;
     if params.empty(controls) {
         return Ok((sample, [0., 0., 0., -1.]));
     }
@@ -359,7 +446,44 @@ pub fn resolve_reference(
     previous: Option<Layers<'_>>,
 ) -> Result<Resolved, Refusal> {
     plan.constants()?;
-    let c = plan.current;
+    resolve_reference_selected(
+        plan.current,
+        plan.previous,
+        pixel,
+        source,
+        rays,
+        fresh,
+        previous,
+    )
+}
+pub fn resolve_reference_covered(
+    plan: CoveredResolve,
+    pixel: [u32; 2],
+    source: [f32; 4],
+    rays: &[Ray],
+    fresh: Layers<'_>,
+    previous: Option<Layers<'_>>,
+) -> Result<Resolved, Refusal> {
+    plan.constants()?;
+    resolve_reference_selected(
+        plan.current.frame,
+        plan.previous.map(|p| p.frame),
+        pixel,
+        source,
+        rays,
+        fresh,
+        previous,
+    )
+}
+fn resolve_reference_selected(
+    c: Frame,
+    prior: Option<Frame>,
+    pixel: [u32; 2],
+    source: [f32; 4],
+    rays: &[Ray],
+    fresh: Layers<'_>,
+    previous: Option<Layers<'_>>,
+) -> Result<Resolved, Refusal> {
     let count = (c.extent[0] * c.extent[1]) as usize;
     if pixel[0] >= c.extent[0]
         || pixel[1] >= c.extent[1]
@@ -376,7 +500,7 @@ pub fn resolve_reference(
     }
     let st = fresh.scatter[idx].map(f64::from);
     let no = |reason| Ok(current_color(source, st, None, reason));
-    let Some(p) = plan.previous else {
+    let Some(p) = prior else {
         return no(0);
     };
     let old = previous.ok_or(Refusal::InvalidViews)?;

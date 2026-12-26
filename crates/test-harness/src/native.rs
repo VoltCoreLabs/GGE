@@ -1,5 +1,6 @@
 mod cloud_lab;
 mod debug;
+mod ipc_exposure;
 mod ipc_peer;
 mod preview;
 mod scene;
@@ -206,6 +207,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     }
     if options.ipc_owned {
         return ipc_peer::run(options);
+    }
+    if options.ipc_owned_exposure {
+        return ipc_exposure::run(options);
     }
     let destination = options
         .export_scene

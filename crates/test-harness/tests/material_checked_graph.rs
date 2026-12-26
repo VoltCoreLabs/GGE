@@ -618,6 +618,89 @@ fn constants(reverse: bool) -> [u8; MATERIAL_CONSTANT_BYTES] {
     }
     bytes
 }
+fn material_preset(enabled: bool) -> gge_presets::Preset {
+    let v2 = gge_presets::Preset::builtin(gge_presets::BuiltinProfile::Natural).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&v2.to_json().unwrap()).unwrap();
+    json["master_enabled"] = serde_json::json!(true);
+    json["effects"]["materials"]["enabled"] = serde_json::json!(enabled);
+    gge_presets::Preset::from_json(&serde_json::to_vec(&json).unwrap()).unwrap()
+}
+fn mapped_material(
+    planner: &mut gge_shader_pack::material::Planner,
+    preset: &gge_presets::Preset,
+    epoch: GraphEpoch,
+    submission: u64,
+    reverse: bool,
+    inputs: Option<[&Input; 8]>,
+) -> gge_shader_pack::material::Action {
+    use gge_shader_pack::{ao, material};
+    let n = NonZeroU64::new(submission).unwrap();
+    let stamp = ao::Stamp {
+        generation: NonZeroU64::new(epoch.resource_generation).unwrap(),
+        frame: n,
+        submission: n,
+    };
+    let geometry = ao::Frame {
+        stamp,
+        extent: [W, H],
+        space: ao::Space::OwnedForwardPerspectiveFixedAxes,
+        origin: [0.; 3],
+        clock_ns: submission * 20_000_000,
+        camera_cut: false,
+        projection: ao::Projection {
+            near: NEAR,
+            far: FAR,
+            tan_half_fov: TAN,
+        },
+        settings: ao::Settings {
+            radius_m: 1.,
+            angular_bias: 0.04,
+            strength: 1.,
+            quality: ao::Quality::Low,
+        },
+    };
+    let proofs = inputs.map(|inputs| {
+        let proven = |i: usize, role, format| material::Proven {
+            stamp,
+            role,
+            view: ao::View {
+                resource: NonZeroU64::new(id(&inputs[i].texture) as u64).unwrap(),
+                format,
+                extent: [W, H],
+                samples: 1,
+                mip: 0,
+                slice: 0,
+            },
+        };
+        use ao::Format::{DepthR32Float as D, Float4 as F};
+        use material::Role as R;
+        material::Inputs {
+            original: proven(0, R::Original, F),
+            depth: proven(1, R::Depth, D),
+            normal: proven(2, R::Normal, F),
+            material: proven(3, R::Material, F),
+            albedo: proven(4, R::Albedo, F),
+            old_direct: proven(5, R::OldDirect, F),
+            old_ambient: proven(6, R::OldAmbient, F),
+            skin: proven(7, R::Skin, F),
+        }
+    });
+    gge_test_harness::owned_surface_intent::materials(
+        planner,
+        preset,
+        material::Frame {
+            geometry,
+            strength: STRENGTH,
+            light: material::Light {
+                to_light: [0., 0., if reverse { 1. } else { -1. }],
+                direct: DIRECT_LIGHT,
+                ambient: AMBIENT_LIGHT,
+            },
+        },
+        proofs,
+    )
+    .unwrap()
+}
 fn close(actual: [f32; 4], expected: [f64; 4], tol: f64) {
     for (k, (a, b)) in actual.into_iter().zip(expected).enumerate() {
         assert!(
@@ -916,7 +999,16 @@ fn run_material_profile(profiled: bool) {
     assert_eq!(observations(&d, &c, &arena, ts), poison);
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (0, 0));
     assert_eq!(state(&c), before);
-    unsafe { controls.update(&c, epoch, 2, &constants(false)) }.unwrap();
+    use gge_shader_pack::material::{Action, Planner};
+    let requested = material_preset(true);
+    let mut planner = Planner::default();
+    let Action::Apply(forward_work) =
+        mapped_material(&mut planner, &requested, epoch, 2, false, Some(inputs))
+    else {
+        panic!("qualified active G10")
+    };
+    assert_eq!(forward_work.constants(), constants(false));
+    unsafe { controls.update(&c, epoch, 2, &forward_work.constants()) }.unwrap();
     let native3 = bindings(graph.plan(ON).unwrap(), epoch, 3, inputs, ts);
     assert!(matches!(
         unsafe { graph.execute_frame(ON, epoch, 3, Some(&arena), &native3) },
@@ -979,6 +1071,7 @@ fn run_material_profile(profiled: bool) {
     );
     let forward = observations(&d, &c, &arena, ts);
     check_observations(&forward, &chart, false);
+    planner.commit(forward_work).unwrap();
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (1, 0));
     assert_eq!(state(&c), before);
     assert_eq!(high(), high_before);
@@ -992,7 +1085,13 @@ fn run_material_profile(profiled: bool) {
         Err(GraphError::StaleMaterialControls(ON))
     ));
     assert_eq!(observations(&d, &c, &arena, ts), forward);
-    unsafe { controls.update(&c, epoch, 3, &constants(true)) }.unwrap();
+    let Action::Apply(reverse_work) =
+        mapped_material(&mut planner, &requested, epoch, 3, true, Some(inputs))
+    else {
+        panic!("qualified active G10")
+    };
+    assert_eq!(reverse_work.constants(), constants(true));
+    unsafe { controls.update(&c, epoch, 3, &reverse_work.constants()) }.unwrap();
     let witnessed = unsafe {
         native_profile_support::execute(
             &mut graph,
@@ -1010,6 +1109,7 @@ fn run_material_profile(profiled: bool) {
     assert_eq!(receipt.logical().submission(), 3);
     let reverse = observations(&d, &c, &arena, ts);
     check_observations(&reverse, &chart, true);
+    planner.commit(reverse_work).unwrap();
     assert_ne!(reverse[0], forward[0]);
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (2, 0));
     assert_eq!(state(&c), before);
@@ -1029,6 +1129,11 @@ fn run_material_profile(profiled: bool) {
         unsafe { graph.execute_frame(ON, epoch, 4, Some(&arena), &native4) },
         Err(GraphError::StaleMaterialControls(ON))
     ));
+    assert_eq!(
+        mapped_material(&mut planner, &material_preset(false), epoch, 4, false, None),
+        Action::Original
+    );
+    assert!(planner.committed().is_none());
     let off = bindings(graph.plan(OFF).unwrap(), epoch, 4, inputs, ts);
     let witnessed = unsafe {
         native_profile_support::execute(

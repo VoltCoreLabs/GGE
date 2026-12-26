@@ -79,3 +79,12 @@ raw component sum/alpha and malformed positive-conditioned direct source,
 strength blend, movement/resize/OFF/zero and actual owner/foreign/stale receipts.
 Native execution is pending Windows CI; WARP is software adapter, not physical
 timing/FPS or gameplay.
+
+The validated v2 `materials.enabled` and master flags only gate the existing
+owned material lighting planner. The v2 document contains no strength,
+roughness or skin control for this effect. The owner must independently
+supply current qualified geometry, material/skin class, source decomposition,
+lighting and strength. OFF or an effective zero owner strength is Original;
+there is no inferred character classification or game capability. The
+existing sealed active 80B wire, current native graph evidence and exact
+successful owner receipt remain required. The toggle alone is never an ACK.

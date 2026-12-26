@@ -19,12 +19,13 @@ mod surface_model;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "gge-test-harness [--warp] [--debug-layer] [--offscreen-only] [--export-scene <NEW_ABSOLUTE_DIRECTORY>]\ngge-test-harness --ipc-owned [--warp]\n--ipc-owned: explicit standalone owned offscreen D3D11 submission peer, no GTA access; Ctrl+C stops.\nOpt-in: write three RGBA8/sRGB PNGs under a trusted local parent with no concurrent changes. Requires a new directory; existing files are not overwritten.\ngge-test-harness --cloud-lab --cloud-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--warp] [--debug-layer] [--cloud-quality low|balanced|high] [--export-cloud <NEW_ABSOLUTE_DIRECTORY>]\nCloud lab: explicit synthetic sky/opaque rays; export writes 1800 captured 256x144 raw linear frames + PNG at scripted 30 Hz (about 1.1 GB raw); no GTA.\nDefault: Windows x64 hardware D3D11. --warp explicitly selects software. No silent fallback. Default also exercises a hidden owned HWND; --offscreen-only runs no window test.";
+const USAGE: &str = "gge-test-harness [--warp] [--debug-layer] [--offscreen-only] [--export-scene <NEW_ABSOLUTE_DIRECTORY>]\ngge-test-harness --ipc-owned [--warp]\ngge-test-harness --ipc-owned-exposure [--warp]\n--ipc-owned-exposure: standalone owned synthetic HDR Auto exposure, no HUD/game/display; Ctrl+C stops.\n--ipc-owned: explicit standalone owned offscreen D3D11 submission peer, no GTA access; Ctrl+C stops.\nOpt-in: write three RGBA8/sRGB PNGs under a trusted local parent with no concurrent changes. Requires a new directory; existing files are not overwritten.\ngge-test-harness --cloud-lab --cloud-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--warp] [--debug-layer] [--cloud-quality low|balanced|high] [--export-cloud <NEW_ABSOLUTE_DIRECTORY>]\nCloud lab: explicit synthetic sky/opaque rays; export writes 1800 captured 256x144 raw linear frames + PNG at scripted 30 Hz (about 1.1 GB raw); no GTA.\nDefault: Windows x64 hardware D3D11. --warp explicitly selects software. No silent fallback. Default also exercises a hidden owned HWND; --offscreen-only runs no window test.";
 
 #[derive(Default)]
 struct Options {
     warp: bool,
     ipc_owned: bool,
+    ipc_owned_exposure: bool,
     cloud_lab: bool,
     cloud_bundle: Option<std::path::PathBuf>,
     export_cloud: Option<std::path::PathBuf>,
@@ -41,6 +42,9 @@ fn entry() -> Result<(), String> {
         match arg.to_str() {
             Some("--warp") if !options.warp => options.warp = true,
             Some("--ipc-owned") if !options.ipc_owned => options.ipc_owned = true,
+            Some("--ipc-owned-exposure") if !options.ipc_owned_exposure => {
+                options.ipc_owned_exposure = true
+            }
             Some("--cloud-lab") if !options.cloud_lab => options.cloud_lab = true,
             Some("--cloud-bundle") if options.cloud_bundle.is_none() => {
                 options.cloud_bundle = Some(
@@ -84,6 +88,7 @@ fn entry() -> Result<(), String> {
     if options.cloud_lab {
         if options.cloud_bundle.is_none()
             || options.ipc_owned
+            || options.ipc_owned_exposure
             || options.offscreen_only
             || options.export_scene.is_some()
         {
@@ -96,6 +101,14 @@ fn entry() -> Result<(), String> {
         || options.cloud_quality.is_some()
     {
         return Err("cloud options require --cloud-lab".into());
+    }
+    if options.ipc_owned_exposure
+        && (options.ipc_owned
+            || options.debug
+            || options.offscreen_only
+            || options.export_scene.is_some())
+    {
+        return Err("--ipc-owned-exposure may be combined only with --warp".into());
     }
     if options.ipc_owned
         && (options.debug || options.offscreen_only || options.export_scene.is_some())

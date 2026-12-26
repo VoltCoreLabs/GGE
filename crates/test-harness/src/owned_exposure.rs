@@ -1,0 +1,792 @@
+//! Actual standalone owned G01 Auto exposure, not a game adapter. The private
+//! HDR source is synthetic, and there is no HUD, HWND, injection or physical
+//! timing. Fixed verified SM5 objects are prepared once (no runtime FXC).
+use gge_core::{execution_plan::*, frame_graph::*};
+use gge_gfx_d3d11::{graph_executor::*, resources::*};
+use gge_ipc::runtime::{FrameError, RuntimeOwner};
+use gge_presets::{
+    Preset,
+    owned_intent::{self, ExposureRefusal, ExposureRoute},
+};
+use std::{
+    marker::PhantomData,
+    num::NonZeroU64,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use windows::{
+    Win32::Graphics::{Direct3D11::*, Dxgi::Common::*},
+    core::{IUnknown, Interface},
+};
+
+pub const W: u32 = 17;
+pub const H: u32 = 19;
+pub const COUNT: usize = (W * H) as usize;
+const OFF: PlanId = PlanId(0);
+const COLD: PlanId = PlanId(1);
+const WARM: PlanId = PlanId(2);
+const HDR: Shape = Shape {
+    width: W,
+    height: H,
+    samples: 1,
+    format: Format::Rgba32Float,
+    domain: Domain::SceneLinearRec709,
+};
+const HIST: Shape = Shape {
+    width: 256,
+    height: 1,
+    samples: 1,
+    format: Format::R32Uint,
+    domain: Domain::LuminanceHistogram,
+};
+const METER: Shape = Shape {
+    width: 1,
+    height: 1,
+    samples: 1,
+    format: Format::Rgba32Float,
+    domain: Domain::ExposureMeter,
+};
+const SDR: Shape = Shape {
+    format: Format::Rgba8Unorm,
+    domain: Domain::DisplayEncodedSrgb,
+    ..HDR
+};
+const META: &[u8] = include_bytes!("../../../shaders/post/exposure-sm5/manifest.json");
+const HCS: &[u8] = include_bytes!("../../../shaders/post/exposure-sm5/exposure_histogram_cs.dxbc");
+const RESET: &[u8] = include_bytes!("../../../shaders/post/exposure-sm5/exposure_reset_cs.dxbc");
+const ADAPT: &[u8] = include_bytes!("../../../shaders/post/exposure-sm5/exposure_adapt_cs.dxbc");
+const PREVIEW: &[u8] =
+    include_bytes!("../../../shaders/post/exposure-sm5/exposure_preview_ps.dxbc");
+const COPY_META: &[u8] = include_bytes!("../../../shaders/post/reference-sm5/manifest.json");
+const VS: &[u8] = include_bytes!("../../../shaders/post/reference-sm5/fullscreen_vs.dxbc");
+const COPY: &[u8] = include_bytes!("../../../shaders/post/reference-sm5/copy_ps.dxbc");
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+pub enum Error {
+    ShaderPack,
+    MissingObject,
+    Native(i32),
+    Graph(GraphError),
+    Arena(ArenaError),
+    Plan,
+    Foreign,
+    Capacity,
+    InvalidConfig,
+    UnsupportedToneMapping,
+    Poisoned,
+    Receipt,
+    Protocol(gge_ipc::protocol::ProtocolError),
+}
+impl From<GraphError> for Error {
+    fn from(v: GraphError) -> Self {
+        Self::Graph(v)
+    }
+}
+impl From<ArenaError> for Error {
+    fn from(v: ArenaError) -> Self {
+        Self::Arena(v)
+    }
+}
+fn native<T>(result: windows::core::Result<T>) -> Result<T, Error> {
+    result.map_err(|e| Error::Native(e.code().0))
+}
+fn object<T>(value: Option<T>) -> Result<T, Error> {
+    value.ok_or(Error::MissingObject)
+}
+fn same<A: Interface, B: Interface>(a: &A, b: &B) -> Result<bool, Error> {
+    Ok(native(a.cast::<IUnknown>())?.as_raw() == native(b.cast::<IUnknown>())?.as_raw())
+}
+
+/// The exact synthetic HDR chart is shared with the existing separate-HUD test.
+pub fn source_pixels(frame: u64) -> [[f32; 4]; COUNT] {
+    let v = [0.18, 0.045, 0.72][(frame % 3) as usize];
+    std::array::from_fn(|i| [v, v, v, [1., 0.5, 0.25, 0.75][i % 4]])
+}
+
+/// Fixed verified device-owned shaders/constants, also used by the separately
+/// qualified HUD fixture. No context lease or per-frame shader creation.
+pub struct ExposureProgram {
+    hist: ID3D11ComputeShader,
+    reset: ID3D11ComputeShader,
+    adapt: ID3D11ComputeShader,
+    vs: ID3D11VertexShader,
+    preview: ID3D11PixelShader,
+    cb: [Option<ID3D11Buffer>; 1],
+    _thread: PhantomData<Rc<()>>,
+}
+impl ExposureProgram {
+    /// # Safety
+    /// The caller owns this live native device and stays on its owner thread.
+    pub unsafe fn prepare(device: &ID3D11Device) -> Result<Self, Error> {
+        gge_shader_pack::verify_exposure_slices(META, HCS, RESET, ADAPT, PREVIEW)
+            .map_err(|_| Error::ShaderPack)?;
+        gge_shader_pack::verify_fullscreen_slices(COPY_META, VS, COPY)
+            .map_err(|_| Error::ShaderPack)?;
+        let mut shaders = [None, None, None];
+        for (out, bytes) in shaders.iter_mut().zip([HCS, RESET, ADAPT]) {
+            native(unsafe {
+                device.CreateComputeShader(bytes, None::<&ID3D11ClassLinkage>, Some(out))
+            })?;
+        }
+        let [hist, reset, adapt] = shaders;
+        let (mut vs, mut preview) = (None, None);
+        native(unsafe {
+            device.CreateVertexShader(VS, None::<&ID3D11ClassLinkage>, Some(&mut vs))
+        })?;
+        native(unsafe {
+            device.CreatePixelShader(PREVIEW, None::<&ID3D11ClassLinkage>, Some(&mut preview))
+        })?;
+        // Exact already qualified fixed synthetic adaptation step, not wall
+        // clock, physical exposure settings, FPS or gameplay environment.
+        let constants = [0.18f32, -6., 6., 0., 0.25, 1., 0.25, 0.];
+        let mut cb = None;
+        native(unsafe {
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 32,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                Some(&D3D11_SUBRESOURCE_DATA {
+                    pSysMem: constants.as_ptr().cast(),
+                    ..Default::default()
+                }),
+                Some(&mut cb),
+            )
+        })?;
+        Ok(Self {
+            hist: object(hist)?,
+            reset: object(reset)?,
+            adapt: object(adapt)?,
+            vs: object(vs)?,
+            preview: object(preview)?,
+            cb: [Some(object(cb)?)],
+            _thread: PhantomData,
+        })
+    }
+    pub fn vertex_shader(&self) -> &ID3D11VertexShader {
+        &self.vs
+    }
+    /// Exactly the two validated three-pass plans. A separate HUD consumer may
+    /// extend its own checked plan, but cannot change these recipes or slots.
+    pub fn recipes(&self) -> [PassRecipe<'_>; 6] {
+        let hist = |plan| ComputeRecipe {
+            plan,
+            pass: PassId(10),
+            shader: &self.hist,
+            classes: &[],
+            constants: &[],
+            samplers: &[],
+            threads: [16, 16],
+        };
+        let resolve = |plan, pass, shader| ComputeRecipe {
+            plan,
+            pass: PassId(pass),
+            shader,
+            classes: &[],
+            constants: &self.cb,
+            samplers: &[],
+            threads: [1, 1],
+        };
+        let preview = |plan| GraphicsRecipe {
+            plan,
+            pass: PassId(30),
+            vertex: &self.vs,
+            vertex_classes: &[],
+            vertex_constants: &[],
+            vertex_samplers: &[],
+            vertex_reads: 0,
+            pixel: &self.preview,
+            pixel_classes: &[],
+            pixel_constants: &[],
+            pixel_samplers: &[],
+        };
+        [
+            PassRecipe::LuminanceHistogram(hist(COLD)),
+            PassRecipe::ExposureResolve(resolve(COLD, 20, &self.reset)),
+            PassRecipe::ExposurePreview(preview(COLD)),
+            PassRecipe::LuminanceHistogram(hist(WARM)),
+            PassRecipe::ExposureResolve(resolve(WARM, 21, &self.adapt)),
+            PassRecipe::ExposurePreview(preview(WARM)),
+        ]
+    }
+}
+const fn resource(id: u16, shape: Shape, storage: Storage) -> Resource {
+    Resource {
+        id: ResourceId(id),
+        shape,
+        storage,
+    }
+}
+const fn port(id: u16, shape: Shape) -> Port {
+    Port {
+        id: ResourceId(id),
+        expected: shape,
+    }
+}
+const DECL: [Resource; 5] = [
+    resource(0, HDR, Storage::Input { backing: 10 }),
+    resource(1, HIST, Storage::Retained),
+    resource(2, METER, Storage::PreviousHistory { backing: 12 }),
+    resource(3, METER, Storage::NextHistory),
+    resource(4, SDR, Storage::Retained),
+];
+const HISTORY: [HistoryLink; 1] = [HistoryLink {
+    key: HistoryKey(1),
+    previous: ResourceId(2),
+    next: ResourceId(3),
+}];
+fn plan(which: PlanId) -> Result<CheckedExecutionPlan, Error> {
+    let v = |id| Variant::new(id).unwrap();
+    let active = Variants::only(v(1)).union(Variants::only(v(2)));
+    let passes = [
+        Pass {
+            id: PassId(10),
+            name: "owned HDR histogram",
+            reads: &[port(0, HDR)],
+            writes: &[port(1, HIST)],
+            after: &[],
+            variants: active,
+        },
+        Pass {
+            id: PassId(20),
+            name: "owned cold exposure",
+            reads: &[port(1, HIST)],
+            writes: &[port(3, METER)],
+            after: &[],
+            variants: Variants::only(v(1)),
+        },
+        Pass {
+            id: PassId(21),
+            name: "owned warm exposure",
+            reads: &[port(1, HIST), port(2, METER)],
+            writes: &[port(3, METER)],
+            after: &[],
+            variants: Variants::only(v(2)),
+        },
+        Pass {
+            id: PassId(30),
+            name: "owned display preview no HUD",
+            reads: &[port(0, HDR), port(3, METER)],
+            writes: &[port(4, SDR)],
+            after: &[],
+            variants: active,
+        },
+    ];
+    let (mode, exports): (Mode, &[ResourceId]) = if which == OFF {
+        (
+            Mode::Bypass {
+                original: ResourceId(0),
+            },
+            &[ResourceId(0)],
+        )
+    } else {
+        (Mode::Execute, &[ResourceId(4)])
+    };
+    let compiled = compile(&DECL, &passes, exports, v(which.0)).map_err(|_| Error::Plan)?;
+    CheckedExecutionPlan::new(
+        which,
+        mode,
+        PlanSpec {
+            resources: &DECL,
+            passes: &passes,
+            exports,
+            history: &HISTORY,
+            variant: v(which.0),
+        },
+        &compiled,
+    )
+    .map_err(|_| Error::Plan)
+}
+fn texture(
+    device: &ID3D11Device,
+    format: DXGI_FORMAT,
+    bind: u32,
+) -> Result<ID3D11Texture2D, Error> {
+    let mut t = None;
+    native(unsafe {
+        device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: W,
+                Height: H,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: bind,
+                ..Default::default()
+            },
+            None,
+            Some(&mut t),
+        )
+    })?;
+    object(t)
+}
+
+/// One private device generation of the no-HUD owner. The arena, source and
+/// two explicit same-format consumers are independent native allocations.
+pub struct Setup {
+    device: ID3D11Device,
+    epoch: GraphEpoch,
+    arena: OwnedResources,
+    tickets: [Ticket; 4],
+    source: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+    hdr: ID3D11Texture2D,
+    sdr: ID3D11Texture2D,
+    program: ExposureProgram,
+}
+impl Setup {
+    /// # Safety
+    /// Explicit live owned device on its owner thread, no foreign/GTA resources.
+    pub unsafe fn new(device: &ID3D11Device, device_generation: u64) -> Result<Self, Error> {
+        let owner = NEXT_OWNER
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Capacity)?;
+        if device_generation == 0 {
+            return Err(Error::Foreign);
+        }
+        let mut arena =
+            unsafe { OwnedResources::new(device, NonZeroU64::new(1_000_000).unwrap()) }?;
+        let meter = ResourceDesc::Texture {
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba32Float,
+            role: TextureRole::Storage,
+        };
+        let color = ResourceDesc::Texture {
+            width: W,
+            height: H,
+            format: TextureFormat::Rgba8Unorm,
+            role: TextureRole::Color,
+        };
+        let Configured::Allocated(set) =
+            arena.configure(&[ResourceDesc::LuminanceHistogram, meter, meter, color])?
+        else {
+            return Err(Error::Plan);
+        };
+        let tickets = [
+            arena.ticket(set, 0)?,
+            arena.ticket(set, 1)?,
+            arena.ticket(set, 2)?,
+            arena.ticket(set, 3)?,
+        ];
+        let epoch = GraphEpoch {
+            device_owner: owner,
+            device_generation,
+            resource_generation: set.generation(),
+        };
+        let source = texture(
+            device,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        )?;
+        let mut srv = None;
+        native(unsafe { device.CreateShaderResourceView(&source, None, Some(&mut srv)) })?;
+        let hdr = texture(device, DXGI_FORMAT_R32G32B32A32_FLOAT, 0)?;
+        let sdr = texture(device, DXGI_FORMAT_R8G8B8A8_UNORM, 0)?;
+        if same(&source, &hdr)? || same(&source, &sdr)? || same(&hdr, &sdr)? {
+            return Err(Error::Foreign);
+        }
+        Ok(Self {
+            device: device.clone(),
+            epoch,
+            arena,
+            tickets,
+            source,
+            srv: object(srv)?,
+            hdr,
+            sdr,
+            program: unsafe { ExposureProgram::prepare(device) }?,
+        })
+    }
+    /// Borrow the complete private setup, including both meter history
+    /// backings, exclusively for the whole Lab lifetime. A second live Lab
+    /// cannot overwrite committed physical history between submissions.
+    /// A later reattach starts with a new checked graph and cold history.
+    /// # Safety
+    /// Exclusive serialized immediate context on the same owned device; no
+    /// context-alias mutation during a graph/consumer callback and no other
+    /// use of the private source/arena/consumers for this Lab's entire lifetime.
+    pub unsafe fn attach<'a>(
+        &'a mut self,
+        context: &'a ID3D11DeviceContext,
+    ) -> Result<Lab<'a>, Error> {
+        if !same(&self.device, &native(unsafe { context.GetDevice() })?)? {
+            return Err(Error::Foreign);
+        }
+        let graph = unsafe {
+            GraphExecutor::attach_mixed(
+                context,
+                self.epoch,
+                vec![plan(OFF)?, plan(COLD)?, plan(WARM)?],
+                &self.program.recipes(),
+            )
+        }?;
+        Ok(Lab {
+            setup: self,
+            context,
+            graph,
+            last_meter: None,
+            last: None,
+            session: None,
+            runtime_session: None,
+            poisoned: false,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Original,
+    Cold,
+    Warm,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Submission {
+    frame: u64,
+    kind: Kind,
+    revision: u64,
+}
+impl Submission {
+    pub fn frame(self) -> u64 {
+        self.frame
+    }
+    pub fn kind(self) -> Kind {
+        self.kind
+    }
+    pub fn revision(self) -> u64 {
+        self.revision
+    }
+}
+/// The bound private consumer for the latest actually accepted native frame.
+/// Bytes are a diagnostic readback only, not a game/display or timing ACK.
+pub struct Capture {
+    receipt: Submission,
+    bytes: Vec<u8>,
+}
+impl Capture {
+    pub fn receipt(&self) -> Submission {
+        self.receipt
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+pub struct Lab<'a> {
+    setup: &'a Setup,
+    context: &'a ID3D11DeviceContext,
+    graph: GraphExecutor<'a>,
+    last_meter: Option<usize>,
+    last: Option<Submission>,
+    session: Option<SessionTicket>,
+    runtime_session: Option<gge_ipc::protocol::SessionId>,
+    poisoned: bool,
+}
+impl Error {
+    pub fn is_request_refusal(&self) -> bool {
+        matches!(self, Self::InvalidConfig | Self::UnsupportedToneMapping)
+    }
+}
+impl Lab<'_> {
+    pub fn counts(&self) -> (u64, u64) {
+        (self.graph.issued_dispatches(), self.graph.issued_draws())
+    }
+    pub fn latest(&self) -> Option<Submission> {
+        self.last
+    }
+    /// A real typed runtime callback. Only known gate refusals may leave the
+    /// prior owner usable; any attempted native/consumer failure poisons it.
+    pub fn submit_frame(&mut self, runtime: &mut RuntimeOwner) -> Result<Submission, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if self
+            .runtime_session
+            .is_some_and(|id| id != runtime.session())
+            || runtime.submitted_frames() != self.last.map_or(0, |r| r.frame)
+        {
+            return Err(Error::Foreign);
+        }
+        let frame = runtime
+            .submitted_frames()
+            .checked_add(1)
+            .ok_or(Error::Capacity)?;
+        let mut submitted = None;
+        let result = runtime.submit_frame(|p| {
+            submitted = Some(self.render(frame, p)?);
+            Ok(())
+        });
+        if let Err(why) = result {
+            let err = match why {
+                FrameError::Submit(e) => e,
+                FrameError::Capacity => Error::Capacity,
+                FrameError::Protocol(e) => Error::Protocol(e),
+            };
+            if !err.is_request_refusal() {
+                self.poisoned = true;
+            }
+            return Err(err);
+        }
+        if runtime.submitted_frames() != frame {
+            self.poisoned = true;
+            return Err(Error::Receipt);
+        }
+        let receipt = Submission {
+            frame,
+            kind: submitted.ok_or(Error::Receipt)?,
+            revision: runtime.revision(),
+        };
+        self.runtime_session = Some(runtime.session());
+        self.last = Some(receipt);
+        Ok(receipt)
+    }
+    fn render(&mut self, frame: u64, preset: &Preset) -> Result<Kind, Error> {
+        let kind = match owned_intent::auto_exposure(preset) {
+            Ok(ExposureRoute::Original) => Kind::Original,
+            Ok(ExposureRoute::Auto) => {
+                if self.last_meter.is_some() {
+                    Kind::Warm
+                } else {
+                    Kind::Cold
+                }
+            }
+            Err(ExposureRefusal::Schema) => return Err(Error::InvalidConfig),
+            Err(ExposureRefusal::UnsupportedToneMapping) => {
+                return Err(Error::UnsupportedToneMapping);
+            }
+        };
+        let (which, prior, next) = match kind {
+            Kind::Original => (OFF, 2, 1),
+            Kind::Cold => (COLD, 2, 1),
+            Kind::Warm => {
+                let old = self.last_meter.ok_or(Error::Receipt)?;
+                (WARM, old, if old == 1 { 2 } else { 1 })
+            }
+        };
+        self.poisoned = true;
+        let before = self.counts();
+        let s = self.setup;
+        // Actual finite private HDR source, exact alpha chart. This writes the
+        // current source only, not optional effects or readback staging.
+        let image = source_pixels(frame);
+        unsafe {
+            self.context
+                .UpdateSubresource(&s.source, 0, None, image.as_ptr().cast(), W * 16, 0);
+        }
+        let source = NativeBinding {
+            id: ResourceId(0),
+            declared_backing: Some(10),
+            source: Source::Input {
+                texture: &s.source,
+                srv: &s.srv,
+                producer_epoch: s.epoch,
+                producer_submission: frame,
+            },
+        };
+        let mut bindings = [source; 5];
+        let planned = self.graph.plan(which).ok_or(Error::Plan)?.resources();
+        let count = planned.len();
+        for (i, p) in planned.iter().enumerate() {
+            let id = p.resource.id;
+            let (index, backing) = match id.0 {
+                0 => {
+                    bindings[i] = source;
+                    continue;
+                }
+                1 => (0, None),
+                2 => (prior, Some(12)),
+                3 => (next, None),
+                4 => (3, None),
+                _ => return Err(Error::Plan),
+            };
+            bindings[i] = NativeBinding {
+                id,
+                declared_backing: backing,
+                source: Source::Arena {
+                    ticket: s.tickets[index],
+                },
+            };
+        }
+        let bypass = kind == Kind::Original;
+        let (expected, consumer) = if bypass {
+            (&s.source, &s.hdr)
+        } else {
+            let NativeView::Texture { texture, .. } = s.arena.view(s.tickets[3])?.native else {
+                return Err(Error::Plan);
+            };
+            (texture, &s.sdr)
+        };
+        let owner = {
+            let receipt = unsafe {
+                self.graph.execute_frame(
+                    which,
+                    s.epoch,
+                    frame,
+                    (!bypass).then_some(&s.arena),
+                    &bindings[..count],
+                )
+            }?;
+            let logical = receipt.logical();
+            if (
+                logical.epoch(),
+                logical.plan(),
+                logical.submission(),
+                logical.bypass(),
+            ) != (s.epoch, which, frame, bypass)
+                || self.session.is_some_and(|old| old != logical.session())
+                || receipt.exports().len() != 1
+            {
+                return Err(Error::Receipt);
+            }
+            let export = receipt.exports().next().ok_or(Error::Receipt)?;
+            if export.receipt().submission() != frame
+                || export.receipt().origin()
+                    != if bypass {
+                        ExportOrigin::OriginalInput
+                    } else {
+                        ExportOrigin::DeclaredWrite
+                    }
+                || !same(export.texture(), expected)?
+                || same(export.texture(), consumer)?
+                || !same(
+                    &native(unsafe { export.srv().GetResource() })?,
+                    export.texture(),
+                )?
+            {
+                return Err(Error::Receipt);
+            }
+            let (mut output, mut target) = (
+                D3D11_TEXTURE2D_DESC::default(),
+                D3D11_TEXTURE2D_DESC::default(),
+            );
+            unsafe {
+                export.texture().GetDesc(&mut output);
+                consumer.GetDesc(&mut target);
+            }
+            let shape = |d: D3D11_TEXTURE2D_DESC| {
+                (
+                    d.Width,
+                    d.Height,
+                    d.MipLevels,
+                    d.ArraySize,
+                    d.Format,
+                    d.SampleDesc.Count,
+                    d.SampleDesc.Quality,
+                )
+            };
+            let format = if bypass {
+                DXGI_FORMAT_R32G32B32A32_FLOAT
+            } else {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            };
+            if shape(output) != shape(target) || shape(output) != (W, H, 1, 1, format, 1, 0) {
+                return Err(Error::Receipt);
+            }
+            // Actual consumer publication. No blocking readback/fake FPS or
+            // GPU-completion claim in the rendering callback.
+            unsafe {
+                self.context.CopyResource(consumer, export.texture());
+                self.context.Flush();
+            }
+            native(unsafe { s.device.GetDeviceRemovedReason() })?;
+            logical.session()
+        };
+        let want = if bypass {
+            before
+        } else {
+            (
+                before.0.checked_add(2).ok_or(Error::Capacity)?,
+                before.1.checked_add(1).ok_or(Error::Capacity)?,
+            )
+        };
+        if self.counts() != want {
+            return Err(Error::Receipt);
+        }
+        self.session = Some(owner);
+        self.last_meter = (!bypass).then_some(next);
+        self.poisoned = false;
+        Ok(kind)
+    }
+    /// Explicit diagnostic readback of the latest accepted owned consumer. It
+    /// may block and allocate staging; never called by the live frame loop.
+    pub fn readback(&self) -> Result<Capture, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let receipt = self.last.ok_or(Error::Receipt)?;
+        let source = if receipt.kind == Kind::Original {
+            &self.setup.hdr
+        } else {
+            &self.setup.sdr
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            source.GetDesc(&mut desc);
+        }
+        let bytes_per_pixel = if receipt.kind == Kind::Original {
+            16
+        } else {
+            4
+        };
+        let mut staging = None;
+        native(unsafe {
+            self.setup.device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                    ..desc
+                },
+                None,
+                Some(&mut staging),
+            )
+        })?;
+        let staging = object(staging)?;
+        unsafe {
+            self.context.CopyResource(&staging, source);
+        }
+        struct Mapped<'a> {
+            context: &'a ID3D11DeviceContext,
+            texture: &'a ID3D11Texture2D,
+        }
+        impl Drop for Mapped<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    self.context.Unmap(self.texture, 0);
+                }
+            }
+        }
+        let mut data = D3D11_MAPPED_SUBRESOURCE::default();
+        native(unsafe {
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut data))
+        })?;
+        let _mapped = Mapped {
+            context: self.context,
+            texture: &staging,
+        };
+        let row = W as usize * bytes_per_pixel;
+        if data.pData.is_null() || (data.RowPitch as usize) < row {
+            return Err(Error::Receipt);
+        }
+        let mut bytes = Vec::with_capacity(row * H as usize);
+        for y in 0..H as usize {
+            let offset = y
+                .checked_mul(data.RowPitch as usize)
+                .ok_or(Error::Capacity)?;
+            let range =
+                unsafe { std::slice::from_raw_parts(data.pData.cast::<u8>().add(offset), row) };
+            bytes.extend_from_slice(range);
+        }
+        native(unsafe { self.setup.device.GetDeviceRemovedReason() })?;
+        Ok(Capture { receipt, bytes })
+    }
+}

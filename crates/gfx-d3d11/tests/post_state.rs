@@ -1,5 +1,5 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
-use gge_gfx_d3d11::post_state::{PostError, PostScope, Source};
+use gge_gfx_d3d11::post_state::{PostError, PostScope, PreparedPost, Source};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use windows::{
     Win32::{
@@ -356,8 +356,10 @@ fn qualify(hw: bool, level: D3D_FEATURE_LEVEL, debug: bool) {
             [ident(Some(&second)), ident(Some(&first))]
         );
         assert_eq!(original.viewports.len(), 2);
-        let mut scope = PostScope::attach(&c).unwrap();
-        scope
+        let program = PreparedPost::new(&d).unwrap();
+        let scope = || PostScope::attach_prepared(&c, &program).unwrap();
+        PostScope::attach(&c)
+            .unwrap()
             .with_post(Source::VerifiedOwnedLinear, &inview, &output, |op| {
                 op.draw()
             })
@@ -367,7 +369,7 @@ fn qualify(hw: bool, level: D3D_FEATURE_LEVEL, debug: bool) {
             pixels(&d, &c, &out),
             [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 0, 0, 0, 64]
         );
-        let early = scope
+        let early = scope()
             .with_post(Source::VerifiedOwnedLinear, &inview, &output, |_| {
                 Err::<(), _>("intentional early error")
             })
@@ -376,34 +378,24 @@ fn qualify(hw: bool, level: D3D_FEATURE_LEVEL, debug: bool) {
         assert_eq!(snapshot(&c), original);
         assert!(
             catch_unwind(AssertUnwindSafe(|| {
-                let _ = scope.with_post(Source::VerifiedOwnedLinear, &inview, &output, |_| {
+                let _ = scope().with_post(Source::VerifiedOwnedLinear, &inview, &output, |_| {
                     panic!("intentional callback unwind")
                 });
             }))
             .is_err()
         );
         assert_eq!(snapshot(&c), original);
-        let refused = |scope: &mut PostScope<'_>,
-                       src: Source,
-                       a: &ID3D11ShaderResourceView,
-                       b: &ID3D11RenderTargetView,
-                       expected| {
-            let before = snapshot(&c);
-            assert_eq!(
-                scope.with_post(src, a, b, |_| panic!("callback on refusal")),
-                Err::<(), _>(expected)
-            );
-            assert_eq!(snapshot(&c), before);
-        };
+        let refused =
+            |src: Source, a: &ID3D11ShaderResourceView, b: &ID3D11RenderTargetView, expected| {
+                let before = snapshot(&c);
+                assert_eq!(
+                    scope().with_post(src, a, b, |_| panic!("callback on refusal")),
+                    Err::<(), _>(expected)
+                );
+                assert_eq!(snapshot(&c), before);
+            };
+        refused(Source::Unknown, &inview, &output, PostError::UnknownSource);
         refused(
-            &mut scope,
-            Source::Unknown,
-            &inview,
-            &output,
-            PostError::UnknownSource,
-        );
-        refused(
-            &mut scope,
             Source::VerifiedOwnedLinear,
             &srv(&d, &out),
             &output,
@@ -415,15 +407,17 @@ fn qualify(hw: bool, level: D3D_FEATURE_LEVEL, debug: bool) {
             D3D11_BIND_RENDER_TARGET.0 as u32,
         );
         refused(
-            &mut scope,
             Source::VerifiedOwnedLinear,
             &inview,
             &rtv(&d, &aux),
             PostError::OutputBinding,
         );
-        let (foreign, _) = dev(false, D3D_FEATURE_LEVEL_11_0, false);
+        let (foreign, foreign_context) = dev(false, D3D_FEATURE_LEVEL_11_0, false);
+        assert!(matches!(
+            PostScope::attach_prepared(&foreign_context, &program),
+            Err(PostError::ForeignDevice)
+        ));
         refused(
-            &mut scope,
             Source::VerifiedOwnedLinear,
             &srv(
                 &foreign,
@@ -434,7 +428,6 @@ fn qualify(hw: bool, level: D3D_FEATURE_LEVEL, debug: bool) {
         );
         c.OMSetBlendState(None, None, 0x5555_5555);
         refused(
-            &mut scope,
             Source::VerifiedOwnedLinear,
             &inview,
             &output,
@@ -460,7 +453,6 @@ fn qualify(hw: bool, level: D3D_FEATURE_LEVEL, debug: bool) {
         c.CSGetUnorderedAccessViews(slot, Some(&mut seen));
         assert_eq!(ident(seen[0].as_ref()), ident(uv.as_ref()));
         refused(
-            &mut scope,
             Source::VerifiedOwnedLinear,
             &inview,
             &output,
@@ -482,7 +474,6 @@ fn qualify(hw: bool, level: D3D_FEATURE_LEVEL, debug: bool) {
         c.OMGetRenderTargetsAndUnorderedAccessViews(None, None, 1, Some(&mut seen));
         assert_eq!(ident(seen[0].as_ref()), ident(uv.as_ref()));
         refused(
-            &mut scope,
             Source::VerifiedOwnedLinear,
             &inview,
             &output,
@@ -507,7 +498,7 @@ fn qualify(hw: bool, level: D3D_FEATURE_LEVEL, debug: bool) {
         let bare = snapshot(&c);
         assert_eq!(bare.vs, 0);
         assert!(bare.viewports.is_empty());
-        scope
+        scope()
             .with_post(Source::VerifiedOwnedLinear, &inview, &output, |op| {
                 op.draw()
             })
@@ -578,9 +569,10 @@ fn private_output_requires_empty_om_and_restores_on_draw_and_unwind() {
         }]));
         c.OMSetRenderTargets(Some(&[Some(other)]), None::<&ID3D11DepthStencilView>);
         let occupied = snapshot(&c);
-        let mut scope = PostScope::attach(&c).unwrap();
+        let program = PreparedPost::new(&d).unwrap();
+        let scope = || PostScope::attach_prepared(&c, &program).unwrap();
         let rejected =
-            scope.with_private_output(Source::VerifiedOwnedLinear, &input, &output, |_| {
+            scope().with_private_output(Source::VerifiedOwnedLinear, &input, &output, |_| {
                 panic!("draw on refusal")
             });
         assert_eq!(rejected, Err::<(), _>(PostError::OutputBinding));
@@ -593,10 +585,12 @@ fn private_output_requires_empty_om_and_restores_on_draw_and_unwind() {
         let empty = snapshot(&c);
         assert!(
             catch_unwind(AssertUnwindSafe(|| {
-                let _ =
-                    scope.with_private_output(Source::VerifiedOwnedLinear, &input, &output, |_| {
-                        panic!("unwind")
-                    });
+                let _ = scope().with_private_output(
+                    Source::VerifiedOwnedLinear,
+                    &input,
+                    &output,
+                    |_| panic!("unwind"),
+                );
             }))
             .is_err()
         );
@@ -605,7 +599,7 @@ fn private_output_requires_empty_om_and_restores_on_draw_and_unwind() {
             pixels(&d, &c, &out),
             [255, 0, 255, 255].repeat(4).as_slice()
         );
-        scope
+        scope()
             .with_private_output(Source::VerifiedOwnedLinear, &input, &output, |op| op.draw())
             .unwrap();
         assert_eq!(snapshot(&c), empty);
@@ -645,7 +639,8 @@ fn private_output_refuses_om_uav_slot_zero_without_touching_binding() {
             .unwrap();
         let uav = uav.expect("fixture UAV");
         let uavs = [Some(uav.clone())];
-        let mut scope = PostScope::attach(&c).unwrap();
+        let program = PreparedPost::new(&d).unwrap();
+        let scope = || PostScope::attach_prepared(&c, &program).unwrap();
         // Unlike the prebound fixture, there is no RTV or DSV, so OM UAV 0 is legal.
         c.OMSetRenderTargetsAndUnorderedAccessViews(
             None,
@@ -665,7 +660,7 @@ fn private_output_refuses_om_uav_slot_zero_without_touching_binding() {
         assert_eq!(before.output, 0);
         assert_eq!(bound_uav0(), expected, "fixture did not bind OM UAV 0");
         let rejected =
-            scope.with_private_output(Source::VerifiedOwnedLinear, &input, &output, |_| {
+            scope().with_private_output(Source::VerifiedOwnedLinear, &input, &output, |_| {
                 panic!("private draw attempted with occupied OM UAV 0")
             });
         assert_eq!(rejected, Err::<(), _>(PostError::UnqualifiedStages));
@@ -687,7 +682,8 @@ fn private_output_refuses_the_actual_high_srv_alias_in_every_shader_stage() {
     let destination = tex(&d, DXGI_FORMAT_R8G8B8A8_UNORM, bind);
     let output = rtv(&d, &destination);
     let alias = srv(&d, &destination);
-    let mut scope = unsafe { PostScope::attach(&c) }.unwrap();
+    let program = unsafe { PreparedPost::new(&d) }.unwrap();
+    let scope = || unsafe { PostScope::attach_prepared(&c, &program) }.unwrap();
     // SAFETY: single owned WARP context, exact actual texture views. The guard must
     // refuse this deliberate current-binding hazard before changing any binding.
     unsafe {
@@ -701,7 +697,7 @@ fn private_output_refuses_the_actual_high_srv_alias_in_every_shader_stage() {
                 c.$get(127, Some(&mut before));
                 assert_eq!(ident(before[0].as_ref()), ident(Some(&alias)));
                 assert_eq!(
-                    scope.with_private_output(
+                    scope().with_private_output(
                         Source::VerifiedOwnedLinear,
                         &input,
                         &output,

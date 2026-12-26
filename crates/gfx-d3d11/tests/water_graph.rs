@@ -398,6 +398,13 @@ fn controls(water: f32, wetness: f32, steps: u32) -> [u8; WATER_CONSTANT_BYTES] 
     }
     out
 }
+fn water_preset(enabled: bool) -> gge_presets::Preset {
+    let v2 = gge_presets::Preset::builtin(gge_presets::BuiltinProfile::Natural).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&v2.to_json().unwrap()).unwrap();
+    json["master_enabled"] = serde_json::json!(true);
+    json["effects"]["water_wetness"]["enabled"] = serde_json::json!(enabled);
+    gge_presets::Preset::from_json(&serde_json::to_vec(&json).unwrap()).unwrap()
+}
 fn identity<T: Interface>(v: &T) -> usize {
     v.cast::<IUnknown>().unwrap().as_raw() as usize
 }
@@ -754,6 +761,94 @@ impl Sources {
             epoch,
             submission,
         }
+    }
+    fn mapped_water(
+        &self,
+        planner: &mut gge_shader_pack::water::Planner,
+        preset: &gge_presets::Preset,
+        water_strength: f32,
+        weather: gge_shader_pack::weather_light::Weather,
+        quality: gge_shader_pack::water::Quality,
+        cut: bool,
+    ) -> gge_shader_pack::water::Action {
+        use gge_shader_pack::{ao, water, weather_light as wl};
+        let n = NonZeroU64::new(self.submission).unwrap();
+        let stamp = ao::Stamp {
+            generation: NonZeroU64::new(self.epoch.resource_generation).unwrap(),
+            frame: n,
+            submission: n,
+        };
+        let geometry = ao::Frame {
+            stamp,
+            extent: EXTENT,
+            space: ao::Space::OwnedForwardPerspectiveFixedAxes,
+            origin: [0.; 3],
+            clock_ns: self.submission * 20_000_000,
+            camera_cut: cut,
+            projection: ao::Projection {
+                near: NEAR,
+                far: FAR,
+                tan_half_fov: TAN,
+            },
+            settings: ao::Settings {
+                radius_m: 1.,
+                angular_bias: 0.04,
+                strength: 1.,
+                quality: ao::Quality::Low,
+            },
+        };
+        // Fixed authored pre-solar noon light. Its independently expected
+        // effective shader wire is SUN; neither is selected from a preset.
+        let solar_ns = 12 * 3600 * wl::SECOND_NS;
+        const OWNER_RADIANCE: [f32; 3] = [1.8518518, 1.4705882, 1.0869565];
+        let frame = water::Frame {
+            weather: wl::Frame {
+                geometry,
+                solar_ns,
+                target: Some(weather),
+                duration_ns: wl::SECOND_NS,
+            },
+            settings: water::Settings {
+                water_strength,
+                wetness_strength: 1.,
+                max_distance: MAX_DISTANCE,
+                thickness: THICKNESS,
+                absorption: ABSORPTION,
+                quality,
+            },
+            light: water::Light {
+                to_sun: SUN_DIRECTION,
+                radiance: OWNER_RADIANCE,
+            },
+        };
+        let enabled = gge_presets::owned_intent::water_wetness_requested(preset).unwrap();
+        let proofs = enabled.then(|| {
+            let proven = |i: usize, role, format| water::Proven {
+                stamp,
+                role,
+                view: ao::View {
+                    resource: NonZeroU64::new(identity(&self.inputs[i].texture) as u64).unwrap(),
+                    format,
+                    extent: EXTENT,
+                    samples: 1,
+                    mip: 0,
+                    slice: 0,
+                },
+            };
+            use ao::Format::{DepthR32Float as D, Float4 as F};
+            use water::Role as R;
+            water::Inputs {
+                original: proven(0, R::Original, F),
+                surface_depth: proven(1, R::SurfaceDepth, D),
+                surface_normal: proven(2, R::SurfaceNormal, F),
+                material: proven(3, R::Material, F),
+                diffuse: proven(4, R::Diffuse, F),
+                background_depth: proven(5, R::BackgroundDepth, D),
+                background_normal: proven(6, R::BackgroundNormal, F),
+                background_color: proven(7, R::BackgroundColor, F),
+            }
+        });
+        planner.plan(enabled, frame, proofs).unwrap()
     }
     fn input(&self, id: usize) -> NativeBinding<'_> {
         let v = &self.inputs[id];
@@ -1418,11 +1513,28 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     assert_eq!(observed(&d, &c, &arena, set), poison);
     assert_eq!(snapshot(&c), state);
     assert_eq!(graph.issued_dispatches(), 0);
-    unsafe {
-        control.update(&c, ep, 2, &controls(1., 0.75, 16)).unwrap();
-    }
+    use gge_shader_pack::{
+        water::{Action, Planner, Quality},
+        weather_light::Weather,
+    };
+    let requested = water_preset(true);
+    let mut planner = Planner::default();
     let src = Sources::new(&d, ep, 2);
     src.verify(&d, &c);
+    let Action::Apply(w16) = src.mapped_water(
+        &mut planner,
+        &requested,
+        1.,
+        Weather::Rain,
+        Quality::Low,
+        false,
+    ) else {
+        panic!("qualified active G09")
+    };
+    assert_eq!(w16.constants(), controls(1., 0.75, 16));
+    unsafe {
+        control.update(&c, ep, 2, &w16.constants()).unwrap();
+    }
     let rows = src.bindings(&arena, set);
     let mut alias = rows.clone();
     alias[5].source = alias[1].source;
@@ -1475,6 +1587,7 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     assert_ne!(identity(export.texture()), identity(&src.inputs[0].texture));
     let out16 = observed(&d, &c, &arena, set);
     let counts16 = oracle(&src.values, &out16, 1., 0.75, 16);
+    planner.commit(w16).unwrap();
     src.verify(&d, &c);
     assert_eq!(snapshot(&c), state);
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (1, 0));
@@ -1494,8 +1607,19 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     ));
     assert_eq!(observed(&d, &c, &arena, set), out16);
     assert_eq!(snapshot(&c), state);
+    let Action::Apply(w32) = source3.mapped_water(
+        &mut planner,
+        &requested,
+        1.,
+        Weather::Rain,
+        Quality::Balanced,
+        false,
+    ) else {
+        panic!("qualified active G09")
+    };
+    assert_eq!(w32.constants(), controls(1., 0.75, 32));
     unsafe {
-        control.update(&c, ep, 3, &controls(1., 0.75, 32)).unwrap();
+        control.update(&c, ep, 3, &w32.constants()).unwrap();
     }
     let receipt = unsafe {
         graph
@@ -1505,6 +1629,7 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     assert_eq!(receipt.logical().submission(), 3);
     let out32 = observed(&d, &c, &arena, set);
     let counts32 = oracle(&source3.values, &out32, 1., 0.75, 32);
+    planner.commit(w32).unwrap();
     source3.verify(&d, &c);
     assert_eq!(snapshot(&c), state);
     let source4 = Sources::new(&d, ep, 4);
@@ -1513,8 +1638,19 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
         unsafe { graph.execute_frame(ON, ep, 4, Some(&arena), &rows4) },
         Err(GraphError::InvalidWaterControls(ON, PASS))
     ));
+    let Action::Apply(w64) = source4.mapped_water(
+        &mut planner,
+        &requested,
+        1.,
+        Weather::Rain,
+        Quality::High,
+        false,
+    ) else {
+        panic!("qualified active G09")
+    };
+    assert_eq!(w64.constants(), controls(1., 0.75, 64));
     unsafe {
-        control.update(&c, ep, 4, &controls(1., 0.75, 64)).unwrap();
+        control.update(&c, ep, 4, &w64.constants()).unwrap();
     }
     let receipt = unsafe {
         graph
@@ -1524,12 +1660,26 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     assert_eq!(receipt.logical().submission(), 4);
     let rain = observed(&d, &c, &arena, set);
     let counts64 = oracle(&source4.values, &rain, 1., 0.75, 64);
+    planner.commit(w64).unwrap();
     source4.verify(&d, &c);
     assert_eq!(snapshot(&c), state);
+    // Separate known dry and rain endpoint charts deliberately reset the
+    // logical weather transition; the existing continuous ramp tests remain.
     let source5 = Sources::new(&d, ep, 5);
     let rows5 = source5.bindings(&arena, set);
+    let Action::Apply(w_dry) = source5.mapped_water(
+        &mut planner,
+        &requested,
+        1.,
+        Weather::Clear,
+        Quality::High,
+        true,
+    ) else {
+        panic!("qualified active G09")
+    };
+    assert_eq!(w_dry.constants(), controls(1., 0., 64));
     unsafe {
-        control.update(&c, ep, 5, &controls(1., 0., 64)).unwrap();
+        control.update(&c, ep, 5, &w_dry.constants()).unwrap();
     }
     let receipt = unsafe {
         graph
@@ -1539,6 +1689,7 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     assert_eq!(receipt.logical().submission(), 5);
     let dry = observed(&d, &c, &arena, set);
     let dry_counts = oracle(&source5.values, &dry, 1., 0., 64);
+    planner.commit(w_dry).unwrap();
     source5.verify(&d, &c);
     let mut changed = 0usize;
     for (i, p) in source5.values.iter().enumerate() {
@@ -1554,8 +1705,19 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     assert_eq!(snapshot(&c), state);
     let source6 = Sources::new(&d, ep, 6);
     let rows6 = source6.bindings(&arena, set);
+    let Action::Apply(w_wet) = source6.mapped_water(
+        &mut planner,
+        &requested,
+        0.,
+        Weather::Rain,
+        Quality::High,
+        true,
+    ) else {
+        panic!("qualified active G09")
+    };
+    assert_eq!(w_wet.constants(), controls(0., 0.75, 64));
     unsafe {
-        control.update(&c, ep, 6, &controls(0., 0.75, 64)).unwrap();
+        control.update(&c, ep, 6, &w_wet.constants()).unwrap();
     }
     let receipt = unsafe {
         graph
@@ -1565,6 +1727,7 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     assert_eq!(receipt.logical().submission(), 6);
     let only_wet = observed(&d, &c, &arena, set);
     let wet_counts = oracle(&source6.values, &only_wet, 0., 0.75, 64);
+    planner.commit(w_wet).unwrap();
     source6.verify(&d, &c);
     assert_eq!(wet_counts[0], 0);
     assert_eq!(snapshot(&c), state);
@@ -1598,6 +1761,18 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     );
     let old_ticket = arena.ticket(set, 0).unwrap();
     let source16 = Sources::new(&d, ep, 16);
+    assert_eq!(
+        source16.mapped_water(
+            &mut planner,
+            &water_preset(false),
+            1.,
+            Weather::Rain,
+            Quality::High,
+            false
+        ),
+        Action::Original
+    );
+    assert!(planner.committed().is_none());
     let off_rows = [source16.input(0)];
     let receipt = unsafe { graph.execute_frame(OFF, ep, 16, None, &off_rows).unwrap() };
     assert!(receipt.logical().bypass());

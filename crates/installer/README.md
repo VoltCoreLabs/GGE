@@ -323,3 +323,59 @@ source pinning (either actual drift refusal or native sharing/access refusal
 with post-pin stream creation proved). No test trust path is exported in production. This slice is not
 Setup.exe payload wiring, a trusted commercial package, an actual installation,
 clean consumer Windows verification or P03.3 acceptance.
+
+### SDK-free read-only consumer artifact preflight (provisional)
+
+The existing native release-copy Authenticode observer keeps its hosted-only
+v1 argument mode/receipt and the real build-side SDK FXC / `mt.exe` gates.
+The already-built `qualify_native_release.exe` additionally offers an explicit
+Windows consumer mode that uses only the selected ordinary local artifact and
+Windows system trust, without invoking Cargo, a compiler/SDK, `mt.exe`, or the
+selected executable. Build the observer on the reviewed release work machine;
+copy the tool and separately obtained exact expected artifact identity to the
+consumer environment. The following is the argument format, not a production
+release/hash or invitation to run an untrusted release:
+
+```text
+qualify_native_release.exe --consumer-preflight <absolute selected directory> manager|setup <major.minor.patch.build> <decimal bytes> <lowercase SHA-256>
+```
+
+The selected directory must contain the one exact role leaf `gge-manager.exe`
+or `Setup.exe`. The existing pinned ordinary-file/ancestor, no alias, ADS,
+full expected SHA-256/size, exact role and neutral PE version observations are
+retained. A separate raw, bounded PE resource reader, on that same retained
+file, admits a numeric RT_MANIFEST type 24 / name 1 / single numeric language
+and a single physically backed <=64 KiB data entry. Ambiguous IDs/languages,
+named alternatives, overlapping/cyclic directory/data ranges, invalid RVA,
+unsupported codepage, malformed certificate table framing and oversized or
+unreadable data fail closed. A present physical certificate table must contain
+exactly one framed WIN_CERTIFICATE record; another record or trailing data
+refuses before native trust observation (provider-selected or secondary
+signature metadata is not evidence of physical table cardinality). Only the exact embedded resource is inspected;
+no external manifest lookup or target image/module load. Unrelated resource
+payloads are not interpreted by this narrow reader. Strict XML 1.0 UTF-8
+(optionally BOM) parsing prohibits DTD/external entity resolution, limits nodes,
+requires one exact asm.v1 assembly and asm.v3 trustInfo/security/
+requestedPrivileges/requestedExecutionLevel with unqualified **asInvoker** and
+**uiAccess=false**, and refuses unknown/duplicate/decoy nodes/attributes. Known
+optional GPUI compatibility, Windows settings and common-controls dependency
+sections are checked by expanded namespace and exact admitted semantics.
+
+The manifest bytes and SHA-256 are observed across both the pre- and
+post-WinVerifyTrust exact pinned-file checks. `WinVerifyTrust` remains the
+existing cache-only/no UI/no network retrieval native trust observation,
+including raw VERIFY/CLOSE, unique signer and secondary-signature status. A
+closed v2 consumer JSON receipt reports role, version, byte length, digest,
+manifest ID/language/length/digest/privilege fields, embedded certificate-table
+presence, raw trust result and publisher disposition, with `install_authorized=false`. Unsigned, unapproved,
+unknown, multiple-signature or failed provider status yields a nonzero exit
+(after receipt if a native observation actually completed); even a future cached
+publisher match cannot approve an image without an embedded certificate table.
+Malformed identity
+or manifest refuses before any trust observation. The production publisher
+allowlist is **empty**; this tool does not authorize a release, sign, install,
+launch, update certificates, or grant game-folder write authority. It does not
+claim all possible external Windows launch policy has been evaluated. The
+ordinary hosted development SDK/build proof remains separate. No positive
+approved signed production release or actual clean Windows without SDK has
+been demonstrated by these authored checks.

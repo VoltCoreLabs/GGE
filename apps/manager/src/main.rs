@@ -11,6 +11,8 @@ mod diagnostics;
 #[cfg(windows)]
 mod editor;
 #[cfg(windows)]
+mod lab_diagnostics;
+#[cfg(windows)]
 mod preset_store;
 #[cfg(windows)]
 mod runtime_live;

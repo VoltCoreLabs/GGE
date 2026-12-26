@@ -60,7 +60,79 @@ jobs:
         run: ./tests/fixtures/qa/verify-frametime-oracles.ps1
       - name: Build Windows x64 release workspace tools
         if: runner.os == 'Windows'
-        run: cargo build --locked --release --workspace --exclude gge-manager --exclude gge-setup --target x86_64-pc-windows-msvc
+        shell: pwsh
+        run: |
+          cargo build --locked --release --workspace --exclude gge-manager --exclude gge-setup --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Windows release workspace tools build failed.' }
+          cargo build --locked --release -p gge-test-harness --example owned_weather_light --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Owned G11 release example build failed.' }
+          . ./scripts/native-sdk-tools.ps1
+          $g11Fxc = Get-GgeSdkTool 'fxc.exe'
+          if ($env:GGE_FXC -ine $g11Fxc.FullName) { throw 'Owned G11 requires the exact CI SDK FXC.' }
+          $g11Release = (Get-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release').FullName
+          $g11Packer = (Get-Item -LiteralPath (Join-Path $g11Release 'gge-shader-pack.exe')).FullName
+          $g11Exe = (Get-Item -LiteralPath (Join-Path $g11Release 'examples/owned_weather_light.exe')).FullName
+          $g11Bundle = Join-Path $env:RUNNER_TEMP ("gge-owned-g11-" + [Guid]::NewGuid().ToString('N'))
+          & $g11Packer build-weather-light-lab --fxc $g11Fxc.FullName --shaders shaders/weather --out $g11Bundle
+          if ($LASTEXITCODE -ne 0) { throw 'Exact offline weather bundle build failed.' }
+          & $g11Packer verify-weather-light-lab --bundle $g11Bundle
+          if ($LASTEXITCODE -ne 0) { throw 'Exact offline weather bundle verification failed.' }
+          $g11Shader = (Get-FileHash -LiteralPath (Join-Path $g11Bundle 'weather_light_cs.dxbc') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $g11Off = Get-Content -Raw -LiteralPath 'crates/presets/builtin/natural.json' | ConvertFrom-Json
+          $g11From = Get-Content -Raw -LiteralPath 'crates/presets/builtin/natural.json' | ConvertFrom-Json
+          $g11To = Get-Content -Raw -LiteralPath 'crates/presets/builtin/natural.json' | ConvertFrom-Json
+          $g11From.master_enabled = $true
+          $g11From.effects.weather.enabled = $true
+          $g11From.effects.weather.phase = 'day'
+          $g11From.effects.weather.weather = 'clear'
+          $g11To.master_enabled = $true
+          $g11To.effects.weather.enabled = $true
+          $g11To.effects.weather.phase = 'sunset'
+          $g11To.effects.weather.weather = 'rain'
+          $g11FromJson = ConvertTo-Json -InputObject $g11From -Depth 20 -Compress
+          $g11ToJson = ConvertTo-Json -InputObject $g11To -Depth 20 -Compress
+          $g11OffJson = ConvertTo-Json -InputObject $g11Off -Depth 20 -Compress
+          $g11Source = $null
+          foreach ($g11Active in @($true, $false)) {
+            $g11Args = @('--warp', '--inspect')
+            if ($g11Active) {
+              $g11Args += @('--weather-bundle', $g11Bundle, '--from-preset-json', $g11FromJson, '--to-preset-json', $g11ToJson, '--seconds', '200', '--samples', '3')
+              $g11Count = 5
+            } else {
+              $g11Args += @('--from-preset-json', $g11OffJson, '--to-preset-json', $g11OffJson, '--seconds', '1', '--samples', '2')
+              $g11Count = 4
+            }
+            $g11Lines = @(& $g11Exe @g11Args)
+            if ($LASTEXITCODE -ne 0 -or $g11Lines.Count -ne ($g11Count*2+1)) { throw 'Actual G11 CLI failed or omitted native receipts.' }
+            $g11Lines | Write-Output
+            $g11Hashes = @()
+            for ($g11Index = 0; $g11Index -lt $g11Count; $g11Index++) {
+              $g11Seq = $g11Index + 1
+              $g11Row = [regex]::Match($g11Lines[$g11Index*2], '^GGE_WEATHER_INSPECT,submission=(?<seq>[0-9]+),source_sha256=(?<source>[0-9a-f]{64}),consumer_sha256=(?<output>[0-9a-f]{64}),geometry=(?<geometry>[0-9]+),sky=(?<sky>[0-9]+),invalid=(?<invalid>[0-9]+),changed=(?<changed>[0-9]+),raw_rgba32f_le=(?<raw>[0-9a-f]{480})$')
+              if (!$g11Row.Success -or [int]$g11Row.Groups['seq'].Value -ne $g11Seq) { throw 'Invalid actual G11 inspect receipt.' }
+              $g11RawSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Convert]::FromHexString($g11Row.Groups['raw'].Value))).ToLowerInvariant()
+              if ($g11RawSha -cne $g11Row.Groups['output'].Value) { throw 'Actual G11 raw consumer hash differs.' }
+              if ($null -eq $g11Source) { $g11Source = $g11Row.Groups['source'].Value }
+              if ($g11Source -cne $g11Row.Groups['source'].Value) { throw 'G11 producer changed between actual frames or modes.' }
+              $g11Hashes += $g11RawSha
+              if ($g11Active -and $g11Index -lt 4) {
+                if ([int]$g11Row.Groups['geometry'].Value -le 0 -or [int]$g11Row.Groups['sky'].Value -le 0 -or [int]$g11Row.Groups['invalid'].Value -le 0 -or [int]$g11Row.Groups['changed'].Value -le 0 -or $g11RawSha -ceq $g11Source) { throw 'Actual G11 active/invalid lineages missing.' }
+                $g11Phase = @('virtual_ns=0,solar_ns=43200000000000,route=weather,weather=Clear,progress=1.000000,dispatches=1','virtual_ns=0,solar_ns=43200000000000,route=weather,weather=Rain,progress=0.000000,dispatches=2','virtual_ns=100000000000,solar_ns=54000000000000,route=weather,weather=Rain,progress=0.500000,dispatches=3','virtual_ns=200000000000,solar_ns=64800000000000,route=weather,weather=Rain,progress=1.000000,dispatches=4')[$g11Index]
+                if ($g11Lines[$g11Index*2+1] -cne "GGE_WEATHER_FRAME,submission=$g11Seq,$g11Phase") { throw 'Actual G11 virtual transition sequence mismatch.' }
+              } else {
+                if ($g11RawSha -cne $g11Source -or @(@('geometry','sky','invalid','changed') | Where-Object { $g11Row.Groups[$_].Value -cne '0' }).Count -ne 0) { throw 'G11 OFF did not preserve actual original/no optional responses.' }
+                $g11Dispatches = if ($g11Active) { 4 } else { 0 }
+                if ($g11Lines[$g11Index*2+1] -cnotmatch ('^GGE_WEATHER_FRAME,submission=' + $g11Seq + ',virtual_ns=[0-9]+,solar_ns=[0-9]+,route=original,weather=(Rain|Clear),progress=0\.000000,dispatches=' + $g11Dispatches + '$')) { throw 'G11 OFF native route mismatch.' }
+              }
+            }
+            if ($g11Active) {
+              if ($g11Hashes[0] -cne $g11Hashes[1] -or $g11Hashes[2] -ceq $g11Hashes[1] -or $g11Hashes[3] -ceq $g11Hashes[2]) { throw 'Actual G11 weather start jumped or smooth transition was vacuous.' }
+              $g11Expected = "frames=5 active=4 off=1 dispatches=4 draw=0 shader_sha256=$g11Shader"
+            } else {
+              $g11Expected = 'frames=4 active=0 off=4 dispatches=0 draw=0 shader_sha256=none'
+            }
+            if ($g11Lines[-1] -cnotmatch ('^GGE_WEATHER_OK driver=Warp software=true feature_level=L11_[01] ' + [regex]::Escape($g11Expected) + ' inspect=true scope=owned_synthetic_not_game effects_applied=false$')) { throw 'G11 actual owned completion receipt mismatch.' }
+          }
       - name: Build native x64 Manager with the locked workspace
         shell: pwsh
         run: ./scripts/build-native-manager.ps1

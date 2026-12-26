@@ -74,6 +74,19 @@ fn exact_additive_abi_projection_wire_and_quality() {
         [specs[0].entry, specs[1].entry, specs[2].entry],
         ["CSAoReconstruct", "CSAoTemporal", "CSAoAmbientComposite"]
     );
+    let runtime = Layout::AoRuntimeLab.specs();
+    assert_eq!(Layout::AoRuntimeLab.abi(), "gge.d3d11.ao-runtime-lab.v1");
+    assert_eq!(runtime.len(), 4);
+    for (old, new) in specs.iter().zip(runtime) {
+        assert_eq!(
+            (old.id, old.source, old.entry, old.profile, old.file),
+            (new.id, new.source, new.entry, new.profile, new.file)
+        );
+    }
+    assert_eq!(
+        (runtime[3].source, runtime[3].entry, runtime[3].profile),
+        ("owned_geometry_ps.hlsl", "PSOwnedGeometry", "ps_5_0")
+    );
     assert_eq!(
         Layout::CloudTemporalLab.abi(),
         "gge.d3d11.cloud-temporal-lab.v1"

@@ -1,5 +1,6 @@
 mod cloud_lab;
 mod debug;
+mod ipc_ao;
 mod ipc_exposure;
 mod ipc_peer;
 mod preview;
@@ -207,6 +208,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     }
     if options.ipc_owned {
         return ipc_peer::run(options);
+    }
+    if options.ipc_owned_ao {
+        return ipc_ao::run(options);
     }
     if options.ipc_owned_exposure {
         return ipc_exposure::run(options);

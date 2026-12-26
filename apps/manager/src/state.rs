@@ -323,7 +323,14 @@ impl ManagerState {
     /// Read-only current receipt for the explicitly offline support projection.
     /// No recovery guess, stale worker or confirmed lab connection is used.
     pub(crate) fn offline_support_snapshot(&self) -> Option<&LocalSnapshot> {
-        if self.local_busy() || self.runtime_busy() || self.runtime.current.is_some() {
+        if self.local_busy()
+            || self.runtime_busy()
+            || self.runtime.current.is_some()
+            || !matches!(
+                self.local_message,
+                LocalMessage::Loaded | LocalMessage::Saved | LocalMessage::Unchanged
+            )
+        {
             return None;
         }
         let snapshot = self.local_snapshot.as_ref()?;

@@ -189,6 +189,21 @@ fn valid_local_receipt_is_exact_bound_and_never_applied() {
     assert_eq!(state.offline_support_snapshot().unwrap().revision, 7);
     let ticket = state.begin_local().unwrap();
     assert!(state.offline_support_snapshot().is_none());
+    state.finish_local(ticket, Ok(s.clone()), false);
+    assert!(state.offline_support_snapshot().is_some());
+    // These ordinary local errors intentionally preserve the previous UI
+    // snapshot, but it is not the latest successful receipt for support.
+    for error in [
+        LocalError::Invalid,
+        LocalError::Capacity,
+        LocalError::ImmutableBuiltin,
+    ] {
+        let ticket = state.begin_local().unwrap();
+        state.finish_local(ticket, Err(error), false);
+        assert!(valid_local(state.local_snapshot.as_ref().unwrap()));
+        assert!(state.offline_support_snapshot().is_none());
+    }
+    let ticket = state.begin_local().unwrap();
     state.finish_local(ticket, Ok(s), false);
     assert!(state.offline_support_snapshot().is_some());
     let connected = with_local(connected());

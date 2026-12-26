@@ -38,3 +38,5 @@ See [the fixed fullscreen post-state guard](docs/post-state.md) for a separate, 
 
 See [owned physical scratch slots](docs/transient-pool.md) for the separate
 P02.1c laboratory pool and its Windows WARP identity/reuse/refusal tests.
+
+See [the explicit owned final-color bridge](docs/owned-color-bridge.md) for the H0 borrowed-source OFF/reference-copy boundary, not a Legacy adapter.

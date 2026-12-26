@@ -1,0 +1,137 @@
+# Explicit owned final-color bridge (H0, not H1)
+
+This reusable renderer-side helper has **no game constructor, loader, process
+discovery, hook, proxy, swapchain acquisition, game-file access or device
+creation**. It accepts only an explicitly owned synthetic/local renderer
+(`Subject::OwnedSyntheticHost`), not an unverified source. This declaration
+and the unsafe caller contract are not evidence of another application's
+identity, mode, permissions, source stage or current pixels. P01.5 H1–H3 and
+the empty reviewed game-adapter catalogue are unchanged.
+
+The actual caller already owns and serializes the live D3D11 device and its
+canonical immediate context on one render thread. A frame's explicit
+`OwnedFinalDisplayEncodedSrgb` meaning denotes an already produced,
+display-encoded RGBA8 final LDR color, never inferred from its format.
+Only ordinary same-device, single-sample, one-layer, one-mip
+`R8G8B8A8_UNORM` texture and matching native SRV/extent are admitted.
+No automatic SRGB view conversion, BGRA, HDR, multisample resolve, depth,
+PreUI/HUD assumptions, capture, or fallback format.
+
+- `with_generation` binds a bounded owner-supplied extent (maximum 4096 per
+  axis) and a unique opaque monotonically numbered generation. No earlier
+  generation revives, even after same-size reconfiguration or a failed
+  setup. Zero extent returns an explicit suspended refusal without a native
+  call or the generation callback. The bridge never retains the host chain
+  or any native handle outside this synchronous generation closure.
+- Original-only setup creates no optional program or resource arena. Setup
+  with reference-copy support uses exactly the checked-in reference
+  fullscreen VS/copy PS and one distinct preallocated private RGBA8 arena
+  output (maximum 64 MiB **logical** bytes, not a physical residency
+  estimate). No unverified user shader or runtime compiler. The existing
+  checked graph and short `PassScope` enforce logical/native same-device
+  identity, descriptors, bindings and affected-state restoration.
+- Each actual current frame is separately loaned by its owner, with exact
+  generation, monotonically increasing nonzero submission and explicitly
+  attested source semantics. OFF selects a one-input zero-pass graph and
+  returns the exact original native texture. ReferenceCopy performs only
+  the original point-load identity draw to the distinct private same-format
+  target, no effect or re-encoding. An OFF frame never performs optional
+  draw/dispatch/allocation (a copy-enabled generation may retain its setup
+  allocation). Unknown source, stale frame/generation, foreign or mismatched
+  views, aliases and unqualified native state do not authorize a draw.
+- The result is a scoped, immutable graph receipt loan to a synchronous
+  caller consumer after the actual native guard has ended. The host owns
+  its actual CopyResource/submission/Present and meaning of the returned
+  native HRESULT. The bridge does not wait, Flush, read back, acquire, copy
+  to a backbuffer, acknowledge an IPC config or present. It queries actual
+  device health after the owner consumer. The callback value is the
+  owner's return value, not independent submission or display evidence.
+- Failure before the consumer returns no optional result loan; the bridge
+  has never written the original. The owner can follow its qualified
+  original path if the device remains healthy, or stop. On native graph or
+  consumer error, unverified production or caught callback unwind, the
+  generation is retired and further work refused. A consumer which has
+  already written its own destination may have partially changed it; no
+  automatic retry or assertion that the original was displayed. Return
+  from the generation closure before the owner's real ResizeBuffers,
+  device/context replacement or teardown. Only the bridge's own resources
+  and native references are released, no reset/ClearState of the host.
+
+The ordinary native fixture in `owned_lifecycle` reuses a hidden actual WARP
+owner device and DXGI swapchain. The owner supplies actual independent
+RGBA8 source, real separate backbuffer CopyResource, pixel readback and
+actual Present/health outside the bridge. It checks exact original identity
+and pixels, distinct identity-copy output, independent sentinel state,
+foreign/stale/repeated/aliased source refusal, explicit zero suspension,
+actual same-size native resize before a fresh generation, original-only
+setup and consumer failure retirement. Hidden Present may return S_OK or
+OCCLUDED; neither proves display scanout. Old lifecycle tests and shader
+ABI are unchanged. Cross-compilation does not prove a native run.
+
+## Before the first actual Legacy rendered-frame smoke
+
+The separate H1 route must first supply a permitted, versioned and
+independently reviewed host integration and actual source authority.
+Edition/build/storefront, permitted story-only runtime identity, H2
+selected-installation preflight and owner-approved reversible plan are
+still required. Start OFF with the real original resource and independently
+observe the actual native owner submission, affected-state preservation,
+resize/teardown and agreed file preservation. A single opt-in identity
+copy can qualify only that precise proven LDR input and lifecycle; it is
+not an HDR, depth, PreUI, lighting or game-effect witness. Reject unknown
+versions, modes, provenance, unsafe native layouts and any unapproved
+component coexistence. No automatic activation, installation or support
+catalogue entry follows from this owned bridge.
+
+## Optional trusted-development final-LDR gain
+
+`LdrGain::new` accepts only finite binary32 values 0.5 through 2.0. The value
+is immutable for its whole generation; to change it, end the old generation
+first. `with_gain_generation` with gain exactly 1 uses the original-only
+setup: `Choice::LdrGain` is the same exact zero-pass OFF receipt and no
+optional shader, constant buffer or target is created. No bundle is needed.
+For another gain, this opt-in setup requires the sealed verified
+`VerifiedLdrGainProgram`, creates one immutable 16-byte b0 and one qualified
+pixel shader, and registers a separate checked fullscreen plan sharing the
+same single preallocated private RGBA8 output with the original identity
+plan. Each submitted choice executes at most one draw; OFF always returns
+original. The frame path never updates a CB, allocates a native resource or
+compiles a shader. Prior generation/stale/foreign/private-output input
+refusals and synchronous owner-consumer health/retirement apply unchanged.
+
+The original shader is `shaders/post/owned_ldr_gain_ps.hlsl`: point load t0
+from explicit current `R8G8B8A8_UNORM` encoded color, piecewise IEC sRGB
+RGB decode, scalar multiply in display-linear light, clamp to [0,1],
+piecewise sRGB encode once into ordinary UNORM; alpha passes through. No
+implicit hardware sRGB view transfer, HDR tone mapping or lighting, and no
+assumption that this final image excludes UI. This is intentionally a bounded
+whole-owned-image color adjustment, not a game-effect capability.
+
+Build the fixed one-program bundle offline using the trusted pinned Windows
+SDK x64 FXC (strict SM5, warnings as errors), outside any renderer:
+
+```powershell
+cargo run --locked -p gge-shader-pack -- build-ldr-gain-owned-lab --fxc <absolute SDK fxc.exe> --shaders shaders/post --out <new-directory>
+cargo run --locked -p gge-shader-pack -- verify-ldr-gain-owned-lab --bundle <directory>
+```
+
+Only an explicitly trusted developer supplies the returned fixed-layout
+bundle; a matching self-supplied manifest/hash and native ABI do **not**
+authenticate the producer or prove shader arithmetic. Before creating the
+actual optional pixel shader the bridge lazily opens the exact OS system
+`d3dcompiler_47.dll` with the already-qualified SYSTEM32-only loader, verifies
+the module path and exact `D3DReflect` symbol, and checks PS 5.0, single
+SV_Position input and SV_Target0 output, t0 Texture2D<float>, b0 16-byte
+float4, no other bindings. This reflection-only dependency is used only for
+nonidentity gain setup (and the existing explicitly trusted AO setup); it is
+not a runtime compiler or a Windows SDK install. The original copy/identity
+paths do not open it. No arbitrary shader-file path is accepted by the bridge.
+
+The same hidden owned WARP fixture now authors a strict test-only compiled
+bundle and exercises actual gain 0.5 and 2.0, independent f64 transfer math
+across both transfer knees, clipping, raw alpha, separate exact consumer
+backbuffer bytes/actual Present, OFF after each active gain in the same
+generation, and identity 1 without setup resources. A self-consistent bundle
+with the wrong actual copy-PS ABI, missing program, invalid gain and actual
+foreign source fail before optional draw. Existing native observations and
+named test count are unchanged; cross-compilation is not native execution.

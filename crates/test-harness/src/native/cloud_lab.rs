@@ -1,6 +1,7 @@
 //! Explicit standalone, process-owned D3D11 cloud harness. No game access, hooks, external contexts,
 //! SDK invocation at runtime, or production trust claim. This module owns every bound object.
 mod capture;
+mod coverage;
 mod defence;
 mod profile_matrix;
 mod timing;
@@ -14,7 +15,11 @@ use gge_shader_pack::{
     CloudTemporalPack,
     cloud::{
         self, MAX_DISTANCE, Refusal,
-        temporal::{self, Action, Frame, History, Layers, Pass, Quality, Resolve},
+        temporal::{
+            self, CoveredAction, CoveredFrame, CoveredResolve, Frame, History, Layers, Pass,
+            Quality,
+        },
+        weather::CoverageScale,
     },
     preview::{View, ViewFormat},
     verify_cloud_temporal_bundle,
@@ -423,14 +428,14 @@ struct Lab<'a> {
     pack: &'a CloudTemporalPack,
     inputs: Option<Inputs>,
     resources: Option<Resources>,
-    previous: Option<Frame>,
+    previous: Option<CoveredFrame>,
     last_slot: usize,
     dispatches: u64,
     last_attempted: u64,
 }
 struct Receipt {
     texture: ID3D11Texture2D,
-    plan: Option<Resolve>,
+    plan: Option<CoveredResolve>,
     slot: usize,
 }
 impl<'a> Lab<'a> {
@@ -458,6 +463,17 @@ impl<'a> Lab<'a> {
         scene: &Scene,
         timing: &mut Timings<'_>,
     ) -> Result<Receipt, String> {
+        self.render_covered(enabled, CoveredFrame::full(frame), scene, timing)
+    }
+
+    fn render_covered(
+        &mut self,
+        enabled: bool,
+        current: CoveredFrame,
+        scene: &Scene,
+        timing: &mut Timings<'_>,
+    ) -> Result<Receipt, String> {
+        let frame = current.frame;
         // Reject stale attempts before any state/upload/query/callback. Gaps are allowed but
         // old sequence numbers can never retarget the lab or mutate submitted scratch.
         if frame.sequence == 0 || frame.sequence <= self.last_attempted {
@@ -480,8 +496,8 @@ impl<'a> Lab<'a> {
         inputs
             .background
             .upload(self.ctx, frame.extent, &scene.source)?;
-        let action = temporal::select(enabled, frame, previous).map_err(refused)?;
-        let Action::Active(plan) = action else {
+        let action = temporal::select_covered(enabled, current, previous).map_err(refused)?;
+        let CoveredAction::Active(plan) = action else {
             timing.off(frame.sequence)?;
             return Ok(Receipt {
                 texture: inputs.background.tex.clone(),
@@ -535,8 +551,8 @@ impl<'a> Lab<'a> {
             .as_ref()
             .ok_or("missing owned cloud resources")?;
         let slot = 1 - self.last_slot;
-        res.view_roles(inputs, slot, plan.previous.is_some())?;
-        let march_wire = frame.params.constants(frame.extent).map_err(refused)?;
+        res.view_roles(inputs, slot, plan.previous().is_some())?;
+        let march_wire = plan.march_constants().map_err(refused)?;
         let resolve_wire = plan.constants().map_err(refused)?;
         let march_in = [inputs.background.read_view()?, inputs.rays()?.read_view()?];
         let march_out = [
@@ -549,12 +565,12 @@ impl<'a> Lab<'a> {
             inputs.rays()?.read_view()?,
             res.fresh_scatter.read_view()?,
             res.geometry[slot].read_view()?,
-            if plan.previous.is_some() {
+            if plan.previous().is_some() {
                 res.resolved[1 - slot].read_view()?
             } else {
                 None
             },
-            if plan.previous.is_some() {
+            if plan.previous().is_some() {
                 res.geometry[1 - slot].read_view()?
             } else {
                 None
@@ -610,7 +626,7 @@ impl<'a> Lab<'a> {
             .checked_add(2)
             .ok_or("dispatch count overflow")?;
         self.last_slot = slot;
-        self.previous = Some(frame);
+        self.previous = Some(plan.current());
         Ok(Receipt {
             texture: res.composite.tex.clone(),
             plan: Some(plan),
@@ -676,15 +692,21 @@ struct Counts {
 /// Validate every small WARP fixture pixel against independently evaluated f64 integration,
 /// then independently project and clamp using the actual fresh/prior GPU layers.
 fn validate(
-    plan: Resolve,
+    plan: CoveredResolve,
     scene: &Scene,
     obs: &Observed,
     prior: Option<&Observed>,
 ) -> Result<Counts, String> {
+    let current = plan.current();
     let mut counts = Counts::default();
     for (i, (&ray, &source)) in scene.rays.iter().zip(&scene.source).enumerate() {
-        let (wanted, g) =
-            temporal::march_reference(plan.current.params, ray, source).map_err(refused)?;
+        let (wanted, g) = temporal::march_reference_with_coverage(
+            current.frame.params,
+            current.coverage,
+            ray,
+            source,
+        )
+        .map_err(refused)?;
         checked_channels(obs.fresh_composite[i], wanted.color, "fresh composite", i)?;
         let st = [
             wanted.scatter[0],
@@ -713,10 +735,10 @@ fn validate(
             }
         }
         let px = [
-            i as u32 % plan.current.extent[0],
-            i as u32 / plan.current.extent[0],
+            i as u32 % current.frame.extent[0],
+            i as u32 / current.frame.extent[0],
         ];
-        let resolved = temporal::resolve_reference(
+        let resolved = temporal::resolve_reference_covered(
             plan,
             px,
             source,
@@ -801,11 +823,11 @@ fn fixture(lab: &mut Lab<'_>, timing: &mut Timings<'_>, quality: Quality) -> Res
             7 => History::Sequence,
             _ => unreachable!(),
         };
-        if plan.history != expected {
-            return Err(format!("unexpected history admission {:?}", plan.history));
+        if plan.history() != expected {
+            return Err(format!("unexpected history admission {:?}", plan.history()));
         }
         let obs = lab.read_active(&receipt)?;
-        let counts = validate(plan, &input, &obs, plan.previous.and(prior.as_ref()))?;
+        let counts = validate(plan, &input, &obs, plan.previous().and(prior.as_ref()))?;
         if seq == 3 {
             let p: &Observed = prior.as_ref().ok_or("missing stationary prior")?;
             if obs.fresh != p.fresh || obs.geometry != p.geometry || obs.resolved != p.resolved {
@@ -862,7 +884,7 @@ fn fixture(lab: &mut Lab<'_>, timing: &mut Timings<'_>, quality: Quality) -> Res
                 ));
             }
         }
-        if plan.previous.is_none() {
+        if plan.previous().is_none() {
             rewritten += 1;
             if obs.resolved != obs.fresh {
                 return Err("history-free frame changed fresh scatter".into());
@@ -921,7 +943,7 @@ fn fixture(lab: &mut Lab<'_>, timing: &mut Timings<'_>, quality: Quality) -> Res
     let resume = cloud_scene::frame(10, 1, 6, extent, quality, Some(35.));
     let input = cloud_scene::scene(resume)?;
     let active = lab.render(true, resume, &input, timing)?;
-    if active.plan.is_none_or(|p| p.previous.is_some()) {
+    if active.plan.is_none_or(|p| p.previous().is_some()) {
         return Err("bypass left history".into());
     }
     let active_count = lab.dispatches;
@@ -936,15 +958,15 @@ fn fixture(lab: &mut Lab<'_>, timing: &mut Timings<'_>, quality: Quality) -> Res
     let recover = cloud_scene::frame(12, 1, 8, extent, quality, Some(35.));
     let input = cloud_scene::scene(recover)?;
     let active = lab.render(true, recover, &input, timing)?;
-    if active.plan.is_none_or(|p| p.previous.is_some()) {
+    if active.plan.is_none_or(|p| p.previous().is_some()) {
         return Err("refusal left history".into());
     }
     let resized = cloud_scene::frame(13, 2, 9, [25, 17], quality, Some(35.));
     let input = cloud_scene::scene(resized)?;
     let r = lab.render(true, resized, &input, timing)?;
     let plan = r.plan.ok_or("resize bypass")?;
-    if plan.previous.is_some()
-        || plan.history != History::Generation
+    if plan.previous().is_some()
+        || plan.history() != History::Generation
         || r.texture.as_raw() == active.texture.as_raw()
     {
         return Err("resize retained invalid history/resource".into());
@@ -960,6 +982,14 @@ fn fixture(lab: &mut Lab<'_>, timing: &mut Timings<'_>, quality: Quality) -> Res
 }
 
 pub(super) fn run(options: Options) -> Result<(), String> {
+    let coverage = options
+        .cloud_coverage
+        .map(CoverageScale::new)
+        .transpose()
+        .map_err(refused)?;
+    if coverage.is_some() && options.export_cloud.is_some() {
+        return Err("--cloud-coverage cannot be combined with --export-cloud".into());
+    }
     let path = options
         .cloud_bundle
         .as_deref()
@@ -994,9 +1024,19 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     let driver = if software { "warp" } else { "hardware" };
     let name = String::from_utf16_lossy(info.Description.split(|&v| v == 0).next().unwrap_or(&[]));
     let mut lab = Lab::new(&device, &ctx, &pack);
-    let mut timing = Timings::new(&ctx);
+    let mut timing = if coverage.is_some() {
+        Timings::deferred(&ctx)
+    } else {
+        Timings::new(&ctx)
+    };
     let mut profile_receipt = None;
-    let completed = if let Some(destination) = destination {
+    let mut coverage_receipt = None;
+    let completed = if let Some(coverage) = coverage {
+        coverage_receipt = Some(coverage::run(&mut lab, &mut timing, quality, coverage)?);
+        let raw = timing.finish(driver, 1..=3)?;
+        println!("{raw}");
+        None
+    } else if let Some(destination) = destination {
         Some(capture::run(
             &mut lab,
             timing,
@@ -1028,6 +1068,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     })?;
     if let Some(completed) = completed {
         completed.finish()?;
+    }
+    if let Some(receipt) = coverage_receipt {
+        print!("{receipt}");
     }
     if let Some(receipt) = profile_receipt {
         print!("{receipt}");

@@ -28,16 +28,30 @@ struct Pass<'a> {
 }
 impl<'a> Pass<'a> {
     fn new(ctx: &'a ID3D11DeviceContext) -> Self {
+        let mut pass = Self::deferred();
+        pass.initialize(ctx);
+        pass
+    }
+    fn deferred() -> Self {
+        Self {
+            ring: None,
+            unavailable: None,
+            rows: BTreeMap::new(),
+        }
+    }
+    fn initialized(&self) -> bool {
+        self.ring.is_some() || self.unavailable.is_some()
+    }
+    fn initialize(&mut self, ctx: &'a ID3D11DeviceContext) {
+        if self.initialized() {
+            return;
+        }
         // SAFETY: this dedicated lab serializes one context and never opens two disjoint
         // intervals at the same time. Query creation failure is explicit, never a fake zero.
-        let (ring, unavailable) = match unsafe { TimestampRing::new(ctx, 8) } {
-            Ok(r) => (Some(r), None),
-            Err(e) => (None, Some(Row::InitUnavailable(e))),
-        };
-        Self {
-            ring,
-            unavailable,
-            rows: BTreeMap::new(),
+        // Earlier NoDispatch rows, if any, remain untouched.
+        match unsafe { TimestampRing::new(ctx, 8) } {
+            Ok(r) => self.ring = Some(r),
+            Err(e) => self.unavailable = Some(Row::InitUnavailable(e)),
         }
     }
     fn admit(&self, frame: u64) -> Result<(), String> {
@@ -79,11 +93,10 @@ impl<'a> Pass<'a> {
                 },
             )
         } else {
-            (
-                work(),
-                self.unavailable
-                    .ok_or("missing query availability reason")?,
-            )
+            let row = self
+                .unavailable
+                .ok_or("missing query availability reason")?;
+            (work(), row)
         };
         self.rows.insert(frame, row);
         result
@@ -223,6 +236,7 @@ pub(super) struct Timings<'a> {
     ctx: &'a ID3D11DeviceContext,
     march: Pass<'a>,
     resolve: Pass<'a>,
+    eager_teardown: bool,
 }
 impl<'a> Timings<'a> {
     pub(super) fn new(ctx: &'a ID3D11DeviceContext) -> Self {
@@ -230,7 +244,21 @@ impl<'a> Timings<'a> {
             ctx,
             march: Pass::new(ctx),
             resolve: Pass::new(ctx),
+            eager_teardown: true,
         }
+    }
+    /// Only the explicit short coverage mode avoids allocating unused native
+    /// timestamp rings. The original fixture/capture constructor stays eager.
+    pub(super) fn deferred(ctx: &'a ID3D11DeviceContext) -> Self {
+        Self {
+            ctx,
+            march: Pass::deferred(),
+            resolve: Pass::deferred(),
+            eager_teardown: false,
+        }
+    }
+    pub(super) fn query_initialization_attempted(&self) -> bool {
+        self.march.initialized() || self.resolve.initialized()
     }
     pub(super) fn admit_frame(&self, frame: u64) -> Result<(), String> {
         self.march.admit(frame)?;
@@ -245,6 +273,8 @@ impl<'a> Timings<'a> {
         frame: u64,
         work: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
+        self.march.admit(frame)?;
+        self.march.initialize(self.ctx);
         self.march.record(frame, work)
     }
     pub(super) fn resolve(
@@ -252,6 +282,8 @@ impl<'a> Timings<'a> {
         frame: u64,
         work: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
+        self.resolve.admit(frame)?;
+        self.resolve.initialize(self.ctx);
         self.resolve.record(frame, work)
     }
     pub(super) fn off(&mut self, frame: u64) -> Result<(), String> {
@@ -266,9 +298,14 @@ impl<'a> Timings<'a> {
         driver: &str,
         expected_frames: impl Iterator<Item = u64>,
     ) -> Result<String, String> {
-        // SAFETY: this is the owned serialized context and all cloud passes have ended.
-        unsafe {
-            self.ctx.Flush();
+        // Preserve the original eager teardown. The explicit deferred coverage
+        // mode only needs to submit outstanding measured intervals, not Flush
+        // an all-Original run (or a fully drained/unavailable query set).
+        if self.eager_teardown || self.march.pending() || self.resolve.pending() {
+            // SAFETY: this is the owned serialized context and all cloud passes have ended.
+            unsafe {
+                self.ctx.Flush();
+            }
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         while (self.march.pending() || self.resolve.pending()) && Instant::now() < deadline {

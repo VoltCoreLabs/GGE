@@ -3,7 +3,7 @@
 //! game weather observation or a physical density/quality setting.
 use super::*;
 use gge_core::execution_plan::ExportOrigin;
-use gge_presets::{BuiltinProfile, DayPhase, Preset, QualityTier, SCHEMA_VERSION, WeatherKind};
+use gge_presets::{BuiltinProfile, DayPhase, Preset, QualityTier, WeatherKind, owned_intent};
 use std::io::Write;
 #[derive(Clone, Copy, Debug)]
 struct Medium {
@@ -25,11 +25,7 @@ enum Refusal {
     InvalidMedium,
 }
 fn route(p: &Preset, medium: Option<Medium>) -> Result<Option<Medium>, Refusal> {
-    if p.schema_version() != SCHEMA_VERSION {
-        return Err(Refusal::Schema);
-    }
-    let fog = &p.effects().ok_or(Refusal::Schema)?.fog;
-    if !p.master_requested() || !fog.enabled {
+    if !owned_intent::fog_requested(p).map_err(|_| Refusal::Schema)? {
         return Ok(None);
     }
     let m = medium.ok_or(Refusal::MissingMedium)?;

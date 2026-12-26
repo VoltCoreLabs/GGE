@@ -105,6 +105,9 @@ pub(super) fn run(
         let before = lab.dispatches;
         let receipt = lab.render(true, frame, &scene, &mut timing)?;
         let plan = receipt.plan.ok_or("capture weather unexpectedly empty")?;
+        if plan.current() != gge_shader_pack::cloud::temporal::CoveredFrame::full(frame) {
+            return Err("capture requires the exact original unscaled volume".into());
+        }
         // Blocking image and diagnostic readback is opt-in evidence collection AFTER query scope.
         let pixels = lab.read(&receipt.texture)?;
         let res = lab.resources.as_ref().ok_or("capture scratch absent")?;
@@ -130,7 +133,7 @@ pub(super) fn run(
             }
             if dg[0] > 0. {
                 if is_opaque
-                    || plan.previous.is_none()
+                    || plan.previous().is_none()
                     || dg[0] != gge_shader_pack::cloud::temporal::HISTORY_WEIGHT
                     || dg[3] != 4.
                     || dg[1] < 0.
@@ -165,7 +168,7 @@ pub(super) fn run(
         let c = weather.controls().map_err(super::refused)?;
         let camera = frame.camera;
         let w = frame.params.cloud.wind;
-        writeln!(frame_csv,"{tick},{},{},{},{},{},{},{:?},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:?},{reused},{shifted},{changed},{opaque},{},{raw_hash},{png_hash}",cloud_scene::TIMEBASE,frame.sequence,frame.generation,extent[0],extent[1],frame.params.cloud.seed,weather.from,weather.to,weather.fraction,c[0],c[1],c[2],c[3],w[0],w[1],camera.origin[0],camera.origin[1],camera.origin[2],camera.right[0],camera.right[1],camera.right[2],camera.up[0],camera.up[1],camera.up[2],camera.forward[0],camera.forward[1],camera.forward[2],camera.tan_half_fov[0],camera.tan_half_fov[1],quality.steps(),frame.cut,plan.history,lab.dispatches-before).map_err(|_|"capture CSV format")?;
+        writeln!(frame_csv,"{tick},{},{},{},{},{},{},{:?},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:?},{reused},{shifted},{changed},{opaque},{},{raw_hash},{png_hash}",cloud_scene::TIMEBASE,frame.sequence,frame.generation,extent[0],extent[1],frame.params.cloud.seed,weather.from,weather.to,weather.fraction,c[0],c[1],c[2],c[3],w[0],w[1],camera.origin[0],camera.origin[1],camera.origin[2],camera.right[0],camera.right[1],camera.right[2],camera.up[0],camera.up[1],camera.up[2],camera.forward[0],camera.forward[1],camera.forward[2],camera.tan_half_fov[0],camera.tan_half_fov[1],quality.steps(),frame.cut,plan.history(),lab.dispatches-before).map_err(|_|"capture CSV format")?;
     }
     if total_reused == 0
         || total_changed == 0

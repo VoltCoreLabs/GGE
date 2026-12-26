@@ -16,6 +16,8 @@ use windows::{
     },
     core::{IUnknown, Interface, PCSTR, s},
 };
+#[path = "ao_checked_graph/intent.rs"]
+mod intent;
 #[path = "ao_checked_graph/post_chain.rs"]
 mod post_chain;
 const W: u32 = 33;
@@ -754,7 +756,7 @@ fn z64(d: f32) -> f64 {
 fn z32(d: f32) -> f32 {
     NEAR / (1. - d * (1. - NEAR / FAR))
 }
-fn expected(i: usize, depth: &[f32]) -> ([f64; 4], [f64; 4]) {
+fn expected(i: usize, depth: &[f32], strength: f32) -> ([f64; 4], [f64; 4]) {
     let d = depth[i];
     if d == 1. {
         return ([1., 0., 0., 0.], [0.; 4]);
@@ -812,7 +814,7 @@ fn expected(i: usize, depth: &[f32]) -> ([f64; 4], [f64; 4]) {
         }
     }
     let visibility =
-        (1. - 0.65 * (3. * f64::from(STRENGTH) * sum / 16.).clamp(0., 1.)).clamp(0.35, 1.);
+        (1. - 0.65 * (3. * f64::from(strength) * sum / 16.).clamp(0., 1.)).clamp(0.35, 1.);
     (
         [visibility, f64::from(support), 1., 0.],
         [center[0], center[1], center[2], 1.],
@@ -852,6 +854,26 @@ fn check_frame_palette(
     previous: Option<&Observed>,
 ) -> Observed {
     let (variant, color, light) = palette;
+    check_frame_strength(
+        d,
+        c,
+        a,
+        ts,
+        current,
+        (variant, color, light, STRENGTH),
+        previous,
+    )
+}
+fn check_frame_strength(
+    d: &ID3D11Device,
+    c: &ID3D11DeviceContext,
+    a: &OwnedResources,
+    ts: [Ticket; 11],
+    current: usize,
+    palette: (u32, [f32; 4], [f32; 4], f32),
+    previous: Option<&Observed>,
+) -> Observed {
+    let (variant, color, light, strength) = palette;
     let depth = read_floats(d, c, texture(a, ts[current]), 1);
     let normal = four(d, c, texture(a, ts[2 + current]));
     let motion = four(d, c, texture(a, ts[6]));
@@ -887,7 +909,7 @@ fn check_frame_palette(
                 [0.; 4]
             }
         );
-        let (f, p) = expected(i, &depth);
+        let (f, p) = expected(i, &depth, strength);
         close(fresh[i], f, 3e-4);
         close(metric[i], p, 3e-4);
         if f[0] < 0.995 {

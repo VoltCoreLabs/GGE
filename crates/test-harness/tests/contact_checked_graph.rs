@@ -532,7 +532,7 @@ fn resolve_wire(history: bool) -> [u32; 16] {
         0,
         0,
         0,
-        0.625f32.to_bits(),
+        if history { 0.625f32.to_bits() } else { 0 },
         0,
         0,
         0,
@@ -628,6 +628,87 @@ fn texture(a: &OwnedResources, t: Ticket) -> &ID3D11Texture2D {
         NativeView::Texture { texture, .. } | NativeView::Depth { texture, .. } => texture,
         _ => panic!(),
     }
+}
+fn contact_preset(enabled: bool) -> gge_presets::Preset {
+    let v2 = gge_presets::Preset::builtin(gge_presets::BuiltinProfile::Natural).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&v2.to_json().unwrap()).unwrap();
+    json["master_enabled"] = serde_json::json!(true);
+    json["effects"]["contact_shadows"]["enabled"] = serde_json::json!(enabled);
+    gge_presets::Preset::from_json(&serde_json::to_vec(&json).unwrap()).unwrap()
+}
+fn contact_frame(epoch: GraphEpoch, submission: u64) -> gge_shader_pack::contact::Frame {
+    use gge_shader_pack::{ao, contact};
+    let n = NonZeroU64::new(submission).unwrap();
+    contact::Frame {
+        geometry: ao::Frame {
+            stamp: ao::Stamp {
+                generation: NonZeroU64::new(epoch.resource_generation).unwrap(),
+                frame: n,
+                submission: n,
+            },
+            extent: [W, H],
+            space: ao::Space::OwnedForwardPerspectiveFixedAxes,
+            origin: [0.; 3],
+            clock_ns: submission * 20_000_000,
+            camera_cut: false,
+            projection: ao::Projection {
+                near: NEAR,
+                far: FAR,
+                tan_half_fov: TAN,
+            },
+            settings: ao::Settings {
+                radius_m: 1.,
+                angular_bias: 0.04,
+                strength: 1.,
+                quality: ao::Quality::Low,
+            },
+        },
+        settings: contact::Settings {
+            to_light: LIGHT,
+            distance_m: DIST,
+            thickness_m: THICK,
+            strength: STRENGTH,
+            quality: contact::Quality::Balanced,
+        },
+    }
+}
+/// Before execution these are actual allocated native backing identifiers
+/// for the checked current graph's ordered geometry producer and consumer
+/// roles, not proof that the geometry pass has already written pixels.
+/// Do not publish the prepared frame or its history until the native receipt.
+fn contact_inputs(
+    frame: gge_shader_pack::contact::Frame,
+    arena: &OwnedResources,
+    ts: [Ticket; 15],
+    current: usize,
+    inputs: [&Input; 2],
+) -> gge_shader_pack::contact::Inputs {
+    use ao::Format::{DepthR32Float as D, Float4 as F};
+    use contact::Role as R;
+    use gge_shader_pack::{ao, contact};
+    let proven = |t: &ID3D11Texture2D, role, format| contact::Proven {
+        stamp: frame.geometry.stamp,
+        role,
+        view: ao::View {
+            resource: NonZeroU64::new(id(t) as u64).unwrap(),
+            format,
+            extent: [W, H],
+            samples: 1,
+            mip: 0,
+            slice: 0,
+        },
+    };
+    contact::Inputs {
+        depth: proven(texture(arena, ts[current]), R::Depth, D),
+        normal: proven(texture(arena, ts[2 + current]), R::WorldNormal, F),
+        mask: proven(texture(arena, ts[4 + current]), R::ReceiverCasterMask, F),
+        direct: proven(&inputs[1].texture, R::DirectLight, F),
+        base: proven(&inputs[0].texture, R::LinearBase, F),
+        motion: Some(proven(texture(arena, ts[10]), R::Motion, F)),
+    }
+}
+fn words(bytes: [u8; 64]) -> [u32; 16] {
+    std::array::from_fn(|i| u32::from_le_bytes(bytes.as_chunks::<4>().0[i]))
 }
 fn four(d: &ID3D11Device, c: &ID3D11DeviceContext, t: &ID3D11Texture2D) -> Vec<[f32; 4]> {
     read_floats(d, c, t, 4).as_chunks::<4>().0.to_vec()
@@ -1285,15 +1366,39 @@ fn run_contact_profile(profiled: bool) {
         c.CSSetShaderResources(0, Some(&old));
     }
     let before = state(&c);
+    use gge_shader_pack::{contact::Action, ssr::History};
+    let requested = contact_preset(true);
+    let mut owner_prior = None;
     let mut prior = None;
     for (submission, which, current, variant) in [(1, COLD, 0, 0), (2, WARM, 1, 0), (3, WARM, 0, 1)]
     {
-        update(&c, geometry_cb[0].as_ref().unwrap(), &[W, H, variant, 0]);
-        update(
-            &c,
-            resolve_cb[0].as_ref().unwrap(),
-            &resolve_wire(which == WARM),
+        let f = contact_frame(epoch, submission);
+        let proofs = contact_inputs(f, &arena, ts, current, inputs);
+        let Action::Trace(work) = gge_test_harness::owned_surface_intent::contact_shadows(
+            &requested,
+            f,
+            Some(proofs),
+            owner_prior,
+        )
+        .unwrap() else {
+            panic!("qualified active G06")
+        };
+        assert_eq!(
+            work.history(),
+            if which == WARM {
+                History::Reproject
+            } else {
+                History::NoPrior
+            }
         );
+        assert_eq!(work.prior(), owner_prior);
+        let trace = words(work.current().trace_constants().unwrap());
+        let resolve = words(work.resolve_constants());
+        assert_eq!(trace, trace_wire());
+        assert_eq!(resolve, resolve_wire(which == WARM));
+        update(&c, geometry_cb[0].as_ref().unwrap(), &[W, H, variant, 0]);
+        update(&c, trace_cb[0].as_ref().unwrap(), &trace);
+        update(&c, resolve_cb[0].as_ref().unwrap(), &resolve);
         if submission == 2 {
             let old_output = four(&d, &c, texture(&arena, ts[14]));
             let mut wrong = bindings(graph.plan(WARM).unwrap(), epoch, 2, inputs, ts, current);
@@ -1369,6 +1474,9 @@ fn run_contact_profile(profiled: bool) {
             &direct_pixels,
             prior.as_ref(),
         ));
+        // Only the actual successful current graph receipt and verified
+        // readback become available to the next temporal owner selection.
+        owner_prior = Some(work.current());
         assert_eq!(four(&d, &c, &base.texture), base_pixels);
         assert_eq!(four(&d, &c, &direct.texture), direct_pixels);
         assert_eq!(four(&d, &c, &host.texture), host_pixels);
@@ -1377,6 +1485,16 @@ fn run_contact_profile(profiled: bool) {
     let old_out = four(&d, &c, texture(&arena, ts[14]));
     let old_hit = four(&d, &c, texture(&arena, ts[6]));
     let old_signal = four(&d, &c, texture(&arena, ts[8]));
+    assert_eq!(
+        gge_test_harness::owned_surface_intent::contact_shadows(
+            &contact_preset(false),
+            contact_frame(epoch, 4),
+            None,
+            owner_prior.take()
+        ),
+        Ok(Action::Original)
+    );
+    // The true native OFF original plan retires the graph-owned history.
     let native = bindings(graph.plan(OFF).unwrap(), epoch, 4, inputs, ts, 1);
     let witnessed = unsafe {
         native_profile_support::execute(
@@ -1403,6 +1521,17 @@ fn run_contact_profile(profiled: bool) {
     assert_eq!(four(&d, &c, texture(&arena, ts[6])), old_hit);
     assert_eq!(four(&d, &c, texture(&arena, ts[8])), old_signal);
     assert_eq!(state(&c), before);
+    let next = contact_frame(epoch, 5);
+    let Action::Trace(cold) = gge_test_harness::owned_surface_intent::contact_shadows(
+        &requested,
+        next,
+        Some(contact_inputs(next, &arena, ts, 1, inputs)),
+        owner_prior,
+    )
+    .unwrap() else {
+        panic!("reenabled G06 needs a fresh plan")
+    };
+    assert_eq!((cold.history(), cold.prior()), (History::NoPrior, None));
     let native = bindings(graph.plan(WARM).unwrap(), epoch, 5, inputs, ts, 1);
     assert!(matches!(
         unsafe { graph.execute_frame(WARM, epoch, 5, Some(&arena), &native) },

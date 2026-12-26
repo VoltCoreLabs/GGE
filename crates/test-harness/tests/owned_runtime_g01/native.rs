@@ -7,7 +7,12 @@ use gge_ipc::{
     protocol::{ProtocolError, SessionId},
     runtime::{FrameError, RuntimeOwner},
 };
-use gge_presets::{Preset, ToneMapping};
+use gge_presets::{
+    Preset,
+    owned_intent::{self, ExposureRefusal, ExposureRoute},
+};
+pub(super) use gge_test_harness::owned_exposure::{COUNT, H, W};
+use gge_test_harness::owned_exposure::{ExposureProgram, source_pixels as scene};
 use std::num::NonZeroU64;
 use windows::{
     Win32::Graphics::{
@@ -17,9 +22,9 @@ use windows::{
     },
     core::{IUnknown, Interface, s},
 };
-pub(super) const W: u32 = 17;
-pub(super) const H: u32 = 19;
-pub(super) const COUNT: usize = (W * H) as usize;
+#[path = "oracle.rs"]
+mod oracle_support;
+use oracle_support::oracle;
 const OFF: PlanId = PlanId(0);
 const COLD: PlanId = PlanId(1);
 const WARM: PlanId = PlanId(2);
@@ -49,16 +54,6 @@ const SDR: Shape = Shape {
     domain: Domain::DisplayEncodedSrgb,
     ..HDR
 };
-const META: &[u8] = include_bytes!("../../../../shaders/post/exposure-sm5/manifest.json");
-const HCS: &[u8] =
-    include_bytes!("../../../../shaders/post/exposure-sm5/exposure_histogram_cs.dxbc");
-const RESET: &[u8] = include_bytes!("../../../../shaders/post/exposure-sm5/exposure_reset_cs.dxbc");
-const ADAPT: &[u8] = include_bytes!("../../../../shaders/post/exposure-sm5/exposure_adapt_cs.dxbc");
-const PREVIEW: &[u8] =
-    include_bytes!("../../../../shaders/post/exposure-sm5/exposure_preview_ps.dxbc");
-const COPY_META: &[u8] = include_bytes!("../../../../shaders/post/reference-sm5/manifest.json");
-const VS: &[u8] = include_bytes!("../../../../shaders/post/reference-sm5/fullscreen_vs.dxbc");
-const COPY: &[u8] = include_bytes!("../../../../shaders/post/reference-sm5/copy_ps.dxbc");
 // Dedicated checked display lineage: a scene SDR intermediate is not an
 // external straight-alpha HUD input or the final ordinary display export.
 const PRE_SDR: Shape = Shape {
@@ -216,10 +211,6 @@ fn input(d: &ID3D11Device, format: DXGI_FORMAT, extra: u32) -> Input {
         texture,
         srv: srv.unwrap(),
     }
-}
-fn scene(frame: u64) -> [[f32; 4]; COUNT] {
-    let v = [0.18, 0.045, 0.72][(frame % 3) as usize];
-    std::array::from_fn(|i| [v, v, v, [1., 0.5, 0.25, 0.75][i % 4]])
 }
 fn hud_pixels(frame: u64) -> [[u8; 4]; COUNT] {
     std::array::from_fn(|i| {
@@ -414,36 +405,6 @@ fn arena_tex(a: &OwnedResources, t: Ticket) -> &ID3D11Texture2D {
         panic!()
     };
     texture
-}
-fn oracle(value: f32, previous: Option<f64>) -> (usize, [f64; 4], u8) {
-    let v = f64::from(value);
-    let bin = (((v.log2() + 12.) * (256. / 24.)).floor() as usize).min(255);
-    let mean = -12. + (bin as f64 + 0.5) * (24. / 256.);
-    let target = (0.18f64.log2() - mean).clamp(-6., 6.);
-    let ev = previous
-        .map(|old| {
-            let half = if target > old { 1. } else { 0.25 };
-            old + (target - old) * (1. - 2f64.powf(-0.25 / half))
-        })
-        .unwrap_or(target);
-    let x = v * 2f64.powf(ev);
-    let peak = if x <= 0.25 {
-        x
-    } else if x >= 4. {
-        1.
-    } else {
-        1. - 0.75 * ((4. - x) / 3.75).powi(5)
-    };
-    let srgb = if peak <= 0.0031308 {
-        12.92 * peak
-    } else {
-        1.055 * peak.powf(1. / 2.4) - 0.055
-    };
-    (
-        bin,
-        [ev, target, mean, f64::from(W * H)],
-        (srgb * 255.).round() as u8,
-    )
 }
 fn decode(code: u8) -> f64 {
     let x = f64::from(code) / 255.;
@@ -651,106 +612,34 @@ impl From<Observation> for NativeObservation {
     }
 }
 struct Shaders {
-    hist: ID3D11ComputeShader,
-    reset: ID3D11ComputeShader,
-    adapt: ID3D11ComputeShader,
-    vs: ID3D11VertexShader,
-    preview: ID3D11PixelShader,
+    exposure: ExposureProgram,
     hud: ID3D11PixelShader,
-    cb: [Option<ID3D11Buffer>; 1],
 }
 impl Shaders {
     fn new(d: &ID3D11Device) -> Self {
-        gge_shader_pack::verify_exposure_slices(META, HCS, RESET, ADAPT, PREVIEW).unwrap();
-        gge_shader_pack::verify_fullscreen_slices(COPY_META, VS, COPY).unwrap();
-        let mut shaders = [None, None, None];
-        for (p, bytes) in shaders.iter_mut().zip([HCS, RESET, ADAPT]) {
-            unsafe {
-                d.CreateComputeShader(bytes, None::<&ID3D11ClassLinkage>, Some(p))
-                    .unwrap();
-            }
-        }
-        let [hist, reset, adapt] = shaders.map(Option::unwrap);
-        let (mut vs, mut preview) = (None, None);
-        unsafe {
-            d.CreateVertexShader(VS, None::<&ID3D11ClassLinkage>, Some(&mut vs))
-                .unwrap();
-            d.CreatePixelShader(PREVIEW, None::<&ID3D11ClassLinkage>, Some(&mut preview))
-                .unwrap();
-        }
-        let hud = hud_shader(d);
-        // Existing deterministic G01 exposure settings, including fixed
-        // synthetic adaptation dt .25s. Not measured runtime elapsed/FPS.
-        let constants = [0.18f32, -6., 6., 0., 0.25, 1., 0.25, 0.];
-        let mut cb = None;
-        unsafe {
-            d.CreateBuffer(
-                &D3D11_BUFFER_DESC {
-                    ByteWidth: 32,
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                    ..Default::default()
-                },
-                Some(&D3D11_SUBRESOURCE_DATA {
-                    pSysMem: constants.as_ptr().cast(),
-                    ..Default::default()
-                }),
-                Some(&mut cb),
-            )
-            .unwrap();
-        }
         Self {
-            hist,
-            reset,
-            adapt,
-            vs: vs.unwrap(),
-            preview: preview.unwrap(),
-            hud,
-            cb: [cb],
+            exposure: unsafe { ExposureProgram::prepare(d) }.unwrap(),
+            hud: hud_shader(d),
         }
     }
     fn recipes(&self) -> [PassRecipe<'_>; 8] {
-        let hist = |p| ComputeRecipe {
-            plan: p,
-            pass: PassId(10),
-            shader: &self.hist,
-            classes: &[],
-            constants: &[],
-            samplers: &[],
-            threads: [16, 16],
+        let [h0, m0, p0, h1, m1, p1] = self.exposure.recipes();
+        let hud = |plan| {
+            PassRecipe::HudComposite(GraphicsRecipe {
+                plan,
+                pass: PassId(40),
+                vertex: self.exposure.vertex_shader(),
+                vertex_classes: &[],
+                vertex_constants: &[],
+                vertex_samplers: &[],
+                vertex_reads: 0,
+                pixel: &self.hud,
+                pixel_classes: &[],
+                pixel_constants: &[],
+                pixel_samplers: &[],
+            })
         };
-        let resolve = |p, pass, shader| ComputeRecipe {
-            plan: p,
-            pass: PassId(pass),
-            shader,
-            classes: &[],
-            constants: &self.cb,
-            samplers: &[],
-            threads: [1, 1],
-        };
-        let graphics = |p, pass, pixel| GraphicsRecipe {
-            plan: p,
-            pass: PassId(pass),
-            vertex: &self.vs,
-            vertex_classes: &[],
-            vertex_constants: &[],
-            vertex_samplers: &[],
-            vertex_reads: 0,
-            pixel,
-            pixel_classes: &[],
-            pixel_constants: &[],
-            pixel_samplers: &[],
-        };
-        [
-            PassRecipe::LuminanceHistogram(hist(COLD)),
-            PassRecipe::ExposureResolve(resolve(COLD, 20, &self.reset)),
-            PassRecipe::ExposurePreview(graphics(COLD, 30, &self.preview)),
-            PassRecipe::HudComposite(graphics(COLD, 40, &self.hud)),
-            PassRecipe::LuminanceHistogram(hist(WARM)),
-            PassRecipe::ExposureResolve(resolve(WARM, 21, &self.adapt)),
-            PassRecipe::ExposurePreview(graphics(WARM, 30, &self.preview)),
-            PassRecipe::HudComposite(graphics(WARM, 40, &self.hud)),
-        ]
+        [h0, m0, p0, hud(COLD), h1, m1, p1, hud(WARM)]
     }
 }
 pub(super) struct Setup {
@@ -966,7 +855,16 @@ impl Setup {
             )
             .unwrap();
             c.CSSetConstantBuffers(0, Some(&[old_cb]));
-            c.VSSetShader(&self.shaders.vs, None);
+            let [
+                PassRecipe::LuminanceHistogram(hist),
+                _,
+                PassRecipe::ExposurePreview(preview),
+                ..,
+            ] = self.shaders.exposure.recipes()
+            else {
+                panic!("fixed actual program recipe")
+            };
+            c.VSSetShader(preview.vertex, None);
             c.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 TopLeftX: 1.,
                 TopLeftY: 2.,
@@ -975,8 +873,8 @@ impl Setup {
                 MinDepth: 0.25,
                 MaxDepth: 0.75,
             }]));
-            c.CSSetShader(&self.shaders.hist, None);
-            c.PSSetShader(&self.shaders.preview, None);
+            c.CSSetShader(hist.shader, None);
+            c.PSSetShader(preview.pixel, None);
             c.PSSetShaderResources(
                 0,
                 Some(&[
@@ -1025,18 +923,16 @@ impl<'a> Lab<'a> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
-        let effects = p.effects().ok_or(Error::InvalidConfig)?;
-        if !p.master_requested() || !effects.post.enabled {
-            return Ok(Route::Off);
+        match owned_intent::auto_exposure(p) {
+            Ok(ExposureRoute::Original) => Ok(Route::Off),
+            Ok(ExposureRoute::Auto) => Ok(if self.last_meter.is_some() {
+                Route::Warm
+            } else {
+                Route::Cold
+            }),
+            Err(ExposureRefusal::Schema) => Err(Error::InvalidConfig),
+            Err(ExposureRefusal::UnsupportedToneMapping) => Err(Error::UnsupportedToneMapping),
         }
-        if effects.post.tone_mapping != ToneMapping::Auto {
-            return Err(Error::UnsupportedToneMapping);
-        }
-        Ok(if self.last_meter.is_some() {
-            Route::Warm
-        } else {
-            Route::Cold
-        })
     }
     fn submit(
         &mut self,

@@ -75,3 +75,13 @@ all six wetness profiles and solar wrap, two native devices/foreign view/stale
 receipt, positive-conditioned malformed source/controls, raw alpha and exact
 dry/unknown fallback. Native execution is pending Windows CI; software adapter
 is not physical timing/FPS/Legacy, sample count is bounded work not GPU milliseconds.
+
+The validated v2 `water_wetness.enabled` and master flags only gate the
+existing owned water/wetness planner. The v2 document has no water or wetness
+strength, ray quality, or explicit light/weather control for this effect:
+the current owner supplies those independently, along with distinct
+surface/background native source evidence. Do not equate any preset appearance
+label or G11 weather request with observed water/geometry. OFF retires prior
+work and returns original; the existing planner can also keep a logical
+known dry transition without GPU work. Its sealed active 96B wire and exact
+native graph receipt remain required before an owner commits active work.

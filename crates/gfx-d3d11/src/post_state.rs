@@ -149,8 +149,10 @@ impl Triangle<'_> {
     }
 }
 
-pub struct PostScope<'a> {
-    ctx: &'a ID3D11DeviceContext,
+/// Immutable fixed preview program. Device-only setup holds no context lease;
+/// the owner may generate the next source or read back a previous target while
+/// this program is retained. It cannot be sent to a different render thread.
+pub struct PreparedPost {
     device: ID3D11Device,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -158,21 +160,16 @@ pub struct PostScope<'a> {
     uav_slots: usize,
     _one_thread: PhantomData<Rc<()>>,
 }
-impl<'a> PostScope<'a> {
+impl PreparedPost {
+    /// Allocate the fixed shader and rasterizer objects once per owned device.
     /// # Safety
-    /// The caller owns a real immediate context, confines it to the owner render thread
-    /// for the entire lease, and does not issue interleaved calls through a second alias
-    /// (including from the callback). All relevant resources must be ordinary owned native
-    /// D3D11 allocations, not imported/shared/tiled/wrapped or otherwise aliased backing.
-    /// This is *not* an API to acquire another process.
-    pub unsafe fn attach(ctx: &'a ID3D11DeviceContext) -> Result<Self, PostError> {
-        // SAFETY: leased live native context, setup creates only owned fixed shader objects;
-        // it does not bind or overwrite any state. Only FL11.0/11.1 are qualified here.
+    /// The caller owns this native D3D11 device and calls from its owner thread
+    /// (including devices created with SINGLETHREADED). No context is lent or
+    /// bound by this setup. Never use an imported/unowned device.
+    pub unsafe fn new(device: &ID3D11Device) -> Result<Self, PostError> {
+        // SAFETY: device-only creation using fixed vetted bytecode/descriptor;
+        // no immediate-context calls, no input/backing mutation.
         unsafe {
-            if ctx.GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE {
-                return Err(PostError::NotImmediate);
-            }
-            let device = ctx.GetDevice().map_err(|_| PostError::Device)?;
             let slots = match device.GetFeatureLevel() {
                 D3D_FEATURE_LEVEL_11_0 => D3D11_PS_CS_UAV_REGISTER_COUNT as usize,
                 D3D_FEATURE_LEVEL_11_1 => MAX_UAV,
@@ -195,14 +192,88 @@ impl<'a> PostScope<'a> {
                 .CreateRasterizerState(&desc, Some(&mut rs))
                 .map_err(|_| PostError::Device)?;
             Ok(Self {
-                ctx,
-                device,
+                device: device.clone(),
                 vs: vs.ok_or(PostError::Device)?,
                 ps: ps.ok_or(PostError::Device)?,
                 rs: rs.ok_or(PostError::Device)?,
                 uav_slots: slots,
                 _one_thread: PhantomData,
             })
+        }
+    }
+}
+
+pub struct PostScope<'a> {
+    ctx: &'a ID3D11DeviceContext,
+    device: ID3D11Device,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    rs: ID3D11RasterizerState,
+    uav_slots: usize,
+    _one_thread: PhantomData<Rc<()>>,
+}
+impl<'a> PostScope<'a> {
+    /// One-shot setup and short lease, retained for existing callers. Repeated
+    /// frames should prepare the immutable program once and attach per draw.
+    /// # Safety
+    /// The caller owns a real immediate context, confines it to the owner render thread
+    /// for the entire lease, and does not issue interleaved calls through a second alias
+    /// (including from the callback). All relevant resources must be ordinary owned native
+    /// D3D11 allocations, not imported/shared/tiled/wrapped or otherwise aliased backing.
+    /// This is *not* an API to acquire another process.
+    pub unsafe fn attach(ctx: &'a ID3D11DeviceContext) -> Result<Self, PostError> {
+        let device = Self::immediate_device(ctx)?;
+        // SAFETY: same exact owned device on the exclusive owner thread.
+        let program = unsafe { PreparedPost::new(&device) }?;
+        Ok(Self::from_program(ctx, &program))
+    }
+
+    /// Short context lease over a previously prepared fixed program. The
+    /// program is device-owned state, not an open lease on the producer.
+    /// No shader/rasterizer creation, pipeline mutation or GPU wait occurs here;
+    /// COM references are retained for the short draw scope only.
+    /// # Safety
+    /// Exactly the same exclusive context/thread/ordinary-resource contract as
+    /// `attach`. Drop the returned scope *before* any producer/readback or
+    /// other alias call. The fixed program must belong to this owned device.
+    pub unsafe fn attach_prepared(
+        ctx: &'a ID3D11DeviceContext,
+        program: &PreparedPost,
+    ) -> Result<Self, PostError> {
+        let device = Self::immediate_device(ctx)?;
+        if !same(&device, &program.device)? {
+            return Err(PostError::ForeignDevice);
+        }
+        Ok(Self::from_program(ctx, program))
+    }
+
+    fn immediate_device(ctx: &ID3D11DeviceContext) -> Result<ID3D11Device, PostError> {
+        // SAFETY: read-only actual live context qualification. Deferred or
+        // foreign interfaces never grant a context lease.
+        unsafe {
+            if ctx.GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE {
+                return Err(PostError::NotImmediate);
+            }
+            let device = ctx.GetDevice().map_err(|_| PostError::Device)?;
+            let immediate = device
+                .GetImmediateContext()
+                .map_err(|_| PostError::Device)?;
+            if !same(ctx, &immediate)? {
+                return Err(PostError::NotImmediate);
+            }
+            Ok(device)
+        }
+    }
+
+    fn from_program(ctx: &'a ID3D11DeviceContext, program: &PreparedPost) -> Self {
+        Self {
+            ctx,
+            device: program.device.clone(),
+            vs: program.vs.clone(),
+            ps: program.ps.clone(),
+            rs: program.rs.clone(),
+            uav_slots: program.uav_slots,
+            _one_thread: PhantomData,
         }
     }
 

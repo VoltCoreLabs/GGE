@@ -7,7 +7,7 @@ use crate::{
     owned_preview_plan::{Execution, Plan},
     scene_model::SIZE,
 };
-use gge_gfx_d3d11::post_state::{PostScope, Source};
+use gge_gfx_d3d11::post_state::{PostScope, PreparedPost, Source};
 use gge_shader_pack::preview::{self, Action, Evidence, FrameKey, ProducerStage, View, ViewFormat};
 use std::num::NonZeroU64;
 use windows::{
@@ -23,8 +23,8 @@ const SDR_PS: &[u8] =
     include_bytes!("../../../../shaders/post/preview-sdr-sm5/preview_sdr_ps.dxbc");
 
 /// The output is private to this owner: there is no SRV exposure or other binding path.
-struct Output<'ctx> {
-    scope: PostScope<'ctx>,
+struct Output {
+    program: PreparedPost,
     target: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
     readback: ID3D11Texture2D,
@@ -37,7 +37,7 @@ pub(super) struct Pass<'ctx> {
     generation: NonZeroU64,
     off: Plan,
     on: Plan,
-    output: Option<Output<'ctx>>,
+    output: Option<Output>,
 }
 
 pub(super) enum Export<'a> {
@@ -108,9 +108,7 @@ impl<'ctx> Pass<'ctx> {
         describe(source, DXGI_FORMAT_R32G32B32A32_FLOAT, 0)?;
         let on = Plan::new(SIZE, true).map_err(|e| format!("preview on plan: {e:?}"))?;
         let off = Plan::new(SIZE, false).map_err(|e| format!("preview off plan: {e:?}"))?;
-        let output = allocate_output
-            .then(|| Output::new(device, context))
-            .transpose()?;
+        let output = allocate_output.then(|| Output::new(device)).transpose()?;
         Ok(Self {
             context,
             source: source.clone(),
@@ -210,15 +208,16 @@ impl Pass<'_> {
     }
 }
 
-impl<'ctx> Output<'ctx> {
-    fn new(device: &ID3D11Device, context: &'ctx ID3D11DeviceContext) -> Result<Self, String> {
+impl Output {
+    fn new(device: &ID3D11Device) -> Result<Self, String> {
         gge_shader_pack::verify_fullscreen_slices(COPY_META, FULL_VS, COPY_PS)
             .map_err(|e| format!("embedded fullscreen: {e}"))?;
         gge_shader_pack::verify_preview_sdr_slices(SDR_META, SDR_PS)
             .map_err(|e| format!("embedded SDR: {e}"))?;
-        // SAFETY: this is the fixture-created immediate device and all calls are serialized.
-        let scope =
-            unsafe { PostScope::attach(context) }.map_err(|e| format!("preview scope: {e:?}"))?;
+        // SAFETY: explicit fixture-owned device on its owner thread. Device
+        // setup creates immutable shader/state objects, not a context lease.
+        let program =
+            unsafe { PreparedPost::new(device) }.map_err(|e| format!("preview program: {e:?}"))?;
         let d = descriptor(SIZE.0, SIZE.1);
         let target = texture(device, &d)?;
         let rtv = view(device, &target)?;
@@ -242,7 +241,7 @@ impl<'ctx> Output<'ctx> {
             },
         )?;
         Ok(Self {
-            scope,
+            program,
             target,
             rtv,
             readback,
@@ -302,15 +301,22 @@ impl<'ctx> Output<'ctx> {
         // SAFETY: output has no SRV exposure and all uses here are serialized. The only write is
         // this scope's sole RTV0 and the only other use a later readback copy. The scope validates
         // input/output device, whole-resource aliasing, views and empty OM before any bindings.
-        unsafe {
-            self.scope.with_private_output(
-                Source::VerifiedOwnedLinear,
-                hdr.srv,
-                &self.rtv,
-                |triangle| triangle.draw(),
-            )
+        {
+            // SAFETY: short exclusive loan of the qualified owner context.
+            // The producer and these later readback calls may use aliases only
+            // after this scope drops. No per-frame shader/state creation.
+            let mut scope = unsafe { PostScope::attach_prepared(ctx, &self.program) }
+                .map_err(|e| format!("preview scope: {e:?}"))?;
+            unsafe {
+                scope.with_private_output(
+                    Source::VerifiedOwnedLinear,
+                    hdr.srv,
+                    &self.rtv,
+                    |triangle| triangle.draw(),
+                )
+            }
+            .map_err(|e| format!("preview graph pass refused: {e:?}"))?;
         }
-        .map_err(|e| format!("preview graph pass refused: {e:?}"))?;
         // The triangle covers this one-sample viewport, but the PS can discard invalid samples.
         // Do not assume initialization or clear over missing writes: the readback oracle below
         // rejects invalid HDR or mismatched pixels before returning Captured. It is not timing evidence.

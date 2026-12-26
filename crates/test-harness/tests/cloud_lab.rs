@@ -59,14 +59,14 @@ fn bounded(command: &mut Command, description: &str) -> Output {
     }
 }
 /// Independently parse *actual* raw WARP pass receipt, not implementation serializer or labels.
-fn verify_raw(stdout: &str) {
+fn verify_raw(stdout: &str, frames: &[u64], no_dispatch: &[u64]) {
     let mut lines = stdout.lines().skip_while(|line| {
         *line
             != "frame,driver,pass,status,start_tick,end_tick,frequency_hz,elapsed_ns,native_hresult"
     });
     assert!(lines.next().is_some(), "missing exact cloud timing header");
     for pass in ["cloud_march", "cloud_temporal_resolve"] {
-        for frame in [1u64, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13] {
+        for &frame in frames {
             let row: Vec<_> = lines
                 .next()
                 .expect("missing cloud raw pass row")
@@ -75,7 +75,7 @@ fn verify_raw(stdout: &str) {
             assert_eq!(row.len(), 9);
             assert_eq!(row[0].parse::<u64>().unwrap(), frame);
             assert_eq!(&row[1..3], &["warp", pass]);
-            if [1, 8, 9].contains(&frame) {
+            if no_dispatch.contains(&frame) {
                 assert_eq!(row[3], "no_dispatch");
                 assert!(row[4..].iter().all(|v| v.is_empty()));
                 continue;
@@ -530,7 +530,7 @@ fn actual_fxc_reflection_warp_temporal_and_native_cli_refusal() {
             assert!(count > 0, "missing actual {id}");
         }
         assert!(line.contains("stale=refused") && line.contains("precision_empty=original"));
-        verify_raw(&stdout);
+        verify_raw(&stdout, &[1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13], &[1, 8, 9]);
         if quality == "balanced" {
             verify_profile_rows(&stdout, &pack.manifest);
         } else {
@@ -545,6 +545,122 @@ fn actual_fxc_reflection_warp_temporal_and_native_cli_refusal() {
         assert!(stdout.contains("cloud_march") && stdout.contains("cloud_temporal_resolve"));
         assert!(stdout.contains("PASS cloud-resolve-defence"));
     }
+    // The existing real native CLI also exercises the explicit view-only
+    // request, including exact upstream bypass and bounded malformed args.
+    for scale in ["0.45", "0"] {
+        let r = bounded(
+            Command::new(env!("CARGO_BIN_EXE_gge-test-harness"))
+                .args(["--warp", "--cloud-lab", "--cloud-bundle"])
+                .arg(&a)
+                .args(["--cloud-coverage", scale]),
+            "native cloud coverage CLI",
+        );
+        let stdout = String::from_utf8_lossy(&r.stdout);
+        assert!(
+            r.status.success(),
+            "{}\n{stdout}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let rows: Vec<_> = stdout
+            .lines()
+            .filter(|l| l.starts_with("GGE_CLOUD_COVERAGE,"))
+            .collect();
+        assert_eq!(rows.len(), 3);
+        let requested = scale.parse::<f32>().unwrap();
+        let coverage = gge_shader_pack::cloud::weather::Blend::endpoint(
+            gge_shader_pack::cloud::weather::Profile::Overcast,
+        )
+        .controls()
+        .unwrap()[0]
+            * requested;
+        for (i, line) in rows.iter().enumerate() {
+            let f: Vec<_> = line.split(',').collect();
+            assert_eq!(f.len(), 13);
+            assert_eq!(f[1], (i + 1).to_string());
+            assert_eq!(f[2], usize::from(i > 0).to_string());
+            assert_eq!(f[3], format!("{:08x}", requested.to_bits()));
+            assert_eq!(f[4], format!("{:08x}", coverage.to_bits()));
+            assert!(
+                f[9..11]
+                    .iter()
+                    .all(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            );
+            if requested == 0. {
+                assert_eq!(&f[5..9], &["Original", "0", "0", "0"]);
+                assert_eq!(f[9], f[10]);
+                assert_eq!(&f[11..13], &["", ""]);
+            } else {
+                assert_eq!(f[5], if i == 0 { "NoPrevious" } else { "Reproject" });
+                assert_eq!(f[6], "2");
+                assert!(
+                    f[11..13]
+                        .iter()
+                        .all(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                );
+            }
+        }
+        verify_raw(
+            &stdout,
+            &[1, 2, 3],
+            if requested == 0. { &[1, 2, 3] } else { &[] },
+        );
+        assert!(!stdout.contains("GGE_CLOUD_PROFILE"));
+        let mut out = std::io::stdout().lock();
+        out.write_all(&r.stdout).unwrap();
+        out.flush().unwrap();
+    }
+    let missing_bundle = temp.path().join("not-present");
+    let never_created = temp.path().join("never-created");
+    for (args, message) in [
+        (vec!["--cloud-coverage"], "--cloud-coverage requires"),
+        (vec!["--cloud-coverage", "NaN"], "invalid cloud coverage"),
+        (vec!["--cloud-coverage", "inf"], "invalid cloud coverage"),
+        (vec!["--cloud-coverage", "-0.1"], "invalid cloud coverage"),
+        (vec!["--cloud-coverage", "1.1"], "invalid cloud coverage"),
+        (
+            vec!["--cloud-coverage", "0.5", "--cloud-coverage", "0.5"],
+            "unknown or duplicate argument",
+        ),
+    ] {
+        let r = bounded(
+            Command::new(env!("CARGO_BIN_EXE_gge-test-harness"))
+                .args(["--warp", "--cloud-lab", "--cloud-bundle"])
+                .arg(&missing_bundle)
+                .args(args),
+            "invalid cloud coverage CLI",
+        );
+        assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains(message));
+        assert!(r.stdout.is_empty());
+    }
+    let standalone_off = bounded(
+        Command::new(env!("CARGO_BIN_EXE_gge-test-harness")).args([
+            "--warp",
+            "--cloud-coverage",
+            "0.5",
+        ]),
+        "coverage requires cloud-lab",
+    );
+    assert!(
+        !standalone_off.status.success()
+            && String::from_utf8_lossy(&standalone_off.stderr)
+                .contains("cloud options require --cloud-lab")
+    );
+    assert!(standalone_off.stdout.is_empty());
+    let r = bounded(
+        Command::new(env!("CARGO_BIN_EXE_gge-test-harness"))
+            .args(["--warp", "--cloud-lab", "--cloud-bundle"])
+            .arg(&missing_bundle)
+            .args(["--cloud-coverage", "1", "--export-cloud"])
+            .arg(&never_created),
+        "coverage/capture refusal",
+    );
+    assert!(
+        !r.status.success()
+            && String::from_utf8_lossy(&r.stderr)
+                .contains("--cloud-coverage cannot be combined with --export-cloud")
+    );
+    assert!(r.stdout.is_empty() && !never_created.exists());
+
     // Exact bytes must fail closed if one byte is tampered (never run tampered programs).
     let path = b.join(Layout::CloudTemporalLab.specs()[1].file);
     let mut corrupt = fs::read(&path).unwrap();

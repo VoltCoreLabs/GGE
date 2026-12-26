@@ -11,6 +11,9 @@ pub mod owned_cloud_intent;
 pub mod owned_surface_intent;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod owned_ao;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod owned_exposure;
 
 #[cfg(all(windows, target_arch = "x86_64"))]

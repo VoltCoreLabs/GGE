@@ -58,6 +58,46 @@ pub const SHADERS: [ShaderSpec; 2] = [
     },
 ];
 
+const AO_SHADERS: [ShaderSpec; 3] = [
+    ShaderSpec {
+        id: "ao_reconstruct_cs",
+        source: "ao_reconstruct_cs.hlsl",
+        entry: "CSAoReconstruct",
+        profile: "cs_5_0",
+        file: "ao_reconstruct_cs.dxbc",
+        version: 0x0005_0050,
+    },
+    ShaderSpec {
+        id: "ao_temporal_cs",
+        source: "ao_temporal_cs.hlsl",
+        entry: "CSAoTemporal",
+        profile: "cs_5_0",
+        file: "ao_temporal_cs.dxbc",
+        version: 0x0005_0050,
+    },
+    ShaderSpec {
+        id: "ao_ambient_composite_cs",
+        source: "ao_ambient_composite_cs.hlsl",
+        entry: "CSAoAmbientComposite",
+        profile: "cs_5_0",
+        file: "ao_ambient_composite_cs.dxbc",
+        version: 0x0005_0050,
+    },
+];
+const AO_RUNTIME_SHADERS: [ShaderSpec; 4] = [
+    AO_SHADERS[0],
+    AO_SHADERS[1],
+    AO_SHADERS[2],
+    ShaderSpec {
+        id: "owned_geometry_ps",
+        source: "owned_geometry_ps.hlsl",
+        entry: "PSOwnedGeometry",
+        profile: "ps_5_0",
+        file: "owned_geometry_ps.dxbc",
+        version: 0x0000_0050,
+    },
+];
+
 /// Closed set of first-party program sets. No schema or filename is supplied by presets.
 #[derive(Clone, Copy)]
 pub enum Layout {
@@ -71,6 +111,7 @@ pub enum Layout {
     CloudWeatherReference,
     CloudTemporalLab,
     AoOwnedLab,
+    AoRuntimeLab,
     SsrOwnedLab,
     DiffuseOwnedLab,
     ContactOwnedLab,
@@ -94,6 +135,7 @@ impl Layout {
             Self::CloudWeatherReference => "gge.d3d11.cloud-weather-reference.v1",
             Self::CloudTemporalLab => "gge.d3d11.cloud-temporal-lab.v1",
             Self::AoOwnedLab => "gge.d3d11.ao-owned-lab.v1",
+            Self::AoRuntimeLab => "gge.d3d11.ao-runtime-lab.v1",
             Self::SsrOwnedLab => "gge.d3d11.ssr-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
@@ -259,32 +301,8 @@ impl Layout {
                     version: 0x0005_0050,
                 },
             ],
-            Self::AoOwnedLab => &[
-                ShaderSpec {
-                    id: "ao_reconstruct_cs",
-                    source: "ao_reconstruct_cs.hlsl",
-                    entry: "CSAoReconstruct",
-                    profile: "cs_5_0",
-                    file: "ao_reconstruct_cs.dxbc",
-                    version: 0x0005_0050,
-                },
-                ShaderSpec {
-                    id: "ao_temporal_cs",
-                    source: "ao_temporal_cs.hlsl",
-                    entry: "CSAoTemporal",
-                    profile: "cs_5_0",
-                    file: "ao_temporal_cs.dxbc",
-                    version: 0x0005_0050,
-                },
-                ShaderSpec {
-                    id: "ao_ambient_composite_cs",
-                    source: "ao_ambient_composite_cs.hlsl",
-                    entry: "CSAoAmbientComposite",
-                    profile: "cs_5_0",
-                    file: "ao_ambient_composite_cs.dxbc",
-                    version: 0x0005_0050,
-                },
-            ],
+            Self::AoOwnedLab => &AO_SHADERS,
+            Self::AoRuntimeLab => &AO_RUNTIME_SHADERS,
             Self::CloudTemporalLab => &[
                 ShaderSpec {
                     id: "cloud_temporal_march_cs",
@@ -651,6 +669,39 @@ pub fn verify_ao_owned_bundle(dir: &Path) -> Result<AoOwnedPack, PackError> {
         reconstruct,
         temporal,
         composite,
+    })
+}
+
+/// Trusted development-only AO runtime bundle. Includes the original analytic
+/// geometry producer, unlike the independent three-program AoOwnedLab.
+#[derive(Debug)]
+pub struct AoRuntimePack {
+    pub reconstruct: Box<[u8]>,
+    pub temporal: Box<[u8]>,
+    pub composite: Box<[u8]>,
+    pub geometry: Box<[u8]>,
+    /// Exact manifest bytes used to validate these four in-memory blobs.
+    pub manifest: Box<[u8]>,
+}
+/// Integrity and closed ABI checks, not publisher authentication or reflection.
+pub fn verify_ao_runtime_bundle(dir: &Path) -> Result<AoRuntimePack, PackError> {
+    let layout = Layout::AoRuntimeLab;
+    let manifest = read_bounded(&dir.join("manifest.json"), MAX_MANIFEST_BYTES)?;
+    let checked = parse_manifest(&manifest, layout)?;
+    let [reconstruct, temporal, composite, geometry] = layout
+        .specs()
+        .iter()
+        .zip(&checked.shaders)
+        .map(|(&s, a)| load_artifact(dir, s, a))
+        .collect::<Result<Vec<_>, _>>()?
+        .try_into()
+        .map_err(|_| PackError("unexpected AO runtime program count".into()))?;
+    Ok(AoRuntimePack {
+        reconstruct,
+        temporal,
+        composite,
+        geometry,
+        manifest: manifest.into_boxed_slice(),
     })
 }
 

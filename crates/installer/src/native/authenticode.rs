@@ -3,6 +3,7 @@
 //! launch or game authority. OS cached trust is not release acceptance.
 use super::{FileIdentity, MAX_HASH_BYTES, NativeError, NativeRoot, PinnedFile, pe, read_error};
 use crate::preflight::Sha256;
+pub use crate::release_manifest::{ManifestError, ManifestObservation};
 use gge_core::compatibility::GameBuild;
 use sha2::{Digest, Sha256 as Hasher};
 use std::io::{Read, Seek, SeekFrom};
@@ -94,6 +95,7 @@ pub struct Report {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    Manifest(ManifestError),
     InvalidExpected,
     Missing,
     Native(NativeError),
@@ -175,6 +177,35 @@ fn matches_artifact(
 /// already pinned local root. Caller-selected expected identity is a comparison
 /// input, never a signer trust grant.
 pub fn qualify(root: &NativeRoot, expected: ExpectedArtifact) -> Result<Report, Error> {
+    qualify_observed(root, expected, false).map(|(report, _)| report)
+}
+/// A stricter read-only consumer preflight. Existing hosted copy observation
+/// retains its v1 scope; only this explicit mode also requires the exact raw
+/// embedded RT_MANIFEST #1 under the same retained artifact pin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConsumerReport {
+    pub artifact: Report,
+    pub manifest: ManifestObservation,
+    pub embedded_certificate_table_present: bool,
+}
+pub fn qualify_consumer(
+    root: &NativeRoot,
+    expected: ExpectedArtifact,
+) -> Result<ConsumerReport, Error> {
+    let (artifact, manifest) = qualify_observed(root, expected, true)?;
+    let (manifest, embedded_certificate_table_present) =
+        manifest.ok_or(Error::Manifest(ManifestError::Missing))?;
+    Ok(ConsumerReport {
+        artifact,
+        manifest,
+        embedded_certificate_table_present,
+    })
+}
+fn qualify_observed(
+    root: &NativeRoot,
+    expected: ExpectedArtifact,
+    require_manifest: bool,
+) -> Result<(Report, Option<(ManifestObservation, bool)>), Error> {
     let mut file = root
         .open_file(expected.role.filename())?
         .ok_or(Error::Missing)?;
@@ -182,19 +213,31 @@ pub fn qualify(root: &NativeRoot, expected: ExpectedArtifact) -> Result<Report, 
         return Err(Error::ArtifactMismatch);
     }
     let identity = file.identity();
+    let manifest = if require_manifest {
+        Some(pe::inspect_release_manifest(&mut file).map_err(Error::Manifest)?)
+    } else {
+        None
+    };
     let native = wintrust::observe(&mut file)?;
-    if !matches!(matches_artifact(&mut file, expected), Ok(true)) || file.identity() != identity {
+    if !matches!(matches_artifact(&mut file, expected), Ok(true))
+        || file.identity() != identity
+        || manifest
+            .is_some_and(|before| pe::inspect_release_manifest(&mut file).ok() != Some(before))
+    {
         return Err(Error::SourceChanged(native));
     }
-    Ok(Report {
-        role: expected.role,
-        identity,
-        version: expected.version,
-        bytes: expected.bytes,
-        digest: expected.digest.0,
-        native,
-        disposition: disposition(native),
-    })
+    Ok((
+        Report {
+            role: expected.role,
+            identity,
+            version: expected.version,
+            bytes: expected.bytes,
+            digest: expected.digest.0,
+            native,
+            disposition: disposition(native),
+        },
+        manifest,
+    ))
 }
 
 #[cfg(test)]
@@ -210,6 +253,131 @@ mod tests {
             Sha256(Hasher::digest(bytes).into()),
         )
         .unwrap()
+    }
+    // Reuse the existing data-only version fixture; add one numeric manifest
+    // type to its actual resource table. No existing v1 fixture is changed.
+    fn release_fixture(role: ArtifactRole, manifest: &[u8]) -> Vec<u8> {
+        let mut pe = fixture_pe(role.filename(), role.product(), [1, 2, 3, 4]);
+        let version_len =
+            u32::from_le_bytes(pe[0x200 + 76..0x200 + 80].try_into().unwrap()) as usize;
+        let version = pe[0x200 + 88..0x200 + 88 + version_len].to_vec();
+        let put16 = |b: &mut [u8], i: usize, n: u16| b[i..i + 2].copy_from_slice(&n.to_le_bytes());
+        let put32 = |b: &mut [u8], i: usize, n: u32| b[i..i + 4].copy_from_slice(&n.to_le_bytes());
+        let mut r = vec![0u8; 160];
+        put16(&mut r, 14, 2);
+        for (i, id, target) in [(16, 16, 32), (24, 24, 96)] {
+            put32(&mut r, i, id);
+            put32(&mut r, i + 4, 0x80000000 | target);
+        }
+        for (offset, id, target) in [
+            (32, 1, 0x80000038),
+            (56, 0x409, 80),
+            (96, 1, 0x80000078),
+            (120, 0x409, 144),
+        ] {
+            put16(&mut r, offset + 14, 1);
+            put32(&mut r, offset + 16, id);
+            put32(&mut r, offset + 20, target);
+        }
+        put32(&mut r, 80, 0x1000 + 160);
+        put32(&mut r, 84, version_len as u32);
+        put32(&mut r, 88, 1200);
+        r.extend(version);
+        r.resize(r.len().next_multiple_of(4), 0);
+        let manifest_offset = r.len() as u32;
+        put32(&mut r, 144, 0x1000 + manifest_offset);
+        put32(&mut r, 148, manifest.len() as u32);
+        r.extend(manifest);
+        let virtual_len = r.len() as u32;
+        r.resize(r.len().next_multiple_of(512), 0);
+        let raw_len = r.len() as u32;
+        let opt = 0x98;
+        let sec = opt + 0xf0;
+        pe.truncate(0x200);
+        put32(&mut pe, opt + 8, raw_len);
+        put32(
+            &mut pe,
+            opt + 56,
+            (0x1000 + virtual_len).next_multiple_of(0x1000),
+        );
+        put32(&mut pe, opt + 132, virtual_len);
+        put32(&mut pe, sec + 8, virtual_len);
+        put32(&mut pe, sec + 16, raw_len);
+        pe.extend(r);
+        pe
+    }
+    #[test]
+    fn exact_sdk_free_consumer_observes_embedded_manifest_and_refuses_unapproved_or_malformed() {
+        let dir = fixture_tempdir();
+        let root = NativeRoot::open(dir.path()).unwrap();
+        let xml=br#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo></assembly>"#;
+        for role in [ArtifactRole::Manager, ArtifactRole::Setup] {
+            let path = dir.path().join(role.filename());
+            let original = fixture_pe(role.filename(), role.product(), [1, 2, 3, 4]);
+            fs::write(&path, &original).unwrap();
+            assert_eq!(
+                qualify_consumer(&root, expectation(role, &original)),
+                Err(Error::Manifest(ManifestError::Missing))
+            );
+            let bytes = release_fixture(role, xml);
+            fs::write(&path, &bytes).unwrap();
+            let observed = qualify_consumer(&root, expectation(role, &bytes)).unwrap();
+            assert_eq!(
+                observed.manifest,
+                ManifestObservation {
+                    language: 0x409,
+                    bytes: xml.len() as u32,
+                    sha256: Hasher::digest(xml).into()
+                }
+            );
+            assert!(!observed.embedded_certificate_table_present);
+            assert_ne!(observed.artifact.native.verify_status, 0);
+            assert_eq!(observed.artifact.native.close_status, 0);
+            assert_ne!(
+                observed.artifact.disposition,
+                Disposition::ApprovedPublisherObservedOffline
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            // Actual selected same-role/hash but malformed certificate table.
+            let mut bad = bytes.clone();
+            bad[0x98 + 144..0x98 + 148].copy_from_slice(&0xfffffff0u32.to_le_bytes());
+            bad[0x98 + 148..0x98 + 152].copy_from_slice(&8u32.to_le_bytes());
+            fs::write(&path, &bad).unwrap();
+            assert_eq!(
+                qualify_consumer(&root, expectation(role, &bad)),
+                Err(Error::Manifest(ManifestError::MalformedCertificate))
+            );
+            assert_eq!(fs::read(&path).unwrap(), bad);
+            if role == ArtifactRole::Manager {
+                // Non-signature data-only witness: two individually framed
+                // WIN_CERTIFICATE records must refuse before WinVerifyTrust.
+                // A single record reaches the raw manifest observer, proving
+                // the later refusal is cardinality, not malformed first framing.
+                let mut one = bytes.clone();
+                let offset = one.len() as u32;
+                assert!(offset.is_multiple_of(8));
+                let record = [9u8, 0, 0, 0, 0, 2, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+                one[0x98 + 144..0x98 + 148].copy_from_slice(&offset.to_le_bytes());
+                one[0x98 + 148..0x98 + 152].copy_from_slice(&16u32.to_le_bytes());
+                one.extend_from_slice(&record);
+                fs::write(&path, &one).unwrap();
+                let mut pin = root.open_file(role.filename()).unwrap().unwrap();
+                assert_eq!(
+                    pe::inspect_release_manifest(&mut pin),
+                    Ok((observed.manifest, true))
+                );
+                drop(pin);
+                let mut two = one;
+                two[0x98 + 148..0x98 + 152].copy_from_slice(&32u32.to_le_bytes());
+                two.extend_from_slice(&record);
+                fs::write(&path, &two).unwrap();
+                assert_eq!(
+                    qualify_consumer(&root, expectation(role, &two)),
+                    Err(Error::Manifest(ManifestError::AmbiguousCertificateTable))
+                );
+                assert_eq!(fs::read(&path).unwrap(), two);
+            }
+        }
     }
     #[test]
     fn exact_native_unsigned_role_artifacts_observe_real_provider_refusal_and_no_mutation() {

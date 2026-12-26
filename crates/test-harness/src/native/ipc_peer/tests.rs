@@ -193,4 +193,6 @@ fn two_process_warp_frame_ack_capture_conflict_replay_and_restart() {
     // Same fixed endpoint; run the new real owned exposure qualification only
     // after the existing baseline/restart children have stopped.
     super::super::ipc_exposure::exercise();
+    // Same fixed endpoint, after the exposure server has also stopped.
+    super::super::ipc_ao::exercise();
 }

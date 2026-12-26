@@ -11,5 +11,7 @@ pub mod inspect;
 pub mod native;
 pub mod package;
 pub mod preflight;
+#[cfg(any(windows, test))]
+mod release_manifest;
 #[cfg(windows)]
 pub mod transaction;

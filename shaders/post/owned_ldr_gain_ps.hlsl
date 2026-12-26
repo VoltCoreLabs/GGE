@@ -19,7 +19,7 @@ float4 PSOwnedLdrGain(float4 screen : SV_Position) : SV_Target0
     const float gain = GainReserved.x;
     // The CPU never dispatches identity or invalid controls. This guard
     // nevertheless full-writes the exact original for a malformed CB.
-    if (!isfinite(gain) || gain < 0.5 || gain > 2.0 || gain == 1.0 ||
+    if (((asuint(gain)&0x7f800000u)==0x7f800000u) || gain < 0.5 || gain > 2.0 || gain == 1.0 ||
         any(asuint(GainReserved.yzw) != 0u)) return v;
     const float3 linearRgb = float3(decodeSrgb(v.r), decodeSrgb(v.g), decodeSrgb(v.b));
     const float3 adjusted = saturate(linearRgb * gain);

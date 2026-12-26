@@ -15,9 +15,13 @@ mod lab_diagnostics;
 #[cfg(windows)]
 mod parameter_controls;
 #[cfg(windows)]
+mod preset_files;
+#[cfg(windows)]
 mod preset_store;
 #[cfg(windows)]
 mod runtime_live;
+#[cfg(windows)]
+mod selected_json;
 #[cfg(windows)]
 mod semantics;
 #[cfg(windows)]

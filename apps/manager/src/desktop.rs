@@ -4,6 +4,7 @@ use crate::diagnostics::{self, Diagnostics};
 use crate::editor::{self, Editor};
 use crate::lab_diagnostics::{self, LabDiagnostics, Status as LabStatus};
 use crate::parameter_controls::{self, Reason, Scope};
+use crate::preset_files::{self, PresetFile, PresetFiles, SavedSource, Status as PresetFileStatus};
 use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveTarget};
 use crate::runtime_live;
 use crate::state::{self, ManagerState, RuntimeAction};
@@ -156,6 +157,7 @@ struct Desktop {
     show_details: bool,
     diagnostics: Diagnostics,
     lab_diagnostics: LabDiagnostics,
+    preset_files: PresetFiles,
     stale_action: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -167,6 +169,7 @@ struct ButtonBinding {
     diagnostics: (u64, bool, Option<usize>),
     advanced_open: bool,
     imported_lab: (u64, LabStatus),
+    preset_files: (u64, PresetFileStatus, bool),
 }
 impl Desktop {
     fn label(&self, ru: &'static str, en: &'static str) -> &'static str {
@@ -245,6 +248,7 @@ impl Desktop {
             show_details: false,
             diagnostics: Diagnostics::default(),
             lab_diagnostics: LabDiagnostics::default(),
+            preset_files: PresetFiles::default(),
             stale_action: false,
         }
     }
@@ -310,6 +314,8 @@ impl Desktop {
         let runtime = self.numeric_source(Scope::Runtime, cx);
         self.local_numeric.sync(local, self.english, cx);
         self.runtime_numeric.sync(runtime, self.english, cx);
+        self.preset_files
+            .retire_if_stale(self.state.preset_file_binding().as_ref());
     }
     fn numeric_source(
         &self,
@@ -370,6 +376,7 @@ impl Desktop {
             diagnostics: self.diagnostics.binding(),
             advanced_open: self.show_advanced_diagnostics,
             imported_lab: self.lab_diagnostics.binding(),
+            preset_files: self.preset_files.binding(),
         }
     }
     fn run_bound<F>(&mut self, binding: &ButtonBinding, action: &F, cx: &mut Context<Self>)
@@ -622,6 +629,152 @@ impl Desktop {
             },
             cx,
         );
+    }
+    fn choose_preset_file(&mut self, cx: &mut Context<Self>) {
+        let Some(binding) = self.state.preset_file_binding() else {
+            return;
+        };
+        let Some(ticket) = self.preset_files.begin_import(binding) else {
+            return;
+        };
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                self.label("Выбрать JSON пресета", "Select preset JSON")
+                    .into(),
+            ),
+        });
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            let result = match prompt.await {
+                Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                    let allowed = entity
+                        .update(cx, |this, cx| {
+                            let allowed = this
+                                .preset_files
+                                .admit_read(ticket, this.state.preset_file_binding().as_ref());
+                            cx.notify();
+                            allowed
+                        })
+                        .unwrap_or(false);
+                    if allowed {
+                        let path = paths.pop().expect("one exact selected preset");
+                        Some(
+                            executor
+                                .spawn(async move { preset_files::read_selected(&path) })
+                                .await,
+                        )
+                    } else {
+                        None
+                    }
+                }
+                Ok(Ok(None)) => None,
+                _ => Some(Err(())),
+            };
+            let _ = entity.update(cx, |this, cx| {
+                this.preset_files.finish_import(
+                    ticket,
+                    this.state.preset_file_binding().as_ref(),
+                    result,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn import_preset_file(&mut self, cx: &mut Context<Self>) {
+        let binding = self.state.preset_file_binding();
+        let Some(json) = self.preset_files.take_import(binding.as_ref()) else {
+            return;
+        };
+        // Same native catalogue CAS as the existing raw Import as new, never
+        // Save/rename/select or load into the active profile's editor.
+        self.change_local(Operation::Import { json }, cx);
+        if !self.state.local_busy() {
+            self.preset_files.refuse_request();
+        }
+    }
+    fn saved_preset_file(&self, source: SavedSource) -> Option<PresetFile> {
+        self.state.preset_file_binding()?;
+        let snapshot = self.state.local_snapshot.as_ref()?;
+        let text = match source {
+            SavedSource::Current => snapshot.current_json.as_deref(),
+            SavedSource::Original => snapshot.original_json.as_deref(),
+        }?;
+        PresetFile::from_saved(text)
+    }
+    fn save_preset_file(&mut self, source: SavedSource, cx: &mut Context<Self>) {
+        let Some(binding) = self.state.preset_file_binding() else {
+            return;
+        };
+        let Some(file) = self.saved_preset_file(source) else {
+            return;
+        };
+        let Some(ticket) = self.preset_files.begin_export(binding) else {
+            return;
+        };
+        let Ok(directory) = known_folder(&FOLDERID_Documents) else {
+            self.preset_files.finish_export(
+                ticket,
+                self.state.preset_file_binding().as_ref(),
+                ReportStatus::Refused,
+            );
+            return;
+        };
+        let filename = match source {
+            SavedSource::Current => "gge-preset.json",
+            SavedSource::Original => "gge-preset-original.json",
+        };
+        let prompt = cx.prompt_for_new_path(&directory, Some(filename));
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            let outcome = match prompt.await {
+                Ok(Ok(Some(path))) => {
+                    let allowed = entity
+                        .update(cx, |this, cx| {
+                            let exact = this
+                                .saved_preset_file(source)
+                                .is_some_and(|current| current.bytes() == file.bytes());
+                            let allowed = exact
+                                && this
+                                    .preset_files
+                                    .admit_write(ticket, this.state.preset_file_binding().as_ref());
+                            cx.notify();
+                            allowed
+                        })
+                        .unwrap_or(false);
+                    if allowed {
+                        executor
+                            .spawn(async move {
+                                // Re-observe the actual Known Folder immediately
+                                // before creation, then the anchored writer pins it.
+                                if known_folder(&FOLDERID_Documents).ok().as_ref()
+                                    != Some(&directory)
+                                {
+                                    return ReportStatus::Refused;
+                                }
+                                crate::diagnostic_export::write_preset_new(&path, &directory, &file)
+                            })
+                            .await
+                    } else {
+                        ReportStatus::Refused
+                    }
+                }
+                Ok(Ok(None)) => ReportStatus::Canceled,
+                _ => ReportStatus::Refused,
+            };
+            let _ = entity.update(cx, |this, cx| {
+                this.preset_files.finish_export(
+                    ticket,
+                    this.state.preset_file_binding().as_ref(),
+                    outcome,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn use_saved(&mut self, cx: &mut Context<Self>) {
         self.state.load_local_draft();
@@ -1427,6 +1580,24 @@ impl Desktop {
             .child(row().child(self.button("game-install",self.label("Установить","Install"),false,|_,_|{},cx))
               .child(self.button("status-refresh",self.label("Обновить статус","Refresh status"),!d.busy(),Self::refresh_status,cx)))
     }
+    fn preset_file_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let binding = self.state.preset_file_binding();
+        let file_busy = self.preset_files.busy();
+        let title = self.label("Файлы пресетов JSON", "Preset JSON files");
+        div().id("preset-file-panel").accessibility_id("preset-file-panel").role(Role::Group).aria_label(title)
+            .flex().flex_col().gap_1().child(title)
+            .child(self.label("Выбор файла — только проверка, черновик и выбранный профиль не меняются. Импорт добавляет новый отдельный профиль. Новый экспорт — только имя файла в папке Документы; перезапись запрещена. JSON включает имя пресета, но не путь или идентификаторы хранилища.", "Choosing a file only validates it; the draft and selected profile stay unchanged. Import adds a separate new profile. New exports must be filenames directly in Documents; overwrite is refused. JSON includes the preset name but no path or store identifiers."))
+            .child(status("preset-file-status",self.preset_files.status().label(self.english)))
+            .child(row().child(self.button("preset-file-open",self.label("Выбрать JSON пресета","Choose preset JSON"),binding.is_some()&&!file_busy,Self::choose_preset_file,cx))
+                .child(self.button("preset-file-save-current",self.label("Сохранить текущий JSON в новый файл","Save current JSON to new file"),!file_busy&&self.saved_preset_file(SavedSource::Current).is_some(),|this,cx|this.save_preset_file(SavedSource::Current,cx),cx))
+                .child(self.button("preset-file-save-original",self.label("Сохранить исходный JSON в новый файл","Save original JSON to new file"),!file_busy&&self.saved_preset_file(SavedSource::Original).is_some(),|this,cx|this.save_preset_file(SavedSource::Original,cx),cx)))
+            .when_some(self.preset_files.candidate(binding.as_ref()),|el,file|{
+                let preset = file.preset();
+                el.child(status("preset-file-preview",format!("{} · v{} · {}",preset.name(),preset.schema_version(),self.label("Только локальный запрос","Local intent only"))))
+                .child(readonly_json("preset-file-source",self.label("Проверенный JSON файла (предпросмотр)","Validated file JSON (preview)"),file.text(),self.english,cx,self))
+                .child(self.button("preset-file-import",self.label("Импортировать файл как новый профиль","Import file as new profile"),!file_busy,Self::import_preset_file,cx))
+            })
+    }
     fn preset_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.state.local_busy();
         let snapshot = self.state.local_snapshot.as_ref();
@@ -1469,7 +1640,8 @@ impl Desktop {
                         .child(self.button("preset-migrate",self.label("Мигрировать выбранный","Migrate selected"),editable&&active.is_some_and(|a|a.schema_version==1),Self::migrate_local,cx)))
                     .child(self.effects("preset-effects",self.local_effect,can_inspect_v2,false,cx))
                     .child(self.parameter_panel(Scope::Local,cx))
-                    .child(self.button("preset-reset-effect",self.label("Сбросить эффект","Reset effect"),v2,Self::reset_local_effect,cx));
+                    .child(self.button("preset-reset-effect",self.label("Сбросить эффект","Reset effect"),v2,Self::reset_local_effect,cx))
+                    .child(self.preset_file_panel(cx));
                 }
                 el.child(field_label(self.label("Версия для восстановления","Revision to restore"))).child(self.rollback.clone())
                     .child(self.button("preset-rollback",self.label("Восстановить отдельной новой версией","Restore as a new separate revision"),!busy&&rollback_rev.is_some_and(|r|r>0&&r<s.revision),Self::rollback_local,cx))

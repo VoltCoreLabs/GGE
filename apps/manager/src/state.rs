@@ -568,6 +568,25 @@ impl ManagerState {
             Err(error) => self.fail_local(error),
         }
     }
+    /// Read-only file work binds the actual catalogue and its local request
+    /// sequence. Unlike the custom-only Save origin, this may be a built-in
+    /// selected profile: external import creates a separate custom identity.
+    pub(crate) fn preset_file_binding(&self) -> Option<crate::preset_files::CatalogBinding> {
+        if self.local_busy() {
+            return None;
+        }
+        let snapshot = self.local_snapshot.as_ref()?;
+        let profile = snapshot.active_profile.as_ref()?;
+        (snapshot.mode == "catalog"
+            && snapshot.revision > 0
+            && snapshot.profiles.iter().any(|row| &row.id == profile))
+        .then(|| crate::preset_files::CatalogBinding {
+            store: snapshot.store_id.clone(),
+            revision: snapshot.revision,
+            profile: profile.clone(),
+            request_sequence: self.local_request.sequence,
+        })
+    }
     pub(crate) fn capture_target(&self) -> Option<LocalOrigin> {
         let target = self.local_origin()?;
         self.local_snapshot

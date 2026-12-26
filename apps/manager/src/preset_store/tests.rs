@@ -174,11 +174,102 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
     .unwrap();
     assert_eq!(duplicate.profiles.len(), 5);
     assert_eq!(active(&duplicate), custom);
-    let imported = edit_local(
-        p,
-        request(&duplicate, Operation::Import { json: V1.into() }),
-    )
-    .unwrap();
+    // The existing import revision now witnesses the actual bounded selected
+    // file path, separate candidate, and old native CAS; no extra revision.
+    use crate::{
+        advanced_diagnostics::ReportStatus,
+        diagnostic_export::write_preset_new,
+        preset_files::{self, PresetFile, PresetFiles, Status},
+        state::ManagerState,
+    };
+    let canonical = p.canonicalize().unwrap();
+    let folder = std::path::PathBuf::from(
+        canonical
+            .to_str()
+            .unwrap()
+            .strip_prefix(r"\?\")
+            .unwrap_or(canonical.to_str().unwrap()),
+    );
+    let documents = folder.join("fixture-documents");
+    fs::create_dir(&documents).unwrap();
+    let input = documents.join("incoming.json");
+    let source = format!(" \n{V1}\n");
+    fs::write(&input, source.as_bytes()).unwrap();
+    let invalid = documents.join("invalid.json");
+    fs::write(&invalid, b"{").unwrap();
+    assert!(preset_files::read_selected(&invalid).is_err());
+    let oversized = documents.join("large.json");
+    let mut large = V1.as_bytes().to_vec();
+    large.resize(MAX_DOCUMENT_BYTES + 1, b' ');
+    fs::write(&oversized, &large).unwrap();
+    assert!(preset_files::read_selected(&oversized).is_err());
+
+    let mut manager = ManagerState::default();
+    let local = manager.begin_local().unwrap();
+    manager.finish_local(local, Ok(duplicate.clone()), false);
+    let binding = manager.preset_file_binding().unwrap();
+    let mut files = PresetFiles::default();
+    let exported = PresetFile::from_saved(duplicate.current_json.as_deref().unwrap()).unwrap();
+    let export = files.begin_export(binding.clone()).unwrap();
+    assert!(files.admit_write(export, Some(&binding)));
+    let output = documents.join("saved.json");
+    let written = write_preset_new(&output, &documents, &exported);
+    assert_eq!(written, ReportStatus::Saved);
+    files.finish_export(export, Some(&binding), written);
+    assert_eq!(files.status(), Status::Saved);
+    assert_eq!(fs::read(&output).unwrap(), exported.bytes());
+    assert_eq!(
+        preset_files::read_selected(&output).unwrap().bytes(),
+        exported.bytes()
+    );
+    assert_eq!(
+        write_preset_new(&output, &documents, &exported),
+        ReportStatus::Refused
+    );
+    let outside = folder.join("outside.json");
+    assert_eq!(
+        write_preset_new(&outside, &documents, &exported),
+        ReportStatus::Refused
+    );
+    assert!(!outside.exists());
+
+    let stale = files.begin_import(binding.clone()).unwrap();
+    assert!(files.admit_read(stale, Some(&binding)));
+    let read = preset_files::read_selected(&input).unwrap();
+    let refresh = manager.begin_local().unwrap();
+    files.retire_if_stale(manager.preset_file_binding().as_ref());
+    assert!(files.busy() && files.begin_import(binding.clone()).is_none());
+    manager.finish_local(refresh, Ok(open_local(p).unwrap()), false);
+    let current = manager.preset_file_binding().unwrap();
+    assert_ne!(current, binding);
+    files.finish_import(stale, Some(&current), Some(Ok(read)));
+    assert_eq!(files.status(), Status::Stale);
+    assert!(files.take_import(Some(&current)).is_none());
+    let canceled = files.begin_import(current.clone()).unwrap();
+    files.finish_import(canceled, Some(&current), None);
+    assert_eq!(files.status(), Status::Canceled);
+
+    let preview = files.begin_import(current.clone()).unwrap();
+    assert!(files.admit_read(preview, Some(&current)));
+    files.finish_import(
+        preview,
+        Some(&current),
+        Some(preset_files::read_selected(&input)),
+    );
+    assert_eq!(files.candidate(Some(&current)).unwrap().text(), V1);
+    assert_eq!(open_local(p).unwrap().revision, duplicate.revision);
+    assert_eq!(
+        manager.local_draft.text,
+        duplicate.current_json.clone().unwrap()
+    );
+    assert_eq!(fs::read(&input).unwrap(), source.as_bytes());
+    let json = files.take_import(Some(&current)).unwrap();
+    assert_eq!(json, V1);
+    assert!(files.take_import(Some(&current)).is_none());
+    let imported = edit_local(p, request(&duplicate, Operation::Import { json })).unwrap();
+    assert_eq!(active(&imported), custom);
+    assert_eq!(imported.current_json, duplicate.current_json);
+    assert_eq!(imported.revision, duplicate.revision + 1);
     let imported_id = imported
         .profiles
         .iter()

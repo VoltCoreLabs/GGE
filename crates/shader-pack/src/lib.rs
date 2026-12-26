@@ -13,6 +13,7 @@ pub mod ao;
 pub mod cloud;
 pub mod cloud_shadow;
 pub mod color_grade;
+pub mod color_lut;
 pub mod contact;
 mod contract;
 pub mod diffuse;
@@ -81,6 +82,7 @@ pub enum Layout {
     MaterialOwnedLab,
     CloudShadowLab,
     ColorGradeOwnedLab,
+    ColorLutOwnedLab,
 }
 
 impl Layout {
@@ -105,6 +107,7 @@ impl Layout {
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
+            Self::ColorLutOwnedLab => "gge.d3d11.color-lut-owned-lab.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -150,6 +153,14 @@ impl Layout {
                 entry: "CSCloudShadow",
                 profile: "cs_5_0",
                 file: "cloud_shadow_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::ColorLutOwnedLab => &[ShaderSpec {
+                id: "owned_color_lut_cs",
+                source: "owned_color_lut_cs.hlsl",
+                entry: "CSOwnedColorLut",
+                profile: "cs_5_0",
+                file: "owned_color_lut_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::ColorGradeOwnedLab => &[ShaderSpec {
@@ -741,6 +752,12 @@ pub struct WaterOwnedPack {
 pub fn verify_water_owned_bundle(dir: &Path) -> Result<WaterOwnedPack, PackError> {
     let [water] = read_fixed(dir, Layout::WaterOwnedLab)?;
     Ok(WaterOwnedPack { water })
+}
+
+/// Exact first-party owned display-linear LUT program, not publisher authentication.
+pub fn verify_color_lut_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [lut] = read_fixed(dir, Layout::ColorLutOwnedLab)?;
+    Ok(lut)
 }
 
 /// Exact first-party owned display-linear grade bundle. Integrity is not publisher

@@ -364,6 +364,50 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::ColorLutOwnedLab => {
+            let program = "owned_color_lut_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-display-linear-color-lut",
+                vec![
+                    resource("owned_post_tone_map_display_linear_rec709", 0),
+                    resource("immutable_unit_3d_lut_atlas_r_fastest_g_b", 1),
+                ],
+                vec![port(
+                    "lut_display_linear_rec709_original_alpha",
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )],
+                vec![
+                    "explicit_post_tone_map_display_linear_rec709_before_transfer",
+                    "explicit_owner_known_unit_display_linear_lut_space",
+                    "immutable_srv_only_f4_atlas_width_n_squared_height_n_2_to_33",
+                    "bounded_eight_texel_trilinear_r_then_g_then_b",
+                    "off_or_exact_grid_identity_original_no_optional_work",
+                    "raw_original_alpha_and_unqualified_pixel_fallback",
+                    "no_exposure_tone_mapping_transfer_hud_or_game_authority",
+                    "no_constants_or_sampler_fixed_8x8_at_most_262144_lab_pixels",
+                ],
+                "compute_no_viewport",
+                "none",
+                0,
+                0,
+            )
+        }
         Layout::ColorGradeOwnedLab => {
             let program = "owned_color_grade_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -1603,6 +1647,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::MaterialOwnedLab
                     | Layout::CloudShadowLab
                     | Layout::ColorGradeOwnedLab
+                    | Layout::ColorLutOwnedLab
             ) {
                 "compute_only"
             } else if matches!(layout, Layout::AutoExposure) {

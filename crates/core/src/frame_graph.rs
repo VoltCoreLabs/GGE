@@ -29,6 +29,9 @@ pub enum Domain {
     /// Explicit post-tone-map, pre-transfer/Pre-HUD display-linear Rec709.
     /// This is not encoded sRGB and must never be inferred from texture format.
     DisplayLinearRec709,
+    /// Explicit immutable unit RGB 3D LUT atlas, x=r+g*N, y=b, N=2..33.
+    /// Input only; this is never display color or a graph export.
+    DisplayLutAtlas,
     WorldNormalAndValid,
     /// xy = previousUV-currentUV, Y down; z/w validity/rejection.
     UvMotionStatus,
@@ -178,6 +181,9 @@ impl Shape {
     pub const fn is_exposure_meter(self) -> bool {
         matches!(self.domain, Domain::ExposureMeter)
     }
+    pub const fn is_display_lut_atlas(self) -> bool {
+        matches!(self.domain, Domain::DisplayLutAtlas)
+    }
     pub const fn is_display_grade_domain(self) -> bool {
         matches!(self.domain, Domain::DisplayLinearRec709)
     }
@@ -300,6 +306,12 @@ impl Shape {
         )
     }
     fn valid(self) -> bool {
+        if self.is_display_lut_atlas() {
+            return self.samples == 1
+                && self.format == Format::Rgba32Float
+                && (2..=33).contains(&self.height)
+                && self.width == self.height * self.height;
+        }
         if self.is_display_grade_domain() {
             return self.samples == 1
                 && self.format == Format::Rgba32Float
@@ -605,6 +617,9 @@ pub fn compile(
         {
             return Err(PlanError::InternalOnly(r.id));
         }
+        if r.shape.is_display_lut_atlas() && !matches!(r.storage, Storage::Input { .. }) {
+            return Err(PlanError::InternalOnly(r.id));
+        }
         // A declared display-linear source is explicit current input; a grade
         // result is private current storage/export, never fabricated history.
         if r.shape.is_display_grade_domain()
@@ -868,6 +883,7 @@ pub fn compile(
             });
         }
         if res[&id].shape.is_histogram()
+            || res[&id].shape.is_display_lut_atlas()
             || res[&id].shape.domain == Domain::G01HudDisplay
             || res[&id].shape.is_ao_domain()
             || res[&id].shape.is_ssr_domain()

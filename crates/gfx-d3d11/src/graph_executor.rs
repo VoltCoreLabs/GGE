@@ -49,6 +49,8 @@ mod weather;
 pub use weather::{WEATHER_CONSTANT_BYTES, WeatherConstants, WeatherControlError, WeatherRecipe};
 mod water;
 pub use water::{WATER_CONSTANT_BYTES, WaterConstants, WaterControlError, WaterRecipe};
+mod color_lut;
+pub use color_lut::{ColorLutAtlas, ColorLutError, ColorLutRecipe};
 mod color_grade;
 pub use color_grade::{
     COLOR_GRADE_CONSTANT_BYTES, ColorGradeConstants, ColorGradeControlError, ColorGradeRecipe,
@@ -93,6 +95,7 @@ pub enum GraphError {
     InvalidWeatherControls(PlanId, PassId),
     StaleMaterialControls(PlanId),
     InvalidColorGradeControls(PlanId, PassId),
+    InvalidColorLutAtlas(PlanId, PassId),
     /// Exact owned G08 volume and receiver controls not uploaded for this submission.
     InvalidCloudShadowControls(PlanId, PassId),
     StaleCloudTemporalControls(PlanId),
@@ -212,6 +215,8 @@ pub enum PassRecipe<'a> {
     MaterialLighting(MaterialRecipe<'a>),
     /// Exact owned post-tone-map display-linear grade before any transfer.
     DisplayColorGrade(ColorGradeRecipe<'a>),
+    /// Explicit immutable, owner-qualified display-linear 3D LUT atlas.
+    DisplayColorLut(ColorLutRecipe<'a>),
     /// Exact G08 ground-to-sun cloud field; actual sparse t2..6/u2..4 only.
     CloudShadow(CloudShadowRecipe<'a>),
     /// Exact owned current cloud volume march (scatter and optical geometry).
@@ -225,6 +230,7 @@ impl PassRecipe<'_> {
         match self {
             Self::MaterialLighting(r) => (r.plan, r.pass),
             Self::DisplayColorGrade(r) => (r.plan, r.pass),
+            Self::DisplayColorLut(r) => (r.plan, r.pass),
             Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
             Self::Compute(r)
             | Self::LuminanceHistogram(r)
@@ -425,6 +431,14 @@ fn qualify<'a>(
             return Err(GraphError::ForeignDevice(id));
         }
         let owner = identity(texture)?;
+        let usage = if shape.is_display_lut_atlas() {
+            if required != RequiredView::Read {
+                return Err(GraphError::BindingRole(id));
+            }
+            D3D11_USAGE_IMMUTABLE
+        } else {
+            D3D11_USAGE_DEFAULT
+        };
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         texture.GetDesc(&mut desc);
         if (
@@ -446,10 +460,12 @@ fn qualify<'a>(
             1,
             1,
             0,
-            D3D11_USAGE_DEFAULT,
+            usage,
             0,
             0,
         ) || desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0
+            || (shape.is_display_lut_atlas()
+                && desc.BindFlags != D3D11_BIND_SHADER_RESOURCE.0 as u32)
         {
             return Err(GraphError::NativeView(id));
         }
@@ -696,6 +712,7 @@ pub struct GraphExecutor<'a> {
     water_controls: Vec<(PlanId, PassId, &'a WaterConstants)>,
     material_controls: Vec<(PlanId, &'a MaterialConstants)>,
     color_grade_controls: Vec<(PlanId, PassId, &'a ColorGradeConstants)>,
+    color_lut_atlases: Vec<color_lut::Registration<'a>>,
     // G08 closed sparse recipe and exact dual-CB upload proof.
     cloud_shadow_controls: Vec<(PlanId, PassId, &'a CloudShadowConstants)>,
     cloud_temporal_controls: Vec<cloud_temporal::Registration<'a>>,
@@ -1228,6 +1245,7 @@ impl<'a> GraphExecutor<'a> {
         let mut water_controls = Vec::new();
         let mut material_controls = Vec::new();
         let mut color_grade_controls = Vec::new();
+        let mut color_lut_atlases = Vec::new();
         let mut cloud_shadow_controls = Vec::new();
         let mut cloud_temporal_controls = Vec::new();
         let mut cloud_lineages = Vec::new();
@@ -1282,6 +1300,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::WaterWetness(_)
                         | PassRecipe::MaterialLighting(_)
                         | PassRecipe::DisplayColorGrade(_)
+                        | PassRecipe::DisplayColorLut(_)
                         | PassRecipe::CloudShadow(_)
                         | PassRecipe::CloudTemporalMarch(_)
                         | PassRecipe::CloudTemporalResolve(_) => RequiredView::Uav,
@@ -1337,6 +1356,7 @@ impl<'a> GraphExecutor<'a> {
                                 || p.shape.is_exposure_meter()
                                 || p.shape.is_g01_display_domain()
                                 || p.shape.is_display_grade_domain()
+                                || p.shape.is_display_lut_atlas()
                                 || p.shape.is_ao_domain()
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
@@ -1556,6 +1576,17 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::DisplayColorLut(r) => {
+                        let (recipe, groups, registration) =
+                            color_lut::check_recipe(&device, epoch, plan, pass, r)?;
+                        color_lut_atlases.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::DisplayColorGrade(r) => {
                         let (recipe, groups) =
                             color_grade::check_recipe(context, &device, epoch, plan, pass, r)?;
@@ -1690,6 +1721,7 @@ impl<'a> GraphExecutor<'a> {
                                 || p.shape.is_exposure_meter()
                                 || p.shape.is_g01_display_domain()
                                 || p.shape.is_display_grade_domain()
+                                || p.shape.is_display_lut_atlas()
                                 || p.shape.is_ao_domain()
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
@@ -1765,6 +1797,7 @@ impl<'a> GraphExecutor<'a> {
             water_controls,
             material_controls,
             color_grade_controls,
+            color_lut_atlases,
             cloud_shadow_controls,
             cloud_temporal_controls,
             fullscreen,
@@ -2046,6 +2079,12 @@ impl<'a> GraphExecutor<'a> {
         }
         if resources.len() != plan.resources().len() {
             return Err(GraphError::BindingCount);
+        }
+        // A correctly shaped arbitrary atlas is not the selected immutable
+        // LUT. Match the exact registered native texture+SRV and current loan
+        // before any frame admission, bindings or optional work.
+        for registration in &self.color_lut_atlases {
+            registration.check_binding(id, epoch, submission, resources)?;
         }
         let mut actual = [None; MAX_RESOURCES];
         self.binding_buffer.clear();

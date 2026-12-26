@@ -69,7 +69,13 @@ function Wait-Receipt([bool]$english,[int]$seconds,[long]$expectedHwnd=0){
     $language=if($english){'Переключить на русский'}else{'Switch to English'}
     do{
         Assert-OwnProcess
-        $roots=@(Get-OwnedUiaRoots $process $binary.FullName $expectedHwnd)
+        # Only the hosted conflict exercise can leave native shell helper
+        # HWNDs after a folder modal. A known retained main HWND does not
+        # require all-PID enumeration; initial/nonconflict discovery is unchanged.
+        $roots=@(if($ExerciseConflicts -and $expectedHwnd -ne 0){
+            $retained=Read-ConflictRoot $expectedHwnd
+            if($null -ne $retained){[pscustomobject]@{Hwnd=$expectedHwnd;Root=$retained}}
+        }else{Get-OwnedUiaRoots $process $binary.FullName $expectedHwnd})
         $diag.Polls++;$diag.MaxRoots=[Math]::Max($diag.MaxRoots,$roots.Count)
         $valid=@()
         foreach($candidate in $roots){

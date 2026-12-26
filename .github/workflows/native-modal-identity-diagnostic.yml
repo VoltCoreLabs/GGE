@@ -1,0 +1,55 @@
+name: Owned native modal identity diagnostic (not acceptance)
+on:
+  push:
+    branches: [gge-diagnostic/owned-lab-modal]
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    name: Exact owned native Manager modal observation only
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out exact diagnostic source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify pinned Rust and actual Windows SDK FXC
+        shell: pwsh
+        run: |
+          $version = & rustc --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^rustc 1\.100\.1 ') { throw 'Expected Rust 1.100.1.' }
+          if (Test-Path Env:GPUI_SHADERS_DIR) { throw 'Precompiled GPUI shader override forbidden.' }
+          if (Test-Path Env:GGE_FXC) { throw 'Preselected GGE_FXC override forbidden.' }
+          . ./scripts/native-sdk-tools.ps1
+          $fxc = Get-GgeSdkTool 'fxc.exe'
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+          "GGE_FXC=$($fxc.FullName)" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output "PASS genuine Windows SDK FXC: version=$($fxc.VersionInfo.FileVersion)"
+          Get-FileHash -LiteralPath $fxc.FullName -Algorithm SHA256
+      - name: Verify locked native source graph
+        shell: pwsh
+        run: ./scripts/verify-native-ui.ps1
+      - name: Build exact locked native x64 Manager and SDK evidence
+        shell: pwsh
+        run: ./scripts/build-native-manager.ps1
+      - name: Observe actual exact owned modal identity (no import or action)
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $release = (Get-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release').FullName
+          $manager = Get-Item -LiteralPath (Join-Path $release 'gge-manager.exe')
+          $managerSha = (Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          . ./scripts/native-sdk-tools.ps1
+          $fxc = Get-GgeSdkTool 'fxc.exe'
+          $receipt = Read-GgeManagerEvidence $release $managerSha $fxc
+          if ($receipt.executable_sha256 -cne $managerSha) { throw 'Exact Manager evidence mismatch.' }
+          Write-Output "PASS actual locked Manager diagnostic artifact receipt: sha256=$managerSha"
+          try {
+            ./apps/manager/tests/native-lab-modal-identity.ps1 -ManagerExe $manager.FullName
+          } finally {
+            if ((Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $managerSha) { throw 'Manager changed during observation.' }
+            [void](Read-GgeManagerEvidence $release $managerSha $fxc)
+          }

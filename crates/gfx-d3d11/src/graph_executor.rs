@@ -34,6 +34,7 @@ mod contact;
 mod fog;
 mod g01_display;
 mod profiling;
+mod shared_surface;
 pub use cloud_temporal::{
     CLOUD_RESOLVE_BYTES, CLOUD_VOLUME_BYTES, CloudCamera, CloudControlError, CloudRecipe,
     CloudTemporalConstants,
@@ -173,6 +174,10 @@ pub enum PassRecipe<'a> {
     AmbientOcclusionResolve(ComputeRecipe<'a>),
     /// Explicit owned HDR and diffuse ambient contribution, resolved AO only.
     AmbientOcclusionComposite(ComputeRecipe<'a>),
+    /// One actual current owned normal/motion/reflection-material/diffuse-albedo
+    /// MRT tuple and final D32 for the existing AO, SSR and joint diffuse readers.
+    /// No game/source discovery or conversion of previously exported textures.
+    SharedSurfaceGeometry(GraphicsRecipe<'a>),
     /// Exact owned SSR geometry: normal/motion/material MRT and final D32.
     ReflectionGeometry(GraphicsRecipe<'a>),
     /// Explicit current geometry/material/base to fresh reflection + hit history.
@@ -237,6 +242,7 @@ impl PassRecipe<'_> {
             Self::Fullscreen(r)
             | Self::ExposurePreview(r)
             | Self::HudComposite(r)
+            | Self::SharedSurfaceGeometry(r)
             | Self::ReflectionGeometry(r)
             | Self::DiffuseGeometry(r)
             | Self::ContactGeometry(r) => (r.plan, r.pass),
@@ -782,7 +788,7 @@ fn check_ao_recipe(
             if writer(normal.id).map(|p| p.id()) != Some(producer.id())
                 || !matches!(
                     registered_for(producer.id()),
-                    Some(PassRecipe::Fullscreen(_))
+                    Some(PassRecipe::Fullscreen(_) | PassRecipe::SharedSurfaceGeometry(_))
                 )
             {
                 return Err(error);
@@ -1014,7 +1020,7 @@ fn check_reflection_recipe(
                 || writer(material.id).map(|x| x.id()) != Some(geo.id())
                 || !matches!(
                     registered_for(geo.id()),
-                    Some(PassRecipe::ReflectionGeometry(_))
+                    Some(PassRecipe::ReflectionGeometry(_) | PassRecipe::SharedSurfaceGeometry(_))
                 )
             {
                 return Err(error);
@@ -1277,6 +1283,7 @@ impl<'a> GraphExecutor<'a> {
                         PassRecipe::Fullscreen(_)
                         | PassRecipe::ExposurePreview(_)
                         | PassRecipe::HudComposite(_)
+                        | PassRecipe::SharedSurfaceGeometry(_)
                         | PassRecipe::ReflectionGeometry(_)
                         | PassRecipe::DiffuseGeometry(_)
                         | PassRecipe::ContactGeometry(_)
@@ -1291,6 +1298,7 @@ impl<'a> GraphExecutor<'a> {
                         PassRecipe::Fullscreen(_)
                         | PassRecipe::ExposurePreview(_)
                         | PassRecipe::HudComposite(_)
+                        | PassRecipe::SharedSurfaceGeometry(_)
                         | PassRecipe::ReflectionGeometry(_)
                         | PassRecipe::DiffuseGeometry(_)
                         | PassRecipe::ContactGeometry(_) => {
@@ -1599,6 +1607,7 @@ impl<'a> GraphExecutor<'a> {
                     PassRecipe::Fullscreen(r)
                     | PassRecipe::ExposurePreview(r)
                     | PassRecipe::HudComposite(r)
+                    | PassRecipe::SharedSurfaceGeometry(r)
                     | PassRecipe::ReflectionGeometry(r)
                     | PassRecipe::DiffuseGeometry(r)
                     | PassRecipe::ContactGeometry(r) => {
@@ -1611,6 +1620,8 @@ impl<'a> GraphExecutor<'a> {
                             g01_display::check_exposure_display(
                                 plan, pass, recipe, r, recipes, extent,
                             )?;
+                        } else if matches!(recipe, PassRecipe::SharedSurfaceGeometry(_)) {
+                            shared_surface::check_geometry(plan, pass, r, extent)?;
                         } else if reflection_geometry {
                             let [normal, motion, material, depth] = pass.ports() else {
                                 return Err(err);

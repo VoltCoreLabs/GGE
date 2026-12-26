@@ -404,11 +404,30 @@ fn compute(
     writes: &[&str],
     cb_size: Option<u32>,
 ) -> ID3D11ComputeShader {
+    compute_with_common(
+        device,
+        source,
+        ("#include \"diffuse_common.hlsli\"", COMMON),
+        entry,
+        reads,
+        writes,
+        cb_size,
+    )
+}
+fn compute_with_common(
+    device: &ID3D11Device,
+    source: &str,
+    common: (&str, &str),
+    entry: PCSTR,
+    reads: &[&str],
+    writes: &[&str],
+    cb_size: Option<u32>,
+) -> ID3D11ComputeShader {
     // Deterministic expansion of the one exact reviewed common file. No other
     // includes, externally fetched code, or runtime compiler in library path.
-    let inc = "#include \"diffuse_common.hlsli\"";
+    let (inc, common) = common;
     assert_eq!(source.matches(inc).count(), 1);
-    let expanded = source.replacen(inc, COMMON, 1);
+    let expanded = source.replacen(inc, common, 1);
     assert!(!expanded.contains("#include"));
     let bytes = compile_native(&expanded, entry, s!("cs_5_0"));
     let (r, desc) = reflection(&bytes);
@@ -481,7 +500,10 @@ fn compute(
     cs.unwrap()
 }
 fn geo_shader(device: &ID3D11Device) -> ID3D11PixelShader {
-    let bytes = compile_native(GEOMETRY, s!("PSOwnedGeometry"), s!("ps_5_0"));
+    geo_shader_with(device, GEOMETRY, 3)
+}
+fn geo_shader_with(device: &ID3D11Device, source: &str, targets: u32) -> ID3D11PixelShader {
+    let bytes = compile_native(source, s!("PSOwnedGeometry"), s!("ps_5_0"));
     let (r, desc) = reflection(&bytes);
     assert_eq!(
         (
@@ -490,7 +512,7 @@ fn geo_shader(device: &ID3D11Device) -> ID3D11PixelShader {
             desc.ConstantBuffers,
             desc.OutputParameters
         ),
-        (0x50, 1, 1, 4)
+        (0x50, 1, 1, targets + 1)
     );
     let mut mask = 0;
     let mut depth = false;
@@ -501,7 +523,7 @@ fn geo_shader(device: &ID3D11Device) -> ID3D11PixelShader {
         }
         match o.SystemValueType {
             D3D_NAME_TARGET => {
-                assert!(o.SemanticIndex < 3 && o.Mask == 15);
+                assert!(o.SemanticIndex < targets && o.Mask == 15);
                 mask |= 1 << o.SemanticIndex;
             }
             D3D_NAME_DEPTH => {
@@ -511,7 +533,7 @@ fn geo_shader(device: &ID3D11Device) -> ID3D11PixelShader {
             _ => panic!("unexpected geometry output"),
         }
     }
-    assert_eq!((mask, depth), (7, true));
+    assert_eq!((mask, depth), ((1 << targets) - 1, true));
     let mut ps = None;
     unsafe {
         device
@@ -1766,3 +1788,6 @@ fn run_joint_diffuse(profiled: bool, intent_only: bool) {
         assert_eq!(state(&c), before);
     }
 }
+
+#[path = "diffuse_checked_graph/shared_surface.rs"]
+mod shared_surface;

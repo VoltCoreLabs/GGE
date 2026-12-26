@@ -153,7 +153,7 @@ pub(super) fn check_recipe(
                 || writer(albedo.id).map(|x| x.id()) != Some(geo.id())
                 || !matches!(
                     registered_for(geo.id()),
-                    Some(PassRecipe::DiffuseGeometry(_))
+                    Some(PassRecipe::DiffuseGeometry(_) | PassRecipe::SharedSurfaceGeometry(_))
                 )
             {
                 return Err(error);

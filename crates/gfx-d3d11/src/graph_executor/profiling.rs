@@ -44,7 +44,11 @@ impl Kind {
             PassRecipe::WaterWetness(_) => key(9, 0),
             PassRecipe::MaterialLighting(_) => key(10, 0),
             PassRecipe::WeatherLight(_) => key(11, 0),
-            PassRecipe::Fullscreen(_) | PassRecipe::Compute(_) => Self::Unattributed,
+            // The one shared producer is aggregate work, never charged to a
+            // single AO/SSR or joint diffuse lane by assumption.
+            PassRecipe::SharedSurfaceGeometry(_)
+            | PassRecipe::Fullscreen(_)
+            | PassRecipe::Compute(_) => Self::Unattributed,
             PassRecipe::ReflectionGeometry(_) | PassRecipe::ContactGeometry(_) => {
                 Self::SingleGeometry
             }

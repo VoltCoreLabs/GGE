@@ -184,6 +184,15 @@ fn valid_local_receipt_is_exact_bound_and_never_applied() {
     );
     // Native constructor is typed and takes no path or generic operation string.
     assert!(format!("{req:?}").contains("expected_revision: 7"));
+    crate::offline_support::assert_policy_fixture(&s);
+    let mut state = with_local(ManagerState::default());
+    assert_eq!(state.offline_support_snapshot().unwrap().revision, 7);
+    let ticket = state.begin_local().unwrap();
+    assert!(state.offline_support_snapshot().is_none());
+    state.finish_local(ticket, Ok(s), false);
+    assert!(state.offline_support_snapshot().is_some());
+    let connected = with_local(connected());
+    assert!(connected.offline_support_snapshot().is_none());
 }
 #[test]
 fn custom_profile_fixtures_require_canonical_v4_and_rfc_variant() {

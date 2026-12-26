@@ -194,3 +194,18 @@ overwrites or retries automatically. A catalogue change before write admission
 refuses the export; a write already admitted retains its exact selected bytes
 and reports an earlier selected copy if the current selection has changed.
 No network, game file changes, runtime requests or automatic Save/Send.
+
+### Offline redacted support summary
+
+The **Copy redacted support JSON** action uses only the completed selected-root
+Legacy-shaped observation and a currently confirmed local store receipt, with
+no confirmed lab connection. It refuses an unavailable, ambiguous, stale or
+busy observation, unknown marker states, or an unproven namespace. The JSON
+contains only the existing fixed marker names/categories/counts and unverified
+edition/build/compatibility status, plus the store mode/revision/persistence
+and observed durability. No path, profile label, store/session/host identifier,
+raw build, user setting, game/driver metric or imported report is included.
+The exact rendered action binding guards rechecks, selection, receipt changes
+and connection changes; the report is reconstructed on click rather than
+cached. Copy affects only the local clipboard on that explicit action; no file,
+network, runtime, installation or support submission is initiated.

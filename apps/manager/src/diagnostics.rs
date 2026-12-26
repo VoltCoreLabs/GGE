@@ -113,6 +113,15 @@ impl Diagnostics {
     pub(crate) fn inspection(&self) -> Option<&Inspection> {
         self.inspection.as_ref()
     }
+    /// Completed selected-root snapshot only. The exact candidate pointer and
+    /// sequence were checked by accept_inspection; start retires the report.
+    pub(crate) fn support_inspection(&self) -> Option<&Inspection> {
+        if self.busy || self.failed {
+            return None;
+        }
+        self.candidates.get(self.selected?)?;
+        self.inspection.as_ref()
+    }
     pub(crate) fn binding(&self) -> (u64, bool, Option<usize>) {
         (self.sequence, self.busy, self.selected)
     }

@@ -1598,6 +1598,37 @@ impl Desktop {
                     .child(status("game-conflict-namespace",diagnostics::conflict_namespace(&r,self.english)))
             })
     }
+    fn offline_support_report(
+        &self,
+    ) -> Result<crate::offline_support::LocalSupportReport, crate::offline_support::Refusal> {
+        if self.preset_files.busy() || self.lab_diagnostics.busy() {
+            return Err(crate::offline_support::Refusal::Busy);
+        }
+        crate::offline_support::LocalSupportReport::current(&self.diagnostics, &self.state)
+    }
+    fn copy_offline_support(&mut self, cx: &mut Context<Self>) {
+        // The existing rendered ButtonBinding has already rechecked the exact
+        // diagnostics sequence/selection and storage/runtime authority. Derive
+        // the allowlisted report again; never copy cached bytes or a raw path.
+        if let Ok(report) = self.offline_support_report() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(report.json()));
+        } else {
+            self.stale_action = true;
+        }
+    }
+    fn offline_support_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let report = self.offline_support_report();
+        let title = self.label("Автономный отчёт поддержки", "Offline support summary");
+        let text = match &report {
+            Ok(_) => self.label("Снимок готов к копированию.", "Observation ready to copy."),
+            Err(reason) => reason.label(self.english),
+        };
+        div().id("offline-support-panel").accessibility_id("offline-support-panel").role(Role::Group).aria_label(title)
+            .flex().flex_col().gap_1().child(title)
+            .child(self.label("Только завершённая проверка выбранной папки, известные имена и локальная квитанция. Без путей, имён профилей, идентификаторов, замеров или подтверждения совместимости. Не отправляется автоматически.", "Completed selected-root observation, known marker names and local receipt only. No paths, profile names, identifiers, measurements or compatibility clearance. Never sent automatically."))
+            .child(status("offline-support-status",text))
+            .child(self.button("offline-support-copy",self.label("Копировать очищенный JSON поддержки","Copy redacted support JSON"),report.is_ok(),Self::copy_offline_support,cx))
+    }
     fn game_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let d = &self.diagnostics;
         panel().child(heading("game-title",if d.selected().is_some(){self.label("Локальная диагностика игры","Local game diagnostics")}else{self.label("Копия игры не выбрана","No game copy selected")}))
@@ -1612,6 +1643,7 @@ impl Desktop {
             }))
             .when_some(d.inspection(),|el,report|el.children(diagnostics::report_lines(report,self.english).into_iter().map(|line|div().child(line))))
             .child(self.game_conflicts_panel(cx))
+            .child(self.offline_support_panel(cx))
             .child(row().child(self.label("Совместимость: не подтверждена","Compatibility: unverified")).child(self.label("Производительность игры: нет данных","Game performance: no data")))
             .child(row().child(field_label(self.label("Версия менеджера","Manager version"))).child(status("manager-version",env!("CARGO_PKG_VERSION"))))
             .child(row().child(self.button("game-install",self.label("Установить","Install"),false,|_,_|{},cx))

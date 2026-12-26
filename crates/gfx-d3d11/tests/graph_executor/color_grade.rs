@@ -269,6 +269,54 @@ fn proof(frame: FrameKey, source: View) -> grade::Evidence {
 }
 #[test]
 fn actual_owned_grade_verified_graph_raw_identity_and_gamut() {
+    // The test-only x64 caller's DAZ/FTZ mode must not change raw control
+    // admission. Keep the shader-pack's forbid(unsafe_code) intact. FXSAVE
+    // reports the CPU's writable MXCSR mask; never set unsupported bits.
+    #[repr(align(16))]
+    struct FxState([u8; 512]);
+    let mut fx = FxState([0; 512]);
+    unsafe {
+        std::arch::asm!("fxsave [{}]", in(reg) fx.0.as_mut_ptr(), options(nostack, preserves_flags));
+    }
+    let saved = u32::from_le_bytes(fx.0[24..28].try_into().unwrap());
+    let writable = u32::from_le_bytes(fx.0[28..32].try_into().unwrap());
+    if writable & 0x8040 == 0x8040 {
+        struct Restore(u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    std::arch::asm!("ldmxcsr [{}]", in(reg) &self.0, options(nostack, preserves_flags))
+                }
+            }
+        }
+        let restore = Restore(saved);
+        let mode = saved | 0x8040;
+        unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &mode, options(nostack, preserves_flags)) }
+        let results = [
+            0x8000_0001u32,
+            0x807f_ffff,
+            0x8000_0000,
+            1,
+            0x007f_ffff,
+            0x0080_0000,
+        ]
+        .map(|bits| {
+            grade::Controls::new([1.; 3], f32::from_bits(std::hint::black_box(bits)), 1.)
+                .map(|p| p.parameters().1.to_bits())
+        });
+        drop(restore);
+        assert_eq!(
+            results,
+            [
+                Err(grade::Refusal::Controls),
+                Err(grade::Refusal::Controls),
+                Ok(0),
+                Ok(0),
+                Ok(0),
+                Ok(0x0080_0000)
+            ]
+        );
+    }
     let (d, c) = device();
     let ep = epoch(1);
     let original = texture(&d);

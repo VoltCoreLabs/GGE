@@ -44,15 +44,20 @@ impl Controls {
     /// Positive subnormal saturation is canonical zero (SM5 FTZ); negative
     /// subnormals, infinities and NaNs are not valid controls.
     pub fn new(gains: [f32; 3], saturation: f32, contrast: f32) -> Result<Self, Refusal> {
+        // Raw classification precedes arithmetic: a caller's DAZ mode
+        // must never turn a negative nonzero subnormal into permitted -0.
+        let bits = saturation.to_bits();
+        let magnitude = bits & 0x7fff_ffff;
         if gains.iter().any(|g| !(0.5..=2.).contains(g))
-            || !(0.0..=2.).contains(&saturation)
+            || (bits & 0x8000_0000 != 0 && magnitude != 0)
+            || magnitude > 2f32.to_bits()
             || !(0.5..=1.5).contains(&contrast)
         {
             return Err(Refusal::Controls);
         }
         Ok(Self {
             gains,
-            saturation: if saturation < f32::MIN_POSITIVE {
+            saturation: if magnitude < f32::MIN_POSITIVE.to_bits() {
                 0.
             } else {
                 saturation
@@ -210,6 +215,27 @@ mod tests {
         }
         for v in [f32::NAN, 0.49, 1.51] {
             assert_eq!(Controls::new([1.; 3], 1., v), Err(Refusal::Controls));
+        }
+        for bits in [0x8000_0001, 0x807f_ffff] {
+            assert_eq!(
+                Controls::new([1.; 3], f32::from_bits(bits), 1.),
+                Err(Refusal::Controls)
+            );
+        }
+        for (bits, expected) in [
+            (0x8000_0000, 0),
+            (1, 0),
+            (0x007f_ffff, 0),
+            (0x0080_0000, 0x0080_0000),
+        ] {
+            assert_eq!(
+                Controls::new([1.; 3], f32::from_bits(bits), 1.)
+                    .unwrap()
+                    .parameters()
+                    .1
+                    .to_bits(),
+                expected
+            );
         }
         let p = Controls::new([0.5, 2., 1.], f32::from_bits(1), 1.5).unwrap();
         assert_eq!(p.parameters().1.to_bits(), 0);

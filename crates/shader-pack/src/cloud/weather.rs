@@ -65,6 +65,28 @@ impl Blend {
     }
 }
 
+/// Explicit normalized coverage multiplier from a validated owner request.
+/// It does not choose a weather profile, change extinction or color, or claim a
+/// measured percentage of sky. Binary32 values that cannot change even the
+/// full-coverage mask are canonical zero (no optional work).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoverageScale(f32);
+impl CoverageScale {
+    pub const FULL: Self = Self(1.);
+    pub fn new(normalized: f64) -> Result<Self, Refusal> {
+        if !(0. ..=1.).contains(&normalized) {
+            return Err(Refusal::InvalidSettings);
+        }
+        let value = normalized as f32;
+        Ok(Self(if 1.0_f32 - value == 1. { 0. } else { value }))
+    }
+    pub const fn value(self) -> f32 {
+        self.0
+    }
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0.
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Parameters {
     pub cloud: Settings,
@@ -72,9 +94,18 @@ pub struct Parameters {
 }
 
 impl Parameters {
-    pub(super) fn controls(self) -> Result<[f32; 4], Refusal> {
+    /// Only the first weather wire lane is scaled; gain/feather/taper and
+    /// the complete 128-byte world field stay exactly the owner's values.
+    pub fn controls_with_coverage(self, coverage: CoverageScale) -> Result<[f32; 4], Refusal> {
         self.cloud.validate()?;
-        self.weather.controls()
+        let mut controls = self.weather.controls()?;
+        let scaled = controls[0] * coverage.value();
+        controls[0] = if scaled < f32::MIN_POSITIVE {
+            0.
+        } else {
+            scaled
+        };
+        Ok(controls)
     }
 
     pub(super) fn empty(self, controls: [f32; 4]) -> bool {
@@ -89,7 +120,16 @@ impl Parameters {
     /// New CloudWeatherReference b0: the unchanged 128-byte base followed by four
     /// little-endian binary32 weather controls at byte offset 128.
     pub fn constants(self, extent: [u32; 2]) -> Result<[u8; CONSTANT_BYTES], Refusal> {
-        let controls = self.controls()?;
+        self.constants_with_coverage(extent, CoverageScale::FULL)
+    }
+    /// Exact existing 144B ABI, with only WeatherShape.x changed by the explicit
+    /// known-weather coverage multiplier. FULL is byte-identical to constants().
+    pub fn constants_with_coverage(
+        self,
+        extent: [u32; 2],
+        coverage: CoverageScale,
+    ) -> Result<[u8; CONSTANT_BYTES], Refusal> {
+        let controls = self.controls_with_coverage(coverage)?;
         let mut bytes = [0; CONSTANT_BYTES];
         bytes[..super::CONSTANT_BYTES].copy_from_slice(&self.cloud.constants(extent)?);
         for (dst, value) in bytes[super::CONSTANT_BYTES..]
@@ -117,10 +157,30 @@ pub fn select(
     output: View,
     scatter_t: View,
 ) -> Result<Action, Refusal> {
-    if !enabled {
+    select_with_coverage(
+        enabled,
+        params,
+        CoverageScale::FULL,
+        source,
+        rays,
+        output,
+        scatter_t,
+    )
+}
+/// Explicit owner request can only reduce the known weather coverage.
+pub fn select_with_coverage(
+    enabled: bool,
+    params: Parameters,
+    coverage: CoverageScale,
+    source: View,
+    rays: View,
+    output: View,
+    scatter_t: View,
+) -> Result<Action, Refusal> {
+    if !enabled || coverage.is_empty() {
         return Ok(Action::Original);
     }
-    let controls = params.controls()?;
+    let controls = params.controls_with_coverage(coverage)?;
     if params.empty(controls) {
         return Ok(Action::Original);
     }
@@ -143,7 +203,15 @@ pub(super) fn density(settings: Settings, controls: [f32; 4], p: [f64; 3]) -> f6
 /// Independent f64 midpoint integration of the weather-modulated extinction field. A
 /// homogeneous detail control does not remove its macro coverage or vertical shape.
 pub fn reference(params: Parameters, ray: Ray, source: [f32; 4]) -> Result<Sample, Refusal> {
-    let controls = params.controls()?;
+    reference_with_coverage(params, CoverageScale::FULL, ray, source)
+}
+pub fn reference_with_coverage(
+    params: Parameters,
+    coverage: CoverageScale,
+    ray: Ray,
+    source: [f32; 4],
+) -> Result<Sample, Refusal> {
+    let controls = params.controls_with_coverage(coverage)?;
     let homogeneous = params.empty(controls).then_some(0.);
     super::integrate(params.cloud, ray, source, homogeneous, |p| {
         density(params.cloud, controls, p)

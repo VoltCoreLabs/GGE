@@ -273,3 +273,21 @@ owned lab; **full acceptance still needs actual Windows FXC/WARP evidence,
 P01.3 physical GPU timing and independent inspection of the ≥60 s captured
 motion/video for temporal quality**. The project still makes no GTA claims.
 P06.2 remains separate and requires real Legacy source contracts.
+
+### Explicit owned v2 coverage intent
+
+The owned harness may use the validated v2 `effects.clouds.coverage` value
+in [0,1] as a multiplier on an independently supplied known weather mask.
+This scalar does not discover weather, change extinction or light, select
+quality, or measure actual percentage of sky. The original FULL APIs and
+144-byte ABI remain unchanged: only byte 128..131 (the coverage float)
+varies. Zero or a binary32-rounded empty mask requires no optional
+allocation or dispatch; OFF and empty requests preserve the original.
+The covered temporal plan compares the effective current and preceding
+weather controls with the existing 0.02 discontinuity threshold; the
+owner must invalidate retained history after bypass or failure.
+The standalone ground-shadow planner can consume the same sealed current
+covered frame, with independently qualified receiver/light evidence.
+The native checked graph checks the shared actual volume bytes and retains
+the existing geometry, ownership and submission rules. This is an owned
+reference integration, not a game weather feed or a runtime effect ACK.

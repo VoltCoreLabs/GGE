@@ -2,8 +2,12 @@
 //! Actual owned WARP G03/G04 checked graph: D32/normal/motion/albedo MRT,
 //! honest direct-only/known sky inputs, independent diffuse lanes and paired history.
 //! No game, physical GPU timings, released shader compiler or owner ACK claim.
+#[path = "diffuse_checked_graph/intent.rs"]
+mod intent;
 #[path = "native_profile_support/consumer.rs"]
 mod joint_consumer;
+#[path = "owned_intent_support/mod.rs"]
+mod owned_intent_support;
 use gge_core::{execution_plan::*, frame_graph::*};
 use gge_gfx_d3d11::{graph_executor::*, resources::*};
 use gge_profiler::frame_query::{Aggregate, FrameStatus, PassTiming, Reject, d3d11::Admission};
@@ -897,7 +901,12 @@ fn visible(a: [f64; 3], b: [f64; 3], s: &Surface<'_>) -> bool {
 }
 // Independent metric/radiometric f64 quadrature on the known actual native
 // floor/wall/aperture; all discrete support and blocked counts checked too.
-fn gather_oracle(i: usize, s: &Surface<'_>, mask: u32) -> ([[f64; 4]; 2], [f64; 4]) {
+fn gather_oracle(
+    i: usize,
+    s: &Surface<'_>,
+    mask: u32,
+    kernel: [u32; 2],
+) -> ([[f64; 4]; 2], [f64; 4]) {
     let mut out = [[0.; 4]; 2];
     let mut blocked = 0u32;
     if s.depth[i] == 1. {
@@ -924,10 +933,15 @@ fn gather_oracle(i: usize, s: &Surface<'_>, mask: u32) -> ([[f64; 4]; 2], [f64; 
         [-h, h],
         [-h, -h],
         [h, -h],
-    ] {
-        for ring in 1..=2 {
-            let dx = (footprint[0] * dir[0] * f64::from(ring) / 3.).round_ties_even() as i32;
-            let dy = (footprint[1] * dir[1] * f64::from(ring) / 3.).round_ties_even() as i32;
+    ]
+    .into_iter()
+    .take(kernel[0] as usize)
+    {
+        for ring in 1..=kernel[1] {
+            let dx = (footprint[0] * dir[0] * f64::from(ring) / f64::from(kernel[1] + 1))
+                .round_ties_even() as i32;
+            let dy = (footprint[1] * dir[1] * f64::from(ring) / f64::from(kernel[1] + 1))
+                .round_ties_even() as i32;
             let (qx, qy) = (x as i32 + dx, y as i32 + dy);
             if dx == 0 && dy == 0 || qx < 0 || qy < 0 || qx >= W as i32 || qy >= H as i32 {
                 continue;
@@ -971,7 +985,8 @@ fn gather_oracle(i: usize, s: &Surface<'_>, mask: u32) -> ([[f64; 4]; 2], [f64; 
                 blocked += 1;
                 continue;
             }
-            let weight = receiver * emitter * (1. - dist / radius).powi(2) / 16.;
+            let weight = receiver * emitter * (1. - dist / radius).powi(2)
+                / f64::from(kernel[0] * kernel[1]);
             for (k, value) in source[..3].iter().enumerate() {
                 out[lane][k] += f64::from(*value) * f64::from(s.albedo[i][k]) * weight;
             }
@@ -1006,6 +1021,24 @@ fn check_frame(
     mask: u32,
     chart: &Chart,
     prior: Option<&Observed>,
+) -> Observed {
+    check_frame_kernel(d, c, a, ts, cur, variant, mask, chart, prior, [8, 2])
+}
+#[allow(
+    clippy::too_many_arguments,
+    reason = "same independent fixture oracle with explicit shared kernel"
+)]
+fn check_frame_kernel(
+    d: &ID3D11Device,
+    c: &ID3D11DeviceContext,
+    a: &OwnedResources,
+    ts: [Ticket; 16],
+    cur: usize,
+    variant: u32,
+    mask: u32,
+    chart: &Chart,
+    prior: Option<&Observed>,
+    kernel: [u32; 2],
 ) -> Observed {
     let depth = read_floats(d, c, texture(a, ts[cur]), 1);
     let normal = four(d, c, texture(a, ts[2 + cur]));
@@ -1059,7 +1092,7 @@ fn check_frame(
         }
         let valid = kind != Kind::Aperture && (variant == 0 || x < 16);
         assert_eq!(motion[i], if valid { [0., 0., 1., 4.] } else { [0.; 4] });
-        let (expected, gd) = gather_oracle(i, &surface, mask);
+        let (expected, gd) = gather_oracle(i, &surface, mask, kernel);
         assert_eq!(gather_diag[i], gd.map(|v| v as f32));
         blocked += gather_diag[i][2] as u32;
         let mut want = [fresh[0][i].map(f64::from), fresh[1][i].map(f64::from)];
@@ -1168,6 +1201,11 @@ fn check_frame(
                 "actual independent lit and blocked support"
             )
         }
+        (1, false, _) => assert!(
+            positive[0] > 0 && positive[1] == 0,
+            "actual cold bounce-only"
+        ),
+        (2, false, _) => assert!(positive[0] == 0 && positive[1] > 0, "actual cold sky-only"),
         (3, true, 0) => {
             assert!(
                 admitted[0] > 0 && admitted[1] > 0 && blends[0] + blends[1] > 0,
@@ -1289,13 +1327,13 @@ fn collect_joint(
 }
 #[test]
 fn actual_owned_diffuse_graph_joint_geometry_independent_lanes_and_original_off() {
-    run_joint_diffuse(false);
+    run_joint_diffuse(false, false);
 }
 #[test]
 fn actual_profiled_joint_diffuse_graph_current_native_pixels_and_shared_markers() {
-    run_joint_diffuse(true);
+    run_joint_diffuse(true, false);
 }
-fn run_joint_diffuse(profiled: bool) {
+fn run_joint_diffuse(profiled: bool, intent_only: bool) {
     gge_shader_pack::verify_fullscreen_slices(META, VS, PS).unwrap();
     let (d, c) = device();
     let initial = chart(false);
@@ -1480,6 +1518,24 @@ fn run_joint_diffuse(profiled: bool) {
         c.CSSetShaderResources(0, Some(&old));
     }
     let before = state(&c);
+    if intent_only {
+        intent::run(
+            &d,
+            &c,
+            &arena,
+            ts,
+            epoch,
+            &mut graph,
+            gather_cb[0].as_ref().unwrap(),
+            resolve_cb[0].as_ref().unwrap(),
+            inputs,
+            &host,
+            &initial,
+            &host_pixels,
+            before,
+        );
+        return;
+    }
     let mut prior = None;
     for (submission, which, current, variant, mask) in [
         (1, COLD, 0, 0, 3),

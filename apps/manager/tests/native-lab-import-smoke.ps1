@@ -705,10 +705,34 @@ function Show-ModalProviderDiagnostic([long]$nativeHwnd,[string]$expectedButton)
     Show-ModalView $rootElement ([Windows.Automation.TreeWalker]::ControlViewWalker) 'control' $nativeHwnd $expectedButton
     Show-ModalView $rootElement ([Windows.Automation.TreeWalker]::RawViewWalker) 'raw' $nativeHwnd $expectedButton
 }
+function Show-ImportedMainStatus {
+    # Failure-only closed state observations of the exact retained main;
+    # never log arbitrary provider text, selected paths or report values.
+    try{
+        if($script:hwnd -eq 0){Write-Host "UIA_IMPORT_MAIN stage=$script:importStage documentExact=False";return}
+        $doc=Read-Document
+        if($null -eq $doc){Write-Host "UIA_IMPORT_MAIN stage=$script:importStage documentExact=False";return}
+        $statusNode=Find-Id $doc 'imported-lab-status'
+        $saveNode=Find-Id $doc 'imported-lab-save'
+        $staleNode=Find-Id $doc 'stale-action'
+        $statusExact=$null -ne $statusNode -and $statusNode.Current.ProcessId -eq $script:process.Id
+        $saveEnabled=$null -ne $saveNode -and $saveNode.Current.ProcessId -eq $script:process.Id -and
+            $saveNode.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
+            $saveNode.Current.Name -ceq 'Save new imported JSON' -and $saveNode.Current.IsEnabled
+        $staleAction=$null -ne $staleNode -and $staleNode.Current.ProcessId -eq $script:process.Id
+        $copyRequested=$statusExact -and $statusNode.Current.Name -ceq 'Imported JSON copy requested.'
+        $choosingExport=$statusExact -and $statusNode.Current.Name -ceq 'Choose a new JSON destination.'
+        $refused=$statusExact -and $statusNode.Current.Name -ceq 'Operation refused; source and existing files unchanged.'
+        $writing=$statusExact -and $statusNode.Current.Name -ceq 'Saving new JSON…'
+        $savedStatus=$statusExact -and $statusNode.Current.Name -ceq 'New file saved and verified.'
+        Write-Host "UIA_IMPORT_MAIN stage=$script:importStage documentExact=True statusExact=$statusExact copyRequested=$copyRequested choosingExport=$choosingExport refused=$refused writing=$writing saved=$savedStatus staleAction=$staleAction saveEnabled=$saveEnabled"
+    }catch{Write-Host "UIA_IMPORT_MAIN stage=$script:importStage observation=unavailable"}
+}
 function Show-ImportDiagnostic {
     try {
         if($null -eq $script:process){return}
         Assert-GgeUiaProcess $script:process $manager.FullName
+        Show-ImportedMainStatus
         $observation=[GgeOwnedLabDialog]::Observe([uint32]$script:process.Id,[IntPtr]$script:hwnd)
         Show-ModalObservation $observation
         if($null -ne $script:modalExpectedButton -and !$script:modalProviderShown){
@@ -759,6 +783,25 @@ function Invoke-Button([string]$id,[string]$name){
     if($item.Current.ControlType -ne [Windows.Automation.ControlType]::Button){throw 'Expected exact native Manager button.'}
     Assert-Current $item $script:hwnd
     $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+function Read-CopyReadySave {
+    # Copy changes LabDiagnostics' rendered binding from Ready to
+    # CopyRequested before its clipboard write can be observed. Require the
+    # actual freshly rendered status and enabled exact Save in the SAME
+    # retained owned document, not arbitrary sleep or a retry on rejection.
+    $doc=Read-Document;if($null -eq $doc){return $null}
+    $statusNode=Find-Id $doc 'imported-lab-status'
+    $sourceNode=Find-Id $doc 'imported-lab-source'
+    $saveNode=Find-Id $doc 'imported-lab-save'
+    if($null -eq $statusNode -or $null -eq $sourceNode -or $null -eq $saveNode -or
+       $statusNode.Current.ProcessId -ne $script:process.Id -or $sourceNode.Current.ProcessId -ne $script:process.Id -or
+       $saveNode.Current.ProcessId -ne $script:process.Id -or
+       $statusNode.Current.Name -cne 'Imported JSON copy requested.' -or
+       $sourceNode.Current.Name -cne 'Unauthenticated source: WARP (software adapter) · D3D11 FL 11_0' -or
+       $null -ne (Find-Id $doc 'stale-action') -or
+       $saveNode.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or
+       $saveNode.Current.Name -cne 'Save new imported JSON' -or !$saveNode.Current.IsEnabled){return $null}
+    return $saveNode
 }
 function Assert-ExpectedFixturePath([string]$caption,[string]$candidatePath){
     # This hosted fixture can name exactly these three private leaves, never
@@ -875,9 +918,17 @@ try{
     }
     Set-Clipboard -Value 'GGE_OWNED_IMPORT_CLIPBOARD_SENTINEL'
     Invoke-Button 'imported-lab-copy' 'Copy imported JSON'
-    [void](Wait-Receipt {if((Get-Clipboard -Raw) -ceq $text){return $true}} 'exact regenerated clipboard bytes')
+    $freshSave=Wait-Receipt {
+        if((Get-Clipboard -Raw) -cne $text){return $null}
+        return (Read-CopyReadySave)
+    } 'exact regenerated clipboard bytes and fresh copy-requested Save control'
     $script:importStage='choose-export'
-    Invoke-Button 'imported-lab-save' 'Save new imported JSON'
+    $currentSave=Read-CopyReadySave
+    if($null -eq $currentSave -or ![Windows.Automation.Automation]::Compare($freshSave,$currentSave) -or
+       $freshSave.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or
+       $freshSave.Current.Name -cne 'Save new imported JSON'){throw 'Exact current rendered Save control changed; no retry.'}
+    Assert-Current $freshSave $script:hwnd
+    $freshSave.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     Dialog-Path 'Save' $saved
     $script:importStage='export-receipt'
     [void](Control 'imported-lab-status' 'New file saved and verified.')

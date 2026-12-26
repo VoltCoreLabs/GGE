@@ -288,7 +288,12 @@ try{
     Assert-Profile (Profile $unchanged $alpha.id) $alphaOriginal $renamed
     $changed=$renamed.Replace('"target_extra_gpu_ms":1.5','"target_extra_gpu_ms":1.25').Replace('"intensity":0.0','"intensity":0.25')
     if($changed -ceq $renamed -or !$changed.Contains('"target_extra_gpu_ms":1.25') -or !$changed.Contains('"intensity":0.25')){throw 'Expected distinct valid local-only fixture settings.'}
-    Set-Editor 'preset-editor' ($changed.Replace('"intensity":0.25','"intensity":0.0'))
+    # Restore the valid unchanged draft after the invalid raw-editor witness;
+    # then perform the actual numeric edit through the bounded v2 field.
+    Set-Editor 'preset-editor' $renamed
+    Set-Editor 'preset-parameter-gpu-budget-input' '1.25'
+    Invoke-Control 'preset-parameter-gpu-budget-set' 'Extra GPU budget, ms: Set draft value'
+    [void](Get-Control 'preset-parameter-gpu-budget-value' 'Extra GPU budget, ms · Requested: 1.25 ms')
     Invoke-Control 'preset-effects-G02' 'G02'
     Invoke-Control 'preset-parameter-ao-intensity-choice-1' 'AO intensity: 0.25'
     [void](Get-Control 'preset-parameter-ao-intensity-value' 'AO intensity · Requested: 0.25')

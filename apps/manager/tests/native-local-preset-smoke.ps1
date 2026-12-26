@@ -194,11 +194,11 @@ function Read-Store([int]$revision,[switch]$AfterExit){
 function Wait-Revision([int]$Revision,[string]$Status='Local revision saved'){
     [void](Wait-Ui {
         param($doc)
-        $status=Find-Id $doc 'preset-status'
+        $statusControl=Find-Id $doc 'preset-status'
         $receipt=Find-Id $doc 'preset-local-receipt'
         $open=Find-Id $doc 'preset-open'
-        if($null -ne $status -and $null -ne $receipt -and $null -ne $open -and $open.Current.IsEnabled -and
-           $status.Current.Name -ceq $Status -and $receipt.Current.Name -ceq
+        if($null -ne $statusControl -and $null -ne $receipt -and $null -ne $open -and $open.Current.IsEnabled -and
+           $statusControl.Current.Name -ceq $Status -and $receipt.Current.Name -ceq
            "Revision: $Revision · Local receipt: $(if($Status -ceq 'Local revision saved'){'File synced and publication visible'}else{'—'})"){return $true}
     } "revision=$Revision $Status")
     return Read-Store $Revision

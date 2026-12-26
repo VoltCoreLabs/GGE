@@ -1,6 +1,6 @@
 # Explicit hosted Windows native UIA witness; no global input or game/runtime
 # connection. One actual standalone WARP recorder, same owned Manager and its
-# actual native file dialogs only. Mandatory on the future importer candidate.
+# positively qualified native Open dialogs and accessible Documents export.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$ManagerExe,[Parameter(Mandatory)][string]$RecorderExe)
 $ErrorActionPreference='Stop'
@@ -444,8 +444,8 @@ public static class GgeOwnedLabModalControls {
         return bound!=null&&SameBinding(bound,Qualify(bound.Modal,bound.Owner,bound.Pid,bound.Expected).Bound);
     }
     static bool ValidFixtureText(string path) {
-        // Caller separately admits ONLY the three exact hosted private
-        // paths and checks source hashes/export absence. This bounds the
+        // Caller separately admits ONLY the two exact hosted private
+        // Open paths and checks source hashes. This bounds the
         // only native string ever sent/read, not a generic path selector.
         return !String.IsNullOrEmpty(path)&&path.Length<=2048&&path.IndexOf('\0')<0;
     }
@@ -465,7 +465,7 @@ public static class GgeOwnedLabModalControls {
             CurrentFilename(bound);
     }
     public static bool SetExactPath(Binding bound,string path) {
-        if(!ValidFixtureText(path)||!Requalify(bound)||!CurrentFilename(bound))return false;
+        if(bound==null||bound.Expected!="Select standalone lab JSON"||!ValidFixtureText(path)||!Requalify(bound)||!CurrentFilename(bound))return false;
         UIntPtr result;
         // Exactly one WM_SETTEXT on the independently verified native Edit.
         // System message (<WM_USER) has documented cross-process string marshalling.
@@ -473,7 +473,7 @@ public static class GgeOwnedLabModalControls {
         return Requalify(bound)&&ReadExactPath(bound,path);
     }
     public static bool ClickExactPath(Binding bound,string path) {
-        if(!ValidFixtureText(path)||!Requalify(bound)||!ReadExactPath(bound,path)||
+        if(bound==null||bound.Expected!="Select standalone lab JSON"||!ValidFixtureText(path)||!Requalify(bound)||!ReadExactPath(bound,path)||
             PositiveButton(bound.Modal,bound.Owner,bound.Pid,bound.Expected)!=bound.Button||
             !UniqueModal(bound.Modal,bound.Owner,bound.Pid))return false;
         UIntPtr result;
@@ -487,6 +487,86 @@ public static class GgeOwnedLabModalControls {
         return after.Complete&&(after.Dialogs.Length==0||(after.Dialogs.Length==1&&after.Dialogs[0]==bound.Modal&&Modal(bound.Modal,bound.Owner,bound.Pid)));
     }
 }
+// Hosted fixture only. Observe the actual Documents directory and exact new
+// own filename; cleanup marks only that same single-link, no-ADS, hash/ID
+// verified held file for deletion. No recursive or arbitrary cleanup path.
+public static class GgeOwnedDocumentsExport {
+    [StructLayout(LayoutKind.Sequential)] struct FileInfo {
+        public uint Attributes; public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+        public uint Volume, LengthHigh, LengthLow, Links, IndexHigh, IndexLow;
+    }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template);
+    [DllImport("kernel32.dll", ExactSpelling=true, SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file,out FileInfo info);
+    [DllImport("kernel32.dll", ExactSpelling=true, SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle file,int kind,[Out] byte[] info,uint size);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle file,StringBuilder path,uint size,uint flags);
+    [DllImport("kernel32.dll", ExactSpelling=true, SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool SetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file,int kind,ref byte data,uint size);
+    const uint OpenExisting=3, ShareRead=1, ShareWrite=2, ReadAttributes=0x80,
+        GenericRead=0x80000000, DeleteAccess=0x10000, OpenReparse=0x00200000, BackupSemantics=0x02000000;
+    static bool ExactName(string documents,string leaf) {
+        return !String.IsNullOrEmpty(documents)&&System.IO.Path.IsPathFullyQualified(documents)&&
+            String.Equals(System.IO.Path.GetFullPath(documents),documents,StringComparison.Ordinal)&&
+            System.Text.RegularExpressions.Regex.IsMatch(leaf??"",@"\Agge-owned-import-[0-9a-f]{32}\.json\z");
+    }
+    static bool ExactFinal(Microsoft.Win32.SafeHandles.SafeFileHandle file,string path) {
+        var name=new StringBuilder(32768);uint count=GetFinalPathNameByHandleW(file,name,(uint)name.Capacity,0);
+        return count>0&&count<(uint)name.Capacity&&String.Equals(name.ToString(),@"\\?\"+path,StringComparison.Ordinal);
+    }
+    static string Identity(Microsoft.Win32.SafeHandles.SafeFileHandle file,string path,bool directory,out ulong length) {
+        length=0;
+        if(file==null||file.IsInvalid||!ExactFinal(file,path)||!GetFileInformationByHandle(file,out FileInfo info)||
+            (info.Attributes&(0x40u|0x400u))!=0||((info.Attributes&0x10u)!=0)!=directory||(!directory&&info.Links!=1))return null;
+        var id=new byte[24];if(!GetFileInformationByHandleEx(file,18,id,(uint)id.Length))return null; // FileIdInfo
+        bool nonzero=false;for(int i=8;i<24;i++)nonzero|=id[i]!=0;if(!nonzero)return null;
+        length=((ulong)info.LengthHigh<<32)|info.LengthLow;
+        return Convert.ToHexString(id);
+    }
+    static bool DefaultStream(Microsoft.Win32.SafeHandles.SafeFileHandle file,ulong length) {
+        var record=new byte[16384]; // bounded FILE_STREAM_INFO; any other stream refuses
+        return GetFileInformationByHandleEx(file,7,record,(uint)record.Length)&&BitConverter.ToUInt32(record,0)==0&&
+            BitConverter.ToUInt32(record,4)==14&&BitConverter.ToInt64(record,8)>=0&&unchecked((ulong)BitConverter.ToInt64(record,8))==length&&
+            BitConverter.ToInt64(record,16)>=0&&System.Text.Encoding.Unicode.GetString(record,24,14)=="::$DATA";
+    }
+    static Microsoft.Win32.SafeHandles.SafeFileHandle OpenDirectory(string path) {
+        return CreateFileW(path,ReadAttributes,ShareRead|ShareWrite,IntPtr.Zero,OpenExisting,OpenReparse|BackupSemantics,IntPtr.Zero);
+    }
+    public static string DirectoryIdentity(string path) {
+        using(var directory=OpenDirectory(path))return Identity(directory,path,true,out _);
+    }
+    public sealed class Receipt { public string Id {get;internal set;} public string Hash {get;internal set;} public ulong Length {get;internal set;} }
+    static Receipt Check(string documents,string directoryId,string leaf,ulong expectedLength,string expectedHash,string expectedId,bool delete) {
+        if(!ExactName(documents,leaf)||String.IsNullOrEmpty(directoryId)||expectedLength==0||expectedLength>262144||String.IsNullOrEmpty(expectedHash))return null;
+        using(var directory=OpenDirectory(documents)){
+            if(Identity(directory,documents,true,out _)!=directoryId)return null;
+            string path=System.IO.Path.Combine(documents,leaf);
+            using(var file=CreateFileW(path,GenericRead|(delete?DeleteAccess:0),ShareRead,IntPtr.Zero,OpenExisting,OpenReparse,IntPtr.Zero)){
+                string id=Identity(file,path,false,out ulong length);
+                if(id==null||length!=expectedLength||(expectedId!=null&&id!=expectedId)||!DefaultStream(file,length))return null;
+                using(var stream=new System.IO.FileStream(file,System.IO.FileAccess.Read)){
+                    string hash=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
+                    if(hash!=expectedHash||stream.Length!=(long)length||Identity(file,path,false,out ulong again)!=id||again!=length||
+                        !DefaultStream(file,length)||Identity(directory,documents,true,out _)!=directoryId)return null;
+                    if(delete){
+                        byte disposition=1; // FileDispositionInfo, exact held own file only
+                        if(expectedId==null||!SetFileInformationByHandle(file,4,ref disposition,1))return null;
+                    }
+                    return new Receipt{Id=id,Hash=hash,Length=length};
+                }
+            }
+        }
+    }
+    public static Receipt Observe(string documents,string directoryId,string leaf,ulong expectedLength,string expectedHash) {
+        return Check(documents,directoryId,leaf,expectedLength,expectedHash,null,false);
+    }
+    public static bool DeleteExact(string documents,string directoryId,string leaf,ulong expectedLength,string expectedHash,string expectedId) {
+        return expectedId!=null&&Check(documents,directoryId,leaf,expectedLength,expectedHash,expectedId,true)!=null;
+    }
+}
+
 '@
 $root=(Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../..')).FullName
 $release=(Get-Item -LiteralPath (Join-Path (Join-Path (Join-Path $root 'target') 'x86_64-pc-windows-msvc') 'release')).FullName
@@ -508,7 +588,26 @@ if(Test-Path -LiteralPath $work){throw 'Fixture collision.'}
 $fixture=Get-Item -LiteralPath $work
 if(!$fixture.PSIsContainer -or ($fixture.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Expected ordinary private fixture directory.'}
 $work=$fixture.FullName
-$source=Join-Path $work 'standalone.json';$bad=Join-Path $work 'malformed.json';$saved=Join-Path $work 'export.json'
+$source=Join-Path $work 'standalone.json';$bad=Join-Path $work 'malformed.json'
+# The production accessible route writes ONLY a new filename in the actual
+# current-user Documents Known Folder. No fixture-specific destination hook.
+$documents=[Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
+$exportLeaf='gge-owned-import-'+[Guid]::NewGuid().ToString('N')+'.json'
+if([string]::IsNullOrWhiteSpace($documents) -or [IO.Path]::GetFullPath($documents) -cne $documents){throw 'Expected actual ordinary current-user Documents directory.'}
+$saved=Join-Path $documents $exportLeaf
+function Assert-DocumentsFixture {
+    if([Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments) -cne $documents -or [IO.Path]::GetDirectoryName($saved) -cne $documents){throw 'Known Folder mapping changed; preserve any output.'}
+    $ancestor=Get-Item -LiteralPath $documents
+    while($null -ne $ancestor){
+        if(!$ancestor.PSIsContainer -or ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Documents ancestor is not ordinary; refuse fixture.'}
+        $ancestor=$ancestor.Parent
+    }
+    if([GgeOwnedDocumentsExport]::DirectoryIdentity($documents) -cne $documentsId){throw 'Documents native directory identity changed; preserve any output.'}
+}
+$documentsId=[GgeOwnedDocumentsExport]::DirectoryIdentity($documents)
+if($null -eq $documentsId -or (Test-Path -LiteralPath $saved)){throw 'Expected exact ordinary Documents and absent unique export leaf.'}
+Assert-DocumentsFixture
+$exportReceipt=$null
 $lines=@(& $recorder.FullName --warp)
 if($LASTEXITCODE -ne 0 -or $lines.Count -ne 1 -or [Text.Encoding]::UTF8.GetByteCount([string]$lines[0]) -gt 262144){throw 'Expected one bounded actual WARP diagnostic JSON line.'}
 $text=[string]$lines[0]
@@ -803,25 +902,47 @@ function Read-CopyReadySave {
        $saveNode.Current.Name -cne 'Save new imported JSON' -or !$saveNode.Current.IsEnabled){return $null}
     return $saveNode
 }
+function Read-DocumentsSave([string]$expectedStatus,[string]$expectedName){
+    $doc=Read-Document;if($null -eq $doc){return $null}
+    $statusNode=Find-Id $doc 'imported-lab-status'
+    $sourceNode=Find-Id $doc 'imported-lab-source'
+    $nameNode=Find-Id $doc 'imported-lab-export-name'
+    $nameStatus=Find-Id $doc 'imported-lab-export-name-status'
+    $saveNode=Find-Id $doc 'imported-lab-save-documents'
+    foreach($node in @($statusNode,$sourceNode,$nameNode,$nameStatus,$saveNode)){
+        if($null -eq $node -or $node.Current.ProcessId -ne $script:process.Id){return $null}
+    }
+    if($statusNode.Current.Name -cne $expectedStatus -or $sourceNode.Current.Name -cne 'Unauthenticated source: WARP (software adapter) · D3D11 FL 11_0' -or
+       $null -ne (Find-Id $doc 'stale-action') -or $nameStatus.Current.Name -cne 'Filename accepted; new file only.' -or
+       $nameNode.Current.ControlType -ne [Windows.Automation.ControlType]::Edit -or $nameNode.Current.Name -cne 'New JSON filename in Documents' -or !$nameNode.Current.IsEnabled -or
+       $saveNode.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or $saveNode.Current.Name -cne 'Save new JSON in Documents' -or !$saveNode.Current.IsEnabled){return $null}
+    $value=$nameNode.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    if($value.Current.IsReadOnly -or $value.Current.Value -cne $expectedName){return $null}
+    return $saveNode
+}
+function Invoke-DocumentsSave([string]$expectedStatus){
+    $fresh=Wait-Receipt {Read-DocumentsSave $expectedStatus $exportLeaf} 'exact current Documents filename and fresh bound Save action'
+    $current=Read-DocumentsSave $expectedStatus $exportLeaf
+    if($null -eq $current -or ![Windows.Automation.Automation]::Compare($fresh,$current) -or
+       $fresh.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or $fresh.Current.Name -cne 'Save new JSON in Documents'){throw 'Exact current rendered Documents Save changed; no retry.'}
+    Assert-DocumentsFixture
+    Assert-Current $fresh $script:hwnd
+    $fresh.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
 function Assert-ExpectedFixturePath([string]$caption,[string]$candidatePath){
-    # This hosted fixture can name exactly these three private leaves, never
-    # a caller-selected arbitrary destination or an existing export.
+    # This hosted fixture can name exactly the two private input leaves, never
+    # a caller-selected arbitrary destination or any Save modal action.
     $expected=if($script:importStage -ceq 'choose-source' -and $caption -ceq 'Select standalone lab JSON'){$source}
-        elseif($script:importStage -ceq 'choose-export' -and $caption -ceq 'Save'){$saved}
         elseif($script:importStage -ceq 'choose-malformed' -and $caption -ceq 'Select standalone lab JSON'){$bad}
         else{throw 'Unexpected exact owned modal stage.'}
     if($candidatePath -cne $expected -or [IO.Path]::GetFullPath($candidatePath) -cne $candidatePath -or
        [IO.Path]::GetDirectoryName($candidatePath) -cne $work -or $candidatePath.Length -gt 2048){throw 'Expected exact private fixture leaf.'}
     $directory=Get-Item -LiteralPath $work
     if(!$directory.PSIsContainer -or $directory.FullName -cne $work -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Private fixture directory changed.'}
-    if($script:importStage -ceq 'choose-export'){
-        if(Test-Path -LiteralPath $candidatePath){throw 'Expected absent new export leaf; refusing overwrite.'}
-    }else{
         $file=Get-Item -LiteralPath $candidatePath
         $expectedHash=if($script:importStage -ceq 'choose-source'){$sourceHash}else{$badHash}
         if($file.FullName -cne $candidatePath -or $file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
            (Get-FileHash -LiteralPath $candidatePath -Algorithm SHA256).Hash -cne $expectedHash){throw 'Exact private input fixture changed.'}
-    }
 }
 function Assert-CurrentNativeModal([long]$nativeHwnd){
     Assert-GgeUiaProcess $script:process $manager.FullName
@@ -860,7 +981,28 @@ function Dialog-Path([string]$okName,[string]$path){
         $script:modalWaitProbe.NativeFirstPositive=$native.FirstPositive;$script:modalWaitProbe.NativeSecondPositive=$native.SecondPositive
         $script:modalWaitProbe.NativeFirstButton=$native.FirstButton;$script:modalWaitProbe.NativeSecondButton=$native.SecondButton;$script:modalWaitProbe.NativeStable=$native.Stable
         if($native.FirstPositive -gt 1 -or $native.SecondPositive -gt 1){throw 'Ambiguous positively labelled native filename controls.'}
-        if($null -ne $native.Bound){Assert-CurrentNativeModal $modalHwnd;return [pscustomobject]@{Hwnd=$modalHwnd;Bound=$native.Bound}}
+        if($null -ne $native.Bound){
+            Assert-CurrentNativeModal $modalHwnd
+            if($script:importStage -ceq 'choose-malformed'){
+                # Refused was the preceding collision receipt too. Prove a
+                # fresh actual ChoosingImport render while the exact owned
+                # malformed-input modal is open, before its one native action.
+                $currentDoc=Read-Document;if($null -eq $currentDoc){return}
+                $currentStatus=Find-Id $currentDoc 'imported-lab-status'
+                if($null -eq $currentStatus -or $currentStatus.Current.ProcessId -ne $script:process.Id -or $currentStatus.Current.Name -cne 'Choose standalone JSON report.' -or
+                   $null -ne (Find-Id $currentDoc 'imported-lab-source') -or $null -ne (Find-Id $currentDoc 'stale-action')){return}
+                foreach($controlId in @('imported-lab-copy','imported-lab-save','imported-lab-save-documents')){
+                    $controlNode=Find-Id $currentDoc $controlId
+                    if($null -eq $controlNode -or $controlNode.Current.ProcessId -ne $script:process.Id -or $controlNode.Current.IsEnabled){return}
+                }
+                $retiredNode=Find-Id $currentDoc 'imported-lab-export-name'
+                if($null -eq $retiredNode -or $retiredNode.Current.ProcessId -ne $script:process.Id -or $retiredNode.Current.ControlType -ne [Windows.Automation.ControlType]::Edit){return}
+                $retiredPattern=$retiredNode.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+                if(!$retiredPattern.Current.IsReadOnly -or $retiredPattern.Current.Value -cne ''){return}
+            }
+            Assert-CurrentNativeModal $modalHwnd
+            return [pscustomobject]@{Hwnd=$modalHwnd;Bound=$native.Bound}
+        }
     } 'native file dialog exact positive controls' 30 'native control'
     Show-ModalObservation (Observe-Modal)
     Write-Host "NATIVE_IMPORT_DIALOG stage=$script:importStage ownerRootExact=True filenamePositiveTwice=True affirmativePositiveTwice=True"
@@ -893,7 +1035,7 @@ try{
     Invoke-Button 'language' 'Switch to English';$script:english=$true
     [void](Control 'engine-status' 'Engine disconnected')
     Invoke-Button 'advanced-toggle' 'Advanced diagnostics'
-    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled){throw 'No export before explicit import.'}
+    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or (Control 'imported-lab-save-documents').Current.IsEnabled){throw 'No export before explicit import.'}
     $script:importStage='choose-source'
     Invoke-Button 'imported-lab-open' 'Open standalone lab report'
     Dialog-Path 'Select standalone lab JSON' $source
@@ -928,27 +1070,59 @@ try{
        $freshSave.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or
        $freshSave.Current.Name -cne 'Save new imported JSON'){throw 'Exact current rendered Save control changed; no retry.'}
     Assert-Current $freshSave $script:hwnd
-    $freshSave.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-    Dialog-Path 'Save' $saved
+    # The old visual chooser is still present and freshly bound; actual
+    # export acceptance now exercises the separate application-owned
+    # accessible Documents route, not unidentified shell Save controls.
+    $script:importStage='documents-filename'
+    if((Control 'imported-lab-save-documents').Current.IsEnabled){throw 'Empty filename must not admit a write.'}
+    $nameEditor=Control 'imported-lab-export-name' 'New JSON filename in Documents'
+    if($nameEditor.Current.ControlType -ne [Windows.Automation.ControlType]::Edit){throw 'Expected actual accessible filename editor.'}
+    $nameValue=$nameEditor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    if($nameValue.Current.IsReadOnly -or $nameValue.Current.Value -cne ''){throw 'Expected fresh empty editable filename.'}
+    Assert-Current $nameEditor $script:hwnd
+    $nameValue.SetValue($exportLeaf)
+    Assert-DocumentsFixture
+    if(Test-Path -LiteralPath $saved){throw 'Expected absent unique Documents leaf before explicit Save.'}
+    Invoke-DocumentsSave 'Imported JSON copy requested.'
     $script:importStage='export-receipt'
     [void](Control 'imported-lab-status' 'New file saved and verified.')
     if([IO.File]::ReadAllText($saved) -cne $text){throw 'Explicit new JSON differs from exact checked canonical source.'}
     $savedHash=(Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash
     $canonicalHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text)))
     if($savedHash -cne $canonicalHash){throw 'Explicit saved bytes are not exact canonical UTF-8.'}
+    $canonicalLength=[Text.Encoding]::UTF8.GetByteCount($text)
+    Assert-DocumentsFixture
+    $exportReceipt=[GgeOwnedDocumentsExport]::Observe($documents,$documentsId,$exportLeaf,[uint64]$canonicalLength,$canonicalHash)
+    if($null -eq $exportReceipt -or $exportReceipt.Hash -cne $canonicalHash){throw 'Actual new exact Documents file native identity/links/streams/hash proof unavailable.'}
+    # One separate explicit collision request after successful publication.
+    # This is not a retry of an uncertain mutation: exact existing bytes and
+    # native identity must be refused and preserved by CREATE_NEW.
+    $script:importStage='documents-collision'
+    Invoke-DocumentsSave 'New file saved and verified.'
+    [void](Control 'imported-lab-status' 'Operation refused; source and existing files unchanged.')
+    Assert-DocumentsFixture
+    $afterCollision=[GgeOwnedDocumentsExport]::Observe($documents,$documentsId,$exportLeaf,[uint64]$canonicalLength,$canonicalHash)
+    if($null -eq $afterCollision -or $afterCollision.Id -cne $exportReceipt.Id -or $afterCollision.Hash -cne $canonicalHash){throw 'Existing Documents output changed on explicit collision refusal.'}
     $script:importStage='choose-malformed'
     Invoke-Button 'imported-lab-open' 'Open standalone lab report'
     Dialog-Path 'Select standalone lab JSON' $bad
     $script:importStage='malformed-receipt'
     [void](Control 'imported-lab-status' 'Operation refused; source and existing files unchanged.')
-    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or $null -ne (Find-Id (Read-Document) 'imported-lab-source')){throw 'Rejected replacement retained an actionable prior report.'}
+    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or (Control 'imported-lab-save-documents').Current.IsEnabled -or $null -ne (Find-Id (Read-Document) 'imported-lab-source')){throw 'Rejected replacement retained an actionable prior report.'}
     if((Get-Clipboard -Raw) -cne $text){throw 'Invalid import wrote clipboard.'}
+    $retiredEditor=Control 'imported-lab-export-name' 'New JSON filename in Documents'
+    if($retiredEditor.Current.ControlType -ne [Windows.Automation.ControlType]::Edit){throw 'Retired filename editor role changed.'}
+    $retiredValue=$retiredEditor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    if($retiredValue.Current.Value -cne '' -or !$retiredValue.Current.IsReadOnly){throw 'Failed replacement retained an actionable filename.'}
+    Assert-DocumentsFixture
+    $afterMalformed=[GgeOwnedDocumentsExport]::Observe($documents,$documentsId,$exportLeaf,[uint64]$canonicalLength,$canonicalHash)
+    if($null -eq $afterMalformed -or $afterMalformed.Id -cne $exportReceipt.Id){throw 'Malformed replacement changed exact native output identity.'}
     if(Test-Path -LiteralPath $profile){throw 'Read-only lab fixture created a profile store.'}
     if((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -cne $sourceHash -or (Get-FileHash -LiteralPath $bad -Algorithm SHA256).Hash -cne $badHash -or
        (Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash -cne $savedHash -or (Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash -cne $managerHash -or
        (Get-FileHash -LiteralPath $recorder.FullName -Algorithm SHA256).Hash -cne $recorderHash){throw 'Fixture inputs/export or actual build artifacts changed.'}
     $ok=$true
-    Write-Output 'PASS actual standalone WARP source, exact owned Manager native modal import, all 11 summary+4 raw UIA row controls, explicit copy/new JSON, malformed refusal, no runtime/game authority.'
+    Write-Output 'PASS actual standalone WARP source, exact owned native Open import, all 11 summary+4 raw UIA row controls, explicit copy and accessible Documents new-file Save, no-overwrite collision/malformed refusal, no runtime/game authority.'
 } catch {
     Show-ImportDiagnostic
     throw
@@ -957,16 +1131,22 @@ try{
     try{Set-Clipboard -Value $(if($null -eq $clipBefore){''}else{$clipBefore})}catch{if($ok){throw};Write-Warning 'Clipboard restoration failed.'}
     if($null -ne $startupLog){if(!$ok){Show-GgeUiaStartupLog $startupLog}else{Remove-GgeUiaStartupLog $startupLog}}
     if($ok){
-        # The hosted runner is disposable. Keep the three exact evidence files
-        # in the unique fixture directory instead of granting a path-based
-        # delete authority after the native handles have been released.
-        $expected=@{'standalone.json'=$sourceHash;'malformed.json'=$badHash;'export.json'=$savedHash}
+        # Verify the exact private inputs as before. Remove only the uniquely
+        # created own Documents output through its exact held identity/hash,
+        # single-link/no-ADS proof (never a path-based broad cleanup).
+        $expected=@{'standalone.json'=$sourceHash;'malformed.json'=$badHash}
         $items=@(Get-ChildItem -LiteralPath $work -Force)
-        if($items.Count -ne 3){throw 'Unexpected import fixture residue; preserve.'}
+        if($items.Count -ne 2){throw 'Unexpected import fixture residue; preserve.'}
         foreach($item in $items){
             if(!$expected.ContainsKey($item.Name) -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
                (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -cne $expected[$item.Name]){throw 'Unexpected import fixture evidence; preserve.'}
             if(@(Get-Item -LiteralPath $item.FullName -Stream * | Where-Object Stream -CNE ':$DATA').Count -ne 0){throw 'Unexpected import fixture stream; preserve.'}
         }
+        Assert-DocumentsFixture
+        if($null -eq $exportReceipt -or ![GgeOwnedDocumentsExport]::DeleteExact($documents,$documentsId,$exportLeaf,[uint64]$canonicalLength,$canonicalHash,$exportReceipt.Id) -or (Test-Path -LiteralPath $saved)){
+            throw 'Exact own Documents output cleanup failed; no broad deletion.'
+        }
+        if(Test-Path -LiteralPath $profile){throw 'Profile unexpectedly created after close.'}
+        Write-Host 'PASS exact own Documents output native identity/hash cleanup and profile absence.'
     }
 }

@@ -16,6 +16,31 @@ fn report() -> ImportedLabReport {
 }
 #[test]
 fn exact_standalone_import_and_export_lease_never_retargets() {
+    for name in [
+        "a.json",
+        "Lab-01_fixture.json",
+        &format!("{}.json", "x".repeat(64)),
+    ] {
+        assert_eq!(DocumentName::parse(name).unwrap().as_str(), name);
+    }
+    for name in [
+        ".json",
+        "../a.json",
+        "C:a.json",
+        "a.json:stream",
+        "a.JSON",
+        "a..json",
+        "con.json",
+        "LPT9.json",
+        "COM0.json",
+        "aux.json",
+        "a .json",
+        "-a.json",
+        "雪.json",
+        &format!("{}.json", "x".repeat(65)),
+    ] {
+        assert!(DocumentName::parse(name).is_none(), "{name}");
+    }
     let mut s = LabDiagnostics::default();
     assert!(!s.can_export());
     let a = s.begin_import().unwrap();

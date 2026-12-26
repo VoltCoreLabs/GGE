@@ -6,6 +6,38 @@ use gge_installer::native::NativeRoot;
 use gge_ipc::diagnostics::{ImportedLabReport, MAX_DIAGNOSTIC_BYTES};
 use std::{io::Read, path::Path};
 
+/// A new Documents leaf, never an arbitrary path. The narrow portable spelling
+/// is intentional: one ASCII stem, no dot/space/path/device/ADS aliases.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DocumentName(String);
+impl DocumentName {
+    pub(crate) const MAX_BYTES: usize = 64 + 5;
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let stem = text.strip_suffix(".json")?;
+        if !(1..=64).contains(&stem.len())
+            || !stem.as_bytes()[0].is_ascii_alphanumeric()
+            || !stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return None;
+        }
+        let upper = stem.to_ascii_uppercase();
+        if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ["COM", "LPT"].into_iter().any(|prefix| {
+                upper
+                    .strip_prefix(prefix)
+                    .is_some_and(|tail| tail.len() == 1 && tail.as_bytes()[0].is_ascii_digit())
+            })
+        {
+            return None;
+        }
+        Some(Self(text.to_owned()))
+    }
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Status {
     #[default]

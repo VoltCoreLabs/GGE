@@ -22,6 +22,9 @@ use windows_sys::Win32::UI::Shell::{
 fn local_data_root() -> Result<PathBuf, LocalError> {
     known_folder(&FOLDERID_LocalAppData)
 }
+pub(crate) fn current_documents_path() -> Option<PathBuf> {
+    known_folder(&FOLDERID_Documents).ok()
+}
 fn known_folder(folder: &windows_sys::core::GUID) -> Result<PathBuf, LocalError> {
     let mut raw = std::ptr::null_mut();
     // SAFETY: fixed Windows Known Folder identifier; null token denotes the current user.
@@ -57,6 +60,7 @@ struct Desktop {
     rollback: Entity<Editor>,
     local_editor: Entity<Editor>,
     runtime_editor: Entity<Editor>,
+    imported_lab_name: Entity<Editor>,
     local_effect: gge_presets::EffectId,
     runtime_effect: gge_presets::EffectId,
     show_local_exports: bool,
@@ -77,6 +81,7 @@ struct ButtonBinding {
     diagnostics: (u64, bool, Option<usize>),
     advanced_open: bool,
     imported_lab: (u64, LabStatus),
+    imported_lab_name_generation: u64,
 }
 impl Desktop {
     fn label(&self, ru: &'static str, en: &'static str) -> &'static str {
@@ -114,6 +119,17 @@ impl Desktop {
                 cx,
             )
         });
+        let imported_lab_name = cx.new(|cx| {
+            Editor::new(
+                "imported-lab-export-name",
+                "Имя нового JSON в Документах",
+                false,
+                lab_diagnostics::DocumentName::MAX_BYTES,
+                cx,
+            )
+        });
+        cx.observe(&imported_lab_name, |_, _, cx| cx.notify())
+            .detach();
         cx.observe(&name, |_, _, cx| cx.notify()).detach();
         cx.observe(&rollback, |_, _, cx| cx.notify()).detach();
         cx.observe(&local_editor, |this, editor, cx| {
@@ -142,6 +158,7 @@ impl Desktop {
             rollback,
             local_editor,
             runtime_editor,
+            imported_lab_name,
             local_effect: gge_presets::EffectId::G01,
             runtime_effect: gge_presets::EffectId::G01,
             show_local_exports: false,
@@ -212,6 +229,21 @@ impl Desktop {
                 cx,
             )
         });
+        self.imported_lab_name.update(cx, |field, cx| {
+            field.configure(
+                self.label(
+                    "Имя нового JSON в Документах",
+                    "New JSON filename in Documents",
+                ),
+                self.can_edit_imported_lab_name(),
+                cx,
+            )
+        });
+    }
+    fn can_edit_imported_lab_name(&self) -> bool {
+        self.show_advanced_diagnostics
+            && self.lab_diagnostics.can_export()
+            && !self.diagnostics.busy()
     }
     fn button_binding(&self, cx: &Context<Self>) -> ButtonBinding {
         ButtonBinding {
@@ -227,6 +259,7 @@ impl Desktop {
             diagnostics: self.diagnostics.binding(),
             advanced_open: self.show_advanced_diagnostics,
             imported_lab: self.lab_diagnostics.binding(),
+            imported_lab_name_generation: self.imported_lab_name.read(cx).edit_generation(),
         }
     }
     fn run_bound<F>(&mut self, binding: &ButtonBinding, action: &F, cx: &mut Context<Self>)
@@ -778,6 +811,11 @@ impl Desktop {
         let Some(ticket) = self.lab_diagnostics.begin_import() else {
             return;
         };
+        // A new/failed/canceled import cannot reuse an old export filename
+        // or a rendered native input callback from the previous report.
+        self.imported_lab_name.update(cx, |field, cx| {
+            field.load("", self.lab_diagnostics.binding().0, cx);
+        });
         let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -871,6 +909,60 @@ impl Desktop {
             };
             let _ = entity.update(cx, |this, cx| {
                 this.lab_diagnostics.finish_export(ticket, outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn save_imported_lab_documents(&mut self, cx: &mut Context<Self>) {
+        if !self.can_edit_imported_lab_name() {
+            return;
+        }
+        let Some(name) =
+            lab_diagnostics::DocumentName::parse(&self.imported_lab_name.read(cx).text)
+        else {
+            return;
+        };
+        let selected = match self.diagnostics.selected() {
+            Some(index) => match self.diagnostics.candidate(index) {
+                Some(candidate) => Some(candidate),
+                None => {
+                    self.lab_diagnostics.status = LabStatus::Refused;
+                    return;
+                }
+            },
+            None => None,
+        };
+        let Some(documents) = current_documents_path()
+            .and_then(|path| gge_installer::native::NativeRoot::open(&path).ok())
+        else {
+            self.lab_diagnostics.status = LabStatus::Refused;
+            return;
+        };
+        let Some(ticket) = self.lab_diagnostics.begin_export() else {
+            return;
+        };
+        let Some(report) = self.lab_diagnostics.admit_write(ticket) else {
+            self.lab_diagnostics
+                .finish_export(ticket, ReportStatus::Refused);
+            return;
+        };
+        // Explicit click admits exactly the currently bound report and name.
+        // Immutable selected candidate and pinned Documents root travel with
+        // the worker; no later editor/selection may retarget the write.
+        let work = cx.background_executor().spawn(async move {
+            crate::diagnostic_export::write_imported_documents_new(
+                &documents,
+                &name,
+                &report,
+                selected.as_deref(),
+            )
+        });
+        cx.spawn(async move |entity, cx| {
+            let outcome = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.lab_diagnostics.finish_export(ticket, outcome);
+                this.configure_editors(cx);
                 cx.notify();
             });
         })
@@ -1208,6 +1300,14 @@ impl Desktop {
             .child(row()
                 .child(self.button("imported-lab-copy", self.label("Копировать импортированный JSON", "Copy imported JSON"), lab.can_export(), Self::copy_imported_lab, cx))
                 .child(self.button("imported-lab-save", self.label("Сохранить новый импортированный JSON", "Save new imported JSON"), lab.can_export(), Self::save_imported_lab, cx)))
+            .child(self.label("Или явно сохраните новый файл только в папке Документы текущего пользователя. Имя: 1–64 латинских букв, цифр, - или _, окончание .json. Без пути или замены файла.", "Or explicitly save a new file only in the current user's Documents folder. Filename: 1–64 ASCII letters, digits, - or _, ending .json. No path or overwrite."))
+            .child(self.imported_lab_name.clone())
+            .child(status("imported-lab-export-name-status", if lab_diagnostics::DocumentName::parse(&self.imported_lab_name.read(cx).text).is_some() {
+                self.label("Имя допустимо; только новый файл.", "Filename accepted; new file only.")
+            } else {
+                self.label("Введите допустимое имя нового JSON.", "Enter a valid new JSON filename.")
+            }))
+            .child(self.button("imported-lab-save-documents", self.label("Сохранить новый JSON в Документах", "Save new JSON in Documents"), self.can_edit_imported_lab_name() && lab_diagnostics::DocumentName::parse(&self.imported_lab_name.read(cx).text).is_some(), Self::save_imported_lab_documents, cx))
     }
     fn advanced_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let available = self.state.runtime.target().is_some() && !self.state.runtime_busy();

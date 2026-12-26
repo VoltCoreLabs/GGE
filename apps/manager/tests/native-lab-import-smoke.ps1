@@ -599,7 +599,7 @@ function Assert-DocumentsFixture {
     if([Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments) -cne $documents -or [IO.Path]::GetDirectoryName($saved) -cne $documents){throw 'Known Folder mapping changed; preserve any output.'}
     $ancestor=Get-Item -LiteralPath $documents
     while($null -ne $ancestor){
-        if(!$ancestor.PSIsContainer -or ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Documents ancestor is not ordinary; refuse fixture.'}
+        if($ancestor -isnot [System.IO.DirectoryInfo] -or ($ancestor.Attributes -band [IO.FileAttributes]::Directory) -eq 0 -or ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Documents ancestor is not ordinary; refuse fixture.'}
         $ancestor=$ancestor.Parent
     }
     if([GgeOwnedDocumentsExport]::DirectoryIdentity($documents) -cne $documentsId){throw 'Documents native directory identity changed; preserve any output.'}

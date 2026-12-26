@@ -72,6 +72,7 @@ pub enum Layout {
     CloudTemporalLab,
     AoOwnedLab,
     SsrOwnedLab,
+    SsrSpatialOwnedLab,
     DiffuseOwnedLab,
     ContactOwnedLab,
     WeatherLightLab,
@@ -95,6 +96,7 @@ impl Layout {
             Self::CloudTemporalLab => "gge.d3d11.cloud-temporal-lab.v1",
             Self::AoOwnedLab => "gge.d3d11.ao-owned-lab.v1",
             Self::SsrOwnedLab => "gge.d3d11.ssr-owned-lab.v1",
+            Self::SsrSpatialOwnedLab => "gge.d3d11.ssr-spatial-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
@@ -233,6 +235,14 @@ impl Layout {
                     version: 0x0005_0050,
                 },
             ],
+            Self::SsrSpatialOwnedLab => &[ShaderSpec {
+                id: "ssr_spatial_cs",
+                source: "ssr_spatial_cs.hlsl",
+                entry: "CSSsrSpatial",
+                profile: "cs_5_0",
+                file: "ssr_spatial_cs.dxbc",
+                version: 0x0005_0050,
+            }],
             Self::SsrOwnedLab => &[
                 ShaderSpec {
                     id: "ssr_trace_cs",
@@ -652,6 +662,12 @@ pub fn verify_ao_owned_bundle(dir: &Path) -> Result<AoOwnedPack, PackError> {
         temporal,
         composite,
     })
+}
+
+/// Exact optional roughness spatial presentation filter; original SSR pack unchanged.
+pub fn verify_ssr_spatial_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [spatial] = read_fixed(dir, Layout::SsrSpatialOwnedLab)?;
+    Ok(spatial)
 }
 
 /// Exact checked development programs for the additive owned SSR lab.

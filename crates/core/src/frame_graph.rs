@@ -26,6 +26,12 @@ pub enum Format {
 pub enum Domain {
     SceneLinearRec709,
     DisplayEncodedSrgb,
+    /// Internal ceil-half HDR bloom extraction (RGB, reserved zero).
+    BloomBrightHalf,
+    /// Internal normalized horizontal half-resolution bloom (RGB, reserved zero).
+    BloomHorizontalHalf,
+    /// Internal normalized vertical half-resolution bloom (RGB, reserved zero).
+    BloomVerticalHalf,
     WorldNormalAndValid,
     /// xy = previousUV-currentUV, Y down; z/w validity/rejection.
     UvMotionStatus,
@@ -175,6 +181,12 @@ impl Shape {
     pub const fn is_exposure_meter(self) -> bool {
         matches!(self.domain, Domain::ExposureMeter)
     }
+    pub const fn is_bloom_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::BloomBrightHalf | Domain::BloomHorizontalHalf | Domain::BloomVerticalHalf
+        )
+    }
     pub const fn is_g01_display_domain(self) -> bool {
         matches!(self.domain, Domain::G01SceneDisplay | Domain::G01HudDisplay)
     }
@@ -294,6 +306,16 @@ impl Shape {
         )
     }
     fn valid(self) -> bool {
+        if self.is_bloom_domain() {
+            return self.samples == 1
+                && self.format == Format::Rgba32Float
+                && (1..=2048).contains(&self.width)
+                && (1..=2048).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 67585);
+        }
         if self.is_g01_display_domain() {
             return self.samples == 1
                 && self.format == Format::Rgba8Unorm
@@ -589,6 +611,10 @@ pub fn compile(
         {
             return Err(PlanError::InternalOnly(r.id));
         }
+        if r.shape.is_bloom_domain() && !matches!(r.storage, Storage::Transient | Storage::Retained)
+        {
+            return Err(PlanError::InternalOnly(r.id));
+        }
         if r.shape.is_g01_display_domain() {
             let allowed = match r.shape.domain {
                 Domain::G01SceneDisplay => {
@@ -842,6 +868,7 @@ pub fn compile(
             });
         }
         if res[&id].shape.is_histogram()
+            || res[&id].shape.is_bloom_domain()
             || res[&id].shape.domain == Domain::G01HudDisplay
             || res[&id].shape.is_ao_domain()
             || res[&id].shape.is_ssr_domain()

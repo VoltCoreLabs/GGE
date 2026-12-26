@@ -44,7 +44,11 @@ impl Kind {
             PassRecipe::WaterWetness(_) => key(9, 0),
             PassRecipe::MaterialLighting(_) => key(10, 0),
             PassRecipe::WeatherLight(_) => key(11, 0),
-            PassRecipe::Fullscreen(_) | PassRecipe::Compute(_) => Self::Unattributed,
+            // Bloom is new independent owned work, not one of the old G01
+            // exposure/preview/HUD marker ordinals.
+            PassRecipe::Fullscreen(_) | PassRecipe::Compute(_) | PassRecipe::Bloom(_) => {
+                Self::Unattributed
+            }
             PassRecipe::ReflectionGeometry(_) | PassRecipe::ContactGeometry(_) => {
                 Self::SingleGeometry
             }

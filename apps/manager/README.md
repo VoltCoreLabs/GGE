@@ -151,7 +151,16 @@ quality tiers, each G01–G11 request, and the actual per-effect schema fields
 weather). Fractions are unitless 0–1 with quick values, bounded fine adjustments
 and the existing JSON editor for arbitrary valid precision. These controls do not
 infer cost, availability, game application or quality-profile realization.
-Changing the tier does not rewrite other fields.
+Changing the tier does not rewrite other fields. The existing Natural /
+Cinematic / Performance look, Adaptive / Manual budget mode, requested extra GPU
+target (>0 through 1000 ms, finite), and integral VRAM limit (1–4294967295 MiB)
+are separate typed fields. Adaptive/Manual are stored requests, not evidence that
+an adaptive quality controller is active. Numeric inputs accept bounded exact
+text (decimal point/exponent for milliseconds, digits for MiB); only **Set
+draft value** changes the JSON draft. Uncommitted numeric input is not part of
+the JSON, reloads on a changed/invalid/stale bound draft or worker lock, and
+cannot be written or sent to a different profile or lab revision. The field
+reset restores its validated baseline value, not measured performance.
 
 Only a valid current custom v2 local draft can be edited; built-in values are
 read-only and old schema, stale/invalid input and unsettled workers are refused.

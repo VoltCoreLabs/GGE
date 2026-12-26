@@ -1,6 +1,6 @@
 //! Labels and choices for the actual v2 preset fields, not runtime availability.
 use gge_presets::{
-    DayPhase, EffectId, EffectQuality, QualityTier, ToneMapping, WeatherKind,
+    BudgetMode, DayPhase, EffectId, EffectQuality, Look, QualityTier, ToneMapping, WeatherKind,
     parameter_edit::{Setting, Value},
 };
 
@@ -67,6 +67,34 @@ pub(crate) fn field(setting: Setting, en: bool) -> Field {
             "Quality tier",
             "Performance / Balanced / Quality / Ultra; изменяет только запрос уровня, не другие поля.",
             "Performance / Balanced / Quality / Ultra; changes only the requested tier, not other fields.",
+        ),
+        Setting::Look => (
+            "look",
+            "Визуальный стиль",
+            "Visual look",
+            "Natural / Cinematic / Performance — запрос стиля, не уровень качества или замер производительности.",
+            "Natural / Cinematic / Performance — requested look, not the quality tier or a measured performance result.",
+        ),
+        Setting::BudgetMode => (
+            "budget-mode",
+            "Режим бюджета",
+            "Budget mode",
+            "Adaptive — запрос адаптивного управления; Manual — запрос ручного бюджета. Автоподстройка и фактическая производительность не подтверждены.",
+            "Adaptive requests adaptive control; Manual requests a manual budget. Automatic adjustment and actual performance are not established.",
+        ),
+        Setting::TargetExtraGpuMs => (
+            "gpu-budget",
+            "Дополнительный бюджет GPU, мс",
+            "Extra GPU budget, ms",
+            "Запрошенная цель >0–1000 мс, с десятичной точкой или экспонентой. Не измеренное GPU-время и не обещание FPS.",
+            "Requested target >0 through 1000 ms, with a decimal point or exponent. Not measured GPU time or a promised FPS.",
+        ),
+        Setting::MaxVramMib => (
+            "vram-budget",
+            "Лимит VRAM, МиБ",
+            "VRAM limit, MiB",
+            "Запрошенный целый лимит 1–4294967295 МиБ. Не измеренная память, не проверка наличия VRAM.",
+            "Requested integer limit 1–4294967295 MiB. Not measured memory or proven available VRAM.",
         ),
         Setting::Enabled(e) => {
             let (id, ru, english) = match e {
@@ -153,6 +181,25 @@ pub(crate) fn field(setting: Setting, en: bool) -> Field {
 pub(crate) fn value_label(value: Value, en: bool) -> String {
     let (ru, english) = match value {
         Value::Fraction(value) => return value.to_string(),
+        Value::GpuMs(_) => {
+            return format!(
+                "{} {}",
+                numeric_text(value).unwrap_or_default(),
+                if en { "ms" } else { "мс" }
+            );
+        }
+        Value::VramMib(_) => {
+            return format!(
+                "{} {}",
+                numeric_text(value).unwrap_or_default(),
+                if en { "MiB" } else { "МиБ" }
+            );
+        }
+        Value::Look(Look::Natural) => ("Естественный", "Natural"),
+        Value::Look(Look::Cinematic) => ("Кинематографический", "Cinematic"),
+        Value::Look(Look::Performance) => ("Производительность", "Performance"),
+        Value::BudgetMode(BudgetMode::Adaptive) => ("Адаптивный", "Adaptive"),
+        Value::BudgetMode(BudgetMode::Manual) => ("Ручной", "Manual"),
         Value::Bool(true) => ("Вкл.", "On"),
         Value::Bool(false) => ("Выкл.", "Off"),
         Value::Tier(QualityTier::Performance) => ("Производительность", "Performance"),
@@ -188,6 +235,16 @@ pub(crate) fn choices(value: Value) -> &'static [Value] {
             Value::Tier(QualityTier::Quality),
             Value::Tier(QualityTier::Ultra),
         ],
+        Value::Look(_) => &[
+            Value::Look(Look::Natural),
+            Value::Look(Look::Cinematic),
+            Value::Look(Look::Performance),
+        ],
+        Value::BudgetMode(_) => &[
+            Value::BudgetMode(BudgetMode::Adaptive),
+            Value::BudgetMode(BudgetMode::Manual),
+        ],
+        Value::GpuMs(_) | Value::VramMib(_) => &[],
         Value::ToneMapping(_) => &[
             Value::ToneMapping(ToneMapping::Auto),
             Value::ToneMapping(ToneMapping::Neutral),
@@ -220,5 +277,19 @@ pub(crate) fn choices(value: Value) -> &'static [Value] {
             Value::Weather(WeatherKind::Fog),
             Value::Weather(WeatherKind::Snow),
         ],
+    }
+}
+
+/// Round-trip the exact f64/u32 requested value. Very small positive values
+/// need an exponent to remain within the bounded text editor.
+pub(crate) fn numeric_text(value: Value) -> Option<String> {
+    match value {
+        Value::GpuMs(v) => Some(if v < 1e-6 {
+            format!("{v:e}")
+        } else {
+            v.to_string()
+        }),
+        Value::VramMib(v) => Some(v.to_string()),
+        _ => None,
     }
 }

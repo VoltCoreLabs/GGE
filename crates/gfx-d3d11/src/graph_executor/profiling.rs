@@ -47,7 +47,9 @@ impl Kind {
             PassRecipe::Fullscreen(_)
             | PassRecipe::Compute(_)
             | PassRecipe::DepthHierarchySeed(_)
-            | PassRecipe::DepthHierarchyReduce(_) => Self::Unattributed,
+            | PassRecipe::DepthHierarchyReduce(_)
+            | PassRecipe::AmbientOcclusionReducedGather(_)
+            | PassRecipe::AmbientOcclusionUpsample(_) => Self::Unattributed,
             PassRecipe::ReflectionGeometry(_) | PassRecipe::ContactGeometry(_) => {
                 Self::SingleGeometry
             }
@@ -183,6 +185,12 @@ impl<'ctx> GraphProfiler<'ctx> {
                 .session
                 .plan(id)
                 .ok_or(ProfileError::UnknownPlan(id))?;
+            // The new reduced gather/upsample stages have no qualified
+            // per-effect diagnostic schedule yet. Do not publish a partial G02
+            // total using only old resolve/composite markers.
+            if let Some(reduced) = graph.reduced_ao_controls.iter().find(|r| r.plan == id) {
+                return Err(ProfileError::UnsupportedRecipe(id, reduced.pass));
+            }
             let bypass = matches!(plan.mode(), Mode::Bypass { .. });
             let mut passes = Vec::with_capacity(plan.passes().len());
             let mut keys = Vec::new();

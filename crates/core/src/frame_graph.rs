@@ -46,6 +46,8 @@ pub enum Domain {
     DiffuseAmbient,
     /// Visibility, accepted support, validity, reserved; never scene color.
     AmbientOcclusionFactor,
+    /// Internal half-resolution visibility/support and actual representative full pixel XY.
+    AoReducedSample,
     /// Reconstructed metric view-space XYZ and validity for owned forward depth.
     MetricViewPosition,
     /// Half-first metric min/max Z and exact valid/inbounds source-pixel counts.
@@ -188,6 +190,7 @@ impl Shape {
             self.domain,
             Domain::DiffuseAmbient
                 | Domain::AmbientOcclusionFactor
+                | Domain::AoReducedSample
                 | Domain::MetricViewPosition
                 | Domain::AmbientOcclusionDiagnostic
         )
@@ -630,7 +633,9 @@ pub fn compile(
                         | Storage::PreviousHistory { .. }
                         | Storage::NextHistory
                 ),
-                Domain::MetricViewPosition | Domain::AmbientOcclusionDiagnostic => {
+                Domain::MetricViewPosition
+                | Domain::AmbientOcclusionDiagnostic
+                | Domain::AoReducedSample => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

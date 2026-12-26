@@ -72,6 +72,7 @@ pub enum Layout {
     CloudTemporalLab,
     AoOwnedLab,
     DepthHierarchyOwnedLab,
+    AoReducedOwnedLab,
     SsrOwnedLab,
     DiffuseOwnedLab,
     ContactOwnedLab,
@@ -96,6 +97,7 @@ impl Layout {
             Self::CloudTemporalLab => "gge.d3d11.cloud-temporal-lab.v1",
             Self::AoOwnedLab => "gge.d3d11.ao-owned-lab.v1",
             Self::DepthHierarchyOwnedLab => "gge.d3d11.depth-hierarchy-owned-lab.v1",
+            Self::AoReducedOwnedLab => "gge.d3d11.ao-reduced-owned-lab.v1",
             Self::SsrOwnedLab => "gge.d3d11.ssr-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
@@ -284,6 +286,24 @@ impl Layout {
                     entry: "CSAoAmbientComposite",
                     profile: "cs_5_0",
                     file: "ao_ambient_composite_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
+            Self::AoReducedOwnedLab => &[
+                ShaderSpec {
+                    id: "ao_reduced_gather_cs",
+                    source: "ao_reduced_gather_cs.hlsl",
+                    entry: "CSAoReducedGather",
+                    profile: "cs_5_0",
+                    file: "ao_reduced_gather_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "ao_edge_upsample_cs",
+                    source: "ao_edge_upsample_cs.hlsl",
+                    entry: "CSAoEdgeUpsample",
+                    profile: "cs_5_0",
+                    file: "ao_edge_upsample_cs.dxbc",
                     version: 0x0005_0050,
                 },
             ],
@@ -782,6 +802,16 @@ pub struct DepthHierarchyPack {
 pub fn verify_depth_hierarchy_bundle(dir: &Path) -> Result<DepthHierarchyPack, PackError> {
     let [seed, reduce] = read_fixed(dir, Layout::DepthHierarchyOwnedLab)?;
     Ok(DepthHierarchyPack { seed, reduce })
+}
+
+/// The additional trusted-development half gather/full upsample only. Original full AO and shared depth bundles are independently fixed and unchanged.
+pub struct AoReducedPack {
+    pub gather: Box<[u8]>,
+    pub upsample: Box<[u8]>,
+}
+pub fn verify_ao_reduced_bundle(dir: &Path) -> Result<AoReducedPack, PackError> {
+    let [gather, upsample] = read_fixed(dir, Layout::AoReducedOwnedLab)?;
+    Ok(AoReducedPack { gather, upsample })
 }
 
 fn read_fixed<const N: usize>(dir: &Path, layout: Layout) -> Result<[Box<[u8]>; N], PackError> {

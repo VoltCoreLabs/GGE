@@ -454,7 +454,10 @@ fn compute(
     cs.unwrap()
 }
 fn geo_shader(device: &ID3D11Device) -> ID3D11PixelShader {
-    let bytes = compile_native(GEOMETRY, s!("PSOwnedGeometry"), s!("ps_5_0"));
+    geo_shader_from(device, GEOMETRY)
+}
+fn geo_shader_from(device: &ID3D11Device, source: &str) -> ID3D11PixelShader {
+    let bytes = compile_native(source, s!("PSOwnedGeometry"), s!("ps_5_0"));
     let (r, desc) = reflection(&bytes);
     assert_eq!(
         (
@@ -603,11 +606,21 @@ fn read_floats(
     t: &ID3D11Texture2D,
     channels: usize,
 ) -> Vec<f32> {
+    read_floats_extent(d, c, t, channels, [W, H])
+}
+fn read_floats_extent(
+    d: &ID3D11Device,
+    c: &ID3D11DeviceContext,
+    t: &ID3D11Texture2D,
+    channels: usize,
+    extent: [u32; 2],
+) -> Vec<f32> {
+    let [width, height] = extent;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe {
         t.GetDesc(&mut desc);
     }
-    assert_eq!((desc.Width, desc.Height), (W, H));
+    assert_eq!((desc.Width, desc.Height), (width, height));
     desc.BindFlags = 0;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -616,14 +629,14 @@ fn read_floats(
         d.CreateTexture2D(&desc, None, Some(&mut stage)).unwrap();
     }
     let stage = stage.unwrap();
-    let row = W as usize * channels;
-    let mut floats = vec![0f32; row * H as usize];
+    let row = width as usize * channels;
+    let mut floats = vec![0f32; row * height as usize];
     unsafe {
         c.CopyResource(&stage, t);
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
         c.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
         assert!(!m.pData.is_null() && m.RowPitch as usize >= row * 4);
-        for y in 0..H as usize {
+        for y in 0..height as usize {
             std::ptr::copy_nonoverlapping(
                 m.pData.cast::<u8>().add(y * m.RowPitch as usize),
                 floats.as_mut_ptr().add(y * row).cast(),
@@ -755,8 +768,17 @@ fn z32(d: f32) -> f32 {
     NEAR / (1. - d * (1. - NEAR / FAR))
 }
 fn expected(i: usize, depth: &[f32]) -> ([f64; 4], [f64; 4]) {
+    expected_kernel(i, depth, None, [8, 2], STRENGTH)
+}
+fn expected_kernel(
+    i: usize,
+    depth: &[f32],
+    normals: Option<&[[f32; 4]]>,
+    kernel: [u32; 2],
+    strength: f32,
+) -> ([f64; 4], [f64; 4]) {
     let d = depth[i];
-    if d == 1. {
+    if d == 1. || normals.is_some_and(|n| n[i][3] != 1.) {
         return ([1., 0., 0., 0.], [0.; 4]);
     }
     let center = point(i, z64(d));
@@ -777,9 +799,9 @@ fn expected(i: usize, depth: &[f32]) -> ([f64; 4], [f64; 4]) {
     ];
     let mut support = 0;
     let mut sum = 0.;
-    for xy in dir {
-        for ring in 1..=2 {
-            let frac = ring as f32 / 3.;
+    for xy in dir.into_iter().take(kernel[0] as usize) {
+        for ring in 1..=kernel[1] {
+            let frac = ring as f32 / (kernel[1] + 1) as f32;
             let off = [
                 (f[0] * xy[0] * frac).round_ties_even() as i32,
                 (f[1] * xy[1] * frac).round_ties_even() as i32,
@@ -793,7 +815,7 @@ fn expected(i: usize, depth: &[f32]) -> ([f64; 4], [f64; 4]) {
                 continue;
             }
             let j = (y * W as i32 + x) as usize;
-            if depth[j] == 1. {
+            if depth[j] == 1. || normals.is_some_and(|n| n[j][3] != 1.) {
                 continue;
             }
             let p = point(j, z64(depth[j]));
@@ -805,14 +827,18 @@ fn expected(i: usize, depth: &[f32]) -> ([f64; 4], [f64; 4]) {
             }
             let len = len2.sqrt();
             let bias = f64::from(BIAS);
-            let angular = ((-delta[2] / len - bias) / (1. - bias)).clamp(0., 1.);
+            let cosine = normals.map_or(-delta[2], |n| {
+                (0..3).map(|k| f64::from(n[i][k]) * delta[k]).sum::<f64>()
+            }) / len;
+            let angular = ((cosine - bias) / (1. - bias)).clamp(0., 1.);
             let radial = (1. - len / radius).clamp(0., 1.);
             sum += angular * radial * radial;
             support += 1;
         }
     }
-    let visibility =
-        (1. - 0.65 * (3. * f64::from(STRENGTH) * sum / 16.).clamp(0., 1.)).clamp(0.35, 1.);
+    let visibility = (1.
+        - 0.65 * (3. * f64::from(strength) * sum / f64::from(kernel[0] * kernel[1])).clamp(0., 1.))
+    .clamp(0.35, 1.);
     (
         [visibility, f64::from(support), 1., 0.],
         [center[0], center[1], center[2], 1.],
@@ -1273,3 +1299,6 @@ fn actual_owned_ao_graph_native_geometry_cold_warm_history_and_original_off() {
     ));
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (9, 3));
 }
+
+#[path = "ao_checked_graph/reduced.rs"]
+mod reduced_owned;

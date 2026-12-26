@@ -283,6 +283,82 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::AoReducedOwnedLab => {
+            let gather = "ao_reduced_gather_cs";
+            let upsample = "ao_edge_upsample_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |program: &str, name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |program: &str, name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                )
+            };
+            let output = |program: &str, name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let mut inputs = Vec::new();
+            for program in [gather, upsample] {
+                inputs.extend([
+                    resource(program, "current_forward_device_depth", "R32_FLOAT", 0),
+                    resource(program, "current_world_normal_valid", f, 1),
+                    resource(program, "actual_current_level1_metric_range", f, 2),
+                    field(program, "qualified_projection", "FLOAT4", 0),
+                    field(program, "radius_bias_strength_zero", "FLOAT4", 16),
+                    field(program, "full_extent_kernel", "UINT4", 32),
+                ]);
+            }
+            inputs.push(resource(
+                upsample,
+                "actual_reduced_representative_sample",
+                f,
+                3,
+            ));
+            (
+                "gge.reference.owned-ao-reduced",
+                inputs,
+                vec![
+                    output(gather, "half_visibility_support_representative_xy", 0),
+                    output(upsample, "full_fresh_ao", 0),
+                    output(upsample, "full_metric_view_position", 1),
+                ],
+                vec![
+                    "owned_same_frame_forward_d32_normal_actual_shared_depth_level1",
+                    "coherent_fully_valid_odd_footprint_representative",
+                    "t0_t2_u0_b0_48_bytes_gather_8x8_compute",
+                    "t0_t3_u0_u1_b0_48_bytes_upsample_8x8_compute",
+                    "compatible_metric_depth_normal_weighted_neutral_fallback",
+                    "cold_only_ambient_composite_no_game_inputs",
+                ],
+                "compute_no_viewport",
+                "forward_metric_depth_range",
+                0,
+                0,
+            )
+        }
         Layout::DepthHierarchyOwnedLab => {
             let seed = "depth_hierarchy_seed_cs";
             let reduce = "depth_hierarchy_reduce_cs";
@@ -1605,6 +1681,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::CloudTemporalLab
                     | Layout::AoOwnedLab
                     | Layout::DepthHierarchyOwnedLab
+                    | Layout::AoReducedOwnedLab
                     | Layout::SsrOwnedLab
                     | Layout::DiffuseOwnedLab
                     | Layout::ContactOwnedLab
@@ -1632,6 +1709,10 @@ pub(super) fn expected(layout: Layout) -> Effect {
         },
         dependencies: match layout {
             Layout::LitWater => vec!["gge.d3d11.surface-motion.v1:surface_vs".into()],
+            Layout::AoReducedOwnedLab => vec![
+                "gge.d3d11.depth-hierarchy-owned-lab.v1".into(),
+                "gge.d3d11.ao-owned-lab.v1".into(),
+            ],
             Layout::PreviewSdr | Layout::AutoExposure => {
                 vec!["gge.d3d11.copy.v1:fullscreen_vs".into()]
             }
@@ -1668,7 +1749,12 @@ pub(super) fn expected(layout: Layout) -> Effect {
         } else {
             vec![]
         },
-        quality: if matches!(layout, Layout::CloudShadowLab) {
+        quality: if matches!(layout, Layout::AoReducedOwnedLab) {
+            Quality {
+                applicability: "owned_lab_half_resolution_coherent_metric_kernel".into(),
+                levels: vec!["performance_8".into(), "balanced_16".into()],
+            }
+        } else if matches!(layout, Layout::CloudShadowLab) {
             Quality {
                 applicability: "owned_lab_exact_cloud_density_bounded_sun_ray_midpoint_steps"
                     .into(),

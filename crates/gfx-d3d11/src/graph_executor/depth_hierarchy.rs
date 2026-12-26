@@ -17,6 +17,7 @@ pub enum DepthHierarchyControlError {
     ForeignContext,
     ForeignOwner,
     UnknownPlan,
+    PairedPreparationRequired,
     StaleSubmission,
     Native(i32),
     MissingBuffer,
@@ -236,10 +237,16 @@ pub(super) struct Registration<'a> {
     pub(super) controls: &'a DepthHierarchyConstants,
 }
 impl Registration<'_> {
+    pub(super) fn projection(
+        self,
+        owner: SessionTicket,
+        epoch: GraphEpoch,
+        submission: u64,
+    ) -> Option<DepthProjection> {
+        self.controls.projection(self, owner, epoch, submission)
+    }
     pub(super) fn current(self, owner: SessionTicket, epoch: GraphEpoch, submission: u64) -> bool {
-        self.controls
-            .projection(self, owner, epoch, submission)
-            .is_some()
+        self.projection(owner, epoch, submission).is_some()
     }
     pub(super) fn consume(
         self,

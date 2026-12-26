@@ -70,6 +70,11 @@ enum Binding {
     RenderTarget {
         slot: u8,
     },
+    /// Exact entry-local RTV role for the new multi-program split G01 pack.
+    ProgramRenderTarget {
+        program: String,
+        slot: u8,
+    },
     DepthStencil {},
 }
 
@@ -360,6 +365,115 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 ],
                 "compute_no_viewport",
                 "actual_native_forward_d32_geometry_only",
+                0,
+                0,
+            )
+        }
+        Layout::LinearG01OwnedLab => {
+            let resource = |program: &str, name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "pixel".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let output = |program: &str, name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramRenderTarget {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let f = "R32G32B32A32_FLOAT";
+            let u = "R8G8B8A8_UNORM";
+            (
+                "gge.reference.owned-g01-split-linear-display",
+                vec![
+                    resource(
+                        "tone_linear_neutral_ps",
+                        "owned_scene_linear_rec709_hdr",
+                        f,
+                        0,
+                    ),
+                    resource(
+                        "tone_linear_auto_ps",
+                        "same_current_scene_linear_rec709_hdr",
+                        f,
+                        0,
+                    ),
+                    resource("tone_linear_auto_ps", "actual_current_exposure_meter", f, 1),
+                    resource(
+                        "linear_encode_ps",
+                        "actual_current_tone_linear_or_graded_display_rec709",
+                        f,
+                        0,
+                    ),
+                    resource(
+                        "linear_hud_encode_ps",
+                        "actual_current_tone_linear_or_graded_display_rec709",
+                        f,
+                        0,
+                    ),
+                    resource("linear_hud_encode_ps", "explicit_current_encoded_hud", u, 1),
+                ],
+                vec![
+                    output(
+                        "tone_linear_neutral_ps",
+                        "display_linear_rec709_original_alpha_or_invalid_sentinel",
+                        f,
+                        0,
+                    ),
+                    output(
+                        "tone_linear_auto_ps",
+                        "display_linear_rec709_original_alpha_or_invalid_sentinel",
+                        f,
+                        0,
+                    ),
+                    output(
+                        "linear_encode_ps",
+                        "single_encoded_display_or_transparent_diagnostic",
+                        u,
+                        0,
+                    ),
+                    output(
+                        "linear_encode_ps",
+                        "paired_current_validity_0_or_1",
+                        "R32_UINT",
+                        1,
+                    ),
+                    output(
+                        "linear_hud_encode_ps",
+                        "single_encoded_hud_composite_or_transparent_diagnostic",
+                        u,
+                        0,
+                    ),
+                    output(
+                        "linear_hud_encode_ps",
+                        "paired_current_validity_0_or_1",
+                        "R32_UINT",
+                        1,
+                    ),
+                ],
+                vec![
+                    "explicit_current_owned_hdr_neutral_or_exact_current_auto_meter",
+                    "original_neutral_curve_pre_transfer_f4_raw_alpha",
+                    "closed_current_tone_optional_grade_final_lineage",
+                    "hud_decode_only_for_partial_display_linear_source_over",
+                    "single_scene_encode_final_nearest_even_alpha_raw_hud_endpoints",
+                    "full_invalid_tone_negative_alpha_sentinel_not_retained_bytes",
+                    "paired_encoded_and_r32_uint_current_validity_exports",
+                    "invalid_marker_zero_not_a_valid_display_receipt",
+                    "no_old_g01_partial_profile_or_game_authority",
+                ],
+                "origin_zero_source_extent",
+                "off",
                 0,
                 0,
             )
@@ -1622,20 +1736,40 @@ pub(super) fn expected(layout: Layout) -> Effect {
         },
         dependencies: match layout {
             Layout::LitWater => vec!["gge.d3d11.surface-motion.v1:surface_vs".into()],
-            Layout::PreviewSdr | Layout::AutoExposure => {
+            Layout::PreviewSdr | Layout::AutoExposure | Layout::LinearG01OwnedLab => {
                 vec!["gge.d3d11.copy.v1:fullscreen_vs".into()]
             }
             _ => vec![],
         },
-        color_transform: matches!(layout, Layout::PreviewSdr | Layout::AutoExposure).then(|| {
+        color_transform: matches!(
+            layout,
+            Layout::PreviewSdr | Layout::AutoExposure | Layout::LinearG01OwnedLab
+        )
+        .then(|| {
+            let split = matches!(layout, Layout::LinearG01OwnedLab);
             ColorTransform {
                 input_domain: "scene_linear_rec709_nonnegative".into(),
-                output_domain: "sdr_srgb_encoded_in_unorm".into(),
+                output_domain: if split {
+                    "sdr_srgb_encoded_in_unorm_paired_r32_uint_validity"
+                } else {
+                    "sdr_srgb_encoded_in_unorm"
+                }
+                .into(),
                 knee: 0.25,
                 white_point: 4.0,
                 shoulder_power: 5,
-                transfer: "iec_srgb_once".into(),
-                alpha: "straight_linear_passthrough_quantized_unorm8".into(),
+                transfer: if split {
+                    "iec_srgb_once_final_only"
+                } else {
+                    "iec_srgb_once"
+                }
+                .into(),
+                alpha: if split {
+                    "raw_tone_linear_then_final_straight_alpha_nearest_even_unorm8"
+                } else {
+                    "straight_linear_passthrough_quantized_unorm8"
+                }
+                .into(),
             }
         }),
         tunable_params: if matches!(layout, Layout::AutoExposure) {

@@ -33,6 +33,7 @@ mod cloud_temporal;
 mod contact;
 mod fog;
 mod g01_display;
+mod g01_linear_display;
 mod profiling;
 pub use cloud_temporal::{
     CLOUD_RESOLVE_BYTES, CLOUD_VOLUME_BYTES, CloudCamera, CloudControlError, CloudRecipe,
@@ -172,6 +173,12 @@ pub enum PassRecipe<'a> {
     ExposurePreview(GraphicsRecipe<'a>),
     /// Explicit separately encoded HUD over that exact current pre-HUD preview.
     HudComposite(GraphicsRecipe<'a>),
+    /// Split G01 current HDR -> display-linear F4, no transfer.
+    ToneLinearNeutral(GraphicsRecipe<'a>),
+    ToneLinearAuto(GraphicsRecipe<'a>),
+    /// Split G01 exactly one final scene encode + paired current validity.
+    LinearEncode(GraphicsRecipe<'a>),
+    LinearHudEncode(GraphicsRecipe<'a>),
     /// Exact owned G02 metric reconstruction/gather, depth+normal -> factor+position.
     AmbientOcclusionGather(ComputeRecipe<'a>),
     /// Exact cold/warm G02 temporal resolve, including explicit null optional tail.
@@ -221,6 +228,15 @@ pub enum PassRecipe<'a> {
     Fullscreen(GraphicsRecipe<'a>),
 }
 impl PassRecipe<'_> {
+    fn is_split_g01(self) -> bool {
+        matches!(
+            self,
+            Self::ToneLinearNeutral(_)
+                | Self::ToneLinearAuto(_)
+                | Self::LinearEncode(_)
+                | Self::LinearHudEncode(_)
+        )
+    }
     fn key(self) -> (PlanId, PassId) {
         match self {
             Self::MaterialLighting(r) => (r.plan, r.pass),
@@ -245,6 +261,10 @@ impl PassRecipe<'_> {
             Self::Fullscreen(r)
             | Self::ExposurePreview(r)
             | Self::HudComposite(r)
+            | Self::ToneLinearNeutral(r)
+            | Self::ToneLinearAuto(r)
+            | Self::LinearEncode(r)
+            | Self::LinearHudEncode(r)
             | Self::ReflectionGeometry(r)
             | Self::DiffuseGeometry(r)
             | Self::ContactGeometry(r) => (r.plan, r.pass),
@@ -1288,6 +1308,10 @@ impl<'a> GraphExecutor<'a> {
                         PassRecipe::Fullscreen(_)
                         | PassRecipe::ExposurePreview(_)
                         | PassRecipe::HudComposite(_)
+                        | PassRecipe::ToneLinearNeutral(_)
+                        | PassRecipe::ToneLinearAuto(_)
+                        | PassRecipe::LinearEncode(_)
+                        | PassRecipe::LinearHudEncode(_)
                         | PassRecipe::ReflectionGeometry(_)
                         | PassRecipe::DiffuseGeometry(_)
                         | PassRecipe::ContactGeometry(_)
@@ -1302,6 +1326,10 @@ impl<'a> GraphExecutor<'a> {
                         PassRecipe::Fullscreen(_)
                         | PassRecipe::ExposurePreview(_)
                         | PassRecipe::HudComposite(_)
+                        | PassRecipe::ToneLinearNeutral(_)
+                        | PassRecipe::ToneLinearAuto(_)
+                        | PassRecipe::LinearEncode(_)
+                        | PassRecipe::LinearHudEncode(_)
                         | PassRecipe::ReflectionGeometry(_)
                         | PassRecipe::DiffuseGeometry(_)
                         | PassRecipe::ContactGeometry(_) => {
@@ -1337,6 +1365,7 @@ impl<'a> GraphExecutor<'a> {
                                 || p.shape.is_exposure_meter()
                                 || p.shape.is_g01_display_domain()
                                 || p.shape.is_display_grade_domain()
+                                || p.shape.is_g01_linear_validity()
                                 || p.shape.is_ao_domain()
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
@@ -1557,8 +1586,9 @@ impl<'a> GraphExecutor<'a> {
                         });
                     }
                     PassRecipe::DisplayColorGrade(r) => {
-                        let (recipe, groups) =
-                            color_grade::check_recipe(context, &device, epoch, plan, pass, r)?;
+                        let (recipe, groups) = color_grade::check_recipe(
+                            context, &device, epoch, plan, pass, r, recipes,
+                        )?;
                         color_grade_controls.push((plan.id(), pass.id(), r.constants));
                         checked.push(Recipe::Compute {
                             recipe,
@@ -1622,6 +1652,10 @@ impl<'a> GraphExecutor<'a> {
                     PassRecipe::Fullscreen(r)
                     | PassRecipe::ExposurePreview(r)
                     | PassRecipe::HudComposite(r)
+                    | PassRecipe::ToneLinearNeutral(r)
+                    | PassRecipe::ToneLinearAuto(r)
+                    | PassRecipe::LinearEncode(r)
+                    | PassRecipe::LinearHudEncode(r)
                     | PassRecipe::ReflectionGeometry(r)
                     | PassRecipe::DiffuseGeometry(r)
                     | PassRecipe::ContactGeometry(r) => {
@@ -1632,6 +1666,10 @@ impl<'a> GraphExecutor<'a> {
                             PassRecipe::ExposurePreview(_) | PassRecipe::HudComposite(_)
                         ) {
                             g01_display::check_exposure_display(
+                                plan, pass, recipe, r, recipes, extent,
+                            )?;
+                        } else if recipe.is_split_g01() {
+                            g01_linear_display::check_recipe(
                                 plan, pass, recipe, r, recipes, extent,
                             )?;
                         } else if reflection_geometry {
@@ -1690,6 +1728,7 @@ impl<'a> GraphExecutor<'a> {
                                 || p.shape.is_exposure_meter()
                                 || p.shape.is_g01_display_domain()
                                 || p.shape.is_display_grade_domain()
+                                || p.shape.is_g01_linear_validity()
                                 || p.shape.is_ao_domain()
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
@@ -1724,6 +1763,7 @@ impl<'a> GraphExecutor<'a> {
                     }
                 }
             }
+            g01_linear_display::check_plan(plan, recipes)?;
             // Exactly one actual march feeds exactly one resolve in a cloud
             // plan; never allow orphan March work without the paired stamp.
             let marches = recipes
@@ -1755,6 +1795,10 @@ impl<'a> GraphExecutor<'a> {
             recipes: checked,
             profile_keys: recipes
                 .iter()
+                // The old G01 marker schedule is not this new split route.
+                // Any profiling registration of it fails UnsupportedRecipe
+                // before queries rather than labelling only hist/meter.
+                .filter(|r| !r.is_split_g01())
                 .map(|r| {
                     let (plan, pass) = r.key();
                     (plan, pass, profiling::Kind::for_recipe(*r))

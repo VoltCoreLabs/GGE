@@ -81,6 +81,7 @@ pub enum Layout {
     MaterialOwnedLab,
     CloudShadowLab,
     ColorGradeOwnedLab,
+    LinearG01OwnedLab,
 }
 
 impl Layout {
@@ -105,6 +106,7 @@ impl Layout {
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
+            Self::LinearG01OwnedLab => "gge.d3d11.linear-g01-owned-lab.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -152,6 +154,40 @@ impl Layout {
                 file: "cloud_shadow_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::LinearG01OwnedLab => &[
+                ShaderSpec {
+                    id: "tone_linear_neutral_ps",
+                    source: "owned_tone_linear_ps.hlsl",
+                    entry: "PSToneLinearNeutral",
+                    profile: "ps_5_0",
+                    file: "tone_linear_neutral_ps.dxbc",
+                    version: 0x0000_0050,
+                },
+                ShaderSpec {
+                    id: "tone_linear_auto_ps",
+                    source: "owned_tone_linear_ps.hlsl",
+                    entry: "PSToneLinearAuto",
+                    profile: "ps_5_0",
+                    file: "tone_linear_auto_ps.dxbc",
+                    version: 0x0000_0050,
+                },
+                ShaderSpec {
+                    id: "linear_encode_ps",
+                    source: "owned_linear_encode_ps.hlsl",
+                    entry: "PSLinearEncode",
+                    profile: "ps_5_0",
+                    file: "linear_encode_ps.dxbc",
+                    version: 0x0000_0050,
+                },
+                ShaderSpec {
+                    id: "linear_hud_encode_ps",
+                    source: "owned_linear_encode_ps.hlsl",
+                    entry: "PSLinearHudEncode",
+                    profile: "ps_5_0",
+                    file: "linear_hud_encode_ps.dxbc",
+                    version: 0x0000_0050,
+                },
+            ],
             Self::ColorGradeOwnedLab => &[ShaderSpec {
                 id: "owned_color_grade_cs",
                 source: "owned_color_grade_cs.hlsl",
@@ -741,6 +777,25 @@ pub struct WaterOwnedPack {
 pub fn verify_water_owned_bundle(dir: &Path) -> Result<WaterOwnedPack, PackError> {
     let [water] = read_fixed(dir, Layout::WaterOwnedLab)?;
     Ok(WaterOwnedPack { water })
+}
+
+/// Exact additive tone-linear / single-final-encode and HUD developer pack.
+/// Byte identity is not authentication or native validation by itself.
+#[derive(Debug)]
+pub struct LinearG01OwnedPack {
+    pub tone_neutral: Box<[u8]>,
+    pub tone_auto: Box<[u8]>,
+    pub encode: Box<[u8]>,
+    pub hud_encode: Box<[u8]>,
+}
+pub fn verify_linear_g01_owned_bundle(dir: &Path) -> Result<LinearG01OwnedPack, PackError> {
+    let [tone_neutral, tone_auto, encode, hud_encode] = read_fixed(dir, Layout::LinearG01OwnedLab)?;
+    Ok(LinearG01OwnedPack {
+        tone_neutral,
+        tone_auto,
+        encode,
+        hud_encode,
+    })
 }
 
 /// Exact first-party owned display-linear grade bundle. Integrity is not publisher

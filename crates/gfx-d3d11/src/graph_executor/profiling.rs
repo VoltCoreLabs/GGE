@@ -49,7 +49,13 @@ impl Kind {
             // to the old exposure/preview/HUD four-stage schedule.
             PassRecipe::Fullscreen(_)
             | PassRecipe::Compute(_)
-            | PassRecipe::DisplayColorGrade(_) => Self::Unattributed,
+            | PassRecipe::DisplayColorGrade(_)
+            // Excluded from profile_keys during graph attachment, so
+            // schedule registration refuses these before any queries.
+            | PassRecipe::ToneLinearNeutral(_)
+            | PassRecipe::ToneLinearAuto(_)
+            | PassRecipe::LinearEncode(_)
+            | PassRecipe::LinearHudEncode(_) => Self::Unattributed,
             PassRecipe::ReflectionGeometry(_) | PassRecipe::ContactGeometry(_) => {
                 Self::SingleGeometry
             }

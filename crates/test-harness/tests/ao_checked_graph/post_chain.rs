@@ -1131,3 +1131,6 @@ fn run_connected(profiled: bool, selected: bool) {
         verify_state();
     }
 }
+
+#[path = "linear_post.rs"]
+mod linear_post;

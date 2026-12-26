@@ -29,6 +29,9 @@ pub enum Domain {
     /// Explicit post-tone-map, pre-transfer/Pre-HUD display-linear Rec709.
     /// This is not encoded sRGB and must never be inferred from texture format.
     DisplayLinearRec709,
+    /// Dedicated paired 0/1 R32_UINT current split-G01 validity diagnostic.
+    /// Never a color input or history; native plan requires its encoded pair.
+    G01LinearValidity,
     WorldNormalAndValid,
     /// xy = previousUV-currentUV, Y down; z/w validity/rejection.
     UvMotionStatus,
@@ -178,6 +181,9 @@ impl Shape {
     pub const fn is_exposure_meter(self) -> bool {
         matches!(self.domain, Domain::ExposureMeter)
     }
+    pub const fn is_g01_linear_validity(self) -> bool {
+        matches!(self.domain, Domain::G01LinearValidity)
+    }
     pub const fn is_display_grade_domain(self) -> bool {
         matches!(self.domain, Domain::DisplayLinearRec709)
     }
@@ -300,6 +306,16 @@ impl Shape {
         )
     }
     fn valid(self) -> bool {
+        if self.is_g01_linear_validity() {
+            return self.samples == 1
+                && self.format == Format::R32Uint
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 262144);
+        }
         if self.is_display_grade_domain() {
             return self.samples == 1
                 && self.format == Format::Rgba32Float
@@ -602,6 +618,11 @@ pub fn compile(
                 r.storage,
                 Storage::PreviousHistory { .. } | Storage::NextHistory
             )
+        {
+            return Err(PlanError::InternalOnly(r.id));
+        }
+        if r.shape.is_g01_linear_validity()
+            && !matches!(r.storage, Storage::Transient | Storage::Retained)
         {
             return Err(PlanError::InternalOnly(r.id));
         }

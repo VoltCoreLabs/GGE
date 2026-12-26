@@ -3,7 +3,11 @@
 //! timing. Fixed verified SM5 objects are prepared once (no runtime FXC).
 use gge_core::{execution_plan::*, frame_graph::*};
 use gge_gfx_d3d11::{graph_executor::*, resources::*};
-use gge_ipc::runtime::{FrameError, RuntimeOwner};
+use gge_ipc::{
+    diagnostics::Backend,
+    runtime::{FrameError, RuntimeOwner},
+};
+mod profile;
 use gge_presets::{
     Preset,
     owned_intent::{self, ExposureRefusal, ExposureRoute},
@@ -77,6 +81,8 @@ pub enum Error {
     Poisoned,
     Receipt,
     Protocol(gge_ipc::protocol::ProtocolError),
+    Profile(ProfileError),
+    ProfileCapture,
 }
 impl From<GraphError> for Error {
     fn from(v: GraphError) -> Self {
@@ -414,6 +420,9 @@ impl Setup {
     /// Exclusive serialized immediate context on the same owned device; no
     /// context-alias mutation during a graph/consumer callback and no other
     /// use of the private source/arena/consumers for this Lab's entire lifetime.
+    /// If optional profiling is enabled, do not overlap its disjoint query
+    /// intervals with any other disjoint interval, including one opened through
+    /// an alias between submissions or before the Lab was attached.
     pub unsafe fn attach<'a>(
         &'a mut self,
         context: &'a ID3D11DeviceContext,
@@ -437,6 +446,7 @@ impl Setup {
             last: None,
             session: None,
             runtime_session: None,
+            profile: None,
             poisoned: false,
         })
     }
@@ -487,6 +497,7 @@ pub struct Lab<'a> {
     last: Option<Submission>,
     session: Option<SessionTicket>,
     runtime_session: Option<gge_ipc::protocol::SessionId>,
+    profile: Option<profile::Capture<'a>>,
     poisoned: bool,
 }
 impl Error {
@@ -500,6 +511,38 @@ impl Lab<'_> {
     }
     pub fn latest(&self) -> Option<Submission> {
         self.last
+    }
+    /// Explicit optional setup-only common-bracket capture. Never create a
+    /// second ring or enable it after this owner has started submissions.
+    /// # Safety
+    /// The caller exclusively serializes this actual owner context and must
+    /// ensure no other disjoint query interval overlaps this capture's native
+    /// brackets throughout the owner/capture lifetime. In particular no
+    /// external interval may remain open across an owner submission.
+    pub unsafe fn enable_profile(&mut self, backend: Backend, active: u8) -> Result<(), Error> {
+        if self.last.is_some() || self.profile.is_some() || self.poisoned {
+            return Err(Error::ProfileCapture);
+        }
+        // SAFETY: this private single owner has exactly one optional ring;
+        // no other disjoint intervals or context aliases are opened here.
+        self.profile = Some(unsafe {
+            profile::Capture::new(&self.graph, &self.setup.device, backend, active)
+        }?);
+        Ok(())
+    }
+    /// Consume the one finite report after the live owner loop stops. No
+    /// synchronous staging readback or GPU wait during actual frame submission.
+    pub fn write_profile(&mut self, output: impl std::io::Write) -> Result<(), Error> {
+        if let Some(capture) = self.profile.take() {
+            capture.write_report(output)?;
+        }
+        Ok(())
+    }
+    fn settle_profile(&mut self, accepted: Option<Submission>) {
+        if let Some(capture) = &mut self.profile {
+            capture.settle(accepted);
+            capture.poll();
+        }
     }
     /// A real typed runtime callback. Only known gate refusals may leave the
     /// prior owner usable; any attempted native/consumer failure poisons it.
@@ -532,19 +575,22 @@ impl Lab<'_> {
             if !err.is_request_refusal() {
                 self.poisoned = true;
             }
+            self.settle_profile(None);
             return Err(err);
         }
-        if runtime.submitted_frames() != frame {
+        if runtime.submitted_frames() != frame || submitted.is_none() {
             self.poisoned = true;
+            self.settle_profile(None);
             return Err(Error::Receipt);
         }
         let receipt = Submission {
             frame,
-            kind: submitted.ok_or(Error::Receipt)?,
+            kind: submitted.expect("actual checked callback"),
             revision: runtime.revision(),
         };
         self.runtime_session = Some(runtime.session());
         self.last = Some(receipt);
+        self.settle_profile(Some(receipt));
         Ok(receipt)
     }
     fn render(&mut self, frame: u64, preset: &Preset) -> Result<Kind, Error> {
@@ -557,8 +603,16 @@ impl Lab<'_> {
                     Kind::Cold
                 }
             }
-            Err(ExposureRefusal::Schema) => return Err(Error::InvalidConfig),
+            Err(ExposureRefusal::Schema) => {
+                if let Some(capture) = &mut self.profile {
+                    capture.begin(frame, None);
+                }
+                return Err(Error::InvalidConfig);
+            }
             Err(ExposureRefusal::UnsupportedToneMapping) => {
+                if let Some(capture) = &mut self.profile {
+                    capture.begin(frame, None);
+                }
                 return Err(Error::UnsupportedToneMapping);
             }
         };
@@ -570,6 +624,9 @@ impl Lab<'_> {
                 (WARM, old, if old == 1 { 2 } else { 1 })
             }
         };
+        if let Some(capture) = &mut self.profile {
+            capture.begin(frame, Some(kind));
+        }
         self.poisoned = true;
         let before = self.counts();
         let s = self.setup;
@@ -624,8 +681,10 @@ impl Lab<'_> {
             (texture, &s.sdr)
         };
         let owner = {
-            let receipt = unsafe {
-                self.graph.execute_frame(
+            let result = unsafe {
+                profile::execute(
+                    self.profile.as_mut(),
+                    &mut self.graph,
                     which,
                     s.epoch,
                     frame,
@@ -633,6 +692,7 @@ impl Lab<'_> {
                     &bindings[..count],
                 )
             }?;
+            let receipt = result.native();
             let logical = receipt.logical();
             if (
                 logical.epoch(),

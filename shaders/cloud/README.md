@@ -291,3 +291,30 @@ covered frame, with independently qualified receiver/light evidence.
 The native checked graph checks the shared actual volume bytes and retains
 the existing geometry, ownership and submission rules. This is an owned
 reference integration, not a game weather feed or a runtime effect ACK.
+
+The separate short real owned view-only CLI accepts an explicit finite
+normalized multiplier, for example:
+
+```powershell
+cargo run --locked -p gge-test-harness -- --warp --cloud-lab --cloud-bundle "$bundle" --cloud-quality balanced --cloud-coverage 0.45
+```
+
+This uses the same typed coverage/temporal admission as the v2 scalar and the
+owner's known synthetic weather, camera, seed and wind. It renders three
+bounded native frames with per-pixel reference checks and direct
+`GGE_CLOUD_COVERAGE` records (frame, tick, scale/effective IEEE-754 bits,
+history, dispatches, reused/changed pixel counts, exact source/output and
+submitted wire SHA-256). Valid zero or precision-empty requests return actual
+original identity/bytes without optional native ray/scratch allocations or dispatch;
+the original upstream scene is still authored. This short mode creates each
+native timer ring only on an admitted active pass and skips its teardown Flush
+when no query is pending, including an all-Original run.
+An admitted positive request need not affect visible pixels on every authored
+scene. This view-only cloud pack has no qualified native ground receiver/light
+source and does not synthesize ground shadows; the separate checked combined
+graph supports the same explicit covered volume for both paths.
+
+The multiplier is **incompatible with** `--export-cloud`, even at 1.
+The original default full-scale fixture and exact 1800-frame capture schema,
+motion/video verifier and physical acceptance requirements are unchanged.
+No game rendering, hardware performance comparison or FPS claim.

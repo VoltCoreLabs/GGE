@@ -20,6 +20,7 @@ struct Witness {
     original: usize,
     refused: usize,
     first_by_revision: [Option<u64>; 4],
+    accepted: Vec<Submission>,
 }
 impl Witness {
     fn new() -> Self {
@@ -32,6 +33,7 @@ impl Witness {
             original: 0,
             refused: 0,
             first_by_revision: [None; 4],
+            accepted: Vec::new(),
         }
     }
     fn step(&mut self, lab: &mut Lab<'_>, runtime: &mut RuntimeOwner) {
@@ -89,6 +91,7 @@ impl Witness {
                 }
                 self.first_by_revision[usize::try_from(actual.revision()).unwrap()]
                     .get_or_insert(actual.frame());
+                self.accepted.push(actual);
                 self.last = Some(actual);
                 self.bytes = capture.bytes().to_vec();
             }
@@ -157,6 +160,10 @@ pub(in crate::native) fn exercise() {
         ..Default::default()
     };
     with_lab(&options, |lab| {
+        // SAFETY: this fixture's separate owned WARP DeviceSession has only
+        // this one optional graph ring, no other open disjoint interval or
+        // context alias mutation while the capture/owner runs.
+        unsafe { lab.enable_profile(gge_ipc::diagnostics::Backend::Warp, 32) }.unwrap();
         let (mut runtime, handle) = RuntimeOwner::new().unwrap();
         let mut witness = Witness::new();
         witness.step(lab, &mut runtime);
@@ -206,9 +213,135 @@ pub(in crate::native) fn exercise() {
         assert_eq!(witness.cold, 2);
 
         server.stop().unwrap();
+        verify_profile(lab, &witness);
         let mut stdout = std::io::stdout().lock();
         writeln!(stdout,"OWNED_IPC_EXPOSURE_OK WARP submitted={} original={} cold={} warm={} refused={} revision=3 hud=absent effects_applied=false",runtime.submitted_frames(),witness.original,witness.cold,witness.warm,witness.refused).unwrap();
         stdout.flush().unwrap();
         Ok(())
     }).unwrap();
+}
+
+// One report witness on the same actual existing native peer sequence. It
+// checks capture bounds and every emitted numeric lane versus actual accepted
+// owner frames; no synthetic query receipts or extra endpoint.
+fn verify_profile(lab: &mut Lab<'_>, witness: &Witness) {
+    fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+        line.split_whitespace()
+            .find_map(|value| value.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+    }
+    let mut report = Vec::new();
+    lab.write_profile(&mut report).unwrap();
+    let text = std::str::from_utf8(&report).unwrap();
+    let header = text
+        .lines()
+        .find(|line| line.starts_with("OWNED_EXPOSURE_PROFILE "))
+        .unwrap();
+    let attempts = field(header, "attempts").unwrap().parse::<usize>().unwrap();
+    let declared_active = field(header, "accepted_active")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!((1..=64).contains(&attempts));
+    assert!((1..=32).contains(&declared_active));
+    let aggregates: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("OWNED_EXPOSURE_AGGREGATE "))
+        .collect();
+    assert_eq!(aggregates.len(), attempts);
+    let json: serde_json::Value = serde_json::from_str(
+        text.lines()
+            .find_map(|line| line.strip_prefix("OWNED_EXPOSURE_DIAGNOSTICS_JSON "))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(json["runtime"]["status"], "unavailable");
+    assert_eq!(
+        json["lab"]["observation"]["linked_to_runtime_session"],
+        false
+    );
+    assert_eq!(
+        json["lab"]["observation"]["is_performance_benchmark"],
+        false
+    );
+    let rows = json["lab"]["observation"]["raw_samples"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), attempts * 3);
+    let mut accepted_active = 0;
+    let mut valid = 0;
+    for (i, line) in aggregates.into_iter().enumerate() {
+        assert_eq!(field(line, "attempt").unwrap().parse::<usize>().unwrap(), i);
+        let actual = if field(line, "accepted") == Some("true") {
+            let frame = field(line, "frame").unwrap().parse::<u64>().unwrap();
+            let revision = field(line, "revision").unwrap().parse::<u64>().unwrap();
+            let actual = witness.accepted[usize::try_from(frame - 1).unwrap()];
+            assert_eq!((actual.frame(), actual.revision()), (frame, revision));
+            if actual.kind() != Kind::Original {
+                accepted_active += 1;
+            }
+            Some(actual)
+        } else {
+            assert!(field(line, "frame").is_none());
+            None
+        };
+        let numeric = field(line, "status") == Some("interval");
+        let mut interval = None;
+        if numeric {
+            assert!(actual.is_some_and(|r| r.kind() != Kind::Original));
+            let start = field(line, "start_tick").unwrap().parse::<u64>().unwrap();
+            let end = field(line, "end_tick").unwrap().parse::<u64>().unwrap();
+            let hz = field(line, "hz").unwrap().parse::<u64>().unwrap();
+            assert!(start <= end && hz > 0);
+            interval = Some((start, end, hz));
+            valid += 1;
+        } else {
+            assert!(
+                field(line, "start_tick").is_none()
+                    && field(line, "end_tick").is_none()
+                    && field(line, "hz").is_none()
+            );
+        }
+        for (pass, row) in rows[i * 3..i * 3 + 3].iter().enumerate() {
+            assert_eq!(row["effect"], "G01");
+            assert_eq!(row["frame_index"], i.to_string());
+            assert_eq!(row["pass_index"], pass);
+            let outcome = &row["outcome"];
+            if let Some((last, end, hz)) = interval {
+                assert_eq!(outcome["status"], "interval");
+                let a = outcome["start_tick"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                let b = outcome["end_tick"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                assert!(last <= a && a <= b && b <= end);
+                assert_eq!(outcome["frequency_hz"], hz.to_string());
+                assert_eq!(
+                    outcome["elapsed_ns"],
+                    (u128::from(b - a) * 1_000_000_000 / u128::from(hz)).to_string()
+                );
+                interval = Some((b, end, hz));
+            } else {
+                assert_ne!(outcome["status"], "interval");
+                assert_ne!(outcome["status"], "pending");
+                for key in ["start_tick", "end_tick", "frequency_hz", "elapsed_ns"] {
+                    assert!(outcome.get(key).is_none());
+                }
+            }
+        }
+    }
+    assert_eq!(accepted_active, declared_active);
+    // Hosted actual WARP must witness a calibrated bracket, not a fictional
+    // software FPS result. Other raw invalid/full/skipped rows remain visible.
+    assert!(
+        valid > 0,
+        "actual owned profile had no calibrated accepted interval"
+    );
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&report).unwrap();
+    stdout.flush().unwrap();
 }

@@ -126,3 +126,10 @@ pub fn materials_requested(preset: &Preset) -> Result<bool, SchemaRefusal> {
     let material = &effects(preset)?.materials;
     Ok(preset.master_requested() && material.enabled)
 }
+
+/// Only the v2 G06 toggle; the native owner supplies the actual directional
+/// light, caster/receiver masks, distance, thickness, strength and ray budget.
+pub fn contact_shadows_requested(preset: &Preset) -> Result<bool, SchemaRefusal> {
+    let contact = &effects(preset)?.contact_shadows;
+    Ok(preset.master_requested() && contact.enabled)
+}

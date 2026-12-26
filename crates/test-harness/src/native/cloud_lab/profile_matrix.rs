@@ -96,14 +96,14 @@ pub(super) fn run(
             let before = lab.dispatches;
             let current = lab.render(true, f, &source, &mut timing)?;
             let plan = current.plan.ok_or("active cloud profile bypassed")?;
-            if plan.current != f
-                || plan.history
+            if plan.current() != gge_shader_pack::cloud::temporal::CoveredFrame::full(f)
+                || plan.history()
                     != if seq == 2 {
                         History::NoPrevious
                     } else {
                         History::Reproject
                     }
-                || lab.previous != Some(f)
+                || lab.previous != Some(plan.current())
                 || lab.dispatches - before != 2
             {
                 return Err("actual cloud profile submission/provenance mismatch".into());
@@ -124,7 +124,7 @@ pub(super) fn run(
                 plan,
                 &source,
                 &observed,
-                plan.previous.and(previous.as_ref()),
+                plan.previous().and(previous.as_ref()),
             )?;
             if seq == 3 {
                 let p = previous
@@ -155,7 +155,7 @@ pub(super) fn run(
                     "actual cloud profile moving/revealed history witness absent {name}"
                 ));
             }
-            let march = f.params.constants(f.extent).map_err(refused)?;
+            let march = plan.march_constants().map_err(refused)?;
             let resolve = plan.constants().map_err(refused)?;
             if word(&march, 7) != (0.012f32 * factor).to_bits()
                 || word(&march, 30) != quality.steps()

@@ -135,6 +135,7 @@ Write-NewFixture $bad $invalid
 $sourceHash=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
 $badHash=(Get-FileHash -LiteralPath $bad -Algorithm SHA256).Hash
 $script:process=$null;$script:hwnd=0L;$script:english=$false;$script:importStage='startup';$startupLog=$null;$ok=$false
+$script:modalExpectedButton=$null;$script:modalProviderShown=$false;$script:modalWaitProbe=$null
 $clipBefore=Get-Clipboard -Raw
 $desc=[Windows.Automation.TreeScope]::Descendants
 function Find-Id($doc,[string]$id){
@@ -192,11 +193,127 @@ function Read-Document {
 function Show-ModalObservation($observation) {
     Write-Host "UIA_IMPORT_DIAG stage=$script:importStage retainedMain=$($script:hwnd -ne 0) ownerValid=$($observation.OwnerValid) complete=$($observation.Complete) samePid=$($observation.SamePid) visible=$($observation.Visible) class32770=$($observation.DialogClass) directOwner=$($observation.DirectOwner)"
 }
+# Failure-only provider diagnostics. Observe only the one retained, visible,
+# direct-owned native #32770. No other PID's name, value, file list, path,
+# automation ID or pattern is queried. Counts/booleans use closed labels;
+# alternate view/ID observations can NEVER become admission or an action.
+function Test-DiagnosticModal([long]$nativeHwnd) {
+    Assert-GgeUiaProcess $script:process $manager.FullName
+    return ([GgeOwnedNativeWindows]::Owns([IntPtr]$script:hwnd,[uint32]$script:process.Id) -and
+            [GgeOwnedNativeWindows]::IsWindowVisible([IntPtr]$script:hwnd) -and
+            [GgeOwnedNativeWindows]::Owns([IntPtr]$nativeHwnd,[uint32]$script:process.Id) -and
+            [GgeOwnedNativeWindows]::IsWindowVisible([IntPtr]$nativeHwnd) -and
+            [GgeOwnedLabDialog]::IsOwnedFileDialog([IntPtr]$nativeHwnd,[IntPtr]$script:hwnd))
+}
+function Show-ModalView($modalRoot,$walker,[string]$view,[long]$nativeHwnd,[string]$expectedButton) {
+    $counts=[ordered]@{
+        visited=0;foreign=0;contentPruned=0;buttons=0;exactButtons=0;invokeButtons=0;exactInvokeButtons=0;exactEnabledInvokeButtons=0
+        buttonId1=0;defaultOpenButtons=0;defaultSaveButtons=0;edits=0;exactEdits=0;valueEdits=0;exactValueEdits=0
+        exactWritableEdits=0;exactEnabledWritableEdits=0;editId1001=0;editId1148=0;writableEditId1001=0;writableEditId1148=0
+        comboId1148=0;editsUnderCombo1148=0;writableEditsUnderCombo1148=0
+    }
+    $complete=$true;$depthLimited=$false
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $stack=[Collections.Generic.Stack[object]]::new()
+    try {
+        if(!(Test-DiagnosticModal $nativeHwnd)){$complete=$false}else{
+            $first=$walker.GetFirstChild($modalRoot)
+            if($null -ne $first){$stack.Push([pscustomobject]@{Node=$first;Depth=1;ParentCombo1148=$false})}
+            while($stack.Count -gt 0){
+                if($counts.visited -ge 256 -or $timer.ElapsedMilliseconds -ge 2000 -or !(Test-DiagnosticModal $nativeHwnd)){$complete=$false;break}
+                $entry=$stack.Pop();$node=$entry.Node;$counts.visited++
+                $owned=$node.Current.ProcessId -eq $script:process.Id
+                # The sibling traversal stays inside this bounded modal tree;
+                # a foreign node is counted only by PID and never descended.
+                $next=$walker.GetNextSibling($node)
+                if($null -ne $next){$stack.Push([pscustomobject]@{Node=$next;Depth=$entry.Depth;ParentCombo1148=$entry.ParentCombo1148})}
+                if(!$owned){$counts.foreign++;continue}
+                $role=$node.Current.ControlType;$isCombo1148=$false
+                if($role -eq [Windows.Automation.ControlType]::Button){
+                    $counts.buttons++
+                    $exact=$node.Current.Name -ceq $expectedButton
+                    if($exact){$counts.exactButtons++}
+                    if($node.Current.AutomationId -ceq '1'){$counts.buttonId1++}
+                    if($node.Current.Name -ceq 'Open'){$counts.defaultOpenButtons++}
+                    if($node.Current.Name -ceq 'Save'){$counts.defaultSaveButtons++}
+                    $pattern=$null
+                    if($node.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)){
+                        $counts.invokeButtons++
+                        if($exact){$counts.exactInvokeButtons++;if($node.Current.IsEnabled){$counts.exactEnabledInvokeButtons++}}
+                    }
+                }elseif($role -eq [Windows.Automation.ControlType]::Edit){
+                    $counts.edits++
+                    $exact=$node.Current.Name -cin @('File name:','File name')
+                    $id1001=$node.Current.AutomationId -ceq '1001';$id1148=$node.Current.AutomationId -ceq '1148'
+                    if($exact){$counts.exactEdits++}
+                    if($id1001){$counts.editId1001++};if($id1148){$counts.editId1148++}
+                    if($entry.ParentCombo1148){$counts.editsUnderCombo1148++}
+                    $pattern=$null
+                    if($node.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)){
+                        $counts.valueEdits++
+                        if($exact){$counts.exactValueEdits++}
+                        # IsReadOnly only; never read the actual filename Value.
+                        if(!$pattern.Current.IsReadOnly){
+                            if($exact){$counts.exactWritableEdits++;if($node.Current.IsEnabled){$counts.exactEnabledWritableEdits++}}
+                            if($id1001){$counts.writableEditId1001++};if($id1148){$counts.writableEditId1148++}
+                            if($entry.ParentCombo1148){$counts.writableEditsUnderCombo1148++}
+                        }
+                    }
+                }elseif($role -eq [Windows.Automation.ControlType]::ComboBox){
+                    $isCombo1148=$node.Current.AutomationId -ceq '1148'
+                    if($isCombo1148){$counts.comboId1148++}
+                }
+                # File-list/navigation content is deliberately not traversed.
+                if($role -in @([Windows.Automation.ControlType]::List,[Windows.Automation.ControlType]::ListItem,[Windows.Automation.ControlType]::DataGrid,[Windows.Automation.ControlType]::DataItem,[Windows.Automation.ControlType]::Tree,[Windows.Automation.ControlType]::TreeItem)){
+                    $counts.contentPruned++;continue
+                }
+                $child=$walker.GetFirstChild($node)
+                if($null -ne $child){
+                    if($entry.Depth -ge 16){$depthLimited=$true}else{
+                        $stack.Push([pscustomobject]@{Node=$child;Depth=($entry.Depth+1);ParentCombo1148=($entry.ParentCombo1148 -or $isCombo1148)})
+                    }
+                }
+            }
+        }
+        if($depthLimited -or $counts.contentPruned -gt 0 -or $counts.foreign -gt 0 -or $timer.ElapsedMilliseconds -ge 2000 -or !(Test-DiagnosticModal $nativeHwnd)){$complete=$false}
+    }catch{$complete=$false}
+    $fields=($counts.GetEnumerator() | ForEach-Object {"$($_.Key)=$($_.Value)"}) -join ' '
+    Write-Host "UIA_IMPORT_PROVIDER stage=$script:importStage view=$view complete=$complete depthLimited=$depthLimited $fields"
+}
+function Show-ModalProviderDiagnostic([long]$nativeHwnd,[string]$expectedButton) {
+    $present=$false;$pidExact=$false;$handleExact=$false;$ownerStillExact=$false
+    $rootElement=$null
+    try {
+        if(Test-DiagnosticModal $nativeHwnd){
+            $rootElement=[Windows.Automation.AutomationElement]::FromHandle([IntPtr]$nativeHwnd)
+            $present=$null -ne $rootElement
+            if($present){
+                $pidExact=$rootElement.Current.ProcessId -eq $script:process.Id
+                if($pidExact){$handleExact=[long]$rootElement.Current.NativeWindowHandle -eq $nativeHwnd}
+            }
+            $ownerStillExact=Test-DiagnosticModal $nativeHwnd
+        }
+    }catch{}
+    Write-Host "UIA_IMPORT_PROVIDER stage=$script:importStage rootPresent=$present rootPidExact=$pidExact rootHwndExact=$handleExact ownerStillExact=$ownerStillExact"
+    if(!$present -or !$pidExact -or !$handleExact -or !$ownerStillExact){return}
+    Show-ModalView $rootElement ([Windows.Automation.TreeWalker]::ControlViewWalker) 'control' $nativeHwnd $expectedButton
+    Show-ModalView $rootElement ([Windows.Automation.TreeWalker]::RawViewWalker) 'raw' $nativeHwnd $expectedButton
+}
 function Show-ImportDiagnostic {
     try {
         if($null -eq $script:process){return}
         Assert-GgeUiaProcess $script:process $manager.FullName
-        Show-ModalObservation ([GgeOwnedLabDialog]::Observe([uint32]$script:process.Id,[IntPtr]$script:hwnd))
+        $observation=[GgeOwnedLabDialog]::Observe([uint32]$script:process.Id,[IntPtr]$script:hwnd)
+        Show-ModalObservation $observation
+        if($null -ne $script:modalExpectedButton -and !$script:modalProviderShown){
+            $script:modalProviderShown=$true
+            if($null -ne $script:modalWaitProbe){
+                Write-Host "UIA_IMPORT_PROVIDER stage=$script:importStage lastModalEligible=$($script:modalWaitProbe.Eligible) lastRootMatched=$($script:modalWaitProbe.RootMatched) lastExactButtons=$($script:modalWaitProbe.Buttons) lastExactEdits=$($script:modalWaitProbe.Edits)"
+            }
+            if($observation.Complete -and $observation.OwnerValid -and $observation.Dialogs.Count -eq 1){
+                Show-ModalProviderDiagnostic ($observation.Dialogs[0].ToInt64()) $script:modalExpectedButton
+            }else{Write-Host "UIA_IMPORT_PROVIDER stage=$script:importStage nativeModal=unavailable-or-ambiguous"}
+        }
     }catch{Write-Host "UIA_IMPORT_DIAG stage=$script:importStage observation=unavailable"}
 }
 function Observe-Modal {
@@ -250,20 +367,27 @@ function Assert-CurrentDialog($item,[long]$hwnd,[Windows.Automation.ControlType]
        ($role -eq [Windows.Automation.ControlType]::Button -and $item.Current.Name -cne $exactName)){throw 'Exact modal control role or name changed.'}
 }
 function Dialog-Path([string]$okName,[string]$path){
+    $script:modalExpectedButton=$okName;$script:modalProviderShown=$false
     # Pinned GPUI 0.3.0 uses IFileOpenDialog and sets our unique OK label;
     # Save uses IFileSaveDialog. Only the exact visible same-PID #32770
     # directly owned by the retained main is eligible for a provider query.
     $dialog=Wait-Receipt {
+        # Observe the actual existing predicate without changing its decision.
+        $script:modalWaitProbe=[pscustomobject]@{Eligible=$false;RootMatched=$false;Buttons=-1;Edits=-1}
         $observation=Observe-Modal
         if($observation.Dialogs.Count -ne 1){return}
         $modalHwnd=$observation.Dialogs[0].ToInt64()
         if(![GgeOwnedLabDialog]::IsOwnedFileDialog([IntPtr]$modalHwnd,[IntPtr]$script:hwnd)){return}
+        $script:modalWaitProbe.Eligible=$true
         $modalRoot=Read-RetainedRoot $modalHwnd
         if($null -eq $modalRoot -or ![GgeOwnedLabDialog]::IsOwnedFileDialog([IntPtr]$modalHwnd,[IntPtr]$script:hwnd)){return}
+        $script:modalWaitProbe.RootMatched=$true
         $buttons=@($modalRoot.FindAll($desc,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)) | Where-Object {$_.Current.Name -ceq $okName -and $_.Current.ProcessId -eq $script:process.Id})
+        $script:modalWaitProbe.Buttons=$buttons.Count
         if($buttons.Count -gt 1){throw 'Ambiguous owned modal affirmative control.'}
         if($buttons.Count -ne 1){return}
         $edit=@($modalRoot.FindAll($desc,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)) | Where-Object {$_.Current.Name -cin @('File name:','File name') -and $_.Current.ProcessId -eq $script:process.Id})
+        $script:modalWaitProbe.Edits=$edit.Count
         if($edit.Count -gt 1){throw 'Ambiguous owned modal file-name editor.'}
         if($edit.Count -eq 1){[pscustomobject]@{Hwnd=$modalHwnd;Edit=$edit[0];Button=$buttons[0]}}
     } 'native file dialog'
@@ -275,6 +399,7 @@ function Dialog-Path([string]$okName,[string]$path){
     if($value.Current.Value -cne $path){throw 'Exact explicit dialog path was not set.'}
     Assert-CurrentDialog $dialog.Button $dialog.Hwnd ([Windows.Automation.ControlType]::Button) $okName
     $dialog.Button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $script:modalExpectedButton=$null;$script:modalWaitProbe=$null
 }
 try{
     $startupLog=New-GgeUiaStartupLog $work

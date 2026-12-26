@@ -40,6 +40,9 @@ pub enum Domain {
     BloomHorizontalHalf,
     /// Internal normalized vertical half-resolution bloom (RGB, reserved zero).
     BloomVerticalHalf,
+    /// Dedicated paired 0/1 R32_UINT current split-G01 validity diagnostic.
+    /// Never a color input or history; native plan requires its encoded pair.
+    G01LinearValidity,
     WorldNormalAndValid,
     /// xy = previousUV-currentUV, Y down; z/w validity/rejection.
     UvMotionStatus,
@@ -54,6 +57,11 @@ pub enum Domain {
     G01SceneDisplay,
     /// Independent explicitly qualified current display-referred HUD source.
     G01HudDisplay,
+    /// Exact internal result of the owned ambient-only AO composition.
+    AmbientAdjustedLinear,
+    /// Exact internal result of the following owned joint diffuse addition.
+    /// Neither intermediate is an externally supplied or exported scene color.
+    AoDiffuseLinear,
     /// Explicit nonnegative diffuse ambient component RGB, reserved W zero.
     DiffuseAmbient,
     /// Visibility, accepted support, validity, reserved; never scene color.
@@ -201,6 +209,9 @@ impl Shape {
     pub const fn is_display_lut_atlas(self) -> bool {
         matches!(self.domain, Domain::DisplayLutAtlas)
     }
+    pub const fn is_g01_linear_validity(self) -> bool {
+        matches!(self.domain, Domain::G01LinearValidity)
+    }
     pub const fn is_display_grade_domain(self) -> bool {
         matches!(self.domain, Domain::DisplayLinearRec709)
     }
@@ -212,6 +223,12 @@ impl Shape {
     }
     pub const fn is_g01_display_domain(self) -> bool {
         matches!(self.domain, Domain::G01SceneDisplay | Domain::G01HudDisplay)
+    }
+    pub const fn is_layered_color(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::AmbientAdjustedLinear | Domain::AoDiffuseLinear
+        )
     }
     pub const fn is_ao_domain(self) -> bool {
         matches!(
@@ -341,6 +358,16 @@ impl Shape {
                 && (2..=33).contains(&self.height)
                 && self.width == self.height * self.height;
         }
+        if self.is_g01_linear_validity() {
+            return self.samples == 1
+                && self.format == Format::R32Uint
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 262144);
+        }
         if self.is_display_grade_domain() {
             return self.samples == 1
                 && self.format == Format::Rgba32Float
@@ -454,7 +481,8 @@ impl Shape {
                     .checked_mul(self.height)
                     .is_some_and(|n| n <= 262144);
         }
-        if self.is_ao_domain()
+        if self.is_layered_color()
+            || self.is_ao_domain()
             || self.is_ssr_domain()
             || self.is_gi_domain()
             || self.is_contact_domain()
@@ -670,6 +698,11 @@ pub fn compile(
         if r.shape.is_display_lut_atlas() && !matches!(r.storage, Storage::Input { .. }) {
             return Err(PlanError::InternalOnly(r.id));
         }
+        if r.shape.is_g01_linear_validity()
+            && !matches!(r.storage, Storage::Transient | Storage::Retained)
+        {
+            return Err(PlanError::InternalOnly(r.id));
+        }
         // A declared display-linear source is explicit current input; a grade
         // result is private current storage/export, never fabricated history.
         if r.shape.is_display_grade_domain()
@@ -695,6 +728,11 @@ pub fn compile(
             if !allowed {
                 return Err(PlanError::InternalOnly(r.id));
             }
+        }
+        if r.shape.is_layered_color()
+            && !matches!(r.storage, Storage::Transient | Storage::Retained)
+        {
+            return Err(PlanError::InternalOnly(r.id));
         }
         if r.shape.is_ao_domain() {
             let allowed = match r.shape.domain {
@@ -945,6 +983,7 @@ pub fn compile(
             || res[&id].shape.is_bloom_domain()
             || res[&id].shape.domain == Domain::G01HudDisplay
             || res[&id].shape.is_depth_hierarchy()
+            || res[&id].shape.is_layered_color()
             || res[&id].shape.is_ao_domain()
             || res[&id].shape.is_ssr_domain()
             || res[&id].shape.is_gi_domain()

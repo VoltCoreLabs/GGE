@@ -48,8 +48,11 @@ pub use ssr_hierarchy::{
 mod contact;
 mod fog;
 mod g01_display;
+mod g01_linear_display;
+mod layered_color;
 mod profiling;
 mod reduced_ao;
+mod shared_surface;
 pub use cloud_temporal::{
     CLOUD_RESOLVE_BYTES, CLOUD_VOLUME_BYTES, CloudCamera, CloudControlError, CloudRecipe,
     CloudTemporalConstants,
@@ -204,6 +207,12 @@ pub enum PassRecipe<'a> {
     ExposurePreview(GraphicsRecipe<'a>),
     /// Explicit separately encoded HUD over that exact current pre-HUD preview.
     HudComposite(GraphicsRecipe<'a>),
+    /// Split G01 current HDR -> display-linear F4, no transfer.
+    ToneLinearNeutral(GraphicsRecipe<'a>),
+    ToneLinearAuto(GraphicsRecipe<'a>),
+    /// Split G01 exactly one final scene encode + paired current validity.
+    LinearEncode(GraphicsRecipe<'a>),
+    LinearHudEncode(GraphicsRecipe<'a>),
     /// Exact owned G02 metric reconstruction/gather, depth+normal -> factor+position.
     AmbientOcclusionGather(ComputeRecipe<'a>),
     /// Half gather from the actual current shared level-1 range + D32/normal.
@@ -214,16 +223,32 @@ pub enum PassRecipe<'a> {
     AmbientOcclusionResolve(ComputeRecipe<'a>),
     /// Explicit owned HDR and diffuse ambient contribution, resolved AO only.
     AmbientOcclusionComposite(ComputeRecipe<'a>),
+    /// Existing AO composite bytecode over the owner's exact bounded original
+    /// [0,64] HDR and explicit ambient subset, only to the closed internal layer.
+    LayeredAmbientComposite(ComputeRecipe<'a>),
+    /// Existing diffuse composite bytecode adds newly resolved, not already
+    /// included, bounce/sky over the exact preceding ambient-adjusted layer.
+    LayeredDiffuseComposite(ComputeRecipe<'a>),
+    /// One actual current owned normal/motion/reflection-material/diffuse-albedo
+    /// MRT tuple and final D32 for the existing AO, SSR and joint diffuse readers.
+    /// No game/source discovery or conversion of previously exported textures.
+    SharedSurfaceGeometry(GraphicsRecipe<'a>),
     /// Exact owned SSR geometry: normal/motion/material MRT and final D32.
     ReflectionGeometry(GraphicsRecipe<'a>),
     /// Explicit current geometry/material/base to fresh reflection + hit history.
     ReflectionTrace(ComputeRecipe<'a>),
     /// Exact current depth hierarchy-assisted cold SSR trace.
     ReflectionHierarchyTrace(SsrHierarchyRecipe<'a>),
+    /// Existing SSR trace over the exact current AO→GI internal source and
+    /// the very same actual SharedSurfaceGeometry depth/normal/material.
+    LayeredReflectionTrace(ComputeRecipe<'a>),
     /// Cold/warm dual receiver+hit, paired history with fixed optional slots.
     ReflectionResolve(ComputeRecipe<'a>),
     /// Same explicit original base/material and actual resolved reflection only.
     ReflectionComposite(ComputeRecipe<'a>),
+    /// Existing SSR composite reading the exact same layered trace source,
+    /// material and cold resolved reflection; distinct actual scene output.
+    LayeredReflectionComposite(ComputeRecipe<'a>),
     /// Exact owned diffuse geometry: normal/motion/albedo MRT and final D32.
     DiffuseGeometry(GraphicsRecipe<'a>),
     /// Exact bounded direct-only bounce and separate visible sky gathering.
@@ -265,6 +290,15 @@ pub enum PassRecipe<'a> {
     Fullscreen(GraphicsRecipe<'a>),
 }
 impl PassRecipe<'_> {
+    fn is_split_g01(self) -> bool {
+        matches!(
+            self,
+            Self::ToneLinearNeutral(_)
+                | Self::ToneLinearAuto(_)
+                | Self::LinearEncode(_)
+                | Self::LinearHudEncode(_)
+        )
+    }
     fn key(self) -> (PlanId, PassId) {
         match self {
             Self::ReflectionHierarchyTrace(r) => (r.plan, r.pass),
@@ -284,9 +318,13 @@ impl PassRecipe<'_> {
             | Self::AmbientOcclusionGather(r)
             | Self::AmbientOcclusionResolve(r)
             | Self::AmbientOcclusionComposite(r)
+            | Self::LayeredAmbientComposite(r)
+            | Self::LayeredDiffuseComposite(r)
             | Self::ReflectionTrace(r)
+            | Self::LayeredReflectionTrace(r)
             | Self::ReflectionResolve(r)
             | Self::ReflectionComposite(r)
+            | Self::LayeredReflectionComposite(r)
             | Self::DiffuseGather(r)
             | Self::DiffuseResolve(r)
             | Self::DiffuseComposite(r)
@@ -297,6 +335,11 @@ impl PassRecipe<'_> {
             Self::Fullscreen(r)
             | Self::ExposurePreview(r)
             | Self::HudComposite(r)
+            | Self::ToneLinearNeutral(r)
+            | Self::ToneLinearAuto(r)
+            | Self::LinearEncode(r)
+            | Self::LinearHudEncode(r)
+            | Self::SharedSurfaceGeometry(r)
             | Self::ReflectionGeometry(r)
             | Self::DiffuseGeometry(r)
             | Self::ContactGeometry(r) => (r.plan, r.pass),
@@ -864,7 +907,7 @@ fn check_ao_recipe(
             if writer(normal.id).map(|p| p.id()) != Some(producer.id())
                 || !matches!(
                     registered_for(producer.id()),
-                    Some(PassRecipe::Fullscreen(_))
+                    Some(PassRecipe::Fullscreen(_) | PassRecipe::SharedSurfaceGeometry(_))
                 )
             {
                 return Err(error);
@@ -1087,20 +1130,32 @@ fn check_reflection_recipe(
             .ok_or(error)
     };
     let (constant_bytes, tail) = match selected {
-        PassRecipe::ReflectionTrace(_) => {
+        PassRecipe::ReflectionTrace(_) | PassRecipe::LayeredReflectionTrace(_) => {
+            let layered = matches!(selected, PassRecipe::LayeredReflectionTrace(_));
             let [depth, normal, material, base, fresh, hit] = p else {
                 return Err(error);
             };
             if !read(depth, Domain::DeviceDepthLess)
                 || !read(normal, Domain::WorldNormalAndValid)
                 || !read(material, Domain::ReflectionMaterial)
-                || !read(base, Domain::SceneLinearRec709)
+                || !read(
+                    base,
+                    if layered {
+                        Domain::AoDiffuseLinear
+                    } else {
+                        Domain::SceneLinearRec709
+                    },
+                )
                 || !write(fresh, Domain::ReflectionSignal)
                 || !write(hit, Domain::ReflectionHit)
                 || !next(depth.id)
                 || !next(normal.id)
                 || !next(material.id)
-                || !input(base.id)
+                || !(if layered {
+                    scratch(base.id)
+                } else {
+                    input(base.id)
+                })
                 || !scratch(fresh.id)
                 || !next(hit.id)
             {
@@ -1111,10 +1166,13 @@ fn check_reflection_recipe(
                 || writer(material.id).map(|x| x.id()) != Some(geo.id())
                 || !matches!(
                     registered_for(geo.id()),
-                    Some(PassRecipe::ReflectionGeometry(_))
+                    Some(PassRecipe::ReflectionGeometry(_) | PassRecipe::SharedSurfaceGeometry(_))
                 )
             {
                 return Err(error);
+            }
+            if layered {
+                layered_color::check_reflection_source(plan, pass, registered)?;
             }
             (48, 0)
         }
@@ -1146,10 +1204,14 @@ fn check_reflection_recipe(
             }
             let trace = writer(fresh.id).ok_or(error)?;
             if writer(hit.id).map(|x| x.id()) != Some(trace.id())
-                || !matches!(
+                || !(matches!(
                     registered_for(trace.id()),
                     Some(PassRecipe::ReflectionTrace(_) | PassRecipe::ReflectionHierarchyTrace(_))
-                )
+                ) || (previous.is_none()
+                    && matches!(
+                        registered_for(trace.id()),
+                        Some(PassRecipe::LayeredReflectionTrace(_))
+                    )))
             {
                 return Err(error);
             }
@@ -1207,15 +1269,26 @@ fn check_reflection_recipe(
             }
             (64, tail)
         }
-        PassRecipe::ReflectionComposite(_) => {
+        PassRecipe::ReflectionComposite(_) | PassRecipe::LayeredReflectionComposite(_) => {
+            let layered = matches!(selected, PassRecipe::LayeredReflectionComposite(_));
             let [base, material, resolved, out] = p else {
                 return Err(error);
             };
-            if !read(base, Domain::SceneLinearRec709)
-                || !read(material, Domain::ReflectionMaterial)
+            if !read(
+                base,
+                if layered {
+                    Domain::AoDiffuseLinear
+                } else {
+                    Domain::SceneLinearRec709
+                },
+            ) || !read(material, Domain::ReflectionMaterial)
                 || !read(resolved, Domain::ReflectionSignal)
                 || !write(out, Domain::SceneLinearRec709)
-                || !input(base.id)
+                || !(if layered {
+                    scratch(base.id) && scratch(out.id) && plan.exports().eq([out.id])
+                } else {
+                    input(base.id)
+                })
                 || !next(material.id)
                 || !next(resolved.id)
             {
@@ -1233,11 +1306,19 @@ fn check_reflection_recipe(
                 return Err(error);
             }
             let trace = writer(rp[0].id).ok_or(error)?;
-            if !matches!(
-                registered_for(trace.id()),
-                Some(PassRecipe::ReflectionTrace(_) | PassRecipe::ReflectionHierarchyTrace(_))
-            ) || trace.ports().get(3).map(|x| x.id) != Some(base.id)
-            {
+            let trace_matches = if layered {
+                rp.len() == 7
+                    && matches!(
+                        registered_for(trace.id()),
+                        Some(PassRecipe::LayeredReflectionTrace(_))
+                    )
+            } else {
+                matches!(
+                    registered_for(trace.id()),
+                    Some(PassRecipe::ReflectionTrace(_) | PassRecipe::ReflectionHierarchyTrace(_))
+                )
+            };
+            if !trace_matches || trace.ports().get(3).map(|x| x.id) != Some(base.id) {
                 return Err(error);
             }
             (0, 0)
@@ -1298,6 +1379,12 @@ impl<'a> GraphExecutor<'a> {
     /// extent, PS writes every declared RTV and optional D32 depth, no discard,
     /// uninitialized target reads, undisclosed slots or arbitrary geometry. The
     /// fixed states created here allow overwrite only, not host blending/stencil.
+    /// For the layered AO→diffuse pair the legitimate owner additionally
+    /// attests the actual current original finite raw nonnegative RGB <=64
+    /// and straight alpha, explicit ambient subset <= original (W=0),
+    /// separate direct/known-sky sources and that the new indirect terms are
+    /// not already included in that original. Shapes/COM identity alone
+    /// cannot authorize those semantics; unknown sources are not admitted.
     pub unsafe fn attach_mixed(
         context: &'a ID3D11DeviceContext,
         epoch: GraphEpoch,
@@ -1376,10 +1463,14 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::AmbientOcclusionUpsample(_)
                         | PassRecipe::AmbientOcclusionResolve(_)
                         | PassRecipe::AmbientOcclusionComposite(_)
+                        | PassRecipe::LayeredAmbientComposite(_)
+                        | PassRecipe::LayeredDiffuseComposite(_)
                         | PassRecipe::ReflectionTrace(_)
                         | PassRecipe::ReflectionHierarchyTrace(_)
+                        | PassRecipe::LayeredReflectionTrace(_)
                         | PassRecipe::ReflectionResolve(_)
                         | PassRecipe::ReflectionComposite(_)
+                        | PassRecipe::LayeredReflectionComposite(_)
                         | PassRecipe::DiffuseGather(_)
                         | PassRecipe::DiffuseHierarchyGather(_)
                         | PassRecipe::DiffuseResolve(_)
@@ -1400,6 +1491,11 @@ impl<'a> GraphExecutor<'a> {
                         PassRecipe::Fullscreen(_)
                         | PassRecipe::ExposurePreview(_)
                         | PassRecipe::HudComposite(_)
+                        | PassRecipe::ToneLinearNeutral(_)
+                        | PassRecipe::ToneLinearAuto(_)
+                        | PassRecipe::LinearEncode(_)
+                        | PassRecipe::LinearHudEncode(_)
+                        | PassRecipe::SharedSurfaceGeometry(_)
                         | PassRecipe::ReflectionGeometry(_)
                         | PassRecipe::DiffuseGeometry(_)
                         | PassRecipe::ContactGeometry(_)
@@ -1414,6 +1510,11 @@ impl<'a> GraphExecutor<'a> {
                         PassRecipe::Fullscreen(_)
                         | PassRecipe::ExposurePreview(_)
                         | PassRecipe::HudComposite(_)
+                        | PassRecipe::ToneLinearNeutral(_)
+                        | PassRecipe::ToneLinearAuto(_)
+                        | PassRecipe::LinearEncode(_)
+                        | PassRecipe::LinearHudEncode(_)
+                        | PassRecipe::SharedSurfaceGeometry(_)
                         | PassRecipe::ReflectionGeometry(_)
                         | PassRecipe::DiffuseGeometry(_)
                         | PassRecipe::ContactGeometry(_) => {
@@ -1452,6 +1553,8 @@ impl<'a> GraphExecutor<'a> {
                                 || p.shape.is_display_lut_atlas()
                                 || p.shape.is_depth_hierarchy()
                                 || p.shape.is_bloom_domain()
+                                || p.shape.is_g01_linear_validity()
+                                || p.shape.is_layered_color()
                                 || p.shape.is_ao_domain()
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
@@ -1628,9 +1731,22 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::LayeredAmbientComposite(r)
+                    | PassRecipe::LayeredDiffuseComposite(r) => {
+                        let groups =
+                            layered_color::check_recipe(&device, plan, pass, recipe, r, recipes)?;
+                        checked.push(Recipe::Compute {
+                            recipe: r,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::ReflectionTrace(r)
+                    | PassRecipe::LayeredReflectionTrace(r)
                     | PassRecipe::ReflectionResolve(r)
-                    | PassRecipe::ReflectionComposite(r) => {
+                    | PassRecipe::ReflectionComposite(r)
+                    | PassRecipe::LayeredReflectionComposite(r) => {
                         let (groups, null_read_tail) = check_reflection_recipe(
                             &device,
                             plan,
@@ -1748,8 +1864,9 @@ impl<'a> GraphExecutor<'a> {
                         });
                     }
                     PassRecipe::DisplayColorGrade(r) => {
-                        let (recipe, groups) =
-                            color_grade::check_recipe(context, &device, epoch, plan, pass, r)?;
+                        let (recipe, groups) = color_grade::check_recipe(
+                            context, &device, epoch, plan, pass, r, recipes,
+                        )?;
                         color_grade_controls.push((plan.id(), pass.id(), r.constants));
                         checked.push(Recipe::Compute {
                             recipe,
@@ -1824,6 +1941,11 @@ impl<'a> GraphExecutor<'a> {
                     PassRecipe::Fullscreen(r)
                     | PassRecipe::ExposurePreview(r)
                     | PassRecipe::HudComposite(r)
+                    | PassRecipe::ToneLinearNeutral(r)
+                    | PassRecipe::ToneLinearAuto(r)
+                    | PassRecipe::LinearEncode(r)
+                    | PassRecipe::LinearHudEncode(r)
+                    | PassRecipe::SharedSurfaceGeometry(r)
                     | PassRecipe::ReflectionGeometry(r)
                     | PassRecipe::DiffuseGeometry(r)
                     | PassRecipe::ContactGeometry(r) => {
@@ -1836,6 +1958,12 @@ impl<'a> GraphExecutor<'a> {
                             g01_display::check_exposure_display(
                                 plan, pass, recipe, r, recipes, extent,
                             )?;
+                        } else if recipe.is_split_g01() {
+                            g01_linear_display::check_recipe(
+                                plan, pass, recipe, r, recipes, extent,
+                            )?;
+                        } else if matches!(recipe, PassRecipe::SharedSurfaceGeometry(_)) {
+                            shared_surface::check_geometry(plan, pass, r, extent)?;
                         } else if reflection_geometry {
                             let [normal, motion, material, depth] = pass.ports() else {
                                 return Err(err);
@@ -1895,6 +2023,8 @@ impl<'a> GraphExecutor<'a> {
                                 || p.shape.is_display_lut_atlas()
                                 || p.shape.is_depth_hierarchy()
                                 || p.shape.is_bloom_domain()
+                                || p.shape.is_g01_linear_validity()
+                                || p.shape.is_layered_color()
                                 || p.shape.is_ao_domain()
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
@@ -1932,6 +2062,7 @@ impl<'a> GraphExecutor<'a> {
             // No orphan/mixed bloom stages; exact same original and actual
             // current private controls for the closed four-stage chain.
             bloom::check_plan(plan.id(), &bloom_controls)?;
+            g01_linear_display::check_plan(plan, recipes)?;
             // Exactly one actual march feeds exactly one resolve in a cloud
             // plan; never allow orphan March work without the paired stamp.
             let marches = recipes
@@ -1978,6 +2109,7 @@ impl<'a> GraphExecutor<'a> {
                 }
             }
         }
+        layered_color::check_family(&plans, recipes)?;
         if checked.len() != recipes.len() {
             return Err(GraphError::RecipeCount);
         }
@@ -1995,6 +2127,10 @@ impl<'a> GraphExecutor<'a> {
             recipes: checked,
             profile_keys: recipes
                 .iter()
+                // The old G01 marker schedule is not this new split route.
+                // Any profiling registration of it fails UnsupportedRecipe
+                // before queries rather than labelling only hist/meter.
+                .filter(|r| !r.is_split_g01())
                 .map(|r| {
                     let (plan, pass) = r.key();
                     (plan, pass, profiling::Kind::for_recipe(*r))
@@ -2157,6 +2293,10 @@ impl<'a> GraphExecutor<'a> {
     /// executions are not inside this lease. The caller acknowledges `issue Dispatch` is not GPU completion: any readback
     /// or display is a separately authorized owner operation. Resource errors or
     /// a failed scoped pass poison the CPU frame; no partial history/export receipt.
+    /// For layered color, the exact bounded original/decomposition safety
+    /// contract of attach_mixed applies to each active current submission.
+    /// A final layered reflection export is a native result loan, not an
+    /// independently proven consumer submission or applied-game state.
     pub unsafe fn execute_frame<'frame>(
         &'frame mut self,
         id: PlanId,
@@ -2891,6 +3031,7 @@ impl<'a> GraphExecutor<'a> {
                             }
                             profiling::Kind::HierarchyTrace
                             | profiling::Kind::HierarchyGather
+                            | profiling::Kind::LayeredColor
                             | profiling::Kind::SingleGeometry
                             | profiling::Kind::JointGeometry
                             | profiling::Kind::JointStage(_) => Err(GraphError::ProfilingSchedule),

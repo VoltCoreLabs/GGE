@@ -48,3 +48,41 @@ adoption, previous config readback and successful cold restart. No extra competi
 pipe fixture or new test scenarios are needed. Neither this lab nor the separate
 HUD fixture establishes GTA, physical GPU timings, real PreUI/HUD admission or
 production release readiness.
+
+## Explicit finite timing capture
+
+Add `--profile-active N` (canonical integer `1..32`, only legal with
+`--ipc-owned-exposure`) for one bounded common G01 marker capture. Omitting the
+option preserves the ordinary peer with no profiling queries or report.
+
+The capture opens on the first actual Auto candidate, so initial idle original
+frames cannot exhaust it before connection. It takes the first N **accepted
+active attempts**, including full/unavailable/invalid observations, not the
+first N valid timings. All in-window original and gate-refused attempts also
+occupy a unique row; the total cap is 64 attempts. It closes at the active or
+attempt cap (or when the owner stops). The sequence index is a local capture
+ordinal, not a runtime/frame identity. A refused candidate may reuse its next
+runtime frame ID; that ordinal cannot receive numeric data or accepted labels.
+
+The existing sealed GraphProfiler owns one four-slot common disjoint ring for
+histogram, resolve and preview. Producer and consumer calls remain outside the
+native query interval. The ledger admits numeric data only when the exact
+ring/frame receipt matches the independently accepted actual RuntimeOwner
+submission after its distinct native consumer. Accepted means authoritative
+owner commit; it is not proof that a remote IPC response was delivered. Full, skipped, unavailable,
+invalid and unaccepted receipts remain explicit with no invented ticks. A
+nonblocking oldest DONOTFLUSH poll follows actual owner return; no live query
+wait, staging readback or second disjoint ring. After closure further ordinary
+frames can drain pending receipts. At peer stop a finite cooperative 100ms
+DONOTFLUSH teardown budget marks any unresolved receipt unavailable; no native
+driver-call timeout is claimed. Native post-submission failure stops the owner.
+
+One bounded stdout report is emitted **after** the owner loop/transport stop,
+including exact raw aggregate brackets separately from the existing typed
+allowlist per-pass JSON. Aggregates are not sums and not extra fabricated
+passes. Local accepted frame/revision labels correlate rows without exporting
+opaque ring/session tokens. Runtime-read report remains `not_read` because it
+requires coherent actual protocol reads; the export does not assert game or
+physical benchmark authority. No arbitrary file, endpoint, IPC command, FPS,
+VRAM or GPU-completion claim. Existing test sequence verifies each numeric raw
+lane belongs to an actual accepted consumer and validates raw order/calibration.

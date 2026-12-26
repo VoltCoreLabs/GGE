@@ -1,9 +1,9 @@
-//! Strict v2 G09/G10 requests for the existing owned native planners.
+//! Strict v2 G06/G09/G10 requests for the existing owned native planners.
 //! Toggles select only consideration of explicit current owner controls;
 //! they never discover weather, lights, material/skin classes or strength.
 //! No native allocation/submission or capability acknowledgement here.
 use gge_presets::{Preset, owned_intent};
-use gge_shader_pack::{material, water};
+use gge_shader_pack::{ao, contact, material, water};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal<E> {
@@ -51,11 +51,25 @@ pub fn materials(
     planner.plan(enabled, frame, inputs).map_err(Refusal::Owner)
 }
 
+/// Only request the existing directional contact-shadow trace/resolve path.
+/// The actual owner supplies current geometry/light/mask proof and only its
+/// preceding successfully submitted frame. On Original or refusal the owner
+/// must invalidate retained history; no temporal authority is minted here.
+pub fn contact_shadows(
+    preset: &Preset,
+    frame: contact::Frame,
+    inputs: Option<contact::Inputs>,
+    preceding: Option<contact::Frame>,
+) -> Result<contact::Action, Refusal<ao::Refusal>> {
+    let enabled = owned_intent::contact_shadows_requested(preset).map_err(|_| Refusal::NotV2)?;
+    contact::select(enabled, frame, inputs, preceding).map_err(Refusal::Owner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gge_presets::BuiltinProfile;
-    use gge_shader_pack::{ao, weather_light as wl};
+    use gge_shader_pack::weather_light as wl;
     use std::num::NonZeroU64;
 
     #[test]
@@ -119,16 +133,28 @@ mod tests {
                 ambient: [0.2; 3],
             },
         };
-        for (master, water_enabled, material_enabled) in [
-            (false, true, true),
-            (true, false, false),
-            (true, true, false),
-            (true, false, true),
-            (true, true, true),
+        let cs = contact::Frame {
+            geometry: g,
+            settings: contact::Settings {
+                to_light: [0., 0.6, 0.8],
+                distance_m: 3.,
+                thickness_m: 0.16,
+                strength: 0.9,
+                quality: contact::Quality::Balanced,
+            },
+        };
+        for (master, water_enabled, material_enabled, contact_enabled) in [
+            (false, true, true, true),
+            (true, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+            (true, true, true, true),
         ] {
             json["master_enabled"] = serde_json::json!(master);
             json["effects"]["water_wetness"]["enabled"] = serde_json::json!(water_enabled);
             json["effects"]["materials"]["enabled"] = serde_json::json!(material_enabled);
+            json["effects"]["contact_shadows"]["enabled"] = serde_json::json!(contact_enabled);
             let preset = Preset::from_json(&serde_json::to_vec(&json).unwrap()).unwrap();
             let mut wp = water::Planner::default();
             let mut mp = material::Planner::default();
@@ -148,6 +174,21 @@ mod tests {
                     Ok(material::Action::Original)
                 }
             );
+            assert_eq!(
+                contact_shadows(&preset, cs, None, None),
+                if master && contact_enabled {
+                    Err(Refusal::Owner(ao::Refusal::MissingInputs))
+                } else {
+                    Ok(contact::Action::Original)
+                }
+            );
+            let mut zero_cs = cs;
+            zero_cs.settings.strength = f32::from_bits(1);
+            assert_eq!(
+                contact_shadows(&preset, zero_cs, None, Some(cs)),
+                Ok(contact::Action::Original)
+            );
+            assert_eq!(contact_shadows(&v1, cs, None, None), Err(Refusal::NotV2));
             let mut zero_w = w;
             let mut zero_m = m;
             let next = NonZeroU64::new(2).unwrap();

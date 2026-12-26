@@ -110,3 +110,13 @@ Fixed ray/refinement limits and native candidate counts are **not GPU timing**.
 Physical performance, visual temporal QA, actual render graph/state integration,
 real GTA Legacy confirmed light/mask/stage and full acceptance remain blocked
 on their prerequisites. No fabricated gameplay/FPS or released DXBC.
+
+The validated v2 master and `contact_shadows.enabled` flags only gate the
+existing owned directional contact-shadow path. Distance, thickness, strength,
+quality, current light/masks and valid previous native history remain explicit
+owner evidence, not preset-derived quantities. The existing typed 64B trace
+and resolve plans are unchanged. OFF/effective zero is Original and invalidates
+the owner's retained history; the checked graph still requires actual qualified
+resources, ordered native geometry/trace/resolve/composite and a successful
+submission before the next frame may use that predecessor. A toggle is not
+a game effect or application acknowledgement.

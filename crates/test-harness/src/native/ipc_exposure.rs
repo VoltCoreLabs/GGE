@@ -55,6 +55,22 @@ fn with_lab<T>(
 pub(super) fn run(options: Options) -> Result<(), String> {
     let console = ConsoleStop::install().map_err(|e| format!("owned exposure console: {e}"))?;
     with_lab(&options, |lab| {
+        if let Some(active) = options.profile_active {
+            // SAFETY: this standalone DeviceSession owns its one immediate
+            // context exclusively for the loop. No other disjoint ring or
+            // external open interval exists for the entire capture/owner.
+            unsafe {
+                lab.enable_profile(
+                    if options.warp {
+                        gge_ipc::diagnostics::Backend::Warp
+                    } else {
+                        gge_ipc::diagnostics::Backend::Hardware
+                    },
+                    active,
+                )
+            }
+            .map_err(|e| format!("owned exposure profile setup: {e:?}"))?;
+        }
         let (mut owner, handle) =
             RuntimeOwner::new().map_err(|e| format!("owned exposure runtime: {e}"))?;
         // Actual original consumer submission precedes advertising the pipe.
@@ -88,8 +104,14 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         let stopped = server
             .stop()
             .map_err(|e| format!("owned exposure stop: {e}"));
+        // Final finite diagnostic output is outside the actual render loop
+        // and after transport teardown, even when native rendering failed.
+        let report = lab
+            .write_profile(std::io::stdout().lock())
+            .map_err(|e| format!("owned exposure profile report: {e:?}"));
         result?;
         stopped?;
+        report?;
         println!(
             "GGE IPC owned exposure lab stopped: submitted_frames={} dispatches={} draws={} effects_applied=false",
             owner.submitted_frames(),

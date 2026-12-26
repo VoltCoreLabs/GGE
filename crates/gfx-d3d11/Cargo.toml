@@ -9,6 +9,7 @@ description = "Scoped D3D11 renderer helpers for an explicitly owned host"
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 gge-core = { path = "../core" }
 gge-profiler = { path = "../profiler" }
+gge-shader-pack = { path = "../shader-pack" }
 windows = { version = "=0.62.2", default-features = false, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -16,12 +17,14 @@ windows = { version = "=0.62.2", default-features = false, features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_Globalization",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dev-dependencies]
 gge-presets = { path = "../presets" }
-gge-shader-pack = { path = "../shader-pack" }
 serde_json = "=1.0.157"
 windows = { version = "=0.62.2", default-features = false, features = ["Win32_UI_WindowsAndMessaging", "Win32_Graphics_Direct3D_Fxc", "Win32_UI_HiDpi"] }

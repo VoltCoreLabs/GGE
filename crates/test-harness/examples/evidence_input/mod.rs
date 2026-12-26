@@ -14,9 +14,9 @@ use windows::{
         Foundation::{ERROR_HANDLE_EOF, HANDLE},
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ, FileStreamInfo, GetDriveTypeW, GetFileInformationByHandle,
-            GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FileIdInfo, FileStreamInfo, GetDriveTypeW, GetFileInformationByHandle,
+            GetFileInformationByHandleEx, GetFinalPathNameByHandleW, VOLUME_NAME_GUID,
         },
     },
     core::PCWSTR,
@@ -25,7 +25,7 @@ pub(crate) type R<T> = Result<T, Box<dyn std::error::Error>>;
 fn handle(f: &File) -> HANDLE {
     HANDLE(f.as_raw_handle())
 }
-fn exact_name(f: &File, path: &Path) -> R<()> {
+pub(crate) fn exact_name(f: &File, path: &Path) -> R<()> {
     let mut buffer = [0u16; 32768];
     // SAFETY: live file handle and bounded array, normalized DOS name.
     let len =
@@ -80,7 +80,7 @@ fn components(p: &Path) -> R<(PathBuf, Vec<String>)> {
     }
     Ok((PathBuf::from(&s[..3]), parts))
 }
-fn file_info(f: &File) -> R<BY_HANDLE_FILE_INFORMATION> {
+pub(crate) fn file_info(f: &File) -> R<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: live handle, initialized writable struct.
     unsafe {
@@ -89,7 +89,28 @@ fn file_info(f: &File) -> R<BY_HANDLE_FILE_INFORMATION> {
     }
     Ok(info)
 }
-fn streams(f: &File, expected: Option<u64>) -> R<()> {
+// Use the full native volume/file identity rather than a DOS drive-letter
+// spelling or the legacy truncated file index. No pathname is reopened.
+fn directory_id(file: &File) -> R<(u64, [u8; 16])> {
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: exact initialized FileIdInfo output structure and live pinned handle.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle(file),
+            FileIdInfo,
+            (&mut id as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )?;
+    }
+    if id.VolumeSerialNumber == 0
+        || id.FileId.Identifier == [0; 16]
+        || id.FileId.Identifier == [u8::MAX; 16]
+    {
+        return Err("unavailable native directory identity".into());
+    }
+    Ok((id.VolumeSerialNumber, id.FileId.Identifier))
+}
+pub(crate) fn streams(f: &File, expected: Option<u64>) -> R<()> {
     let mut bytes = [u64::MAX; 512];
     // SAFETY: initialized aligned bounded FileStreamInfo output, live handle.
     match unsafe {
@@ -149,6 +170,70 @@ pub(crate) struct Root {
 impl Root {
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+    pub(crate) fn same_volume(&self, info: &BY_HANDLE_FILE_INFORMATION) -> bool {
+        info.dwVolumeSerialNumber == self.volume
+    }
+    pub(crate) fn same_directory(&self, other: &Self) -> R<bool> {
+        Ok(
+            directory_id(self.guards.last().ok_or("missing native root pin")?)?
+                == directory_id(other.guards.last().ok_or("missing native root pin")?)?,
+        )
+    }
+    /// For an output operation, prove that the first DOS drive guard really
+    /// starts at a physical volume root. A SUBST-like mapping to a subdirectory
+    /// would otherwise conceal its earlier physical ancestors.
+    #[allow(
+        dead_code,
+        reason = "only the opt-in preview writer needs pre-create ancestry proof"
+    )]
+    fn require_physical_volume_root(&self) -> R<()> {
+        let first = self.guards.first().ok_or("missing native drive pin")?;
+        let mut buffer = [0u16; 128];
+        // FILE_NAME_NORMALIZED is zero; VOLUME_NAME_GUID selects the normalized
+        // physical GUID path rather than an alternate DOS spelling.
+        // SAFETY: live first directory handle and bounded writable UTF-16 buffer.
+        let n = unsafe { GetFinalPathNameByHandleW(handle(first), &mut buffer, VOLUME_NAME_GUID) }
+            as usize;
+        if n == 0 || n >= buffer.len() {
+            return Err("cannot prove native drive is a physical volume root".into());
+        }
+        let name = String::from_utf16(&buffer[..n])?;
+        let root = name.strip_suffix('\\').unwrap_or(&name);
+        let guid = root
+            .strip_prefix(r"\\?\Volume{")
+            .and_then(|v| v.strip_suffix('}'))
+            .ok_or("native drive mapping conceals physical volume ancestors")?;
+        if guid.len() != 36
+            || !guid.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+        {
+            return Err("native volume GUID root mismatch".into());
+        }
+        Ok(())
+    }
+    /// All original directory handles remain pinned. Compare the candidate
+    /// input ROOT against every output ancestor, including the output root,
+    /// even if the native volume has another DOS letter.
+    #[allow(
+        dead_code,
+        reason = "only the opt-in preview writer needs pre-create ancestry proof"
+    )]
+    pub(crate) fn contains_pinned_root(&self, input: &Self) -> R<bool> {
+        self.require_physical_volume_root()?;
+        input.require_physical_volume_root()?;
+        let wanted = directory_id(input.guards.last().ok_or("missing input root pin")?)?;
+        for guard in &self.guards {
+            if directory_id(guard)? == wanted {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub(crate) fn open(path: &Path) -> R<Self> {
         let (mut current, parts) = components(path)?;
@@ -223,7 +308,7 @@ impl Root {
         exact_name(&f, &path)?;
         let a = file_info(&f)?;
         let native_len = (u64::from(a.nFileSizeHigh) << 32) | u64::from(a.nFileSizeLow);
-        if a.nNumberOfLinks != 1 || a.dwVolumeSerialNumber != self.volume || native_len != m.len() {
+        if a.nNumberOfLinks != 1 || !self.same_volume(&a) || native_len != m.len() {
             return Err("capture file hard link/volume/identity mismatch".into());
         }
         streams(&f, Some(m.len()))?;

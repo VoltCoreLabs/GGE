@@ -41,6 +41,10 @@ windows = { version = "=0.62.2", default-features = false, features = ["Win32_Gr
 # default to test=false: all-targets Clippy checks their binaries but omits
 # cfg(test). Explicit registration makes the same strict gate check test code.
 [[example]]
+name = "cloud_capture_preview"
+test = true
+
+[[example]]
 name = "cloud_capture_verify"
 test = true
 

@@ -33,6 +33,8 @@ impl Kind {
             PassRecipe::AmbientOcclusionComposite(_) => key(2, 2),
             PassRecipe::ReflectionTrace(_) => key(5, 0),
             PassRecipe::ReflectionResolve(_) => key(5, 1),
+            // New spatial route is excluded from the old profile registration.
+            PassRecipe::ReflectionSpatial(_) => Self::Unattributed,
             PassRecipe::ReflectionComposite(_) => key(5, 2),
             PassRecipe::ContactTrace(_) => key(6, 0),
             PassRecipe::ContactResolve(_) => key(6, 1),

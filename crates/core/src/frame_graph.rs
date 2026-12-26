@@ -52,6 +52,8 @@ pub enum Domain {
     ReflectionMaterial,
     /// Internal HDR reflected radiance and current confidence, never scene color.
     ReflectionSignal,
+    /// Presentation-only spatially filtered current reflection; never temporal history.
+    ReflectionSpatialSignal,
     /// Discrete reflected hit texel XY, metric depth and validity.
     ReflectionHit,
     /// SSR history weight, prior receiver pixel XY and rejection reason.
@@ -192,6 +194,7 @@ impl Shape {
             self.domain,
             Domain::ReflectionMaterial
                 | Domain::ReflectionSignal
+                | Domain::ReflectionSpatialSignal
                 | Domain::ReflectionHit
                 | Domain::ReflectionDiagnostic
         )
@@ -633,7 +636,7 @@ pub fn compile(
                         | Storage::PreviousHistory { .. }
                         | Storage::NextHistory
                 ),
-                Domain::ReflectionDiagnostic => {
+                Domain::ReflectionDiagnostic | Domain::ReflectionSpatialSignal => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

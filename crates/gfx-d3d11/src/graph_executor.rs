@@ -179,6 +179,8 @@ pub enum PassRecipe<'a> {
     ReflectionTrace(ComputeRecipe<'a>),
     /// Cold/warm dual receiver+hit, paired history with fixed optional slots.
     ReflectionResolve(ComputeRecipe<'a>),
+    /// Same current resolved SSR/hit/geometry/material, roughness presentation only.
+    ReflectionSpatial(ComputeRecipe<'a>),
     /// Same explicit original base/material and actual resolved reflection only.
     ReflectionComposite(ComputeRecipe<'a>),
     /// Exact owned diffuse geometry: normal/motion/albedo MRT and final D32.
@@ -226,6 +228,7 @@ impl PassRecipe<'_> {
             | Self::AmbientOcclusionComposite(r)
             | Self::ReflectionTrace(r)
             | Self::ReflectionResolve(r)
+            | Self::ReflectionSpatial(r)
             | Self::ReflectionComposite(r)
             | Self::DiffuseGather(r)
             | Self::DiffuseResolve(r)
@@ -1100,17 +1103,20 @@ fn check_reflection_recipe(
             }
             (64, tail)
         }
-        PassRecipe::ReflectionComposite(_) => {
-            let [base, material, resolved, out] = p else {
+        PassRecipe::ReflectionSpatial(_) => {
+            let [resolved, hit, depth, normal, material, out] = p else {
                 return Err(error);
             };
-            if !read(base, Domain::SceneLinearRec709)
+            if !read(resolved, Domain::ReflectionSignal)
+                || !read(hit, Domain::ReflectionHit)
+                || !read(depth, Domain::DeviceDepthLess)
+                || !read(normal, Domain::WorldNormalAndValid)
                 || !read(material, Domain::ReflectionMaterial)
-                || !read(resolved, Domain::ReflectionSignal)
-                || !write(out, Domain::SceneLinearRec709)
-                || !input(base.id)
-                || !next(material.id)
-                || !next(resolved.id)
+                || !write(out, Domain::ReflectionSpatialSignal)
+                || ![resolved, hit, depth, normal, material]
+                    .iter()
+                    .all(|p| next(p.id))
+                || !scratch(out.id)
             {
                 return Err(error);
             }
@@ -1118,9 +1124,66 @@ fn check_reflection_recipe(
             if !matches!(
                 registered_for(resolve.id()),
                 Some(PassRecipe::ReflectionResolve(_))
-            ) {
+            ) || !resolve.ports().get(1..5).is_some_and(|ports| {
+                ports
+                    .iter()
+                    .map(|p| p.id)
+                    .eq([hit.id, depth.id, normal.id, material.id])
+            }) {
                 return Err(error);
             }
+            let consumers = plan
+                .passes()
+                .iter()
+                .filter(|consumer| {
+                    matches!(
+                        registered_for(consumer.id()),
+                        Some(PassRecipe::ReflectionComposite(_))
+                    ) && consumer
+                        .ports()
+                        .get(2)
+                        .is_some_and(|p| p.role == PortRole::Read && p.id == out.id)
+                })
+                .count();
+            if consumers != 1 {
+                return Err(error);
+            }
+            (0, 0)
+        }
+        PassRecipe::ReflectionComposite(_) => {
+            let [base, material, resolved, out] = p else {
+                return Err(error);
+            };
+            if !read(base, Domain::SceneLinearRec709)
+                || !read(material, Domain::ReflectionMaterial)
+                || !write(out, Domain::SceneLinearRec709)
+                || !input(base.id)
+                || !next(material.id)
+            {
+                return Err(error);
+            }
+            let producer = writer(resolved.id).ok_or(error)?;
+            let resolve = match registered_for(producer.id()) {
+                Some(PassRecipe::ReflectionResolve(_))
+                    if read(resolved, Domain::ReflectionSignal) && next(resolved.id) =>
+                {
+                    producer
+                }
+                Some(PassRecipe::ReflectionSpatial(_))
+                    if read(resolved, Domain::ReflectionSpatialSignal) && scratch(resolved.id) =>
+                {
+                    let source = producer.ports().first().ok_or(error)?;
+                    let resolve = writer(source.id).ok_or(error)?;
+                    if !matches!(
+                        registered_for(resolve.id()),
+                        Some(PassRecipe::ReflectionResolve(_))
+                    ) {
+                        return Err(error);
+                    }
+                    resolve
+                }
+                _ => return Err(error),
+            };
             let rp = resolve.ports();
             if rp.get(4).map(|x| x.id) != Some(material.id) {
                 return Err(error);
@@ -1260,6 +1323,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::AmbientOcclusionComposite(_)
                         | PassRecipe::ReflectionTrace(_)
                         | PassRecipe::ReflectionResolve(_)
+                        | PassRecipe::ReflectionSpatial(_)
                         | PassRecipe::ReflectionComposite(_)
                         | PassRecipe::DiffuseGather(_)
                         | PassRecipe::DiffuseResolve(_)
@@ -1456,6 +1520,7 @@ impl<'a> GraphExecutor<'a> {
                     }
                     PassRecipe::ReflectionTrace(r)
                     | PassRecipe::ReflectionResolve(r)
+                    | PassRecipe::ReflectionSpatial(r)
                     | PassRecipe::ReflectionComposite(r) => {
                         let (groups, null_read_tail) = check_reflection_recipe(
                             &device,
@@ -1731,6 +1796,8 @@ impl<'a> GraphExecutor<'a> {
             recipes: checked,
             profile_keys: recipes
                 .iter()
+                // The old closed SSR marker schedule does not include this filter.
+                .filter(|r| !matches!(r, PassRecipe::ReflectionSpatial(_)))
                 .map(|r| {
                     let (plan, pass) = r.key();
                     (plan, pass, profiling::Kind::for_recipe(*r))

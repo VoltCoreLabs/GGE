@@ -8,6 +8,8 @@ mod intent;
 mod native_profile_support;
 #[path = "owned_intent_support/mod.rs"]
 mod owned_intent_support;
+#[path = "ssr_checked_graph/spatial.rs"]
+mod spatial;
 use gge_core::{execution_plan::*, frame_graph::*};
 use gge_gfx_d3d11::{graph_executor::*, resources::*};
 use std::num::NonZeroU64;
@@ -357,7 +359,16 @@ fn compute(
     let expanded = source.replacen(inc, COMMON, 1);
     assert!(!expanded.contains("#include"));
     let bytes = compile_native(&expanded, entry, s!("cs_5_0"));
-    let (r, desc) = reflection(&bytes);
+    compute_bytes(device, &bytes, reads, writes, cb_size)
+}
+fn compute_bytes(
+    device: &ID3D11Device,
+    bytes: &[u8],
+    reads: &[&str],
+    writes: &[&str],
+    cb_size: Option<u32>,
+) -> ID3D11ComputeShader {
+    let (r, desc) = reflection(bytes);
     assert_eq!(
         (desc.Version, desc.ConstantBuffers, desc.BoundResources),
         (
@@ -421,7 +432,7 @@ fn compute(
     let mut cs = None;
     unsafe {
         device
-            .CreateComputeShader(&bytes, None::<&ID3D11ClassLinkage>, Some(&mut cs))
+            .CreateComputeShader(bytes, None::<&ID3D11ClassLinkage>, Some(&mut cs))
             .unwrap();
     }
     cs.unwrap()
@@ -931,6 +942,24 @@ fn check_frame_steps(
     prior: Option<&Observed>,
     steps: u32,
 ) -> Observed {
+    check_frame_steps_spatial(d, c, a, ts, cur, variant, base, prior, steps, None)
+}
+#[allow(
+    clippy::too_many_arguments,
+    reason = "same independent SSR oracle plus optional verified spatial presentation"
+)]
+fn check_frame_steps_spatial(
+    d: &ID3D11Device,
+    c: &ID3D11DeviceContext,
+    a: &OwnedResources,
+    ts: [Ticket; 14],
+    cur: usize,
+    variant: u32,
+    base: &[[f32; 4]],
+    prior: Option<&Observed>,
+    steps: u32,
+    spatial: Option<&[[f32; 4]]>,
+) -> Observed {
     let depth = read_floats(d, c, texture(a, ts[cur]), 1);
     let normal = four(d, c, texture(a, ts[2 + cur]));
     let material = four(d, c, texture(a, ts[4 + cur]));
@@ -1054,7 +1083,8 @@ fn check_frame_steps(
             if k == 3 {
                 f64::from(base[i][k])
             } else {
-                f64::from(base[i][k]) * (1. - amount) + want[k] * amount
+                f64::from(base[i][k]) * (1. - amount)
+                    + spatial.map_or(want[k], |f| f64::from(f[i][k])) * amount
             }
         });
         close(output[i], out, 4e-5);
@@ -1403,5 +1433,10 @@ fn run_ssr_profile(profiled: bool, intent_only: bool) {
     if let Some(p) = profile.as_mut() {
         assert_eq!(p.pending(), 0);
         p.finish();
+    }
+    if !profiled {
+        drop(profile);
+        drop(graph);
+        spatial::run(&d, &c, &base, &recipes);
     }
 }

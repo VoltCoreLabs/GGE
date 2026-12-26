@@ -60,7 +60,57 @@ jobs:
         run: ./tests/fixtures/qa/verify-frametime-oracles.ps1
       - name: Build Windows x64 release workspace tools
         if: runner.os == 'Windows'
-        run: cargo build --locked --release --workspace --exclude gge-manager --exclude gge-setup --target x86_64-pc-windows-msvc
+        shell: pwsh
+        run: |
+          cargo build --locked --release --workspace --exclude gge-manager --exclude gge-setup --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Windows release workspace tools build failed.' }
+          cargo build --locked --release -p gge-test-harness --example owned_material_lighting --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Owned G10 release example build failed.' }
+          . ./scripts/native-sdk-tools.ps1
+          $fxc = Get-GgeSdkTool 'fxc.exe'
+          if ($env:GGE_FXC -ine $fxc.FullName) { throw 'Owned G10 must use the exact SDK FXC already selected in CI.' }
+          $release = (Get-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release').FullName
+          $packer = (Get-Item -LiteralPath (Join-Path $release 'gge-shader-pack.exe')).FullName
+          $owner = (Get-Item -LiteralPath (Join-Path $release 'examples/owned_material_lighting.exe')).FullName
+          $bundle = Join-Path $env:RUNNER_TEMP ("gge-owned-g10-" + [Guid]::NewGuid().ToString('N'))
+          & $packer build-material-owned-lab --fxc $fxc.FullName --shaders shaders/material --out $bundle
+          if ($LASTEXITCODE -ne 0) { throw 'Exact offline material bundle build failed.' }
+          & $packer verify-material-owned-lab --bundle $bundle
+          if ($LASTEXITCODE -ne 0) { throw 'Exact offline material bundle verification failed.' }
+          $shaderSha = (Get-FileHash -LiteralPath (Join-Path $bundle 'material_lighting_cs.dxbc') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $preset = Get-Content -Raw -LiteralPath 'crates/presets/builtin/natural.json' | ConvertFrom-Json
+          $sourceSha = $null
+          foreach ($enabled in @($true, $false)) {
+            $preset.master_enabled = $enabled
+            $preset.effects.materials.enabled = $enabled
+            $json = ConvertTo-Json -InputObject $preset -Depth 20 -Compress
+            $ownerArgs = @('--warp', '--preset-json', $json, '--inspect')
+            if ($enabled) { $ownerArgs += @('--material-bundle', $bundle) }
+            $lines = @(& $owner @ownerArgs)
+            if ($LASTEXITCODE -ne 0 -or $lines.Count -ne 2) { throw 'Owned G10 CLI failed or omitted its exact native receipts.' }
+            $lines | Write-Output
+            if ($lines[0] -cnotmatch '^GGE_OWNED_MATERIAL_INSPECT,source_sha256=(?<source>[0-9a-f]{64}),consumer_sha256=(?<consumer>[0-9a-f]{64}),width=7,height=3,dielectric=(?<dielectric>[0-9]+),metal=(?<metal>[0-9]+),skin=(?<skin>[0-9]+),raw_rgba32f_le=(?<raw>[0-9a-f]{672})$') {
+              throw 'Invalid actual material raw-pixel receipt.'
+            }
+            $rawSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Convert]::FromHexString($Matches.raw))).ToLowerInvariant()
+            if ($rawSha -cne $Matches.consumer) { throw 'Actual native consumer raw bytes differ from receipt SHA256.' }
+            if ($enabled) {
+              $sourceSha = $Matches.source
+              $counts = @([int]$Matches.dielectric, [int]$Matches.metal, [int]$Matches.skin)
+              if (($counts | Measure-Object -Minimum).Minimum -le 0 -or ($counts | Measure-Object -Sum).Sum -gt 21 -or $Matches.consumer -ceq $sourceSha) {
+                throw 'Missing actual G10 active class responses.'
+              }
+              $expected = "route=material dispatches=1 draw=0 shader_sha256=$shaderSha"
+            } else {
+              if ($Matches.source -cne $sourceSha -or $Matches.consumer -cne $sourceSha -or $Matches.dielectric -cne '0' -or $Matches.metal -cne '0' -or $Matches.skin -cne '0') {
+                throw 'OFF did not preserve the exact same original without material responses.'
+              }
+              $expected = 'route=original dispatches=0 draw=0 shader_sha256=none'
+            }
+            if ($lines[1] -cnotmatch ('^GGE_OWNED_MATERIAL_OK driver=warp adapter_vendor=[0-9]+ adapter_device=[0-9]+ adapter_subsys=[0-9]+ adapter_revision=[0-9]+ feature_level=0xb000 software=true ' + [regex]::Escape($expected) + ' diagnostic_readback=true scope=owned_synthetic_not_game effects_applied=false$')) {
+              throw 'Invalid actual G10 owned submission receipt.'
+            }
+          }
       - name: Build native x64 Manager with the locked workspace
         shell: pwsh
         run: ./scripts/build-native-manager.ps1

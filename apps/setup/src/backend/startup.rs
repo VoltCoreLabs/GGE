@@ -67,7 +67,15 @@ impl StartupFailure {
         self.error
     }
     pub const fn code(self) -> &'static str {
-        match self.error {
+        self.error.diagnostic_code()
+    }
+}
+
+impl Error {
+    /// A fixed diagnostic token for the exact observed error, without a path,
+    /// payload, native error text or new authority.
+    pub const fn diagnostic_code(self) -> &'static str {
+        match self {
             Error::InvalidPath => "invalid_path",
             Error::NotLocal => "not_local",
             Error::LinkOrAlias => "link_or_alias",

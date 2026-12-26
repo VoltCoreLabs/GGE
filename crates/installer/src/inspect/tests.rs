@@ -251,6 +251,7 @@ fn selected_real_file_refusals_never_modify_foreign_or_package_data() {
         assert!(r.refused() && r.fixture_plan().is_none());
         assert!(r.blockers.contains(&why), "{why:?}: {r:?}");
         assert_unchanged(root, &before);
+        r
     };
     put(
         &g,
@@ -269,16 +270,128 @@ fn selected_real_file_refusals_never_modify_foreign_or_package_data() {
         ENHANCED_EXE,
         &fixture_pe(ENHANCED_EXE, "Enhanced Fixture", [1, 2, 3, 4]),
     );
-    verify(Blocker::EnhancedUnsupported);
+    assert_eq!(
+        verify(Blocker::EnhancedUnsupported)
+            .graphics_conflicts()
+            .state,
+        ConflictState::Unknown
+    );
     fs::remove_file(g.join(ENHANCED_EXE)).unwrap();
     fs::remove_file(g.join(EXPECTED[0])).unwrap();
-    verify(Blocker::ExpectedFileMissing);
+    assert_eq!(
+        verify(Blocker::ExpectedFileMissing)
+            .graphics_conflicts()
+            .state,
+        ConflictState::Unknown
+    );
     put(&g, EXPECTED[0], b"synthetic data presence");
-    put(&g, "dxgi.dll", b"foreign proxy");
-    verify(Blocker::ForeignGraphicsMarker);
-    fs::remove_file(g.join("dxgi.dll")).unwrap();
+    // Selected production observation uses exactly the same fixed-name
+    // catalogue, but never claims game compatibility/transaction authority.
+    let clean_before = inventory(root);
+    let clean_report = preflight_selected(&c, None);
+    assert!(clean_report.refused());
+    let clean = clean_report.graphics_conflicts();
+    assert_eq!(clean.state, ConflictState::NoKnownMarkersObserved);
+    assert_eq!(
+        clean.counts,
+        ConflictCounts {
+            present: 0,
+            missing: 11,
+            unknown: 0
+        }
+    );
+    assert!(clean.legacy_shape_complete);
+    assert_unchanged(root, &clean_before);
+    for (name, bytes) in [
+        ("dxgi.dll", b"foreign proxy".as_slice()),
+        ("enblocal.ini", b"foreign name"),
+        ("ScriptHookV.dll", b"other loader"),
+    ] {
+        put(&g, name, bytes);
+    }
+    fs::create_dir(g.join("reshade-shaders")).unwrap();
+    let marked = verify(Blocker::ForeignGraphicsMarker).graphics_conflicts();
+    assert_eq!(marked.state, ConflictState::MarkersObserved);
+    assert_eq!(
+        marked.counts,
+        ConflictCounts {
+            present: 4,
+            missing: 7,
+            unknown: 0
+        }
+    );
+    assert!(
+        marked
+            .groups
+            .iter()
+            .all(|group| group.counts.present == 1 && group.counts.unknown == 0)
+    );
+    for name in ["dxgi.dll", "enblocal.ini", "ScriptHookV.dll"] {
+        fs::remove_file(g.join(name)).unwrap();
+    }
+    fs::remove_dir(g.join("reshade-shaders")).unwrap();
+    // The exact case alias, actual empty file and actual locked file are
+    // all unknown evidence, not absent or positive vendor attribution.
+    put(&g, "DXGI.dll", b"case alias marker");
+    put(&g, "ReShade.ini", b"");
+    put(&g, "enbseries.ini", b"locked fixture");
+    let before = inventory(root);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(g.join("enbseries.ini"))
+        .unwrap();
+    let r = fixture_preflight(&c, &pack, MIN_FREE_RESERVE);
+    for blocker in [
+        Blocker::ForeignGraphicsMarker,
+        Blocker::UnsafePath,
+        Blocker::InvalidFile,
+        Blocker::Locked,
+    ] {
+        assert!(r.blockers.contains(&blocker));
+    }
+    let uncertain = r.graphics_conflicts();
+    assert_eq!(uncertain.state, ConflictState::Unknown);
+    assert_eq!(
+        uncertain.counts,
+        ConflictCounts {
+            present: 0,
+            missing: 8,
+            unknown: 3
+        }
+    );
+    for (name, state) in [
+        ("dxgi.dll", ObservedState::LinkOrAlias),
+        ("ReShade.ini", ObservedState::Invalid),
+        ("enbseries.ini", ObservedState::Locked),
+    ] {
+        assert_eq!(
+            uncertain
+                .rows
+                .iter()
+                .find(|row| row.fixed_name == name)
+                .unwrap()
+                .state,
+            state
+        );
+    }
+    drop(lock);
+    assert_unchanged(root, &before);
+    for name in ["DXGI.dll", "ReShade.ini", "enbseries.ini"] {
+        fs::remove_file(g.join(name)).unwrap();
+    }
     put(&g, "gge/foreign.bin", b"unowned sibling");
-    verify(Blocker::TargetCollision);
+    let unowned = verify(Blocker::TargetCollision).graphics_conflicts();
+    assert_eq!(unowned.state, ConflictState::Unknown);
+    assert_eq!(unowned.gge_namespace, ObservedState::Present);
+    assert_eq!(
+        unowned.counts,
+        ConflictCounts {
+            present: 0,
+            missing: 11,
+            unknown: 0
+        }
+    );
     fs::remove_dir_all(g.join("gge")).unwrap();
     // Case alias on a real ordinary case-insensitive directory is a refusal.
     fs::rename(g.join(LEGACY_EXE), g.join("rename-temp.exe")).unwrap();
@@ -351,6 +464,22 @@ fn selected_real_file_refusals_never_modify_foreign_or_package_data() {
     let r = fixture_preflight(&c, &pack, MIN_FREE_RESERVE);
     assert!(r.blockers.contains(&Blocker::RootUnavailable));
     assert!(r.fixture_plan().is_none());
+    let replaced = r.graphics_conflicts();
+    assert_eq!(replaced.state, ConflictState::Unknown);
+    assert_eq!(
+        replaced.counts,
+        ConflictCounts {
+            present: 0,
+            missing: 0,
+            unknown: 11
+        }
+    );
+    assert!(
+        replaced
+            .rows
+            .iter()
+            .all(|row| row.state == ObservedState::Unavailable)
+    );
     assert_unchanged(root, &before);
 }
 

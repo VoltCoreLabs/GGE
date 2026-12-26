@@ -158,7 +158,7 @@ jobs:
           $built = Get-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release/gge-manager.exe'
           $installed = Get-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VoltCoreLabs.GGE.NativeSetup/Manager/gge-manager.exe')
           if ($installed.Length -ne $built.Length -or (Get-FileHash -LiteralPath $installed.FullName -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $built.FullName -Algorithm SHA256).Hash) { throw 'Installed Manager differs from built artifact.' }
-          ./apps/manager/tests/native-smoke.ps1 -Exe $installed.FullName -ExerciseLanguage
+          ./apps/manager/tests/native-smoke.ps1 -Exe $installed.FullName -ExerciseLanguage -ExerciseConflicts
       - name: Verify installed native Manager UI and owned lab frame acknowledgement
         shell: pwsh
         timeout-minutes: 3

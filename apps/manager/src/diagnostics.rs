@@ -1,9 +1,14 @@
 //! Native read-only discovery UI state and bounded presentation of the existing
 //! installer inspection results. Selection is explicit; nothing grants authority.
 use gge_installer::discovery::{Candidate, CandidateSource, ScanIssue, ScanReport};
-use gge_installer::inspect::{Blocker, EditionHint, Inspection, ObservedState, PackageStatus};
+use gge_installer::inspect::{
+    Blocker, ConflictCategory, ConflictCounts, ConflictGroup, ConflictRow, ConflictState,
+    EditionHint, GraphicsConflicts, Inspection, ObservedState, PackageStatus,
+};
 use gge_installer::native::{NativeError, ProcessState};
 use std::sync::Arc;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiagnosticTicket(u64);
 #[derive(Default)]
 pub(crate) struct Diagnostics {
     candidates: Vec<Arc<Candidate>>,
@@ -16,19 +21,30 @@ pub(crate) struct Diagnostics {
     failed: bool,
 }
 impl Diagnostics {
-    pub(crate) fn start(&mut self) -> bool {
+    pub(crate) fn start(&mut self) -> Option<DiagnosticTicket> {
         if self.busy {
-            return false;
+            return None;
         }
-        self.sequence = self.sequence.saturating_add(1);
+        self.sequence = self.sequence.checked_add(1)?;
         self.busy = true;
         self.failed = false;
-        true
+        // Never keep previous inspection rows actionable or visible during
+        // a recheck, discovery, or explicit folder chooser (even if canceled).
+        self.inspection = None;
+        Some(DiagnosticTicket(self.sequence))
     }
-    pub(crate) fn cancel(&mut self) {
-        self.busy = false;
+    fn current(&self, ticket: DiagnosticTicket) -> bool {
+        self.busy && self.sequence == ticket.0
     }
-    pub(crate) fn accept_scan(&mut self, report: ScanReport) {
+    pub(crate) fn cancel(&mut self, ticket: DiagnosticTicket) {
+        if self.current(ticket) {
+            self.busy = false;
+        }
+    }
+    pub(crate) fn accept_scan(&mut self, ticket: DiagnosticTicket, report: ScanReport) {
+        if !self.current(ticket) {
+            return;
+        }
         self.issues = report.issues().to_vec();
         self.candidates = report.into_candidates().into_iter().map(Arc::new).collect();
         self.selected = None;
@@ -36,7 +52,14 @@ impl Diagnostics {
         self.busy = false;
         self.scanned = true;
     }
-    pub(crate) fn accept_manual(&mut self, result: Result<Candidate, NativeError>) {
+    pub(crate) fn accept_manual(
+        &mut self,
+        ticket: DiagnosticTicket,
+        result: Result<Candidate, NativeError>,
+    ) {
+        if !self.current(ticket) {
+            return;
+        }
         self.busy = false;
         self.selected = None;
         self.inspection = None;
@@ -54,8 +77,27 @@ impl Diagnostics {
             Err(_) => self.failed = true,
         }
     }
-    pub(crate) fn accept_inspection(&mut self, index: usize, inspection: Inspection) {
+    pub(crate) fn accept_inspection(
+        &mut self,
+        ticket: DiagnosticTicket,
+        index: usize,
+        expected: &Arc<Candidate>,
+        inspection: Inspection,
+    ) {
+        if !self.current(ticket) {
+            return;
+        }
         self.busy = false;
+        if !self
+            .candidates
+            .get(index)
+            .is_some_and(|candidate| Arc::ptr_eq(candidate, expected))
+        {
+            self.selected = None;
+            self.inspection = None;
+            self.failed = true;
+            return;
+        }
         self.selected = Some(index);
         self.inspection = Some(inspection);
     }
@@ -187,6 +229,96 @@ fn blocker(value: Blocker, en: bool) -> &'static str {
         }
     }
 }
+pub(crate) fn conflict_state(report: &GraphicsConflicts, en: bool) -> &'static str {
+    match report.state {
+        ConflictState::NoKnownMarkersObserved => l(
+            en,
+            "Известные имена не обнаружены. Это не проверка совместимости и не полный список модов.",
+            "No known marker names observed. This is not compatibility clearance or a complete mod inventory.",
+        ),
+        ConflictState::MarkersObserved => l(
+            en,
+            "Известные имена обнаружены: возможный конфликт. Не подтверждает мод или его загрузку.",
+            "Known marker names observed: possible conflict. No vendor or loaded-mod proof.",
+        ),
+        ConflictState::Unknown => l(
+            en,
+            "Неизвестно: неполная или неоднозначная проверка, либо владение gge не доказано. Установка недоступна.",
+            "Unknown: incomplete or ambiguous check, or gge ownership unproven. Installation unavailable.",
+        ),
+    }
+}
+fn conflict_category(category: ConflictCategory, en: bool) -> &'static str {
+    match category {
+        ConflictCategory::GraphicsProxy => l(
+            en,
+            "Имена графических прокси (не определяют мод)",
+            "Graphics proxy names (not mod identity)",
+        ),
+        ConflictCategory::ReShadeNameHint => l(
+            en,
+            "Имена, характерные для ReShade (подсказки)",
+            "ReShade-related names (hints)",
+        ),
+        ConflictCategory::EnbNameHint => l(
+            en,
+            "Имена, характерные для ENB (подсказки)",
+            "ENB-related names (hints)",
+        ),
+        ConflictCategory::OtherLoaderNameHint => l(
+            en,
+            "Другие имена загрузчиков (подсказки)",
+            "Other loader names (hints)",
+        ),
+    }
+}
+pub(crate) fn conflict_counts(counts: ConflictCounts, en: bool) -> String {
+    format!(
+        "{}: {} · {}: {} · {}: {}",
+        l(en, "Обнаружено", "Observed"),
+        counts.present,
+        l(en, "Отсутствует", "Absent"),
+        counts.missing,
+        l(en, "Неизвестно", "Unknown"),
+        counts.unknown
+    )
+}
+pub(crate) fn conflict_group(group: ConflictGroup, en: bool) -> String {
+    format!(
+        "{} · {}",
+        conflict_category(group.category, en),
+        conflict_counts(group.counts, en)
+    )
+}
+pub(crate) fn conflict_row(row: ConflictRow, en: bool) -> String {
+    format!("{} · {}", row.fixed_name, observed(row.state, en))
+}
+pub(crate) fn conflict_namespace(report: &GraphicsConflicts, en: bool) -> String {
+    format!(
+        "gge · {} · {}",
+        observed(report.gge_namespace, en),
+        l(
+            en,
+            "Наличие не подтверждает владение GGE; ничего не удаляется.",
+            "Presence does not prove GGE ownership; nothing is removed."
+        )
+    )
+}
+pub(crate) fn conflict_scope(report: &GraphicsConflicts, en: bool) -> &'static str {
+    if report.legacy_shape_complete {
+        l(
+            en,
+            "Наблюдаемая форма Legacy; сборка и совместимость не подтверждены.",
+            "Observed Legacy-shaped root; build and compatibility unverified.",
+        )
+    } else {
+        l(
+            en,
+            "Выбранная папка не прошла полную проверку формы Legacy.",
+            "Selected root has not passed the complete Legacy-shape check.",
+        )
+    }
+}
 pub(crate) fn report_lines(report: &Inspection, en: bool) -> Vec<String> {
     let unknown = l(en, "Недоступно", "Unavailable");
     let edition = match report.edition_hint {
@@ -262,7 +394,6 @@ pub(crate) fn report_lines(report: &Inspection, en: bool) -> Vec<String> {
         report
             .files
             .iter()
-            .chain(&report.mod_markers)
             .map(|f| format!("{} · {}", f.fixed_name, observed(f.state, en))),
     );
     rows.extend(

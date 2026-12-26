@@ -82,6 +82,12 @@ It verifies native PE product identity, same launched PID and HWND, a single
 GPUI workspace, exact version/disconnected/empty local store status and disabled
 game installation, then actual native language Invoke RU→EN→RU. It does not
 read, initialize or write local presets, and closes only its own launched child.
+The same hosted gate also exercises the explicit `-ExerciseConflicts` option:
+a fresh inert fixture folder, same owned native folder dialog, exact grouped
+Unknown report and every fixed marker row, changed Recheck observation and
+actual canceled chooser retirement. It never searches for a game or changes
+a selected source; the script alone creates and removes its private marker
+files, after verifying inventory and hashes. Failure preserves the fixture.
 
 The separate required hosted-Windows native live smoke starts the exact built
 WARP harness, observes readiness, invokes native Connect, proves initial epoch
@@ -118,3 +124,21 @@ regression remain unverified.
 ссылки, псевдонимы, ADS и коллизии отклоняются. Не создаёт каталоги. После сбоя
 записи возможен неполный новый файл, который не удаляется автоматически.
 Отдельный подлинный GPU-отчёт ещё не подключён к интерфейсу. Не доказательство GTA.
+
+### Read-only graphics conflict hints
+
+Select a folder/candidate with the existing native discovery controls. The
+separate accessible **Graphics mod conflicts (read only)** panel reuses those
+exact current P03.1 observations: 11 fixed-name rows, grouped proxy, ENB,
+ReShade and other loader naming hints, explicit absent/unknown counts, and the
+unproven `gge` namespace. Recheck conflicts is enabled only on the selected
+candidate and reopens its previously pinned identity through the same bounded
+inspection worker. While another selection/query is outstanding, old rows are
+retired, and only the exact current operation ticket and candidate may publish
+the replacement. No compatibility/active-mod/vendor attribution, installation
+or remediation is authorized; the game Install action remains disabled.
+RU/EN labels are native accessible controls. Actual hosted UIA execution of
+this new panel is still pending; existing native installer fixtures exercise
+the real selected-root markers, aliases, locks, unknown namespace and absence
+without modifying observed inputs. No GTA installation is needed for these
+owned fixtures, nor do they establish actual game behavior.

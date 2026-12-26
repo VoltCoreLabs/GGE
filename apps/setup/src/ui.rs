@@ -1,6 +1,8 @@
 //! Native GPUI Setup. Background blocking work owns its native handles; the UI
 //! offers only explicit typed actions and never treats request initiation as success.
-use crate::backend::{Action, Error, Session, Status, Token};
+use crate::backend::{Action, Error, Session, Status, Token, UpdateReadiness};
+mod maintenance;
+mod update_readiness;
 use gpui::{
     A11ySubtreeBuilder, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId, Pixels,
 };
@@ -8,6 +10,7 @@ use gpui::{
     AccessibleAction, App, Bounds, Context, FocusHandle, KeyBinding, Role, SharedString, Window,
     WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
+use maintenance::{Failure, MaintenanceGuidance};
 use std::io::Write as _;
 struct Semantic<E> {
     element: E,
@@ -109,7 +112,7 @@ impl<T: Eq> ViewBinding<T> {
 struct Setup {
     session: Option<Session>,
     status: Option<Status>,
-    error: Option<Error>,
+    error: Option<Failure>,
     notice: Option<Notice>,
     confirmation: Option<Pending<Token>>,
     generation: u64,
@@ -255,7 +258,7 @@ impl Setup {
                         failure.stage().code(),
                         failure.code()
                     );
-                    Err(failure.error())
+                    Err(failure)
                 }
             }
         });
@@ -280,7 +283,7 @@ impl Setup {
                     Err(error) => {
                         this.session = None;
                         this.status = None;
-                        this.error = Some(error);
+                        this.error = Some(Failure::Inspection(error));
                     }
                 }
                 cx.notify();
@@ -335,7 +338,7 @@ impl Setup {
             return;
         };
         if !pending.matches(&status.token, status.allows(pending.action)) {
-            self.error = Some(Error::Conflict);
+            self.error = Some(Failure::Confirmation);
             self.status = None;
             return;
         }
@@ -362,7 +365,7 @@ impl Setup {
                     }
                     Err(error) => {
                         this.status = None;
-                        this.error = Some(error);
+                        this.error = Some(Failure::Action(action, error));
                     }
                 }
                 cx.notify();
@@ -398,7 +401,7 @@ impl Setup {
                 match result {
                     Ok(()) => this.notice = Some(Notice::Launched),
                     Err(error) => {
-                        this.error = Some(error);
+                        this.error = Some(Failure::Launch(error));
                         this.status = None;
                     }
                 }
@@ -411,7 +414,8 @@ impl Setup {
         match error{
             Error::Locked=>self.text("Файл или установщик занят. Закройте менеджер и обновите состояние.","A file or Setup is in use. Close the Manager and refresh."),
             Error::Modified|Error::LinkOrAlias|Error::NonRegular=>self.text("Обнаружены чужие, изменённые или связанные файлы. Изменения не разрешены.","Foreign, modified or linked files detected. Changes are refused."),
-            Error::Incomplete|Error::Interrupted=>self.text("Операция прервана: собственные файлы могли быть частично изменены. Журнал и сохранённые копии оставлены для проверки; дальнейшие изменения блокированы. Не повторяйте операцию автоматически.","Operation interrupted: owned files may be partially changed. Journal and any private retained backups are preserved for inspection; further writes are blocked. Do not retry automatically."),
+            Error::Incomplete=>self.text("Незавершённое или неподтверждённое служебное состояние. Изменения заблокированы.","Incomplete or unverified maintenance state. Writes are blocked."),
+            Error::Interrupted=>self.text("Операция прервана: собственные файлы могли быть частично изменены. Журнал и сохранённые копии оставлены для проверки; дальнейшие изменения блокированы. Не повторяйте операцию автоматически.","Operation interrupted: owned files may be partially changed. Journal and any private retained backups are preserved for inspection; further writes are blocked. Do not retry automatically."),
             Error::Legacy=>self.text("Обнаружена прежняя установка. Удалите её штатным способом самостоятельно.","A known legacy installation was detected. Use its own uninstaller first."),
             Error::Conflict=>self.text("Владение или ревизия изменились. Обновите состояние.","Ownership or revision changed. Refresh."),
             Error::Limit=>self.text("Недостаточно места или достигнут безопасный предел.","Insufficient space or a safe limit was reached."),
@@ -426,7 +430,7 @@ impl Setup {
             return self.text("Проверяем или выполняем операцию…", "Checking or working…");
         }
         if let Some(error) = self.error {
-            return self.error_text(error);
+            return self.error_text(error.error());
         }
         let Some(status) = self.status.as_ref() else {
             return self.text("Состояние недоступно", "Status unavailable");
@@ -439,8 +443,10 @@ impl Setup {
         }
         if status.installed_version.is_some() {
             self.text("Менеджер установлен", "Manager installed")
-        } else {
+        } else if status.can_install {
             self.text("Готов к установке", "Ready to install")
+        } else {
+            self.text("Установка недоступна", "Installation unavailable")
         }
     }
     fn notice_text(&self) -> &'static str {
@@ -473,6 +479,12 @@ impl Setup {
     }
 }
 impl Setup {
+    fn maintenance_guidance(&self) -> Option<MaintenanceGuidance> {
+        if self.busy {
+            return None;
+        }
+        MaintenanceGuidance::current(self.error, self.status.as_ref())
+    }
     fn game_package_line(&self) -> Option<String> {
         use crate::game_bundle::GamePackage;
         match crate::game_bundle::compiled() {
@@ -542,6 +554,15 @@ impl Render for Setup {
                         .when_some(s.package_sha256.as_ref(),|el,sha|el.child(line("setup-package-sha",format!("SHA-256: {sha}"))))
                         .when_some(s.installed_version.as_ref(),|el,version|el.child(line("setup-installed-version",format!("{}: {version}",self.text("Установленная версия","Installed version")))))
                         .when_some(s.installed_sha256.as_ref(),|el,sha|el.child(line("setup-installed-sha",format!("{}: {sha}",self.text("Ожидаемый SHA-256","Expected SHA-256")))))))
+                .when_some(self.maintenance_guidance(), |el, advice| el.child(
+                    div().id("setup-maintenance-guidance").accessibility_id("setup-maintenance-guidance").role(Role::Group)
+                        .aria_label(self.text("Проверка и восстановление", "Maintenance and recovery"))
+                        .p_4().rounded_lg().border_1().border_color(rgb(0x355456)).bg(rgb(0x1b2b30)).flex().flex_col().gap_2()
+                        .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).child(self.text("Проверка и восстановление", "Maintenance and recovery")))
+                        .child(line("setup-maintenance-state",advice.title(self.english)))
+                        .child(line("setup-maintenance-next",advice.next(self.english)))
+                        .when_some(self.error, |el, failure| el.child(line("setup-maintenance-code",format!("{}: {} / {}",self.text("Код для поддержки (без личных данных)","Support code (no personal data)"),failure.stage(),failure.error().diagnostic_code()))))
+                ))
                 .child(div().flex().flex_wrap().gap_3()
                     .child(self.button("setup-install",self.text("Установить","Install"),ready&&status.is_some_and(|s|s.can_install),Self::install,cx))
                     .child(self.button("setup-repair",self.text("Восстановить","Repair"),ready&&status.is_some_and(|s|s.can_repair),Self::repair,cx))
@@ -553,10 +574,26 @@ impl Render for Setup {
                 .when_some(self.confirmation,|el,pending|el.child(div().p_4().rounded_lg().border_1().border_color(rgb(0x8c7041)).bg(rgb(0x2a2923)).flex().flex_col().gap_3()
                     .child(div().id("setup-confirmation").accessibility_id("setup-confirmation").role(Role::Group).aria_label(self.confirmation_text(pending.action)).child(self.confirmation_text(pending.action)))
                     .child(line("setup-confirmation-revision",self.revision_text(status.and_then(|s|s.revision))))
+                    .when_some(status.filter(|s|pending.action==Action::Update&&pending.matches(&s.token,s.can_update)),|el,s|el
+                        .child(line("setup-confirmation-update-current",update_readiness::current(s,self.english)))
+                        .child(line("setup-confirmation-update-proposed",update_readiness::proposed(s,self.english)))
+                        .child(line("setup-confirmation-update-kind",update_readiness::description(s.update_readiness(),self.english))))
                     .child(div().flex().gap_3()
                         .child(self.button("setup-confirm",self.text("Подтвердить","Confirm"),!self.busy,Self::confirm,cx))
                         .child(self.button("setup-cancel",self.text("Отмена","Cancel"),!self.busy,Self::cancel,cx)))))
                 .when(self.notice.is_some(),|el|el.child(line("setup-result",self.notice_text())))
+                .when(!self.busy && self.confirmation.is_none(), |el| el.child(
+                    div().id("setup-update-guidance").accessibility_id("setup-update-guidance").role(Role::Group)
+                        .aria_label(self.text("Локальное обновление", "Local update"))
+                        .p_4().rounded_lg().border_1().border_color(rgb(0x355456)).bg(rgb(0x1b2b30)).flex().flex_col().gap_2()
+                        .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).child(self.text("Локальное обновление", "Local update")))
+                        .child(line("setup-update-readiness",update_readiness::description(status.map_or(UpdateReadiness::Unavailable,Status::update_readiness),self.english)))
+                        .when_some(status, |el,s| el
+                            .child(line("setup-update-current",update_readiness::current(s,self.english)))
+                            .child(line("setup-update-proposed",update_readiness::proposed(s,self.english)))
+                            .when(s.revision.is_some(), |el| el.child(line("setup-update-revision",self.revision_text(s.revision)))))
+                        .child(line("setup-update-source",self.text("Для обновления отдельно получите и независимо проверьте локальный Setup, затем откройте его самостоятельно. Сравнение версий и SHA-256 не подтверждает издателя. Автоматической загрузки или запуска нет.","Obtain and independently qualify a separate local Setup, then open it yourself. Version and SHA-256 comparison does not verify its publisher. Nothing is downloaded or run automatically.")))
+                ))
                 .when_some(self.game_package_line(), |el, text| el.child(line("setup-game-release", text)))
                 .child(div().text_sm().text_color(rgb(0x9eb5b4)).child(self.text("Только менеджер. Не устанавливает GTA V, графический мод или драйвер. Настройки и пресеты пользователя не изменяются.","Manager only. Does not install GTA V, graphics mod or drivers. User settings and presets remain untouched.")))
                 .child(div().text_sm().text_color(rgb(0x9eb5b4)).child(self.text("Незавершённая операция сохраняется для проверки; автоматический откат не заявлен.","Interrupted work is preserved for inspection; automatic rollback is not claimed."))))

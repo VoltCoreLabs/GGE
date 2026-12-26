@@ -1597,6 +1597,56 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::SsrSpatialOwnedLab => {
+            let program = "ssr_spatial_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-ssr-roughness-spatial",
+                vec![
+                    resource("actual_current_resolved_reflection", f, 0),
+                    resource("same_current_resolve_actual_trace_hit", f, 1),
+                    resource("same_current_resolve_native_d32_depth", "R32_FLOAT", 2),
+                    resource("same_current_resolve_world_normal", f, 3),
+                    resource("same_current_resolve_owned_material", f, 4),
+                ],
+                vec![port(
+                    "roughness_filtered_rgb_actual_center_confidence",
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )],
+                vec![
+                    "bounded_3x3_symmetric_normalized_neighbor_confidence",
+                    "owned_current_material_roughness_mirror_exact_no_new_knob",
+                    "strict_dual_current_receiver_and_hit_depth_normal_material",
+                    "exact_equal_actual_d32_not_inferred_metric_depth",
+                    "exact_actual_metric_hit_depth_and_nearby_visible_hit_pixel",
+                    "no_current_miss_resurrection_or_offscreen_radiance",
+                    "raw_unchanged_rgb_and_actual_center_confidence",
+                    "presentation_only_private_factor_not_temporal_history",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "old_ssr_bundle_and_unfiltered_path_unchanged",
+                    "no_game_inputs_or_real_performance_claim",
+                ],
+                "compute_no_viewport",
+                "actual_current_receiver_and_hit_geometry",
+                0,
+                0,
+            )
+        }
         Layout::SsrOwnedLab => {
             let trace = "ssr_trace_cs";
             let resolve = "ssr_temporal_cs";
@@ -1707,6 +1757,52 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 ],
                 "compute_no_viewport",
                 "forward_metric_reflection_depth_hit_and_receiver_rejection",
+                0,
+                0,
+            )
+        }
+        Layout::AoSpatialOwnedLab => {
+            let program = "ao_spatial_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-ao-spatial-denoise",
+                vec![
+                    resource("actual_current_resolved_ao", 0),
+                    resource("same_current_resolve_metric_position_valid", 1),
+                    resource("same_current_resolve_world_normal_valid", 2),
+                ],
+                vec![port(
+                    "current_spatial_visibility_center_metadata",
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )],
+                vec![
+                    "bounded_3x3_symmetric_normalized_metric_spatial_filter",
+                    "strict_depth_plane_distance_normal_support_rejection",
+                    "preserve_exact_neutral_and_unsupported_center_no_sky_or_history",
+                    "current_center_support_validity_and_reserved_raw_preservation",
+                    "presentation_only_private_factor_not_temporal_history",
+                    "no_optional_cb_sampler_or_new_lighting_decomposition",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "old_ao_bundle_and_unfiltered_path_unchanged",
+                    "no_game_inputs_or_real_performance_claim",
+                ],
+                "compute_no_viewport",
+                "actual_current_metric_position_normal",
                 0,
                 0,
             )
@@ -2232,9 +2328,11 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::CloudWeatherReference
                     | Layout::CloudTemporalLab
                     | Layout::AoOwnedLab
+                    | Layout::AoSpatialOwnedLab
                     | Layout::DepthHierarchyOwnedLab
                     | Layout::AoReducedOwnedLab
                     | Layout::SsrOwnedLab
+                    | Layout::SsrSpatialOwnedLab
                     | Layout::SsrHierarchyOwnedLab
                     | Layout::DiffuseOwnedLab
                     | Layout::DiffuseHierarchyOwnedLab

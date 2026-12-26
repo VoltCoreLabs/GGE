@@ -21,6 +21,14 @@ RWTexture2D<float4> ScatterT : register(u1); // RGB premultiplied cloud radiance
 #ifdef GGE_CLOUD_TEMPORAL_MARCH
 RWTexture2D<float4> CloudGeometry : register(u2); // optical-depth centroid, entry, exit, opaque distance
 #endif
+// Native test-only instrumentation of the same weather march. Never part of
+// a production/temporal/shadow bundle or its resource ABI.
+#if defined(GGE_CLOUD_DETAIL_COUNTS)
+#if !defined(GGE_CLOUD_WEATHER_REFERENCE) || defined(GGE_CLOUD_TEMPORAL_MARCH)
+#error Detail counts require the standalone weather reference fixture
+#endif
+RWTexture2D<float4> DetailCounts : register(u2); // midpoint count, detail calls, zero mask, zero variation
+#endif
 
 static const float MaxDistance = 100000.0;
 static const float MinNormal = 1.17549435e-38;
@@ -120,7 +128,11 @@ float noise3(float3 q)
     float x11 = lerp(lattice(cell + int3(0,1,1)), lattice(cell + int3(1,1,1)), w.x);
     return lerp(lerp(x00,x10,w.y), lerp(x01,x11,w.y), w.z);
 }
+#ifdef GGE_CLOUD_WEATHER_REFERENCE
+float weatherExtinction(float3 p, out uint detailPath)
+#else
 float extinction(float3 p)
+#endif
 {
     float3 q = (p - WindScale.xyz * OriginTime.w) * WindScale.w;
     float height = saturate((p.y - BoxMinExtinction.y) / (BoxMaxVariation.y - BoxMinExtinction.y));
@@ -133,7 +145,22 @@ float extinction(float3 p)
     float mask = edge * edge * (3.0f - 2.0f * edge);
     float vertical = smoothstep(0.0f, WeatherShape.w, height) *
                      smoothstep(0.0f, WeatherShape.w, 1.0f - height);
-    float detail = lerp(1.0f, smoothstep(0.2f, 0.8f, noise3(q)), BoxMaxVariation.w);
+    detailPath = 0u; // actual detail field evaluation
+    float detail = 1.0f;
+#ifndef GGE_CLOUD_UNCONDITIONAL_DETAIL
+    // Broad mask is nonnegative (the square also canonicalizes zero). With
+    // admitted finite controls/world point, the original finite nonnegative
+    // product is exactly +0 when the broad mask is zero. No 3D detail needed.
+    if (mask == 0.f) detailPath = 1u;
+    // The existing lerp at zero variation is exactly 1. Both skips can use
+    // the same identity detail factor without changing the product below.
+    else if (BoxMaxVariation.w == 0.f) detailPath = 2u;
+    [branch] if (detailPath == 0u)
+#endif
+    {
+        detail = lerp(1.0f, smoothstep(0.2f, 0.8f, noise3(q)), BoxMaxVariation.w);
+    }
+    // Literal original multiplication order in all modes; no approximate cutoff.
     return weatherPeak() * mask * vertical * detail;
 #else
     float vertical = smoothstep(0.0, 0.15, height) * smoothstep(0.0, 0.15, 1.0 - height);
@@ -141,6 +168,13 @@ float extinction(float3 p)
     return BoxMinExtinction.w * lerp(1.0, field, BoxMaxVariation.w);
 #endif
 }
+#ifdef GGE_CLOUD_WEATHER_REFERENCE
+float extinction(float3 p)
+{
+    uint detailPath;
+    return weatherExtinction(p, detailPath);
+}
+#endif
 #if defined(GGE_CLOUD_TEMPORAL_MARCH)
 #define GGE_CLOUD_ENTRY CSCloudTemporalMarch
 #elif defined(GGE_CLOUD_WEATHER_REFERENCE)
@@ -161,6 +195,12 @@ void GGE_CLOUD_ENTRY(uint3 id : SV_DispatchThreadID)
     if (any(uint2(w,h) != ExtentStepsSeed.xy)) return;
     ScatterT.GetDimensions(w,h);
     if (any(uint2(w,h) != ExtentStepsSeed.xy)) return;
+#ifdef GGE_CLOUD_DETAIL_COUNTS
+    DetailCounts.GetDimensions(w,h);
+    if (any(uint2(w,h) != ExtentStepsSeed.xy)) return;
+    DetailCounts[id.xy] = 0.f;
+    uint3 detailCounts = 0u;
+#endif
 
 #ifdef GGE_CLOUD_TEMPORAL_MARCH
     CloudGeometry.GetDimensions(w,h);
@@ -209,7 +249,15 @@ void GGE_CLOUD_ENTRY(uint3 id : SV_DispatchThreadID)
         {
             if (n >= ExtentStepsSeed.z) break;
             float t = entry + (float(n) + 0.5) * step;
+#ifdef GGE_CLOUD_DETAIL_COUNTS
+            uint detailPath;
+            float optical = weatherExtinction(OriginTime.xyz + t * ray.xyz, detailPath) * step;
+            if (detailPath == 1u) detailCounts.y++;
+            else if (detailPath == 2u) detailCounts.z++;
+            else detailCounts.x++;
+#else
             float optical = extinction(OriginTime.xyz + t * ray.xyz) * step;
+#endif
             tau += optical;
 #ifdef GGE_CLOUD_TEMPORAL_MARCH
             moment += t * optical;
@@ -220,6 +268,9 @@ void GGE_CLOUD_ENTRY(uint3 id : SV_DispatchThreadID)
     if (tau > 1e-5f)
         CloudGeometry[id.xy] = float4(clamp(moment / tau, entry, exit), entry, exit, ray.w);
     #endif
+#ifdef GGE_CLOUD_DETAIL_COUNTS
+    DetailCounts[id.xy] = float4(float(detailCounts.x + detailCounts.y + detailCounts.z), float3(detailCounts));
+#endif
     float transmittance = exp(-tau);
     // Stabilize the 1-exp(-tau) near-zero cancellation in f32.
     float opacity = tau < 0.001 ? tau * (1.0 - 0.5 * tau) : 1.0 - transmittance;

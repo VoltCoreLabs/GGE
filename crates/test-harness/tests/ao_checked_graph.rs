@@ -26,6 +26,8 @@ use oracle::{close, expected, expected_kernel, point, z64};
 mod intent;
 #[path = "ao_checked_graph/post_chain.rs"]
 mod post_chain;
+#[path = "ao_checked_graph/spatial.rs"]
+mod spatial;
 const W: u32 = 33;
 const H: u32 = 25;
 const PIXELS: usize = (W * H) as usize;
@@ -356,7 +358,16 @@ fn compute(
     let expanded = source.replacen(inc, COMMON, 1);
     assert!(!expanded.contains("#include"));
     let bytes = compile_native(&expanded, entry, s!("cs_5_0"));
-    let (r, desc) = reflection(&bytes);
+    compute_bytes(device, &bytes, reads, writes, cb_size)
+}
+fn compute_bytes(
+    device: &ID3D11Device,
+    bytes: &[u8],
+    reads: &[&str],
+    writes: &[&str],
+    cb_size: Option<u32>,
+) -> ID3D11ComputeShader {
+    let (r, desc) = reflection(bytes);
     assert_eq!(
         (desc.Version, desc.ConstantBuffers, desc.BoundResources),
         (
@@ -420,7 +431,7 @@ fn compute(
     let mut cs = None;
     unsafe {
         device
-            .CreateComputeShader(&bytes, None::<&ID3D11ClassLinkage>, Some(&mut cs))
+            .CreateComputeShader(bytes, None::<&ID3D11ClassLinkage>, Some(&mut cs))
             .unwrap();
     }
     cs.unwrap()
@@ -766,7 +777,33 @@ fn check_frame_strength(
     palette: (u32, [f32; 4], [f32; 4], f32),
     previous: Option<&Observed>,
 ) -> Observed {
-    let (variant, color, light, strength) = palette;
+    check_frame_strength_filtered(
+        d,
+        c,
+        a,
+        ts,
+        current,
+        AoFrameOracle {
+            palette,
+            spatial: None,
+        },
+        previous,
+    )
+}
+struct AoFrameOracle<'a> {
+    palette: (u32, [f32; 4], [f32; 4], f32),
+    spatial: Option<&'a [[f32; 4]]>,
+}
+fn check_frame_strength_filtered(
+    d: &ID3D11Device,
+    c: &ID3D11DeviceContext,
+    a: &OwnedResources,
+    ts: [Ticket; 11],
+    current: usize,
+    oracle: AoFrameOracle<'_>,
+    previous: Option<&Observed>,
+) -> Observed {
+    let (variant, color, light, strength) = oracle.palette;
     let depth = read_floats(d, c, texture(a, ts[current]), 1);
     let normal = four(d, c, texture(a, ts[2 + current]));
     let motion = four(d, c, texture(a, ts[6]));
@@ -864,16 +901,17 @@ fn check_frame_strength(
             assert_eq!(diag[i], [0., -1., -1., 0.]);
         }
         close(ao[i], expected_resolved, 3e-5);
+        let presented = oracle.spatial.map_or(ao[i][0], |spatial| spatial[i][0]);
         let expected_color = std::array::from_fn(|k| {
             if k == 3 {
                 f64::from(color[k])
             } else {
-                f64::from(color[k]) - f64::from(light[k]) * (1. - f64::from(ao[i][0]))
+                f64::from(color[k]) - f64::from(light[k]) * (1. - f64::from(presented))
             }
         });
         close(composed[i], expected_color, 3e-5);
         assert_eq!(composed[i][3].to_bits(), color[3].to_bits());
-        if sky || ao[i][0] == 1. {
+        if sky || presented == 1. {
             assert_eq!(composed[i].map(f32::to_bits), color.map(f32::to_bits));
         }
     }
@@ -1187,6 +1225,8 @@ fn actual_owned_ao_graph_native_geometry_cold_warm_history_and_original_off() {
         Err(GraphError::Logical(ExecutionError::HistoryUnavailable(_)))
     ));
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (9, 3));
+    drop(graph);
+    spatial::run(&d, &c, &base, &ambient, &recipes);
 }
 
 #[path = "ao_checked_graph/reduced.rs"]

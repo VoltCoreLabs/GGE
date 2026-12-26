@@ -81,11 +81,23 @@ struct Lab<'a> {
     diagnostic: ID3D11Texture2D,
     srv: [ID3D11ShaderResourceView; 2],
     uav: [ID3D11UnorderedAccessView; 2],
+    // Only the explicit instrumented weather fixture owns the extra UAV.
+    detail_counts: Option<(ID3D11Texture2D, ID3D11UnorderedAccessView)>,
     dispatches: u32,
 }
 
 impl<'a> Lab<'a> {
     fn new(g: &'a Gpu, shader: &[u8], colors: &[[f32; 4]], rays: &[Ray]) -> R<Self> {
+        Self::new_inner(g, shader, colors, rays, false)
+    }
+
+    fn new_inner(
+        g: &'a Gpu,
+        shader: &[u8],
+        colors: &[[f32; 4]],
+        rays: &[Ray],
+        count_detail: bool,
+    ) -> R<Self> {
         assert_eq!(colors.len(), PIXELS);
         assert_eq!(rays.len(), PIXELS);
         let ray_pixels: Vec<[f32; 4]> = rays
@@ -127,6 +139,22 @@ impl<'a> Lab<'a> {
         let uav = [take(u, "output UAV")?, take(v, "diagnostic UAV")?];
         assert!(source.as_raw() != output.as_raw());
         assert!(output.as_raw() != diagnostic.as_raw());
+        let detail_counts = if count_detail {
+            let texture = g.tex(HDR, D3D11_BIND_UNORDERED_ACCESS.0 as u32, None)?;
+            let mut view = None;
+            // SAFETY: private matching one-mip F4 texture, only this diagnostic shader uses u2.
+            unsafe {
+                g.device
+                    .CreateUnorderedAccessView(&texture, None, Some(&mut view))?
+            };
+            assert_ne!(texture.as_raw(), output.as_raw());
+            assert_ne!(texture.as_raw(), diagnostic.as_raw());
+            assert_ne!(texture.as_raw(), source.as_raw());
+            assert_ne!(texture.as_raw(), ray_tex.as_raw());
+            Some((texture, take(view, "detail counts UAV")?))
+        } else {
+            None
+        };
         Ok(Self {
             g,
             shader: take(cs, "cloud CS")?,
@@ -136,6 +164,7 @@ impl<'a> Lab<'a> {
             diagnostic,
             srv,
             uav,
+            detail_counts,
             dispatches: 0,
         })
     }
@@ -203,20 +232,28 @@ impl<'a> Lab<'a> {
     fn dispatch_wire(&mut self, groups: [u32; 3], constants: &[u8]) -> R<ID3D11Texture2D> {
         let cb = self.g.buf(D3D11_BIND_CONSTANT_BUFFER, constants)?;
         let srvs = [Some(self.srv[0].clone()), Some(self.srv[1].clone())];
-        let uavs = [Some(self.uav[0].clone()), Some(self.uav[1].clone())];
-        // SAFETY: the dedicated context and four immutable identities are owned by this lab.
-        // Slots and dimensions agree with verified ABI; unbind all used slots before readback.
+        let uavs = [
+            Some(self.uav[0].clone()),
+            Some(self.uav[1].clone()),
+            self.detail_counts.as_ref().map(|(_, view)| view.clone()),
+        ];
+        let uav_count = if self.detail_counts.is_some() { 3 } else { 2 };
+        // SAFETY: the dedicated context and distinct private identities are owned by this lab.
+        // Only the explicit diagnostic variant binds u2; ordinary ABI and all unbinds stay exact.
         unsafe {
             self.g.ctx.CSSetShader(&self.shader, None);
             self.g.ctx.CSSetConstantBuffers(0, Some(&[Some(cb)]));
             self.g.ctx.CSSetShaderResources(0, Some(&srvs));
             self.g
                 .ctx
-                .CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
+                .CSSetUnorderedAccessViews(0, uav_count, Some(uavs.as_ptr()), None);
             self.g.ctx.Dispatch(groups[0], groups[1], groups[2]);
-            self.g
-                .ctx
-                .CSSetUnorderedAccessViews(0, 2, Some([None, None].as_ptr()), None);
+            self.g.ctx.CSSetUnorderedAccessViews(
+                0,
+                uav_count,
+                Some([None, None, None].as_ptr()),
+                None,
+            );
             self.g.ctx.CSSetShaderResources(0, Some(&[None, None]));
             self.g.ctx.CSSetConstantBuffers(0, Some(&[None]));
             self.g.ctx.CSSetShader(None::<&ID3D11ComputeShader>, None);
@@ -497,6 +534,116 @@ fn weather_chart() -> (Image, Vec<Ray>) {
     (colors, rays)
 }
 
+// Exact same original weather source/entry and SDK flags as the production
+// bundle; only the explicitly test-only comparison definitions are enabled.
+fn detail_fixture_shader(fxc: &Path, out: &Path, define: &str) -> R<Vec<u8>> {
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/cloud/cloud_weather_cs.hlsl");
+    let result = Command::new(fxc)
+        .args([
+            "/nologo",
+            "/Ges",
+            "/WX",
+            "/O3",
+            "/T",
+            "cs_5_0",
+            "/E",
+            "CSCloudWeatherReference",
+            "/D",
+            define,
+            "/Fo",
+        ])
+        .arg(out)
+        .arg(source)
+        .output()?;
+    assert!(
+        result.status.success(),
+        "strict weather comparison FXC: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(fs::read(out)?)
+}
+
+fn assert_exact_detail_elision(
+    lab: &mut Lab<'_>,
+    compiler: &Path,
+    scratch: &Path,
+    colors: &[[f32; 4]],
+    rays: &[Ray],
+) -> R<()> {
+    use weather_support::parameters;
+    let reference = detail_fixture_shader(
+        compiler,
+        &scratch.join("detail-before.dxbc"),
+        "GGE_CLOUD_UNCONDITIONAL_DETAIL=1",
+    )?;
+    let counted = detail_fixture_shader(
+        compiler,
+        &scratch.join("detail-counts.dxbc"),
+        "GGE_CLOUD_DETAIL_COUNTS=1",
+    )?;
+    let mut before = Lab::new(lab.g, &reference, colors, rays)?;
+    let mut diagnostic = Lab::new_inner(lab.g, &counted, colors, rays, true)?;
+    let mixed = parameters(Profile::Cumulus);
+    let mut windy = parameters(Profile::Storm);
+    windy.cloud.time_seconds = 8.;
+    let mut reversed = windy;
+    reversed.cloud.wind[0] = -windy.cloud.wind[0];
+    let mut unvaried = parameters(Profile::Storm);
+    unvaried.cloud.variation = 0.;
+    let mut receipts = [[0u32; 4]; 4];
+    for (index, params) in [mixed, windy, reversed, unvaried].into_iter().enumerate() {
+        // Original full-pixel independent f64 oracle remains required for
+        // the actual pack program, not just comparison to another shader.
+        lab.check_weather(params, colors, rays)?;
+        before.submit_weather(true, params)?;
+        diagnostic.submit_weather(true, params)?;
+        let raw = [lab.g.read(&lab.output)?, lab.g.read(&lab.diagnostic)?];
+        assert_eq!(
+            raw,
+            [lab.g.read(&before.output)?, lab.g.read(&before.diagnostic)?]
+        );
+        assert_eq!(
+            raw,
+            [
+                lab.g.read(&diagnostic.output)?,
+                lab.g.read(&diagnostic.diagnostic)?
+            ]
+        );
+        let counts = lab
+            .g
+            .read(&diagnostic.detail_counts.as_ref().expect("diagnostic u2").0)?;
+        assert_eq!(counts.len(), PIXELS * 16);
+        for pixel in counts.as_chunks::<16>().0 {
+            let v: [f32; 4] = std::array::from_fn(|i| {
+                f32::from_le_bytes(pixel[i * 4..i * 4 + 4].try_into().unwrap())
+            });
+            assert!(v.iter().all(|n| n.is_finite()
+                && *n >= 0.
+                && *n <= params.cloud.steps as f32
+                && n.fract() == 0.));
+            assert_eq!(v[0], v[1] + v[2] + v[3]);
+            assert!(v[0] == 0. || v[0] == params.cloud.steps as f32);
+            for (total, count) in receipts[index].iter_mut().zip(v) {
+                *total += count as u32;
+            }
+        }
+        assert!(receipts[index][0] > 0);
+        assert!(lab.read()?.1.iter().any(|pixel| pixel[3] < 0.9));
+    }
+    let [samples, evaluated, masked, unvaried] = receipts[0];
+    assert!(samples > 0 && evaluated > 0 && masked > 0 && unvaried == 0);
+    for [samples, evaluated, masked, unvaried] in receipts[1..3].iter().copied() {
+        assert!(samples > 0 && evaluated > 0 && samples == evaluated + masked && unvaried == 0);
+    }
+    let [samples, evaluated, masked, unvaried] = receipts[3];
+    assert!(samples > 0 && evaluated == 0 && unvaried > 0 && samples == masked + unvaried);
+    println!(
+        "OWNED_CLOUD_DETAIL_OK samples/detail/mask/variation={receipts:?} exact raw composite and scatter/T; logical detail field evaluations only, no physical timing"
+    );
+    Ok(())
+}
+
 #[test]
 fn verified_weather_shaped_cloud_volume_warp_and_strict_fxc() -> R<()> {
     use weather_support::{parameters, precision_cutoffs, tiny_normal_blend};
@@ -632,6 +779,7 @@ fn verified_weather_shaped_cloud_volume_warp_and_strict_fxc() -> R<()> {
     shifted.cloud.origin[0] = -2.;
     let shifted_pixels = lab.check_weather(shifted, &colors, &rays)?;
     assert!((shifted_pixels[0][3] - with_wind[0][3]).abs() < 0.0002);
+    assert_exact_detail_elision(&mut lab, &compiler, scratch.path(), &colors, &rays)?;
     let checked_dispatches = lab.dispatches;
 
     // In addition to host rejection, explicitly test native shader defence using malformed

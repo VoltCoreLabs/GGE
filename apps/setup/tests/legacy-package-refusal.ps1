@@ -161,3 +161,8 @@ try {
     if (Test-Path -LiteralPath (Join-Path $sandbox 'gge')) { [IO.Directory]::Delete((Join-Path $sandbox 'gge'),$false) }
     [IO.Directory]::Delete($sandbox,$false)
 }
+
+# The intentionally failed native Cargo process leaves LASTEXITCODE nonzero.
+# Only this fully proven refusal fixture may report success, after all guards
+# and the finally cleanup complete normally. Do not mask an exception.
+exit 0

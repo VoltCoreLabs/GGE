@@ -3,9 +3,11 @@ use crate::advanced_diagnostics::ReportStatus;
 use crate::diagnostics::{self, Diagnostics};
 use crate::editor::{self, Editor};
 use crate::lab_diagnostics::{self, LabDiagnostics, Status as LabStatus};
+use crate::parameter_controls::{self, Reason, Scope};
 use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveTarget};
 use crate::runtime_live;
 use crate::state::{self, ManagerState, RuntimeAction};
+use gge_presets::parameter_edit::{Setting, Value};
 use gpui::{
     AccessibleAction, App, Bounds, Context, Entity, FocusHandle, KeyBinding, Role, SharedString,
     Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
@@ -1038,6 +1040,123 @@ impl Desktop {
                 )
             }))
     }
+    fn parameter_panel(&self, scope: Scope, cx: &Context<Self>) -> impl IntoElement {
+        let (prefix, effect, help, reset) = match scope {
+            Scope::Local => ("preset-parameter", self.local_effect,
+                self.label("Меняет только черновик. Сохраните выбранный профиль явно. Сброс поля — из исходного профиля.", "Edits the draft only. Explicitly save the selected profile. Reset a field from the original profile."),
+                self.label("Сбросить поле по исходному", "Reset field to original")),
+            Scope::Runtime => ("lab-parameter", self.runtime_effect,
+                self.label("Меняет только черновик привязанной ревизии стенда. Отправьте намерение явно; ожидайте точную квитанцию. Сброс поля — из текущего JSON стенда.", "Edits only the draft bound to the lab revision. Explicitly send intent and await the exact acknowledgement. Reset a field from current lab JSON."),
+                self.label("Сбросить поле по текущему", "Reset field to current")),
+        };
+        let title = self.label("Параметры запроса v2", "Requested v2 settings");
+        let mut group = div().id(prefix).accessibility_id(prefix).role(Role::Group).aria_label(title)
+            .flex().flex_col().gap_1()
+            .child(title).child(help)
+            .child(self.label("Стоимость GPU / FPS / VRAM: нет связанного замера. Доступность не меняется черновиком.", "GPU cost / FPS / VRAM: no linked measurement. A draft does not change availability."));
+        let view = match self.state.parameter_view(scope) {
+            Ok(view) => view,
+            Err(reason) => return group.child(reason.label(self.english)),
+        };
+        let writable = view.writable();
+        if !writable {
+            group = group.child(Reason::Builtin.label(self.english));
+        }
+        let settings = [Setting::Master, Setting::Tier, Setting::Enabled(effect)]
+            .into_iter()
+            .chain(Setting::parameters(effect).iter().copied());
+        for setting in settings {
+            let Some(value) = view.preset.setting(setting) else {
+                continue;
+            };
+            let field = parameter_controls::field(setting, self.english);
+            let id = format!("{prefix}-{}", field.id);
+            let value_id = SharedString::from(format!("{id}-value"));
+            let label = format!(
+                "{} · {}: {}",
+                field.name,
+                self.label("Запрошено", "Requested"),
+                parameter_controls::value_label(value, self.english)
+            );
+            let mut field_row = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .id(value_id.clone())
+                        .accessibility_id(value_id)
+                        .role(Role::Group)
+                        .aria_label(label.clone())
+                        .child(label),
+                )
+                .child(field.description);
+            let mut options = row();
+            for (index, &choice) in parameter_controls::choices(value).iter().enumerate() {
+                let choice_label = format!(
+                    "{}: {}{}",
+                    field.name,
+                    parameter_controls::value_label(choice, self.english),
+                    if value == choice { " ✓" } else { "" }
+                );
+                options = options.child(self.button(
+                    format!("{id}-choice-{index}"),
+                    choice_label,
+                    writable && value != choice,
+                    move |this, cx| this.change_parameter(scope, setting, Some(choice), cx),
+                    cx,
+                ));
+            }
+            if let Value::Fraction(current) = value {
+                // Fine adjustment stays within the actual validated [0,1] range;
+                // arbitrary valid precision is still available in the JSON editor.
+                for (suffix, delta, label) in [
+                    (
+                        "minus",
+                        -0.05,
+                        self.label("Уменьшить на 0.05", "Decrease by 0.05"),
+                    ),
+                    (
+                        "plus",
+                        0.05,
+                        self.label("Увеличить на 0.05", "Increase by 0.05"),
+                    ),
+                ] {
+                    let adjusted = Value::Fraction((current + delta).clamp(0.0, 1.0));
+                    options = options.child(self.button(
+                        format!("{id}-{suffix}"),
+                        format!("{}: {label}", field.name),
+                        writable && adjusted != value,
+                        move |this, cx| this.change_parameter(scope, setting, Some(adjusted), cx),
+                        cx,
+                    ));
+                }
+            }
+            options = options.child(self.button(
+                format!("{id}-reset"),
+                format!("{}: {reset}", field.name),
+                writable,
+                move |this, cx| this.change_parameter(scope, setting, None, cx),
+                cx,
+            ));
+            field_row = field_row.child(options);
+            group = group.child(field_row);
+        }
+        group
+    }
+    fn change_parameter(
+        &mut self,
+        scope: Scope,
+        setting: Setting,
+        value: Option<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.edit_parameter(scope, setting, value) {
+            self.sync_editors(cx);
+        } else {
+            self.stale_action = true;
+        }
+    }
     fn game_conflicts_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let d = &self.diagnostics;
         let report = d
@@ -1112,7 +1231,8 @@ impl Desktop {
         });
         let catalog = snapshot.is_some_and(|s| s.mode == "catalog");
         let editable = !busy && active.is_some_and(|a| !a.builtin);
-        let v2 = editable && active.is_some_and(|a| a.schema_version == 2);
+        let can_inspect_v2 = !busy && active.is_some_and(|a| a.schema_version == 2);
+        let v2 = editable && can_inspect_v2;
         let name = &self.name.read(cx).text;
         let valid_name = !name.is_empty() && name.len() <= gge_presets::MAX_NAME_BYTES;
         let valid_json =
@@ -1141,7 +1261,8 @@ impl Desktop {
                         .child(self.button("preset-rename",self.label("Переименовать","Rename"),editable&&valid_name,Self::rename_local,cx))
                         .child(self.button("preset-reset",self.label("Сбросить выбранный","Reset selected"),editable,Self::reset_local,cx))
                         .child(self.button("preset-migrate",self.label("Мигрировать выбранный","Migrate selected"),editable&&active.is_some_and(|a|a.schema_version==1),Self::migrate_local,cx)))
-                    .child(self.effects("preset-effects",self.local_effect,v2,false,cx))
+                    .child(self.effects("preset-effects",self.local_effect,can_inspect_v2,false,cx))
+                    .child(self.parameter_panel(Scope::Local,cx))
                     .child(self.button("preset-reset-effect",self.label("Сбросить эффект","Reset effect"),v2,Self::reset_local_effect,cx));
                 }
                 el.child(field_label(self.label("Версия для восстановления","Revision to restore"))).child(self.rollback.clone())
@@ -1381,6 +1502,7 @@ impl Desktop {
                     .child(self.button("lab-use-local",self.label("Загрузить сохранённый локальный пресет v2","Load saved local v2 preset"),available&&!self.state.local_busy()&&local_v2,Self::use_local_runtime,cx))
                     .child(self.button("lab-apply",self.label("Отправить намерение","Send intent"),available&&runtime.can_apply(),Self::apply_runtime,cx)))
                  .child(self.effects("lab-effects",self.runtime_effect,available,true,cx))
+                 .child(self.parameter_panel(Scope::Runtime,cx))
                  .child(self.button("lab-reset",self.label("Сбросить эффект на стенде","Reset effect in lab"),available,Self::reset_effect,cx))
                  .child(self.label("Сохраняется подтверждённый снимок runtime в выбранный пользовательский профиль v2, а не черновик.","Save uses the acknowledged runtime snapshot, not the editor draft, in the selected existing custom v2 profile."))
                  .child(self.state.capture_target().map(|target|{

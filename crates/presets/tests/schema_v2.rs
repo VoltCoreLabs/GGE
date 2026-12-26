@@ -545,6 +545,115 @@ fn reset_one_effect_is_a_local_copy_without_touching_other_intent() {
         assert_eq!(encoded(&p), raw, "source immutable");
         assert_eq!(baseline.to_json().unwrap(), V1);
     }
+
+    // One typed edit affects exactly its existing JSON field, and reset restores
+    // just that field, even when the baseline is v1. Reuse this codec fixture.
+    use gge_presets::{
+        DayPhase, EffectQuality, QualityTier, ToneMapping, WeatherKind,
+        parameter_edit::{Setting, Value as FieldValue},
+    };
+    let edits = [
+        (
+            Setting::Master,
+            FieldValue::Bool(false),
+            "/master_enabled",
+            json!(false),
+        ),
+        (
+            Setting::Tier,
+            FieldValue::Tier(QualityTier::Ultra),
+            "/quality/tier",
+            json!("ultra"),
+        ),
+        (
+            Setting::ToneMapping,
+            FieldValue::ToneMapping(ToneMapping::Auto),
+            "/effects/post/tone_mapping",
+            json!("auto"),
+        ),
+        (
+            Setting::AoIntensity,
+            FieldValue::Fraction(0.25),
+            "/effects/ao/intensity",
+            json!(0.25),
+        ),
+        (
+            Setting::SsgiQuality,
+            FieldValue::Quality(EffectQuality::Medium),
+            "/effects/ssgi/quality",
+            json!("medium"),
+        ),
+        (
+            Setting::ReflectionQuality,
+            FieldValue::Quality(EffectQuality::High),
+            "/effects/reflections/quality",
+            json!("high"),
+        ),
+        (
+            Setting::CloudCoverage,
+            FieldValue::Fraction(0.75),
+            "/effects/clouds/coverage",
+            json!(0.75),
+        ),
+        (
+            Setting::DayPhase,
+            FieldValue::DayPhase(DayPhase::Dawn),
+            "/effects/weather/phase",
+            json!("dawn"),
+        ),
+        (
+            Setting::Weather,
+            FieldValue::Weather(WeatherKind::Snow),
+            "/effects/weather/weather",
+            json!("snow"),
+        ),
+    ];
+    for (setting, value, pointer, wire) in edits {
+        let changed = p.with_setting(setting, value).unwrap();
+        let mut expected = raw.clone();
+        *expected.pointer_mut(pointer).unwrap() = wire;
+        assert_eq!(encoded(&changed), expected);
+        assert_eq!(changed.setting(setting), Some(value));
+        *expected.pointer_mut(pointer).unwrap() = baseline_v2.pointer(pointer).unwrap().clone();
+        assert_eq!(
+            encoded(&changed.reset_setting(setting, &baseline).unwrap()),
+            expected
+        );
+        assert_eq!(encoded(&p), raw);
+    }
+    for (id, key) in EffectId::ALL.into_iter().zip(EFFECT_KEYS) {
+        let setting = Setting::Enabled(id);
+        let mut expected = raw.clone();
+        expected["effects"][key]["enabled"] = json!(false);
+        let changed = p.with_setting(setting, FieldValue::Bool(false)).unwrap();
+        assert_eq!(encoded(&changed), expected);
+        assert_eq!(changed.setting(setting), Some(FieldValue::Bool(false)));
+        assert_eq!(encoded(&changed.reset_setting(setting, &p).unwrap()), raw);
+    }
+    for invalid in [f64::NAN, f64::INFINITY, -0.01, 1.01] {
+        for setting in [Setting::AoIntensity, Setting::CloudCoverage] {
+            assert_eq!(
+                p.with_setting(setting, FieldValue::Fraction(invalid)).err(),
+                Some(Error::InvalidEffectParameter)
+            );
+        }
+    }
+    assert_eq!(
+        p.with_setting(Setting::Master, FieldValue::Fraction(0.5))
+            .err(),
+        Some(Error::InvalidEffectParameter)
+    );
+    assert!(baseline.setting(Setting::Master).is_none());
+    assert_eq!(
+        baseline
+            .with_setting(Setting::Master, FieldValue::Bool(false))
+            .err(),
+        Some(Error::UnsupportedVersion)
+    );
+    assert_eq!(
+        baseline.reset_setting(Setting::Master, &p).err(),
+        Some(Error::UnsupportedVersion)
+    );
 }
 
 #[test]

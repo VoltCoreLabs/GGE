@@ -15,6 +15,7 @@ pub use effects::{
 };
 pub mod capability;
 pub mod catalog;
+pub mod parameter_edit;
 pub mod quality_profiles;
 
 pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024;

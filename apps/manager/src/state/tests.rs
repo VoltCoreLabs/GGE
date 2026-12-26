@@ -731,6 +731,40 @@ fn explicit_same_byte_local_rebind_increments_authority_but_dirty_retention_does
     assert_eq!(state.local_draft.origin.as_ref().unwrap().profile, other);
     assert_ne!(state.action_binding(), old_binding);
     assert!(state.can_save_local());
+
+    // Typed local editing preserves the authoritative receipt and uses only
+    // the same bound draft. No persistence happens before explicit Save.
+    let target = state.local_draft.origin.clone();
+    let before = state.local_draft.generation;
+    let saved = state.local_snapshot.as_ref().unwrap().current_json.clone();
+    let setting = Setting::AoIntensity;
+    assert!(state.edit_parameter(Scope::Local, setting, Some(Value::Fraction(0.25))));
+    assert_eq!(state.local_draft.origin, target);
+    assert_eq!(state.local_draft.generation, before + 1);
+    assert!(state.local_draft.dirty && state.can_save_local());
+    assert_eq!(state.local_snapshot.as_ref().unwrap().current_json, saved);
+    assert_eq!(
+        state
+            .parameter_view(Scope::Local)
+            .unwrap()
+            .preset
+            .setting(setting),
+        Some(Value::Fraction(0.25))
+    );
+    assert!(state.edit_parameter(Scope::Local, setting, None));
+    assert_eq!(
+        state
+            .parameter_view(Scope::Local)
+            .unwrap()
+            .preset
+            .setting(setting),
+        Some(Value::Fraction(0.0))
+    );
+    let t = state.begin_local().unwrap();
+    assert!(!state.edit_parameter(Scope::Local, setting, Some(Value::Fraction(0.5))));
+    state.finish_local(t, Ok(local(9, "builtin:natural", "loaded")), false);
+    assert!(!state.parameter_view(Scope::Local).unwrap().writable());
+    assert!(!state.edit_parameter(Scope::Local, setting, Some(Value::Fraction(0.5))));
 }
 
 #[test]
@@ -750,6 +784,8 @@ fn dirty_runtime_origin_survives_actual_new_epoch_then_same_byte_explicit_load_r
     assert_eq!(state.runtime.draft.origin, origin);
     assert_eq!(state.runtime.draft.generation, generation);
     assert!(!state.runtime.can_apply());
+    assert!(!state.edit_parameter(Scope::Runtime, Setting::Master, Some(Value::Bool(false))));
+    assert_eq!(state.runtime.draft.generation, generation);
     let old_binding = state.action_binding();
     state.runtime.load_draft(None);
     assert_eq!(state.runtime.draft.text, same_bytes);
@@ -758,6 +794,21 @@ fn dirty_runtime_origin_survives_actual_new_epoch_then_same_byte_explicit_load_r
     assert!(!state.runtime.draft.dirty);
     assert_ne!(state.action_binding(), old_binding);
     assert!(state.runtime.can_apply());
+
+    // Actual typed runtime draft remains separate from observed peer state.
+    let target = state.runtime.target();
+    let current = state.runtime.current.as_ref().unwrap().config.clone();
+    let setting = Setting::CloudCoverage;
+    assert!(state.edit_parameter(Scope::Runtime, setting, Some(Value::Fraction(0.75))));
+    assert!(state.runtime.draft.dirty && state.runtime.can_apply());
+    assert_eq!(state.runtime.draft.origin, target);
+    assert_eq!(state.runtime.current.as_ref().unwrap().config, current);
+    assert!(state.runtime.last_ack.is_none() && !state.runtime_busy());
+    assert!(state.edit_parameter(Scope::Runtime, setting, None));
+    assert_eq!(state.runtime.draft.text, current);
+    state.runtime.draft.text = "{".to_owned();
+    assert!(!state.edit_parameter(Scope::Runtime, setting, Some(Value::Fraction(0.5))));
+    assert_eq!(state.runtime.draft.text, "{");
 }
 
 #[test]

@@ -288,7 +288,13 @@ try{
     Assert-Profile (Profile $unchanged $alpha.id) $alphaOriginal $renamed
     $changed=$renamed.Replace('"target_extra_gpu_ms":1.5','"target_extra_gpu_ms":1.25').Replace('"intensity":0.0','"intensity":0.25')
     if($changed -ceq $renamed -or !$changed.Contains('"target_extra_gpu_ms":1.25') -or !$changed.Contains('"intensity":0.25')){throw 'Expected distinct valid local-only fixture settings.'}
-    Set-Editor 'preset-editor' $changed
+    Set-Editor 'preset-editor' ($changed.Replace('"intensity":0.25','"intensity":0.0'))
+    Invoke-Control 'preset-effects-G02' 'G02'
+    Invoke-Control 'preset-parameter-ao-intensity-choice-1' 'AO intensity: 0.25'
+    [void](Get-Control 'preset-parameter-ao-intensity-value' 'AO intensity · Requested: 0.25')
+    $typedDraftOnly=Read-Store 4
+    Assert-Active $typedDraftOnly $alpha.id 4
+    Assert-Profile (Profile $typedDraftOnly $alpha.id) $alphaOriginal $renamed
     Invoke-Control 'preset-save' 'Save selected'
     $v5=Wait-Revision 5
     Assert-Active $v5 $alpha.id 4
@@ -297,7 +303,6 @@ try{
     Invoke-Control 'preset-exports' 'Saved JSON / original JSON'
     Copy-Json 'local-current-copy' $changed
     Copy-Json 'local-original-copy' $alphaOriginal
-    Invoke-Control 'preset-effects-G02' 'G02'
     [void](Get-Control 'preset-effects-G02' 'G02 ✓')
     Invoke-Control 'preset-reset-effect' 'Reset effect'
     $v6=Wait-Revision 6

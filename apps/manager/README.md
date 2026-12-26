@@ -142,3 +142,20 @@ this new panel is still pending; existing native installer fixtures exercise
 the real selected-root markers, aliases, locks, unknown namespace and absence
 without modifying observed inputs. No GTA installation is needed for these
 owned fixtures, nor do they establish actual game behavior.
+
+### Typed requested settings (v2)
+
+The local and owned-runtime draft editors also expose Master, the four existing
+quality tiers, each G01–G11 request, and the actual per-effect schema fields
+(tone mapping, AO intensity, SSGI/reflection quality, cloud coverage, day phase and
+weather). Fractions are unitless 0–1 with quick values, bounded fine adjustments
+and the existing JSON editor for arbitrary valid precision. These controls do not
+infer cost, availability, game application or quality-profile realization.
+Changing the tier does not rewrite other fields.
+
+Only a valid current custom v2 local draft can be edited; built-in values are
+read-only and old schema, stale/invalid input and unsettled workers are refused.
+Reset a typed field from the validated original profile (the existing safe v1
+baseline rules apply) or the current exact owned lab revision. Existing JSON
+Save/Send, revision CAS and acknowledged runtime receipts remain the only
+persistence/application paths. Typed edits alone neither write nor send.

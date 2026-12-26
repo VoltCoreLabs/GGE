@@ -30,10 +30,16 @@ use windows::{
 };
 
 mod cloud_temporal;
+mod depth_hierarchy;
+pub use depth_hierarchy::{
+    DEPTH_HIERARCHY_CONSTANT_BYTES, DepthHierarchyConstants, DepthHierarchyControlError,
+    DepthHierarchyRecipe,
+};
 mod contact;
 mod fog;
 mod g01_display;
 mod profiling;
+mod reduced_ao;
 pub use cloud_temporal::{
     CLOUD_RESOLVE_BYTES, CLOUD_VOLUME_BYTES, CloudCamera, CloudControlError, CloudRecipe,
     CloudTemporalConstants,
@@ -43,12 +49,22 @@ pub use profiling::{
     ProfileError, ProfileSubmission, ProfiledFrame, SelectedCoverage, SelectedEffect,
     SelectedGraphProfiler, SelectedProfiledFrame,
 };
+pub use reduced_ao::{
+    REDUCED_AO_CONSTANT_BYTES, ReducedAoConstants, ReducedAoControlError, ReducedAoQuality,
+    ReducedAoRecipe,
+};
 mod gi;
 pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe};
 mod weather;
 pub use weather::{WEATHER_CONSTANT_BYTES, WeatherConstants, WeatherControlError, WeatherRecipe};
 mod water;
 pub use water::{WATER_CONSTANT_BYTES, WaterConstants, WaterControlError, WaterRecipe};
+mod color_lut;
+pub use color_lut::{ColorLutAtlas, ColorLutError, ColorLutRecipe};
+mod color_grade;
+pub use color_grade::{
+    COLOR_GRADE_CONSTANT_BYTES, ColorGradeConstants, ColorGradeControlError, ColorGradeRecipe,
+};
 mod material;
 pub use material::{
     MATERIAL_CONSTANT_BYTES, MaterialConstants, MaterialControlError, MaterialRecipe,
@@ -71,6 +87,8 @@ pub enum GraphError {
     Native(i32),
     InvalidRecipe(PlanId, PassId),
     InvalidWaterControls(PlanId, PassId),
+    InvalidDepthHierarchyControls(PlanId, PassId),
+    InvalidReducedAoControls(PlanId, PassId),
     RecipeCount,
     BindingCount,
     BindingRole(ResourceId),
@@ -88,6 +106,8 @@ pub enum GraphError {
     /// Exact owned G11 controls were not uploaded for this submission.
     InvalidWeatherControls(PlanId, PassId),
     StaleMaterialControls(PlanId),
+    InvalidColorGradeControls(PlanId, PassId),
+    InvalidColorLutAtlas(PlanId, PassId),
     /// Exact owned G08 volume and receiver controls not uploaded for this submission.
     InvalidCloudShadowControls(PlanId, PassId),
     StaleCloudTemporalControls(PlanId),
@@ -157,6 +177,10 @@ pub struct GraphicsRecipe<'a> {
 #[derive(Clone, Copy)]
 pub enum PassRecipe<'a> {
     Compute(ComputeRecipe<'a>),
+    /// Actual current forward D32 to the first half-size metric range.
+    DepthHierarchySeed(DepthHierarchyRecipe<'a>),
+    /// Exact predecessor range to the next half-size current level.
+    DepthHierarchyReduce(DepthHierarchyRecipe<'a>),
     /// Existing verified histogram: t0 qualified HDR, u0 exact private typed
     /// bins. Guard clears the whole admitted buffer before the actual dispatch.
     LuminanceHistogram(ComputeRecipe<'a>),
@@ -169,6 +193,10 @@ pub enum PassRecipe<'a> {
     HudComposite(GraphicsRecipe<'a>),
     /// Exact owned G02 metric reconstruction/gather, depth+normal -> factor+position.
     AmbientOcclusionGather(ComputeRecipe<'a>),
+    /// Half gather from the actual current shared level-1 range + D32/normal.
+    AmbientOcclusionReducedGather(ReducedAoRecipe<'a>),
+    /// Edge-aware full resolution resolve, exact same current source and half sample.
+    AmbientOcclusionUpsample(ReducedAoRecipe<'a>),
     /// Exact cold/warm G02 temporal resolve, including explicit null optional tail.
     AmbientOcclusionResolve(ComputeRecipe<'a>),
     /// Explicit owned HDR and diffuse ambient contribution, resolved AO only.
@@ -205,6 +233,10 @@ pub enum PassRecipe<'a> {
     WaterWetness(WaterRecipe<'a>),
     /// Exact material lighting with private validated native b0 per submission.
     MaterialLighting(MaterialRecipe<'a>),
+    /// Exact owned post-tone-map display-linear grade before any transfer.
+    DisplayColorGrade(ColorGradeRecipe<'a>),
+    /// Explicit immutable, owner-qualified display-linear 3D LUT atlas.
+    DisplayColorLut(ColorLutRecipe<'a>),
     /// Exact G08 ground-to-sun cloud field; actual sparse t2..6/u2..4 only.
     CloudShadow(CloudShadowRecipe<'a>),
     /// Exact owned current cloud volume march (scatter and optical geometry).
@@ -217,6 +249,12 @@ impl PassRecipe<'_> {
     fn key(self) -> (PlanId, PassId) {
         match self {
             Self::MaterialLighting(r) => (r.plan, r.pass),
+            Self::DisplayColorGrade(r) => (r.plan, r.pass),
+            Self::DisplayColorLut(r) => (r.plan, r.pass),
+            Self::DepthHierarchySeed(r) | Self::DepthHierarchyReduce(r) => (r.plan, r.pass),
+            Self::AmbientOcclusionReducedGather(r) | Self::AmbientOcclusionUpsample(r) => {
+                (r.plan, r.pass)
+            }
             Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
             Self::Compute(r)
             | Self::LuminanceHistogram(r)
@@ -417,6 +455,14 @@ fn qualify<'a>(
             return Err(GraphError::ForeignDevice(id));
         }
         let owner = identity(texture)?;
+        let usage = if shape.is_display_lut_atlas() {
+            if required != RequiredView::Read {
+                return Err(GraphError::BindingRole(id));
+            }
+            D3D11_USAGE_IMMUTABLE
+        } else {
+            D3D11_USAGE_DEFAULT
+        };
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         texture.GetDesc(&mut desc);
         if (
@@ -438,10 +484,12 @@ fn qualify<'a>(
             1,
             1,
             0,
-            D3D11_USAGE_DEFAULT,
+            usage,
             0,
             0,
         ) || desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0
+            || (shape.is_display_lut_atlas()
+                && desc.BindFlags != D3D11_BIND_SHADER_RESOURCE.0 as u32)
         {
             return Err(GraphError::NativeView(id));
         }
@@ -683,10 +731,14 @@ pub struct GraphExecutor<'a> {
     profile_keys: Vec<(PlanId, PassId, profiling::Kind)>,
     // G07 exact current controls are checked before any active-frame admission.
     fog_controls: Vec<(PlanId, PassId, &'a FogConstants)>,
+    depth_hierarchy_controls: Vec<depth_hierarchy::Registration<'a>>,
+    reduced_ao_controls: Vec<reduced_ao::Registration<'a>>,
     // G11 exact current controls are checked before any active-frame admission.
     weather_controls: Vec<(PlanId, PassId, &'a WeatherConstants)>,
     water_controls: Vec<(PlanId, PassId, &'a WaterConstants)>,
     material_controls: Vec<(PlanId, &'a MaterialConstants)>,
+    color_grade_controls: Vec<(PlanId, PassId, &'a ColorGradeConstants)>,
+    color_lut_atlases: Vec<color_lut::Registration<'a>>,
     // G08 closed sparse recipe and exact dual-CB upload proof.
     cloud_shadow_controls: Vec<(PlanId, PassId, &'a CloudShadowConstants)>,
     cloud_temporal_controls: Vec<cloud_temporal::Registration<'a>>,
@@ -699,6 +751,11 @@ pub struct GraphExecutor<'a> {
 // Exact closed native G02 recipe shape/role/lineage check at setup. The owner
 // still attests the actual verified shader source, complete qualified inputs,
 // fixed ABI and b0 values; a COM shader object is not bytecode authentication.
+struct AoLineage {
+    links: [HistoryLink; 3],
+    reduced: bool,
+    warm: bool,
+}
 fn check_ao_recipe(
     device: &ID3D11Device,
     plan: &CheckedExecutionPlan,
@@ -706,7 +763,7 @@ fn check_ao_recipe(
     selected: PassRecipe<'_>,
     r: ComputeRecipe<'_>,
     registered: &[PassRecipe<'_>],
-    ao_lineages: &mut Vec<[HistoryLink; 3]>,
+    ao_lineages: &mut Vec<AoLineage>,
 ) -> Result<([u32; 3], usize), GraphError> {
     let error = GraphError::InvalidRecipe(plan.id(), pass.id());
     let p = pass.ports();
@@ -818,17 +875,20 @@ fn check_ao_recipe(
                 return Err(error);
             };
             let gather = writer(fresh.id).ok_or(error)?;
-            if writer(pos.id).map(|p| p.id()) != Some(gather.id())
-                || !matches!(
-                    registered_for(gather.id()),
-                    Some(PassRecipe::AmbientOcclusionGather(_))
-                )
-            {
+            if writer(pos.id).map(|p| p.id()) != Some(gather.id()) {
                 return Err(error);
-            };
-            let [depth, gather_normal, _, _] = gather.ports() else {
-                return Err(error);
-            };
+            }
+            let (depth, gather_normal, reduced) =
+                match (registered_for(gather.id()), gather.ports()) {
+                    (Some(PassRecipe::AmbientOcclusionGather(_)), [depth, normal, _, _]) => {
+                        (depth, normal, false)
+                    }
+                    (
+                        Some(PassRecipe::AmbientOcclusionUpsample(_)),
+                        [depth, normal, _, _, _, _],
+                    ) if previous.is_none() => (depth, normal, true),
+                    _ => return Err(error),
+                };
             if gather_normal.id != normal.id {
                 return Err(error);
             }
@@ -850,12 +910,24 @@ fn check_ao_recipe(
                 history_for(depth.id)?,
                 history_for(normal.id)?,
             ];
-            if let Some(old) = ao_lineages.iter().find(|old| old[0].key == lineage[0].key) {
-                if *old != lineage {
+            let warm = previous.is_some();
+            if let Some(old) = ao_lineages
+                .iter_mut()
+                .find(|old| old.links[0].key == lineage[0].key)
+            {
+                // No reduced history may be read by a full-resolution warm
+                // variant. All-cold routes can share the logical link safely.
+                if old.links != lineage || ((old.reduced || reduced) && (old.warm || warm)) {
                     return Err(error);
                 }
+                old.reduced |= reduced;
+                old.warm |= warm;
             } else {
-                ao_lineages.push(lineage);
+                ao_lineages.push(AoLineage {
+                    links: lineage,
+                    reduced,
+                    warm,
+                });
             }
             if let (Some(motion), Some((old, old_depth, old_normal))) = (motion, previous)
                 && (!read(motion, Domain::UvMotionStatus)
@@ -1214,10 +1286,14 @@ impl<'a> GraphExecutor<'a> {
         let mut reflection_lineages = Vec::new();
         let mut diffuse_lineages = Vec::new();
         let mut fog_controls = Vec::new();
+        let mut depth_hierarchy_controls = Vec::new();
+        let mut reduced_ao_controls = Vec::new();
         let mut contact_lineages = Vec::new();
         let mut weather_controls = Vec::new();
         let mut water_controls = Vec::new();
         let mut material_controls = Vec::new();
+        let mut color_grade_controls = Vec::new();
+        let mut color_lut_atlases = Vec::new();
         let mut cloud_shadow_controls = Vec::new();
         let mut cloud_temporal_controls = Vec::new();
         let mut cloud_lineages = Vec::new();
@@ -1253,9 +1329,13 @@ impl<'a> GraphExecutor<'a> {
                     }
                     let required = match recipe {
                         PassRecipe::Compute(_)
+                        | PassRecipe::DepthHierarchySeed(_)
+                        | PassRecipe::DepthHierarchyReduce(_)
                         | PassRecipe::LuminanceHistogram(_)
                         | PassRecipe::ExposureResolve(_)
                         | PassRecipe::AmbientOcclusionGather(_)
+                        | PassRecipe::AmbientOcclusionReducedGather(_)
+                        | PassRecipe::AmbientOcclusionUpsample(_)
                         | PassRecipe::AmbientOcclusionResolve(_)
                         | PassRecipe::AmbientOcclusionComposite(_)
                         | PassRecipe::ReflectionTrace(_)
@@ -1271,6 +1351,8 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::WeatherLight(_)
                         | PassRecipe::WaterWetness(_)
                         | PassRecipe::MaterialLighting(_)
+                        | PassRecipe::DisplayColorGrade(_)
+                        | PassRecipe::DisplayColorLut(_)
                         | PassRecipe::CloudShadow(_)
                         | PassRecipe::CloudTemporalMarch(_)
                         | PassRecipe::CloudTemporalResolve(_) => RequiredView::Uav,
@@ -1325,6 +1407,9 @@ impl<'a> GraphExecutor<'a> {
                             p.shape.is_histogram()
                                 || p.shape.is_exposure_meter()
                                 || p.shape.is_g01_display_domain()
+                                || p.shape.is_display_grade_domain()
+                                || p.shape.is_display_lut_atlas()
+                                || p.shape.is_depth_hierarchy()
                                 || p.shape.is_ao_domain()
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
@@ -1341,6 +1426,20 @@ impl<'a> GraphExecutor<'a> {
                         checked.push(Recipe::Compute {
                             recipe: r,
                             groups: [extent[0].div_ceil(tx), extent[1].div_ceil(ty), 1],
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::DepthHierarchySeed(r) | PassRecipe::DepthHierarchyReduce(r) => {
+                        let (recipe, groups, registration) = depth_hierarchy::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            depth_hierarchy_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
                             clear_histogram: false,
                             null_read_tail: 0,
                         });
@@ -1431,6 +1530,21 @@ impl<'a> GraphExecutor<'a> {
                         checked.push(Recipe::Compute {
                             recipe: r,
                             groups: [1, 1, 1],
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::AmbientOcclusionReducedGather(r)
+                    | PassRecipe::AmbientOcclusionUpsample(r) => {
+                        let (recipe, groups, registration) = reduced_ao::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            reduced_ao_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
                             clear_histogram: false,
                             null_read_tail: 0,
                         });
@@ -1537,6 +1651,28 @@ impl<'a> GraphExecutor<'a> {
                         let (recipe, groups) =
                             water::check_water_recipe(context, &device, epoch, plan, pass, r)?;
                         water_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::DisplayColorLut(r) => {
+                        let (recipe, groups, registration) =
+                            color_lut::check_recipe(&device, epoch, plan, pass, r)?;
+                        color_lut_atlases.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::DisplayColorGrade(r) => {
+                        let (recipe, groups) =
+                            color_grade::check_recipe(context, &device, epoch, plan, pass, r)?;
+                        color_grade_controls.push((plan.id(), pass.id(), r.constants));
                         checked.push(Recipe::Compute {
                             recipe,
                             groups,
@@ -1666,6 +1802,9 @@ impl<'a> GraphExecutor<'a> {
                             p.shape.is_histogram()
                                 || p.shape.is_exposure_meter()
                                 || p.shape.is_g01_display_domain()
+                                || p.shape.is_display_grade_domain()
+                                || p.shape.is_display_lut_atlas()
+                                || p.shape.is_depth_hierarchy()
                                 || p.shape.is_ao_domain()
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
@@ -1737,9 +1876,13 @@ impl<'a> GraphExecutor<'a> {
                 })
                 .collect(),
             fog_controls,
+            depth_hierarchy_controls,
+            reduced_ao_controls,
             weather_controls,
             water_controls,
             material_controls,
+            color_grade_controls,
+            color_lut_atlases,
             cloud_shadow_controls,
             cloud_temporal_controls,
             fullscreen,
@@ -1748,6 +1891,82 @@ impl<'a> GraphExecutor<'a> {
             issued_dispatches: 0,
             issued_draws: 0,
         })
+    }
+    /// Prepare exactly this executor's current hierarchy plan/source. Call only
+    /// for a planned active hierarchy frame, not master OFF. All levels share
+    /// the preallocated private setup and actual seed projection; no texture or
+    /// shader creation on the frame path. The stamp is consumed once after
+    /// successful native and logical resource admission.
+    /// # Safety
+    /// Same legitimately owned serial native context as `execute_frame`.
+    /// `projection` is the actual current qualified forward-perspective D32
+    /// producer convention, not a guessed camera. No concurrent alias calls.
+    pub unsafe fn prepare_depth_hierarchy(
+        &self,
+        plan: PlanId,
+        epoch: GraphEpoch,
+        submission: u64,
+        projection: gge_core::frame_graph::depth_hierarchy::DepthProjection,
+    ) -> Result<(), DepthHierarchyControlError> {
+        if self.reduced_ao_controls.iter().any(|r| r.plan == plan) {
+            return Err(DepthHierarchyControlError::PairedPreparationRequired);
+        }
+        let registration = self
+            .depth_hierarchy_controls
+            .iter()
+            .find(|r| r.plan == plan)
+            .ok_or(DepthHierarchyControlError::UnknownPlan)?;
+        if let Err(error) = self.session.preflight_submission(plan, epoch, submission) {
+            registration.controls.clear_owner(self.session.ticket());
+            return Err(DepthHierarchyControlError::Logical(error));
+        }
+        unsafe {
+            registration.controls.prepare(
+                self.context,
+                self.session.ticket(),
+                plan,
+                registration.source,
+                epoch,
+                submission,
+                projection,
+            )
+        }
+    }
+    /// Prepare one actual reduced cold frame. The validated original AO Work
+    /// wire must match the immutable registered Performance/Balanced kernel
+    /// and exact full extent. This one preparation updates the shared depth
+    /// seed and the single private half-gather/upsample CB with the same actual
+    /// near/far. No separate depth preparation, stale history, or OFF upload.
+    /// # Safety
+    /// Same actual legitimate serial native owner as `execute_frame`. Caller
+    /// attests actual current qualified D32/normal producer, camera convention
+    /// and validated owner Work; no concurrent raw context alias.
+    pub unsafe fn prepare_reduced_ao(
+        &self,
+        plan: PlanId,
+        epoch: GraphEpoch,
+        submission: u64,
+        wire: &[u8; REDUCED_AO_CONSTANT_BYTES],
+    ) -> Result<(), ReducedAoControlError> {
+        let registration = self
+            .reduced_ao_controls
+            .iter()
+            .find(|r| r.plan == plan)
+            .copied()
+            .ok_or(ReducedAoControlError::UnknownPlan)?;
+        let depth = self
+            .depth_hierarchy_controls
+            .iter()
+            .find(|r| r.plan == plan)
+            .copied()
+            .ok_or(ReducedAoControlError::InvalidWork)?;
+        let owner = self.session.ticket();
+        if let Err(error) = self.session.preflight_submission(plan, epoch, submission) {
+            registration.clear(owner);
+            depth.controls.clear_owner(owner);
+            return Err(ReducedAoControlError::Logical(error));
+        }
+        unsafe { registration.prepare(depth, self.context, owner, epoch, submission, wire) }
     }
     fn required_view(&self, plan: &CheckedExecutionPlan, id: ResourceId) -> RequiredView {
         for pass in plan.passes() {
@@ -1956,6 +2175,36 @@ impl<'a> GraphExecutor<'a> {
             .session
             .plan(id)
             .ok_or(ExecutionError::UnknownPlan(id))?;
+        // The shared depth hierarchy has an exact owner/plan/source/current
+        // projection proof. No active registration or upload on OFF.
+        let depth_owner = self.session.ticket();
+        let active_depth = self
+            .depth_hierarchy_controls
+            .iter()
+            .find(|r| r.plan == id)
+            .copied();
+        if let Some(active) = active_depth
+            && !active.current(depth_owner, epoch, submission)
+        {
+            return Err(GraphError::InvalidDepthHierarchyControls(
+                active.plan,
+                active.pass,
+            ));
+        }
+        let active_reduced = self
+            .reduced_ao_controls
+            .iter()
+            .find(|r| r.plan == id)
+            .copied();
+        if let Some(reduced) = active_reduced
+            && !active_depth
+                .is_some_and(|depth| reduced.current(depth, depth_owner, epoch, submission))
+        {
+            return Err(GraphError::InvalidReducedAoControls(
+                reduced.plan,
+                reduced.pass,
+            ));
+        }
         // G07's shader can return before writing if a native CB declares a
         // different extent. The private control upload proof is exact to the
         // admitted current submission, and is checked before any bindings or
@@ -1985,6 +2234,11 @@ impl<'a> GraphExecutor<'a> {
             .any(|(plan, controls)| *plan == id && !controls.is_current(epoch, submission))
         {
             return Err(GraphError::StaleMaterialControls(id));
+        }
+        for &(plan_id, pass_id, controls) in &self.color_grade_controls {
+            if plan_id == id && !controls.is_current(epoch, submission) {
+                return Err(GraphError::InvalidColorGradeControls(plan_id, pass_id));
+            }
         }
         // G08 exact dual-CB current proof, before bindings or frame mutation.
         for &(plan_id, pass_id, controls) in &self.cloud_shadow_controls {
@@ -2016,6 +2270,12 @@ impl<'a> GraphExecutor<'a> {
         }
         if resources.len() != plan.resources().len() {
             return Err(GraphError::BindingCount);
+        }
+        // A correctly shaped arbitrary atlas is not the selected immutable
+        // LUT. Match the exact registered native texture+SRV and current loan
+        // before any frame admission, bindings or optional work.
+        for registration in &self.color_lut_atlases {
+            registration.check_binding(id, epoch, submission, resources)?;
         }
         let mut actual = [None; MAX_RESOURCES];
         self.binding_buffer.clear();
@@ -2182,6 +2442,33 @@ impl<'a> GraphExecutor<'a> {
         let mut frame = self
             .session
             .begin_frame(id, epoch, submission, &self.binding_buffer)?;
+        // Native loans and this exact CPU frame are admitted. Consume only
+        // here; invalid native inputs permit rightful same-stamp retry. A
+        // subsequent failure/unwind cannot resurrect the old upload.
+        if let Some(reduced) = active_reduced {
+            let depth = active_depth.ok_or(GraphError::InvalidReducedAoControls(
+                reduced.plan,
+                reduced.pass,
+            ))?;
+            // Validate/consume reduced proof while the matching depth proof is
+            // still current, then consume the latter. No partial native work.
+            reduced.consume(depth, depth_owner, epoch, submission)?;
+        }
+        for registration in &self.reduced_ao_controls {
+            if active_reduced.is_none_or(|active| !active.same_controls(*registration)) {
+                registration.clear(depth_owner);
+            }
+        }
+        if let Some(active) = active_depth {
+            active.consume(depth_owner, epoch, submission)?;
+        }
+        for registration in &self.depth_hierarchy_controls {
+            if active_depth
+                .is_none_or(|active| !std::ptr::eq(active.controls, registration.controls))
+            {
+                registration.controls.clear_owner(depth_owner);
+            }
+        }
         // A qualified cloud upload is a one-attempt proof. Only this real
         // logical admission consumes it; invalid bindings retain retry ability.
         // Preflight (including future paired G08 volume checks) remains above.

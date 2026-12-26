@@ -21,7 +21,7 @@ mod compiler;
 use compiler::compile_native;
 #[path = "ao_checked_graph/oracle.rs"]
 mod oracle;
-use oracle::{close, expected, z64};
+use oracle::{close, expected, expected_kernel, point, z64};
 #[path = "ao_checked_graph/intent.rs"]
 mod intent;
 #[path = "ao_checked_graph/post_chain.rs"]
@@ -426,7 +426,10 @@ fn compute(
     cs.unwrap()
 }
 fn geo_shader(device: &ID3D11Device) -> ID3D11PixelShader {
-    let bytes = compile_native(GEOMETRY, s!("PSOwnedGeometry"), s!("ps_5_0"));
+    geo_shader_from(device, GEOMETRY)
+}
+fn geo_shader_from(device: &ID3D11Device, source: &str) -> ID3D11PixelShader {
+    let bytes = compile_native(source, s!("PSOwnedGeometry"), s!("ps_5_0"));
     let (r, desc) = reflection(&bytes);
     assert_eq!(
         (
@@ -575,11 +578,21 @@ fn read_floats(
     t: &ID3D11Texture2D,
     channels: usize,
 ) -> Vec<f32> {
+    read_floats_extent(d, c, t, channels, [W, H])
+}
+fn read_floats_extent(
+    d: &ID3D11Device,
+    c: &ID3D11DeviceContext,
+    t: &ID3D11Texture2D,
+    channels: usize,
+    extent: [u32; 2],
+) -> Vec<f32> {
+    let [width, height] = extent;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe {
         t.GetDesc(&mut desc);
     }
-    assert_eq!((desc.Width, desc.Height), (W, H));
+    assert_eq!((desc.Width, desc.Height), (width, height));
     desc.BindFlags = 0;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -588,14 +601,14 @@ fn read_floats(
         d.CreateTexture2D(&desc, None, Some(&mut stage)).unwrap();
     }
     let stage = stage.unwrap();
-    let row = W as usize * channels;
-    let mut floats = vec![0f32; row * H as usize];
+    let row = width as usize * channels;
+    let mut floats = vec![0f32; row * height as usize];
     unsafe {
         c.CopyResource(&stage, t);
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
         c.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
         assert!(!m.pData.is_null() && m.RowPitch as usize >= row * 4);
-        for y in 0..H as usize {
+        for y in 0..height as usize {
             std::ptr::copy_nonoverlapping(
                 m.pData.cast::<u8>().add(y * m.RowPitch as usize),
                 floats.as_mut_ptr().add(y * row).cast(),
@@ -1175,3 +1188,6 @@ fn actual_owned_ao_graph_native_geometry_cold_warm_history_and_original_off() {
     ));
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (9, 3));
 }
+
+#[path = "ao_checked_graph/reduced.rs"]
+mod reduced_owned;

@@ -1844,3 +1844,9 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (3, 2));
     assert_eq!(arena.stats(), stats);
 }
+
+#[path = "graph_executor/color_grade.rs"]
+mod color_grade;
+
+#[path = "graph_executor/color_lut.rs"]
+mod color_lut;

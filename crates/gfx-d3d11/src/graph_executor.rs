@@ -49,6 +49,10 @@ mod weather;
 pub use weather::{WEATHER_CONSTANT_BYTES, WeatherConstants, WeatherControlError, WeatherRecipe};
 mod water;
 pub use water::{WATER_CONSTANT_BYTES, WaterConstants, WaterControlError, WaterRecipe};
+mod spatial_aa;
+pub use spatial_aa::{
+    SPATIAL_AA_CONSTANT_BYTES, SpatialAaConstants, SpatialAaControlError, SpatialAaRecipe,
+};
 mod color_grade;
 pub use color_grade::{
     COLOR_GRADE_CONSTANT_BYTES, ColorGradeConstants, ColorGradeControlError, ColorGradeRecipe,
@@ -93,6 +97,7 @@ pub enum GraphError {
     InvalidWeatherControls(PlanId, PassId),
     StaleMaterialControls(PlanId),
     InvalidColorGradeControls(PlanId, PassId),
+    InvalidSpatialAaControls(PlanId, PassId),
     /// Exact owned G08 volume and receiver controls not uploaded for this submission.
     InvalidCloudShadowControls(PlanId, PassId),
     StaleCloudTemporalControls(PlanId),
@@ -212,6 +217,8 @@ pub enum PassRecipe<'a> {
     MaterialLighting(MaterialRecipe<'a>),
     /// Exact owned post-tone-map display-linear grade before any transfer.
     DisplayColorGrade(ColorGradeRecipe<'a>),
+    /// Conservative qualified owned display-linear spatial edge smoothing.
+    DisplaySpatialAa(SpatialAaRecipe<'a>),
     /// Exact G08 ground-to-sun cloud field; actual sparse t2..6/u2..4 only.
     CloudShadow(CloudShadowRecipe<'a>),
     /// Exact owned current cloud volume march (scatter and optical geometry).
@@ -225,6 +232,7 @@ impl PassRecipe<'_> {
         match self {
             Self::MaterialLighting(r) => (r.plan, r.pass),
             Self::DisplayColorGrade(r) => (r.plan, r.pass),
+            Self::DisplaySpatialAa(r) => (r.plan, r.pass),
             Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
             Self::Compute(r)
             | Self::LuminanceHistogram(r)
@@ -696,6 +704,7 @@ pub struct GraphExecutor<'a> {
     water_controls: Vec<(PlanId, PassId, &'a WaterConstants)>,
     material_controls: Vec<(PlanId, &'a MaterialConstants)>,
     color_grade_controls: Vec<(PlanId, PassId, &'a ColorGradeConstants)>,
+    spatial_aa_controls: Vec<(PlanId, PassId, &'a SpatialAaConstants)>,
     // G08 closed sparse recipe and exact dual-CB upload proof.
     cloud_shadow_controls: Vec<(PlanId, PassId, &'a CloudShadowConstants)>,
     cloud_temporal_controls: Vec<cloud_temporal::Registration<'a>>,
@@ -1228,6 +1237,7 @@ impl<'a> GraphExecutor<'a> {
         let mut water_controls = Vec::new();
         let mut material_controls = Vec::new();
         let mut color_grade_controls = Vec::new();
+        let mut spatial_aa_controls = Vec::new();
         let mut cloud_shadow_controls = Vec::new();
         let mut cloud_temporal_controls = Vec::new();
         let mut cloud_lineages = Vec::new();
@@ -1282,6 +1292,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::WaterWetness(_)
                         | PassRecipe::MaterialLighting(_)
                         | PassRecipe::DisplayColorGrade(_)
+                        | PassRecipe::DisplaySpatialAa(_)
                         | PassRecipe::CloudShadow(_)
                         | PassRecipe::CloudTemporalMarch(_)
                         | PassRecipe::CloudTemporalResolve(_) => RequiredView::Uav,
@@ -1556,6 +1567,17 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::DisplaySpatialAa(r) => {
+                        let (recipe, groups) =
+                            spatial_aa::check_recipe(context, &device, epoch, plan, pass, r)?;
+                        spatial_aa_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::DisplayColorGrade(r) => {
                         let (recipe, groups) =
                             color_grade::check_recipe(context, &device, epoch, plan, pass, r)?;
@@ -1765,6 +1787,7 @@ impl<'a> GraphExecutor<'a> {
             water_controls,
             material_controls,
             color_grade_controls,
+            spatial_aa_controls,
             cloud_shadow_controls,
             cloud_temporal_controls,
             fullscreen,
@@ -2014,6 +2037,11 @@ impl<'a> GraphExecutor<'a> {
         for &(plan_id, pass_id, controls) in &self.color_grade_controls {
             if plan_id == id && !controls.is_current(epoch, submission) {
                 return Err(GraphError::InvalidColorGradeControls(plan_id, pass_id));
+            }
+        }
+        for &(plan_id, pass_id, controls) in &self.spatial_aa_controls {
+            if plan_id == id && !controls.is_current(epoch, submission) {
+                return Err(GraphError::InvalidSpatialAaControls(plan_id, pass_id));
             }
         }
         // G08 exact dual-CB current proof, before bindings or frame mutation.

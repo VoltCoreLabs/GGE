@@ -21,6 +21,7 @@ pub mod exposure;
 pub mod fog;
 pub mod material;
 pub mod preview;
+pub mod spatial_aa;
 pub mod ssr;
 pub mod water;
 pub mod weather_light;
@@ -81,6 +82,7 @@ pub enum Layout {
     MaterialOwnedLab,
     CloudShadowLab,
     ColorGradeOwnedLab,
+    SpatialAaOwnedLab,
 }
 
 impl Layout {
@@ -105,6 +107,7 @@ impl Layout {
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
+            Self::SpatialAaOwnedLab => "gge.d3d11.spatial-aa-owned-lab.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -150,6 +153,14 @@ impl Layout {
                 entry: "CSCloudShadow",
                 profile: "cs_5_0",
                 file: "cloud_shadow_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::SpatialAaOwnedLab => &[ShaderSpec {
+                id: "owned_spatial_aa_cs",
+                source: "owned_spatial_aa_cs.hlsl",
+                entry: "CSOwnedSpatialAa",
+                profile: "cs_5_0",
+                file: "owned_spatial_aa_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::ColorGradeOwnedLab => &[ShaderSpec {
@@ -741,6 +752,12 @@ pub struct WaterOwnedPack {
 pub fn verify_water_owned_bundle(dir: &Path) -> Result<WaterOwnedPack, PackError> {
     let [water] = read_fixed(dir, Layout::WaterOwnedLab)?;
     Ok(WaterOwnedPack { water })
+}
+
+/// Exact first-party owned display-linear spatial AA program, not publisher authentication.
+pub fn verify_spatial_aa_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [aa] = read_fixed(dir, Layout::SpatialAaOwnedLab)?;
+    Ok(aa)
 }
 
 /// Exact first-party owned display-linear grade bundle. Integrity is not publisher

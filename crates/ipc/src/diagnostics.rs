@@ -9,6 +9,9 @@ use gge_presets::EffectId;
 use serde::{Serialize, Serializer};
 use std::{fmt, io};
 
+mod import;
+pub use import::{ImportedAdapter, ImportedCounts, ImportedLabReport, ImportedSample};
+
 pub const DIAGNOSTIC_SCHEMA_VERSION: u32 = 1;
 pub const MAX_RAW_SAMPLES: usize = 512;
 pub const MAX_PASS_INDEX: u8 = 15;
@@ -30,6 +33,7 @@ pub enum DiagnosticError {
     DuplicateOrUnorderedSample,
     InvalidInterval,
     InvalidNativeFailure,
+    InvalidImport,
     SizeLimit,
     Allocation,
     Serialization,
@@ -51,6 +55,7 @@ impl fmt::Display for DiagnosticError {
             Self::DuplicateOrUnorderedSample => "duplicate or unordered raw sample",
             Self::InvalidInterval => "invalid raw query interval",
             Self::InvalidNativeFailure => "invalid native query failure HRESULT",
+            Self::InvalidImport => "invalid or noncanonical standalone owned lab report",
             Self::SizeLimit => "diagnostic JSON size exceeded",
             Self::Allocation => "unable to reserve bounded diagnostic JSON memory",
             Self::Serialization => "unable to serialize diagnostic JSON",

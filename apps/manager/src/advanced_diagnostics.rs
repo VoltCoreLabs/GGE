@@ -11,6 +11,13 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub(crate) struct ExportBytes(Arc<str>);
 impl ExportBytes {
+    /// Existing exporter accepts only canonical bytes from the strict imported
+    /// owned-lab projection; no path or untrusted source text is retained.
+    pub(crate) fn from_imported(report: &gge_ipc::diagnostics::ImportedLabReport) -> Option<Self> {
+        Some(Self(
+            std::str::from_utf8(report.canonical_bytes()).ok()?.into(),
+        ))
+    }
     pub(crate) fn text(&self) -> &str {
         &self.0
     }

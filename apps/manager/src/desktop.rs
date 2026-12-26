@@ -2,6 +2,7 @@
 use crate::advanced_diagnostics::ReportStatus;
 use crate::diagnostics::{self, Diagnostics};
 use crate::editor::{self, Editor};
+use crate::lab_diagnostics::{self, LabDiagnostics, Status as LabStatus};
 use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveTarget};
 use crate::runtime_live;
 use crate::state::{self, ManagerState, RuntimeAction};
@@ -64,6 +65,7 @@ struct Desktop {
     show_advanced_diagnostics: bool,
     show_details: bool,
     diagnostics: Diagnostics,
+    lab_diagnostics: LabDiagnostics,
     stale_action: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,6 +76,7 @@ struct ButtonBinding {
     editors: [u64; 4],
     diagnostics: (u64, bool, Option<usize>),
     advanced_open: bool,
+    imported_lab: (u64, LabStatus),
 }
 impl Desktop {
     fn label(&self, ru: &'static str, en: &'static str) -> &'static str {
@@ -147,6 +150,7 @@ impl Desktop {
             show_advanced_diagnostics: false,
             show_details: false,
             diagnostics: Diagnostics::default(),
+            lab_diagnostics: LabDiagnostics::default(),
             stale_action: false,
         }
     }
@@ -222,6 +226,7 @@ impl Desktop {
             ],
             diagnostics: self.diagnostics.binding(),
             advanced_open: self.show_advanced_diagnostics,
+            imported_lab: self.lab_diagnostics.binding(),
         }
     }
     fn run_bound<F>(&mut self, binding: &ButtonBinding, action: &F, cx: &mut Context<Self>)
@@ -769,6 +774,108 @@ impl Desktop {
         })
         .detach();
     }
+    fn import_lab_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let Some(ticket) = self.lab_diagnostics.begin_import() else {
+            return;
+        };
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                self.label(
+                    "Выбрать JSON отдельного стенда",
+                    "Select standalone lab JSON",
+                )
+                .into(),
+            ),
+        });
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            let result = match prompt.await {
+                Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                    let admitted = entity
+                        .update(cx, |this, cx| {
+                            let admitted = this.show_advanced_diagnostics
+                                && this.lab_diagnostics.admit_read(ticket);
+                            cx.notify();
+                            admitted
+                        })
+                        .unwrap_or(false);
+                    if admitted {
+                        let selected = paths.pop().expect("one exact selected path");
+                        Some(
+                            executor
+                                .spawn(async move { lab_diagnostics::read_selected(&selected) })
+                                .await,
+                        )
+                    } else {
+                        None
+                    }
+                }
+                Ok(Ok(None)) => None,
+                _ => Some(Err(())),
+            };
+            let _ = entity.update(cx, |this, cx| {
+                this.lab_diagnostics.finish_import(ticket, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn copy_imported_lab(&mut self, cx: &mut Context<Self>) {
+        if let Some(report) = self.lab_diagnostics.copy() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(report.text().to_owned()));
+        }
+    }
+    fn save_imported_lab(&mut self, cx: &mut Context<Self>) {
+        let Ok(directory) = known_folder(&FOLDERID_Documents) else {
+            if self.lab_diagnostics.can_export() {
+                self.lab_diagnostics.status = LabStatus::Refused;
+            }
+            return;
+        };
+        let Some(ticket) = self.lab_diagnostics.begin_export() else {
+            return;
+        };
+        let prompt = cx.prompt_for_new_path(&directory, Some("gge-imported-lab.json"));
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            let outcome = match prompt.await {
+                Ok(Ok(Some(path))) => {
+                    let report = entity
+                        .update(cx, |this, cx| {
+                            let report = if this.show_advanced_diagnostics {
+                                this.lab_diagnostics.admit_write(ticket)
+                            } else {
+                                None
+                            };
+                            cx.notify();
+                            report
+                        })
+                        .ok()
+                        .flatten();
+                    match report {
+                        Some(report) => {
+                            executor
+                                .spawn(async move {
+                                    crate::diagnostic_export::write_new(&path, &report)
+                                })
+                                .await
+                        }
+                        None => ReportStatus::Canceled,
+                    }
+                }
+                Ok(Ok(None)) => ReportStatus::Canceled,
+                _ => ReportStatus::Refused,
+            };
+            let _ = entity.update(cx, |this, cx| {
+                this.lab_diagnostics.finish_export(ticket, outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn runtime_deadline(&mut self, ticket: state::Ticket, secs: u64, cx: &mut Context<Self>) {
         let timer = cx
             .background_executor()
@@ -1017,6 +1124,91 @@ impl Desktop {
             self.label("Нет", "No")
         }
     }
+    fn imported_lab_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        use gge_ipc::diagnostics::{Backend, FeatureLevel, RawGpuOutcome};
+        let lab = &self.lab_diagnostics;
+        let text = match lab.status {
+            LabStatus::Empty => self.label(
+                "Отдельный отчёт не выбран.",
+                "No standalone report selected.",
+            ),
+            LabStatus::ChoosingImport => self.label(
+                "Выберите отдельный JSON отчёт.",
+                "Choose standalone JSON report.",
+            ),
+            LabStatus::Reading => {
+                self.label("Проверяем выбранные данные…", "Checking selected data…")
+            }
+            LabStatus::Ready => self.label(
+                "Проверена структура импортированного отчёта. Источник не подтверждён.",
+                "Imported report structure checked. Source unauthenticated.",
+            ),
+            LabStatus::CopyRequested => self.label(
+                "Запрошено копирование импортированного JSON.",
+                "Imported JSON copy requested.",
+            ),
+            LabStatus::ChoosingExport => {
+                self.label("Выберите новый JSON.", "Choose a new JSON destination.")
+            }
+            LabStatus::Writing => self.label("Сохраняем новый JSON…", "Saving new JSON…"),
+            LabStatus::Saved => self.label(
+                "Новый файл сохранён и проверен.",
+                "New file saved and verified.",
+            ),
+            LabStatus::Canceled => self.label("Выбор отменён.", "Selection canceled."),
+            LabStatus::Refused => self.label(
+                "Операция отклонена; данные и существующие файлы не изменены.",
+                "Operation refused; source and existing files unchanged.",
+            ),
+            LabStatus::Uncertain => self.label(
+                "Запись не подтверждена; возможен неполный новый файл.",
+                "Write unconfirmed; a partial new file may exist.",
+            ),
+        };
+        panel().id("imported-lab-panel").accessibility_id("imported-lab-panel").role(Role::Group)
+            .aria_label(self.label("Отдельный импортированный стенд", "Separate imported lab"))
+            .child(self.label("Импортированный источник не подтверждён. Только заявленные измерения отдельного стенда; не текущая сессия runtime, не игровой GPU, FPS или VRAM.", "Imported source unauthenticated. Reported standalone lab measurements only; not the current runtime session, game GPU, FPS or VRAM."))
+            .child(self.button("imported-lab-open", self.label("Открыть отчёт отдельного стенда", "Open standalone lab report"), !lab.busy(), Self::import_lab_diagnostics, cx))
+            .child(status("imported-lab-status", text))
+            .when_some(lab.report(), |el, report| {
+                let adapter = if let Some(a) = report.adapter() {
+                    let backend = match a.backend { Backend::Warp => self.label("WARP (программный адаптер)", "WARP (software adapter)"), Backend::Hardware => self.label("Аппаратный адаптер (заявлено)", "Hardware adapter (reported)") };
+                    let fl = match a.feature_level { FeatureLevel::L11_0 => "11_0", FeatureLevel::L11_1 => "11_1" };
+                    format!("{}: {backend} · D3D11 FL {fl}", self.label("Неподтверждённый источник", "Unauthenticated source"))
+                } else {
+                    format!("{}: {:?}", self.label("Заявленные измерения недоступны", "Reported measurements unavailable"), report.unavailable().expect("closed unavailable report"))
+                };
+                el.child(status("imported-lab-source", adapter))
+                    .children(gge_presets::EffectId::ALL.into_iter().zip(report.counts()).map(|(effect, counts)| {
+                        let measured = if counts.valid != 0 {
+                            self.label("Заявленные действительные интервалы", "Reported valid intervals")
+                        } else if *counts == gge_ipc::diagnostics::ImportedCounts::default() {
+                            self.label("Не измерялось", "Not measured")
+                        } else {
+                            self.label("Нет действительных интервалов", "No valid intervals")
+                        };
+                        let label = format!("{} · {measured} · {}: {} · {}: {} · {}: {} · {}: {} · {}: {}", effect.as_str(), self.label("Действительные", "Valid"), counts.valid, self.label("Отброшено", "Discarded"), counts.discarded, self.label("Пропущено", "Skipped"), counts.skipped, self.label("Недоступно", "Unavailable"), counts.unavailable, self.label("Ожидает", "Pending"), counts.pending);
+                        let id = SharedString::from(format!("imported-lab-effect-{}", effect.as_str()));
+                        div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).child(label)
+                            .children(report.samples().iter().filter(|sample| sample.raw.effect == effect).map(|sample| {
+                                let raw = sample.raw;
+                                let evidence = match raw.outcome {
+                                    RawGpuOutcome::Interval { start_tick, end_tick, frequency_hz } => format!("{} ns · ticks {start_tick}..{end_tick} · {frequency_hz} Hz", sample.elapsed_ns.expect("validated exact interval")),
+                                    RawGpuOutcome::Discarded { reason } => format!("{}: {reason:?}", self.label("Отброшено, время недоступно", "Discarded, timing unavailable")),
+                                    RawGpuOutcome::Skipped { reason } => format!("{}: {reason:?}", self.label("Пропущено, время недоступно", "Skipped, timing unavailable")),
+                                    RawGpuOutcome::Unavailable { reason } => format!("{}: {reason:?}", self.label("Недоступно", "Unavailable")),
+                                    RawGpuOutcome::Pending => self.label("Ожидает, время недоступно", "Pending, timing unavailable").to_owned(),
+                                };
+                                let label = format!("{} {} · {} {} · {evidence}", self.label("Кадр стенда", "Lab frame"), raw.frame_index, self.label("Проход", "Pass"), raw.pass_index);
+                                let id=SharedString::from(format!("imported-lab-sample-{}-{}-{}", effect.as_str(), raw.frame_index, raw.pass_index));
+                                div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).child(label)
+                            }))
+                    }))
+            })
+            .child(row()
+                .child(self.button("imported-lab-copy", self.label("Копировать импортированный JSON", "Copy imported JSON"), lab.can_export(), Self::copy_imported_lab, cx))
+                .child(self.button("imported-lab-save", self.label("Сохранить новый импортированный JSON", "Save new imported JSON"), lab.can_export(), Self::save_imported_lab, cx)))
+    }
     fn advanced_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let available = self.state.runtime.target().is_some() && !self.state.runtime_busy();
         let export = self.state.can_export_diagnostics();
@@ -1094,10 +1286,11 @@ impl Desktop {
                             div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).child(label)
                         }))
                 })
-                .child(self.label("GPU per-effect / FPS / VRAM: недоступно (отдельный замер не собран)", "GPU per-effect / FPS / VRAM: unavailable (separate measurement not collected)"))
+                .child(self.label("Текущая сессия runtime: GPU per-effect / FPS / VRAM недоступно (нет связанного замера)", "Current runtime session: GPU per-effect / FPS / VRAM unavailable (no linked measurement)"))
                 .child(row()
                     .child(self.button("advanced-copy",self.label("Копировать очищенный JSON","Copy redacted JSON"),export,Self::copy_advanced_diagnostics,cx))
                     .child(self.button("advanced-save",self.label("Сохранить новый JSON","Save new JSON"),export,Self::save_advanced_diagnostics,cx)))
+                .child(self.imported_lab_panel(cx))
             )
     }
     fn runtime_panel(&self, cx: &Context<Self>) -> impl IntoElement {

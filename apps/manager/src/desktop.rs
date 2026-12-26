@@ -568,25 +568,25 @@ impl Desktop {
         .detach();
     }
     fn scan_games(&mut self, cx: &mut Context<Self>) {
-        if !self.diagnostics.start() {
+        let Some(ticket) = self.diagnostics.start() else {
             return;
-        }
+        };
         let work = cx
             .background_executor()
             .spawn(async move { gge_installer::discovery::discover_windows() });
         cx.spawn(async move |entity, cx| {
             let result = work.await;
             let _ = entity.update(cx, |this, cx| {
-                this.diagnostics.accept_scan(result);
+                this.diagnostics.accept_scan(ticket, result);
                 cx.notify();
             });
         })
         .detach();
     }
     fn choose_game(&mut self, cx: &mut Context<Self>) {
-        if !self.diagnostics.start() {
+        let Some(ticket) = self.diagnostics.start() else {
             return;
-        }
+        };
         let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
             directories: true,
@@ -615,12 +615,12 @@ impl Desktop {
                     .spawn(async move { gge_installer::discovery::manual_candidate(&path) })
                     .await;
                 let _ = entity.update(cx, |this, cx| {
-                    this.diagnostics.accept_manual(result);
+                    this.diagnostics.accept_manual(ticket, result);
                     cx.notify();
                 });
             } else {
                 let _ = entity.update(cx, |this, cx| {
-                    this.diagnostics.cancel();
+                    this.diagnostics.cancel(ticket);
                     cx.notify();
                 });
             }
@@ -631,16 +631,18 @@ impl Desktop {
         let Some(candidate) = self.diagnostics.candidate(index) else {
             return;
         };
-        if !self.diagnostics.start() {
+        let Some(ticket) = self.diagnostics.start() else {
             return;
-        }
+        };
+        let expected = candidate.clone();
         let work = cx
             .background_executor()
             .spawn(async move { gge_installer::inspect::preflight_selected(&candidate, None) });
         cx.spawn(async move |entity, cx| {
             let result = work.await;
             let _ = entity.update(cx, |this, cx| {
-                this.diagnostics.accept_inspection(index, result);
+                this.diagnostics
+                    .accept_inspection(ticket, index, &expected, result);
                 cx.notify();
             });
         })
@@ -1036,6 +1038,51 @@ impl Desktop {
                 )
             }))
     }
+    fn game_conflicts_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let d = &self.diagnostics;
+        let report = d
+            .inspection()
+            .map(|inspection| inspection.graphics_conflicts());
+        let state = if d.busy() {
+            self.label(
+                "Проверяем выбранные источники; прежний отчёт скрыт.",
+                "Checking selected sources; prior report retired.",
+            )
+        } else if let Some(report) = &report {
+            diagnostics::conflict_state(report, self.english)
+        } else {
+            self.label(
+                "Конфликты не проверены. Выберите папку игры и кандидата.",
+                "Conflicts not checked. Select a game folder and candidate.",
+            )
+        };
+        panel().id("game-conflict-panel").accessibility_id("game-conflict-panel").role(Role::Group)
+            .aria_label(self.label("Конфликты графических модов (только чтение)","Graphics mod conflicts (read only)"))
+            .child(self.label("Только 11 известных имён и пространство gge выбранной папки; не определяет активные моды, их разработчика или совместимость. Не заменяйте и не удаляйте чужие файлы автоматически.","Only 11 known names and the gge namespace in the selected root; not active mods, vendor identity or compatibility. Never automatically replace or delete foreign files."))
+            .child(status("game-conflict-status",state))
+            .when_some((!d.busy()).then(||d.selected().and_then(|i|d.candidate(i))).flatten(),|el,candidate| {
+                // The selected path is already part of this local-only
+                // candidate UI; label it explicitly instead of showing an
+                // ambiguous report beside several candidate paths.
+                el.child(status("game-conflict-selected",format!("{}: {}",self.label("Выбранная папка","Selected folder"),candidate.local_path().display())))
+            })
+            .child(self.button("game-conflicts-refresh",self.label("Перепроверить конфликты","Recheck conflicts"),!d.busy()&&d.selected().is_some(),Self::refresh_status,cx))
+            .when_some(report, |el,r| {
+                el.child(status("game-conflict-scope",diagnostics::conflict_scope(&r,self.english)))
+                    .child(status("game-conflict-counts",diagnostics::conflict_counts(r.counts,self.english)))
+                    .children(r.groups.iter().map(|group|{
+                        let label=diagnostics::conflict_group(*group,self.english);
+                        let id=SharedString::from(format!("game-conflict-{}",group.category.id()));
+                        div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).child(label)
+                            .children(r.rows.iter().filter(|row|row.category==group.category).map(|row|{
+                                let label=diagnostics::conflict_row(*row,self.english);
+                                let id=SharedString::from(format!("game-conflict-marker-{}",row.fixed_name));
+                                div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).child(label)
+                            }))
+                    }))
+                    .child(status("game-conflict-namespace",diagnostics::conflict_namespace(&r,self.english)))
+            })
+    }
     fn game_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let d = &self.diagnostics;
         panel().child(heading("game-title",if d.selected().is_some(){self.label("Локальная диагностика игры","Local game diagnostics")}else{self.label("Копия игры не выбрана","No game copy selected")}))
@@ -1049,6 +1096,7 @@ impl Desktop {
                 div().flex().flex_col().gap_1().child(self.button(format!("game-candidate-{i}"),path,!d.busy(),move|this,cx|this.inspect_game(i,cx),cx)).child(sources)
             }))
             .when_some(d.inspection(),|el,report|el.children(diagnostics::report_lines(report,self.english).into_iter().map(|line|div().child(line))))
+            .child(self.game_conflicts_panel(cx))
             .child(row().child(self.label("Совместимость: не подтверждена","Compatibility: unverified")).child(self.label("Производительность игры: нет данных","Game performance: no data")))
             .child(row().child(field_label(self.label("Версия менеджера","Manager version"))).child(status("manager-version",env!("CARGO_PKG_VERSION"))))
             .child(row().child(self.button("game-install",self.label("Установить","Install"),false,|_,_|{},cx))

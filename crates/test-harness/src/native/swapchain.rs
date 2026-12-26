@@ -1,3 +1,5 @@
+mod ldr_smoke;
+
 use super::{ReadMap, checked, descriptor, texture, view};
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -10,7 +12,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::*,
     },
-    core::w,
+    core::{HRESULT, w},
 };
 
 const FIRST: (u32, u32) = (37, 19);
@@ -24,24 +26,59 @@ struct Window {
 
 impl Window {
     fn new() -> Result<Self, String> {
-        // SAFETY: STATIC is a system class; owned top-level popup, no parent, menu, custom
-        // creation data, activation or WS_VISIBLE. DestroyWindow is paired in Drop.
-        let handle = checked("CreateWindowExW(hidden STATIC)", unsafe {
-            CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                w!("STATIC"),
-                w!("GGE owned DXGI fixture"),
-                WS_POPUP,
-                0,
-                0,
-                FIRST.0 as i32,
-                FIRST.1 as i32,
-                None,
-                None,
-                None,
-                None,
-            )
-        })?;
+        Self::new_owned(FIRST, false)
+    }
+
+    fn new_owned(size: (u32, u32), visible: bool) -> Result<Self, String> {
+        let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        let style = if visible {
+            WS_POPUP | WS_CAPTION | WS_SYSMENU
+        } else {
+            WS_POPUP
+        };
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: i32::try_from(size.0).map_err(|_| "unrepresentable window width")?,
+            bottom: i32::try_from(size.1).map_err(|_| "unrepresentable window height")?,
+        };
+        if visible {
+            // Fixed nonresize caption, no parent/menu; obtain the actual client
+            // extent afterwards rather than assuming the DPI geometry.
+            checked("AdjustWindowRectEx", unsafe {
+                AdjustWindowRectEx(&mut rect, style, false, ex)
+            })?;
+        }
+        // SAFETY: STATIC is a system class; own top-level window, no parent,
+        // custom creation data, activation or WS_VISIBLE. Visible smoke is
+        // shown separately only after bundle and native baseline qualification.
+        let handle = checked(
+            if visible {
+                "CreateWindowExW(visible STATIC)"
+            } else {
+                "CreateWindowExW(hidden STATIC)"
+            },
+            unsafe {
+                CreateWindowExW(
+                    ex,
+                    w!("STATIC"),
+                    if visible {
+                        w!("GGE owned final-LDR smoke")
+                    } else {
+                        w!("GGE owned DXGI fixture")
+                    },
+                    style,
+                    0,
+                    0,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            },
+        )?;
         Ok(Self {
             handle,
             _same_thread: PhantomData,
@@ -95,8 +132,17 @@ fn chain(
     device: &ID3D11Device,
     window: &Window,
 ) -> Result<IDXGISwapChain1, String> {
+    chain_for_extent(factory, device, window, FIRST)
+}
+
+fn chain_for_extent(
+    factory: &IDXGIFactory2,
+    device: &ID3D11Device,
+    window: &Window,
+    expected: (u32, u32),
+) -> Result<IDXGISwapChain1, String> {
     let (width, height) = window.extent()?;
-    if (width, height) != FIRST {
+    if (width, height) != expected || width == 0 || height == 0 {
         return Err("wrong initial window extent".into());
     }
     let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -178,12 +224,16 @@ fn frame(
             Ok(())
         })?;
     }
+    present(swap).map(|(_, status)| status)
+}
+
+fn present(swap: &IDXGISwapChain1) -> Result<(HRESULT, &'static str), String> {
     // SAFETY: our own windowed chain; interval 0, no flags, no fullscreen changes.
     let hr = unsafe { swap.Present(0, DXGI_PRESENT(0)) };
     if hr == S_OK {
-        Ok("accepted")
+        Ok((hr, "accepted"))
     } else if hr == DXGI_STATUS_OCCLUDED {
-        Ok("occluded")
+        Ok((hr, "occluded"))
     } else {
         Err(format!("unexpected Present HRESULT 0x{:08X}", hr.0 as u32))
     }
@@ -207,6 +257,10 @@ fn apply_extent(swap: &IDXGISwapChain1, size: (u32, u32)) -> Result<bool, String
         )
     })?;
     Ok(true)
+}
+
+pub(super) fn run_ldr_smoke(options: crate::Options) -> Result<(), String> {
+    ldr_smoke::run(options)
 }
 
 pub(super) struct Receipt {

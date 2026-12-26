@@ -35,4 +35,7 @@ pub mod transient_pool;
 pub mod graph_executor;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod graph_scratch;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod owned_lifecycle;

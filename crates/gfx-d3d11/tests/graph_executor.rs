@@ -6,6 +6,7 @@ use gge_gfx_d3d11::{
     graph_executor::{
         ComputeRecipe, GraphError, GraphExecutor, GraphicsRecipe, NativeBinding, PassRecipe, Source,
     },
+    graph_scratch::{GraphScratchLayout, ScratchError, Writer},
     pass_state::PassError,
     resources::{
         ArenaError, Configured, NativeView, OwnedResources, ResourceDesc, ResourceSet,
@@ -1285,6 +1286,9 @@ const DEPTH_SHAPE: Shape = Shape {
     ..SHAPE
 };
 fn mixed_plan(id: PlanId) -> CheckedExecutionPlan {
+    mixed_plan_with_scratch_depth(id, false)
+}
+fn mixed_plan_with_scratch_depth(id: PlanId, scratch_depth: bool) -> CheckedExecutionPlan {
     let v = Variant::new(if id == OFF { 0 } else { 1 }).unwrap();
     let run = Variants::only(Variant::new(1).unwrap());
     let resources = [
@@ -1295,7 +1299,11 @@ fn mixed_plan(id: PlanId) -> CheckedExecutionPlan {
         Resource {
             id: ResourceId(4),
             shape: DEPTH_SHAPE,
-            storage: Storage::Retained,
+            storage: if scratch_depth {
+                Storage::Transient
+            } else {
+                Storage::Retained
+            },
         },
         r(5, Storage::Transient),
         r(6, Storage::ExternalOutput { backing: 26 }),
@@ -1349,6 +1357,7 @@ fn mixed_plan(id: PlanId) -> CheckedExecutionPlan {
     ];
     let active_out = [ResourceId(4), ResourceId(6), ResourceId(7)];
     let bypass_out = [ResourceId(0)];
+    let scratch_depth_out = [ResourceId(6), ResourceId(7)];
     let (mode, exports): (_, &[_]) = if id == OFF {
         (
             Mode::Bypass {
@@ -1357,7 +1366,14 @@ fn mixed_plan(id: PlanId) -> CheckedExecutionPlan {
             &bypass_out,
         )
     } else {
-        (Mode::Execute, &active_out)
+        (
+            Mode::Execute,
+            if scratch_depth {
+                &scratch_depth_out[..]
+            } else {
+                &active_out[..]
+            },
+        )
     };
     let compiled = compile(&resources, &passes, exports, v).unwrap();
     CheckedExecutionPlan::new(
@@ -1465,9 +1481,51 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
         graphics(30, &mixed.full, &mixed.depth_mix, 0),
         compute(40, &mixed.combine),
     ];
-    let mut arena = unsafe { OwnedResources::new(&d, NonZeroU64::new(65536).unwrap()).unwrap() };
-    let Configured::Allocated(set) = arena
-        .configure(&[
+    let active_plan = mixed_plan(MIXED);
+    let writers = [
+        (PassId(10), Writer::Compute),
+        (PassId(20), Writer::Fullscreen),
+        (PassId(30), Writer::Fullscreen),
+    ];
+    let retained = [ResourceDesc::Depth {
+        width: W,
+        height: H,
+        format: gge_gfx_d3d11::resources::DepthFormat::D32Float,
+    }];
+    let layout = || GraphScratchLayout::new(&active_plan, &writers, &retained).unwrap();
+    // Exact writers only, no empty/Off or invalid tail allocation.
+    assert!(matches!(
+        GraphScratchLayout::new(&active_plan, &writers[..2], &retained),
+        Err(ScratchError::WriterMap)
+    ));
+    assert!(matches!(
+        GraphScratchLayout::new(&mixed_plan(OFF), &[], &retained),
+        Err(ScratchError::NoScratch)
+    ));
+    assert!(matches!(
+        GraphScratchLayout::new(
+            &active_plan,
+            &writers,
+            &[ResourceDesc::Constants { bytes: 1 }]
+        ),
+        Err(ScratchError::Arena(ArenaError::InvalidDesc))
+    ));
+    let depth_plan = mixed_plan_with_scratch_depth(MIXED, true);
+    assert!(
+        GraphScratchLayout::new(&depth_plan, &writers, &[])
+            .unwrap()
+            .scratch_descriptors()
+            .contains(&retained[0])
+    );
+    let mut wrong_depth_writer = writers;
+    wrong_depth_writer[1].1 = Writer::Compute;
+    assert!(matches!(
+        GraphScratchLayout::new(&depth_plan, &wrong_depth_writer, &[]),
+        Err(ScratchError::UnsupportedShape(DEPTH_SHAPE))
+    ));
+    assert_eq!(
+        layout().scratch_descriptors(),
+        [
             ResourceDesc::Texture {
                 width: W,
                 height: H,
@@ -1480,18 +1538,35 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
                 format: TextureFormat::Rgba32Float,
                 role: TextureRole::Color,
             },
-            ResourceDesc::Depth {
-                width: W,
-                height: H,
-                format: gge_gfx_d3d11::resources::DepthFormat::D32Float,
-            },
-        ])
-        .unwrap()
-    else {
-        panic!()
+        ]
+    );
+    let logical = u64::from(W * H) * (16 * 2 + 4);
+    assert_eq!(layout().logical_bytes(), logical);
+    assert!(matches!(
+        unsafe { layout().allocate(&d, NonZeroU64::new(logical - 1).unwrap()) },
+        Err(ScratchError::Arena(ArenaError::OverBudget))
+    ));
+    let mut scratch = unsafe { layout().allocate(&d, NonZeroU64::new(logical).unwrap()) }.unwrap();
+    let arena = scratch.arena();
+    let scratch_ticket = |id| {
+        scratch
+            .scratch_ticket(&active_plan, ResourceId(id))
+            .unwrap()
     };
-    let tickets: [Ticket; 3] = std::array::from_fn(|i| arena.ticket(set, i).unwrap());
-    let ep = epoch(set.generation());
+    let tickets = [
+        scratch_ticket(2),
+        scratch_ticket(3),
+        scratch.extra_ticket(0).unwrap(),
+    ];
+    assert_eq!(scratch_ticket(5), tickets[0]);
+    assert_ne!(tickets[0], tickets[1]);
+    assert!(matches!(
+        scratch.scratch_ticket(&depth_plan, ResourceId(2)),
+        Err(ScratchError::WrongPlan)
+    ));
+    assert_eq!(arena.stats().allocations, 3);
+    assert_eq!(arena.stats().logical_bytes, logical);
+    let ep = epoch(scratch.generation());
     let input = texture(&d);
     let stamp = texture(&d);
     let external_graphics = texture(&d);
@@ -1681,7 +1756,7 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
                 2 | 3 | 5 => (
                     None,
                     Source::Arena {
-                        ticket: tickets[p.transient_slot.unwrap() as usize],
+                        ticket: scratch.scratch_ticket(active, id).unwrap(),
                     },
                 ),
                 4 => (None, Source::Arena { ticket: tickets[2] }),
@@ -1722,13 +1797,13 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
         epoch: ep,
     };
     assert!(matches!(
-        unsafe { graph.execute_frame(MIXED, ep, 1, Some(&arena), &bad) },
+        unsafe { graph.execute_frame(MIXED, ep, 1, Some(arena), &bad) },
         Err(GraphError::BindingRole(ResourceId(7)))
     ));
     let mut bad = rows.clone();
     binding_mut(&mut bad, 3).source = Source::Arena { ticket: tickets[2] };
     assert!(matches!(
-        unsafe { graph.execute_frame(MIXED, ep, 1, Some(&arena), &bad) },
+        unsafe { graph.execute_frame(MIXED, ep, 1, Some(arena), &bad) },
         Err(GraphError::NativeView(ResourceId(3)) | GraphError::BindingRole(ResourceId(3)))
     ));
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (0, 0));
@@ -1740,7 +1815,7 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
     let final_pixels = sum(&c_expected, &ext);
     let receipt = unsafe {
         graph
-            .execute_frame(MIXED, ep, 1, Some(&arena), &rows)
+            .execute_frame(MIXED, ep, 1, Some(arena), &rows)
             .unwrap()
     };
     let exported: Vec<_> = receipt.exports().collect();
@@ -1811,7 +1886,7 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
         }
     }
     assert!(matches!(
-        unsafe { graph.execute_frame(MIXED, ep, 2, Some(&arena), &second_rows) },
+        unsafe { graph.execute_frame(MIXED, ep, 2, Some(arena), &second_rows) },
         Err(GraphError::Guard(PassError::Aliased))
     ));
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (3, 2));
@@ -1838,9 +1913,16 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
         }
     }
     assert!(matches!(
-        unsafe { graph.execute_frame(MIXED, ep, 3, Some(&arena), &second_rows) },
+        unsafe { graph.execute_frame(MIXED, ep, 3, Some(arena), &second_rows) },
         Err(GraphError::Logical(ExecutionError::Poisoned))
     ));
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (3, 2));
     assert_eq!(arena.stats(), stats);
+    scratch.check_health().unwrap();
+    scratch.retire();
+    assert!(matches!(
+        scratch.scratch_ticket(&active_plan, ResourceId(2)),
+        Err(ScratchError::Arena(ArenaError::StaleTicket))
+    ));
+    assert_eq!(scratch.arena().stats().allocations, 0);
 }

@@ -704,3 +704,44 @@ optional pass/query. The old ordinary and profiled cloud fixtures remain as
 separate test entries. This is authored native WARP quality-control and
 history regression, not a received native run, physical GPU sample, realized
 adaptive performance, product profile, or GTA result.
+
+### Setup-time mixed physical scratch allocator
+
+The optional `graph_scratch::GraphScratchLayout` bridges the checked compiler's
+selected transient slot table into the existing actual `OwnedResources` arena.
+The older callback-based `TransientPool` remains unchanged. For one exact
+checked plan, list each scratch-writing pass's intended native recipe kind
+(Compute or Fullscreen) in the checked order. The layout derives the single
+physical descriptor per compiler slot: SRV+UAV, SRV+RTV, or both when disjoint
+logical lifetimes need different writer kinds on that slot. Single-sample
+D32 is admitted only for fullscreen writes and R32_UINT only for compute
+storage in this allocator; ordinary RGBA8/16F/32F support either kind. An
+unsupported shape, missing/extra writer, empty/Off plan, or invalid descriptor
+refuses before native allocation. All extra explicitly owned descriptors
+are appended outside the scratch mapping in the same budgeted table; neither
+those allocations nor the writer-kind labels attest shader semantics or
+authorize a retained/history/import/export port.
+
+Allocate once on the serialized owned device, with the exact logical-byte
+budget including all extras. The existing native arena creates, verifies and
+owns every distinct allocation/view, rejecting unsupported native formats,
+foreign identity, excess budget or partial creation. The resulting dedicated
+arena exposes a shared borrow to the existing GraphExecutor and maps exact
+plan+logical scratch ID to a generation-checked native ticket. A changed plan
+(including one reusing its numeric PlanId) cannot use this mapping. Extra
+tickets use a separate explicitly indexed tail.
+
+Create a new arena for a different selected variant/extent. Retire only the
+owned generation after use or on a health failure; no automatic reuse across
+variant families and no context clearing, Flush, waiting or hot-path resource
+allocation. The original GraphExecutor still checks every native binding,
+actual registered recipe and lifetime/alias/epoch/current-content contract.
+No initialized contents, physical VRAM, FPS or game application claim
+follows from the logical allocation count.
+
+The existing actual mixed native fixture now obtains its two physical slots
+and separate D32 through this allocator, rather than hand-authoring the
+scratch table. It retains all previous actual pass/output/hazard/poison and
+state checks; the reused slot has both view types, the other only RTV/SRV,
+and the exact total accounts for two F4 textures plus one D32. No new test
+target or test case is required.

@@ -81,6 +81,412 @@ public static class GgeOwnedLabDialog {
         return result;
     }
 }
+// Native control identity code from the actual successful read-only v3 witness.
+public static class GgeOwnedLabModalControls {
+    private delegate bool EnumProc(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll", ExactSpelling=true, SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool EnumWindows(EnumProc callback, IntPtr param);
+    [DllImport("user32.dll", ExactSpelling=true)] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", ExactSpelling=true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll", ExactSpelling=true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll", ExactSpelling=true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool IsChild(IntPtr parent, IntPtr child);
+    [DllImport("user32.dll", ExactSpelling=true)] static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll", ExactSpelling=true)] static extern IntPtr GetParent(IntPtr hwnd);
+    [DllImport("user32.dll", ExactSpelling=true)] static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
+    [DllImport("user32.dll", ExactSpelling=true)] static extern int GetDlgCtrlID(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] static extern int GetClassNameW(IntPtr hwnd, StringBuilder name, int maximum);
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", ExactSpelling=true)] static extern IntPtr QueryMessage(IntPtr hwnd, uint msg, UIntPtr wparam, IntPtr lparam, uint flags, uint timeout, out UIntPtr result);
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", CharSet=CharSet.Unicode, ExactSpelling=true)] static extern IntPtr QueryText(IntPtr hwnd, uint msg, UIntPtr wparam, StringBuilder lparam, uint flags, uint timeout, out UIntPtr result);
+    [DllImport("user32.dll", ExactSpelling=true, SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool EnumChildWindows(IntPtr parent,EnumProc callback,IntPtr param);
+    [DllImport("user32.dll", ExactSpelling=true, SetLastError=true, EntryPoint="GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr hwnd,int index);
+    [DllImport("user32.dll", ExactSpelling=true)] static extern IntPtr GetNextDlgTabItem(IntPtr dialog,IntPtr control,[MarshalAs(UnmanagedType.Bool)] bool previous);
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left,Top,Right,Bottom; }
+    [StructLayout(LayoutKind.Sequential)] struct ComboInfo {
+        public uint Size; public Rect ItemRect,ButtonRect; public uint ButtonState;
+        public IntPtr Combo,Item,List;
+    }
+    [DllImport("user32.dll", ExactSpelling=true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool GetComboBoxInfo(IntPtr combo,ref ComboInfo info);
+    const uint QueryFlags=0x23; // SMTO_BLOCK|SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT
+    const uint TabStop=0x10000, Group=0x20000, EditReadOnly=0x800, EditPassword=0x20, EditMultiline=4;
+    static bool Owns(IntPtr hwnd,uint pid) { uint actual; return hwnd!=IntPtr.Zero && pid!=0 && GetWindowThreadProcessId(hwnd,out actual)!=0 && actual==pid; }
+    static string Kind(IntPtr hwnd) {
+        var name=new StringBuilder(32); int n=GetClassNameW(hwnd,name,name.Capacity);
+        if(n<=0) return "unavailable";
+        string s=name.ToString();
+        switch(s) { case "#32770": return "dialog"; case "Button": return "button"; case "Edit": return "edit"; case "Static": return "static"; case "ComboBox": return "combo"; case "ComboBoxEx32": return "comboex"; case "DirectUIHWND": return "directui"; default:return "other"; }
+    }
+    public static bool Modal(IntPtr hwnd,IntPtr owner,uint pid) {
+        return hwnd!=owner && Owns(owner,pid) && IsWindowVisible(owner) && Owns(hwnd,pid) && IsWindowVisible(hwnd) && GetWindow(hwnd,4)==owner && Kind(hwnd)=="dialog";
+    }
+    public sealed class ModalObservation {
+        public int SamePid {get;internal set;} public int Visible {get;internal set;} public int Direct {get;internal set;}
+        public bool Complete {get;internal set;} public IntPtr[] Dialogs {get;internal set;}
+    }
+    public static ModalObservation Observe(uint pid,IntPtr owner) {
+        var r=new ModalObservation(); var found=new List<IntPtr>();
+        if(!Owns(owner,pid)||!IsWindowVisible(owner)){r.Dialogs=found.ToArray();return r;}
+        EnumProc callback=(hwnd,param)=>{
+            if(!Owns(hwnd,pid))return true;
+            if(++r.SamePid>128)return false;
+            if(!IsWindowVisible(hwnd))return true;
+            if(++r.Visible>16)return false;
+            if(Modal(hwnd,owner,pid)){++r.Direct;found.Add(hwnd);}
+            return true;
+        };
+        r.Complete=EnumWindows(callback,IntPtr.Zero)&&Owns(owner,pid)&&IsWindowVisible(owner);
+        r.Dialogs=found.ToArray(); return r;
+    }
+    static int BoundId(int id) { return id>=0 && id<=65535?id:-1; }
+    public sealed class ChildObservation {
+        public bool Present {get;internal set;} public bool Exact {get;internal set;} public bool Direct {get;internal set;} public bool Visible {get;internal set;} public bool Enabled {get;internal set;}
+        public int Id {get;internal set;} public string Class {get;internal set;} public int ParentId {get;internal set;} public string ParentClass {get;internal set;}
+    }
+    public static ChildObservation Child(IntPtr hwnd,IntPtr modal,IntPtr owner,uint pid) {
+        var r=new ChildObservation{Present=hwnd!=IntPtr.Zero,Class="unavailable",ParentClass="unavailable",Id=-1,ParentId=-1};
+        if(!Modal(modal,owner,pid)||!Owns(hwnd,pid)||!IsChild(modal,hwnd))return r;
+        var parent=GetParent(hwnd);
+        r.Direct=parent==modal; r.Class=Kind(hwnd); r.Id=BoundId(GetDlgCtrlID(hwnd)); r.Visible=IsWindowVisible(hwnd);r.Enabled=IsWindowEnabled(hwnd);
+        if(Owns(parent,pid)&&(parent==modal||IsChild(modal,parent))){r.ParentClass=Kind(parent);r.ParentId=BoundId(GetDlgCtrlID(parent));}
+        r.Exact=Modal(modal,owner,pid)&&Owns(hwnd,pid)&&IsChild(modal,hwnd)&&GetParent(hwnd)==parent;
+        return r;
+    }
+    public sealed class DefaultObservation {
+        public bool QueryOk {get;internal set;} public bool HasDefault {get;internal set;} public int Id {get;internal set;}
+        public IntPtr IdOkHwnd {get;internal set;}
+    }
+    public static DefaultObservation Default(IntPtr modal,IntPtr owner,uint pid) {
+        var r=new DefaultObservation{Id=-1};
+        if(!Modal(modal,owner,pid))return r;
+        UIntPtr result;
+        // DM_GETDEFID, documented read-only default pushbutton query. Parameters zero.
+        r.QueryOk=QueryMessage(modal,0x400,UIntPtr.Zero,IntPtr.Zero,QueryFlags,500,out result)!=IntPtr.Zero&&Modal(modal,owner,pid);
+        if(r.QueryOk){ulong value=result.ToUInt64();r.HasDefault=((value>>16)&0xffff)==0x534b;r.Id=r.HasDefault?(int)(value&0xffff):-1;}
+        if(Modal(modal,owner,pid))r.IdOkHwnd=GetDlgItem(modal,1); // documented IDOK; observation, never command
+        return r;
+    }
+    // Only actual ordinary native static captions, NOT file-name Edit values.
+    // The returned string stays in-process and is compared to closed literals.
+    public static string Caption(IntPtr hwnd,IntPtr modal,IntPtr owner,uint pid,string requiredKind) {
+        var before=Child(hwnd,modal,owner,pid);
+        if(!before.Exact||!before.Visible||before.Class!=requiredKind||(requiredKind!="button"&&requiredKind!="static"))return null;
+        var buffer=new StringBuilder(128);UIntPtr result;
+        if(QueryText(hwnd,0x000d,(UIntPtr)128,buffer,QueryFlags,500,out result)==IntPtr.Zero||result.ToUInt64()>=127||result.ToUInt64()!=(ulong)buffer.Length)return null;
+        var after=Child(hwnd,modal,owner,pid);
+        if(!after.Exact||!after.Visible||after.Class!=before.Class||after.Id!=before.Id||after.ParentId!=before.ParentId)return null;
+        return buffer.ToString();
+    }
+
+    // Microsoft's documented Win32 accessibility naming rule searches
+    // reverse tab order (GW_HWNDPREV) for the first Static, stopping at
+    // WS_GROUP|WS_TABSTOP. Also require the actual forward visible enabled
+    // tab target to match; no "the only edit" or historical ID assumption.
+    // https://learn.microsoft.com/en-us/windows/win32/winauto/providing-the-name-property
+    // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getnextdlgtabitem
+    // The edt1/cmb13/stc3 identifiers documented for OLD Explorer-style
+    // dialogs are corroborative only; modern IFileDialog need not use them.
+    static bool Style(IntPtr hwnd,out uint style) {
+        var actual=GetWindowLongPtr(hwnd,-16); style=unchecked((uint)actual.ToInt64());
+        return actual!=IntPtr.Zero;
+    }
+    static bool Depth(IntPtr hwnd,IntPtr modal,IntPtr owner,uint pid) {
+        if(!Modal(modal,owner,pid)||!Owns(hwnd,pid)||!IsChild(modal,hwnd))return false;
+        var seen=new HashSet<IntPtr>();
+        for(int i=0;i<16;++i){
+            if(!Owns(hwnd,pid)||!seen.Add(hwnd)||!IsChild(modal,hwnd))return false;
+            hwnd=GetParent(hwnd);if(hwnd==modal)return Modal(modal,owner,pid);
+        }
+        return false;
+    }
+    static bool ActiveChild(IntPtr hwnd,IntPtr modal,IntPtr owner,uint pid,string kind) {
+        return Depth(hwnd,modal,owner,pid)&&Kind(hwnd)==kind&&IsWindowVisible(hwnd)&&IsWindowEnabled(hwnd);
+    }
+    public sealed class ComboObservation {
+        public IntPtr Inner {get;internal set;} public IntPtr Outer {get;internal set;}
+        public bool InnerExact {get;internal set;} public bool InnerVisible {get;internal set;} public bool InnerEnabled {get;internal set;} public bool DirectEditParent {get;internal set;}
+        public int InnerId {get;internal set;} public int OuterId {get;internal set;} public string OuterClass {get;internal set;}
+        public bool InfoQuery {get;internal set;} public bool InfoComboPresent {get;internal set;} public bool InfoItemPresent {get;internal set;}
+        public bool InfoComboExact {get;internal set;} public bool InfoItemExact {get;internal set;} public bool InfoPositive {get;internal set;}
+        public bool OuterExact {get;internal set;} public bool OuterVisible {get;internal set;} public bool OuterEnabled {get;internal set;} public bool DirectInnerParent {get;internal set;}
+        public bool OuterComboQuery {get;internal set;} public bool OuterEditQuery {get;internal set;} public bool OuterComboExact {get;internal set;} public bool OuterEditExact {get;internal set;} public bool OuterPositive {get;internal set;}
+    }
+    static ComboObservation ObserveCombo(IntPtr combo,IntPtr edit,IntPtr modal,IntPtr owner,uint pid) {
+        var r=new ComboObservation{Inner=combo,InnerId=-1,OuterId=-1,OuterClass="unavailable"};
+        var inner=Child(combo,modal,owner,pid);
+        r.InnerId=inner.Id;r.InnerExact=inner.Exact&&inner.Class=="combo"&&Depth(combo,modal,owner,pid);
+        r.InnerVisible=inner.Visible;r.InnerEnabled=inner.Enabled;
+        r.DirectEditParent=r.InnerExact&&Depth(edit,modal,owner,pid)&&GetParent(edit)==combo;
+        if(!r.DirectEditParent)return r;
+        // Split every native predicate so a refusal has an observed cause.
+        // GetComboBoxInfo's actual hwndItem is not a guessed dialog ID.
+        var info=new ComboInfo{Size=(uint)Marshal.SizeOf<ComboInfo>()};
+        r.InfoQuery=GetComboBoxInfo(combo,ref info);
+        r.InfoComboPresent=r.InfoQuery&&info.Combo!=IntPtr.Zero;r.InfoItemPresent=r.InfoQuery&&info.Item!=IntPtr.Zero;
+        r.InfoComboExact=r.InfoQuery&&info.Combo==combo;r.InfoItemExact=r.InfoQuery&&info.Item==edit;
+        r.InfoPositive=r.InfoComboExact&&r.InfoItemExact&&ActiveChild(edit,modal,owner,pid,"edit")&&GetParent(edit)==combo&&ActiveChild(combo,modal,owner,pid,"combo");
+
+        var outer=GetParent(combo);r.Outer=outer;
+        if(outer==modal){r.OuterClass="dialog";return r;}
+        var outside=Child(outer,modal,owner,pid);r.OuterId=outside.Id;r.OuterClass=outside.Class;
+        r.OuterExact=outside.Exact&&outside.Class=="comboex"&&Depth(outer,modal,owner,pid);
+        r.OuterVisible=outside.Visible;r.OuterEnabled=outside.Enabled;
+        r.DirectInnerParent=r.OuterExact&&GetParent(combo)==outer;
+        if(!r.DirectInnerParent||!r.OuterVisible||!r.OuterEnabled)return r;
+        // Modern ComboBoxEx exposes its actual child combo AND edit through
+        // these documented read-only HWND-returning messages. They carry
+        // zero parameters, no remote pointer buffer, no text or value.
+        // https://learn.microsoft.com/en-us/windows/win32/controls/cbem-getcombocontrol
+        // https://learn.microsoft.com/en-us/windows/win32/controls/cbem-geteditcontrol
+        UIntPtr comboResult,editResult;
+        r.OuterComboQuery=QueryMessage(outer,0x406,UIntPtr.Zero,IntPtr.Zero,QueryFlags,500,out comboResult)!=IntPtr.Zero;
+        r.OuterComboExact=r.OuterComboQuery&&comboResult.ToUInt64()==unchecked((ulong)combo.ToInt64());
+        if(!ActiveChild(outer,modal,owner,pid,"comboex")||GetParent(combo)!=outer||GetParent(edit)!=combo)return r;
+        r.OuterEditQuery=QueryMessage(outer,0x407,UIntPtr.Zero,IntPtr.Zero,QueryFlags,500,out editResult)!=IntPtr.Zero;
+        r.OuterEditExact=r.OuterEditQuery&&editResult.ToUInt64()==unchecked((ulong)edit.ToInt64());
+        r.OuterPositive=r.OuterComboExact&&r.OuterEditExact&&ActiveChild(outer,modal,owner,pid,"comboex")&&
+            ActiveChild(combo,modal,owner,pid,"combo")&&ActiveChild(edit,modal,owner,pid,"edit")&&
+            GetParent(combo)==outer&&GetParent(edit)==combo;
+        return r;
+    }
+    static bool FilenameCaption(string caption) {
+        switch(caption) {
+            case "File name:": case "File name": case "Filename:": case "Filename":
+            case "File &name:": case "File &name": case "&File name:": case "&File name": return true;
+            default:return false;
+        }
+    }
+    public sealed class NativeEditObservation {
+        public IntPtr Edit {get;internal set;} public IntPtr TabTarget {get;internal set;} public IntPtr Label {get;internal set;} public IntPtr ForwardTarget {get;internal set;}
+        public ComboObservation Relation {get;internal set;}
+        public int EditId {get;internal set;} public int ParentId {get;internal set;} public int TargetId {get;internal set;} public int LabelId {get;internal set;}
+        public string ParentClass {get;internal set;} public string TargetClass {get;internal set;}
+        public bool Active {get;internal set;} public bool WritableOrdinary {get;internal set;} public bool ComboRelation {get;internal set;} public bool OuterRelation {get;internal set;}
+        public bool TabStopExact {get;internal set;} public bool StaticLabelExact {get;internal set;} public bool ExpectedFilenameCaption {get;internal set;} public bool ForwardTabExact {get;internal set;} public bool Positive {get;internal set;}
+        public bool TargetHasTabStop {get;internal set;} public bool ForwardToTarget {get;internal set;} public bool ForwardToInner {get;internal set;} public bool ForwardToEdit {get;internal set;} public string LabelSearch {get;internal set;}
+    }
+    static NativeEditObservation ObserveEdit(IntPtr edit,IntPtr modal,IntPtr owner,uint pid) {
+        var r=new NativeEditObservation{Edit=edit,EditId=-1,ParentId=-1,TargetId=-1,LabelId=-1,ParentClass="unavailable",TargetClass="unavailable",LabelSearch="not-admitted",
+            Relation=new ComboObservation{InnerId=-1,OuterId=-1,OuterClass="unavailable"}};
+        var meta=Child(edit,modal,owner,pid);r.EditId=meta.Id;r.ParentId=meta.ParentId;r.ParentClass=meta.ParentClass;
+        r.Active=ActiveChild(edit,modal,owner,pid,"edit");
+        uint editStyle;
+        r.WritableOrdinary=r.Active&&Style(edit,out editStyle)&&(editStyle&(EditReadOnly|EditPassword|EditMultiline))==0;
+        if(!r.WritableOrdinary)return r;
+        var parent=GetParent(edit);var target=edit;
+        if(parent!=modal&&Kind(parent)=="combo") {
+            r.Relation=ObserveCombo(parent,edit,modal,owner,pid);
+            r.ComboRelation=r.Relation.InfoPositive;r.OuterRelation=r.Relation.OuterPositive;
+            // An actual ComboBoxEx must affirm BOTH exact native children.
+            // No historic ID, ordinal, or sole-edit inference is accepted.
+            if(r.Relation.OuterClass=="comboex"){
+                if(!r.OuterRelation){r.LabelSearch="outer-relation-unproved";return r;}
+                target=r.Relation.Outer;
+            }else{
+                if(!r.ComboRelation){r.LabelSearch="combo-relation-unproved";return r;}
+                target=parent;
+            }
+        }else if(parent!=modal&&Kind(parent)=="comboex"){r.LabelSearch="direct-outer-edit-unproved";return r;}
+        r.TabTarget=target;var targetMeta=Child(target,modal,owner,pid);
+        r.TargetId=targetMeta.Id;r.TargetClass=targetMeta.Class;
+        uint targetStyle;
+        r.TargetHasTabStop=Style(target,out targetStyle)&&(targetStyle&TabStop)!=0;
+        if(!targetMeta.Exact||!targetMeta.Visible||!targetMeta.Enabled){r.LabelSearch="target-inactive";return r;}
+        var labelParent=GetParent(target);
+        if(labelParent!=modal&&!Depth(labelParent,modal,owner,pid)){r.LabelSearch="parent-unproved";return r;}
+        var sibling=target;var seen=new HashSet<IntPtr>{target};
+        for(int i=0;i<128;++i){
+            sibling=GetWindow(sibling,3); // GW_HWNDPREV, documented reverse label lookup
+            if(sibling==IntPtr.Zero||!seen.Add(sibling)||!Depth(sibling,modal,owner,pid)||GetParent(sibling)!=labelParent){r.LabelSearch="sibling-end-or-changed";return r;}
+            if(Kind(sibling)=="static"){
+                r.LabelSearch="static";r.Label=sibling;var labelMeta=Child(sibling,modal,owner,pid);r.LabelId=labelMeta.Id;
+                r.StaticLabelExact=labelMeta.Exact&&labelMeta.Visible&&GetParent(sibling)==labelParent;
+                r.ExpectedFilenameCaption=r.StaticLabelExact&&FilenameCaption(Caption(sibling,modal,owner,pid,"static"));
+                if(!r.ExpectedFilenameCaption)return r;
+                // The known Static must lead to the actual verified control.
+                // GetNextDlgTabItem can descend WS_EX_CONTROLPARENT; allow an
+                // exact inner Combo/Edit only when the above HWND-returning
+                // native relation proved it, never a generic tab ordinal.
+                var next=GetNextDlgTabItem(labelParent,sibling,false);r.ForwardTarget=next;
+                r.ForwardToTarget=next==target;
+                r.ForwardToInner=r.OuterRelation&&next==parent;
+                r.ForwardToEdit=r.OuterRelation&&next==edit;
+                uint nextStyle;
+                r.TabStopExact=Depth(next,modal,owner,pid)&&IsWindowVisible(next)&&IsWindowEnabled(next)&&Style(next,out nextStyle)&&(nextStyle&TabStop)!=0;
+                r.ForwardTabExact=(r.ForwardToTarget||r.ForwardToInner||r.ForwardToEdit)&&r.TabStopExact&&GetParent(target)==labelParent;
+                if(!r.ForwardTabExact)return r;
+                if(!ActiveChild(edit,modal,owner,pid,"edit")||!Style(edit,out editStyle)||(editStyle&(EditReadOnly|EditPassword|EditMultiline))!=0)return r;
+                if(r.OuterRelation||r.ComboRelation){
+                    var again=ObserveCombo(parent,edit,modal,owner,pid);
+                    if(again.Inner!=r.Relation.Inner||again.Outer!=r.Relation.Outer||again.InnerId!=r.Relation.InnerId||again.OuterId!=r.Relation.OuterId||
+                        (r.OuterRelation?!again.OuterPositive:!again.InfoPositive))return r;
+                }
+                r.Positive=Depth(target,modal,owner,pid)&&Depth(sibling,modal,owner,pid)&&Depth(next,modal,owner,pid)&&
+                    GetParent(sibling)==labelParent&&GetParent(target)==labelParent&&
+                    GetNextDlgTabItem(labelParent,sibling,false)==next&&IsWindowVisible(next)&&IsWindowEnabled(next)&&
+                    Style(next,out nextStyle)&&(nextStyle&TabStop)!=0&&FilenameCaption(Caption(sibling,modal,owner,pid,"static"));
+                return r;
+            }
+            uint siblingStyle;if(!Style(sibling,out siblingStyle)||(siblingStyle&(Group|TabStop))==(Group|TabStop)){r.LabelSearch="group-or-unproved-style";return r;}
+        }
+        r.LabelSearch="bounded-stop";return r;
+    }
+    public sealed class NativeFilenameObservation {
+        public int Visited {get;internal set;} public int EditCount {get;internal set;} public int Visible {get;internal set;} public int ComboCount {get;internal set;} public int ComboExCount {get;internal set;} public int StaticCount {get;internal set;} public int DirectUiCount {get;internal set;} public bool Complete {get;internal set;}
+        public NativeEditObservation[] Edits {get;internal set;} public NativeEditObservation[] Positive {get;internal set;}
+    }
+    public static NativeFilenameObservation ObserveFilename(IntPtr modal,IntPtr owner,uint pid) {
+        var r=new NativeFilenameObservation();var edits=new List<NativeEditObservation>();var positive=new List<NativeEditObservation>();
+        var seen=new HashSet<IntPtr>();var candidates=new List<IntPtr>();bool bounded=true;
+        if(Modal(modal,owner,pid)){
+            // Enumerate only raw child HWND identities/class, never text of
+            // arbitrary windows or the file list. Any foreign/deep/duplicate
+            // child or count overflow makes this bounded observation invalid.
+            EnumProc callback=(hwnd,param)=>{
+                if(++r.Visited>128||!seen.Add(hwnd)||!Depth(hwnd,modal,owner,pid)){bounded=false;return false;}
+                if(IsWindowVisible(hwnd))++r.Visible;
+                switch(Kind(hwnd)) {
+                    case "edit": candidates.Add(hwnd);break;
+                    case "combo": ++r.ComboCount;break;
+                    case "comboex": ++r.ComboExCount;break;
+                    case "static": ++r.StaticCount;break;
+                    case "directui": ++r.DirectUiCount;break;
+                }
+                return true;
+            };
+            EnumChildWindows(modal,callback,IntPtr.Zero);
+            r.Complete=bounded&&r.Visited>0&&Modal(modal,owner,pid);
+            if(r.Complete){
+                foreach(var edit in candidates){
+                    if(!Depth(edit,modal,owner,pid)){r.Complete=false;break;}
+                    var item=ObserveEdit(edit,modal,owner,pid);edits.Add(item);if(item.Positive)positive.Add(item);
+                }
+                r.Complete=r.Complete&&Modal(modal,owner,pid);
+            }
+        }
+        r.EditCount=candidates.Count;r.Edits=edits.ToArray();r.Positive=positive.ToArray();return r;
+    }
+
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern IntPtr SetTextMessage(IntPtr hwnd,uint msg,UIntPtr wparam,[MarshalAs(UnmanagedType.LPWStr)] string text,uint flags,uint timeout,out UIntPtr result);
+
+    // The following fixture-only admission/action layer uses the actual
+    // v3 positively observed ComboBoxEx child relations. The old native
+    // UIA provider does not expose those control names/HWNDs. No fallback
+    // to an unnamed UIA Edit/Button, historical IDs or broad input.
+    static bool ExpectedButtonCaption(string expected,string caption) {
+        if(expected=="Select standalone lab JSON")return String.Equals(expected,caption,StringComparison.Ordinal);
+        // Win32 mnemonic marker does not change the Save command's caption.
+        return expected=="Save"&&(caption=="Save"||caption=="&Save");
+    }
+    static bool ValidExpected(string expected) {return expected=="Select standalone lab JSON"||expected=="Save";}
+    static bool UniqueModal(IntPtr modal,IntPtr owner,uint pid) {
+        if(!Modal(modal,owner,pid))return false;
+        var seen=Observe(pid,owner);
+        return seen.Complete&&seen.Dialogs.Length==1&&seen.Dialogs[0]==modal&&Modal(modal,owner,pid);
+    }
+    static IntPtr PositiveButton(IntPtr modal,IntPtr owner,uint pid,string expected) {
+        if(!ValidExpected(expected)||!UniqueModal(modal,owner,pid))return IntPtr.Zero;
+        var actual=Default(modal,owner,pid);var child=Child(actual.IdOkHwnd,modal,owner,pid);
+        if(!actual.QueryOk||!actual.HasDefault||actual.Id!=1||!child.Exact||!child.Direct||child.Id!=1||
+            child.Class!="button"||!child.Visible||!child.Enabled||!ExpectedButtonCaption(expected,Caption(actual.IdOkHwnd,modal,owner,pid,"button")))return IntPtr.Zero;
+        var after=Child(actual.IdOkHwnd,modal,owner,pid);
+        return after.Exact&&after.Direct&&after.Id==1&&after.Class=="button"&&after.Visible&&after.Enabled&&
+            UniqueModal(modal,owner,pid)&&GetDlgItem(modal,1)==actual.IdOkHwnd?actual.IdOkHwnd:IntPtr.Zero;
+    }
+    static bool ExactProvenFilename(NativeEditObservation item) {
+        // Only the actual double-positive modern ComboBoxEx route observed on
+        // hosted Windows is action authority. Other diagnostic positives
+        // (e.g. a legacy standard Edit) never become a fixture fallback.
+        return item!=null&&item.Positive&&item.Active&&item.WritableOrdinary&&item.OuterRelation&&
+            item.Relation!=null&&item.Relation.OuterPositive&&item.Relation.OuterComboExact&&item.Relation.OuterEditExact&&
+            item.Relation.InnerExact&&item.Relation.InnerVisible&&item.Relation.InnerEnabled&&item.Relation.DirectEditParent&&
+            item.Relation.OuterExact&&item.Relation.OuterVisible&&item.Relation.OuterEnabled&&item.Relation.DirectInnerParent&&
+            item.TargetClass=="comboex"&&item.TabTarget==item.Relation.Outer&&item.Edit!=IntPtr.Zero&&item.Label!=IntPtr.Zero&&
+            item.ForwardTarget!=IntPtr.Zero&&item.TabStopExact&&item.StaticLabelExact&&item.ExpectedFilenameCaption&&item.ForwardTabExact&&
+            (item.ForwardTarget==item.TabTarget||item.ForwardTarget==item.Relation.Inner||item.ForwardTarget==item.Edit);
+    }
+    static bool SameFilename(NativeEditObservation a,NativeEditObservation b) {
+        return ExactProvenFilename(a)&&ExactProvenFilename(b)&&a.Edit==b.Edit&&a.TabTarget==b.TabTarget&&a.Label==b.Label&&
+            a.ForwardTarget==b.ForwardTarget&&a.EditId==b.EditId&&a.ParentId==b.ParentId&&a.TargetId==b.TargetId&&a.LabelId==b.LabelId&&
+            a.Relation.Inner==b.Relation.Inner&&a.Relation.Outer==b.Relation.Outer&&
+            a.Relation.InnerId==b.Relation.InnerId&&a.Relation.OuterId==b.Relation.OuterId;
+    }
+    public sealed class Binding {
+        internal Binding(IntPtr modal,IntPtr owner,uint pid,string expected,IntPtr button,NativeEditObservation filename) {
+            Modal=modal;Owner=owner;Pid=pid;Expected=expected;Button=button;Filename=filename;
+        }
+        public IntPtr Modal {get;} internal IntPtr Owner {get;} internal uint Pid {get;} internal string Expected {get;}
+        internal IntPtr Button {get;} internal NativeEditObservation Filename {get;}
+    }
+    public sealed class Admission {
+        public bool FirstComplete {get;internal set;} public bool SecondComplete {get;internal set;}
+        public int FirstPositive {get;internal set;} public int SecondPositive {get;internal set;}
+        public bool FirstButton {get;internal set;} public bool SecondButton {get;internal set;}
+        public bool Stable {get;internal set;} public Binding Bound {get;internal set;}
+    }
+    public static Admission Qualify(IntPtr modal,IntPtr owner,uint pid,string expected) {
+        var result=new Admission();
+        if(!ValidExpected(expected)||!UniqueModal(modal,owner,pid))return result;
+        var before=PositiveButton(modal,owner,pid,expected);result.FirstButton=before!=IntPtr.Zero;
+        if(!UniqueModal(modal,owner,pid))return result;
+        var first=ObserveFilename(modal,owner,pid);result.FirstComplete=first.Complete;result.FirstPositive=first.Positive.Length;
+        if(!UniqueModal(modal,owner,pid))return result;
+        var second=ObserveFilename(modal,owner,pid);result.SecondComplete=second.Complete;result.SecondPositive=second.Positive.Length;
+        var after=PositiveButton(modal,owner,pid,expected);result.SecondButton=after!=IntPtr.Zero;
+        result.Stable=result.FirstButton&&result.SecondButton&&before==after&&first.Complete&&second.Complete&&
+            first.Positive.Length==1&&second.Positive.Length==1&&SameFilename(first.Positive[0],second.Positive[0])&&UniqueModal(modal,owner,pid);
+        if(result.Stable)result.Bound=new Binding(modal,owner,pid,expected,after,second.Positive[0]);
+        return result;
+    }
+    static bool SameBinding(Binding a,Binding b) {
+        return a!=null&&b!=null&&a.Modal==b.Modal&&a.Owner==b.Owner&&a.Pid==b.Pid&&a.Expected==b.Expected&&
+            a.Button==b.Button&&SameFilename(a.Filename,b.Filename);
+    }
+    static bool Requalify(Binding bound) {
+        return bound!=null&&SameBinding(bound,Qualify(bound.Modal,bound.Owner,bound.Pid,bound.Expected).Bound);
+    }
+    static bool ValidFixtureText(string path) {
+        // Caller separately admits ONLY the three exact hosted private
+        // paths and checks source hashes/export absence. This bounds the
+        // only native string ever sent/read, not a generic path selector.
+        return !String.IsNullOrEmpty(path)&&path.Length<=2048&&path.IndexOf('\0')<0;
+    }
+    static bool CurrentFilename(Binding bound) {
+        return bound!=null&&UniqueModal(bound.Modal,bound.Owner,bound.Pid)&&
+            SameFilename(bound.Filename,ObserveEdit(bound.Filename.Edit,bound.Modal,bound.Owner,bound.Pid))&&
+            UniqueModal(bound.Modal,bound.Owner,bound.Pid);
+    }
+    static bool ReadExactPath(Binding bound,string path) {
+        if(!ValidFixtureText(path)||!CurrentFilename(bound))return false;
+        // Room for an extra character and the terminator prevents a
+        // truncated matching prefix from passing. Never emit/read other
+        // control values or log the filename, even on refusal.
+        var buffer=new StringBuilder(path.Length+2);UIntPtr result;
+        return QueryText(bound.Filename.Edit,0x000d,(UIntPtr)buffer.Capacity,buffer,QueryFlags,1000,out result)!=IntPtr.Zero&&
+            result.ToUInt64()==(ulong)path.Length&&String.Equals(buffer.ToString(),path,StringComparison.Ordinal)&&
+            CurrentFilename(bound);
+    }
+    public static bool SetExactPath(Binding bound,string path) {
+        if(!ValidFixtureText(path)||!Requalify(bound)||!CurrentFilename(bound))return false;
+        UIntPtr result;
+        // Exactly one WM_SETTEXT on the independently verified native Edit.
+        // System message (<WM_USER) has documented cross-process string marshalling.
+        if(SetTextMessage(bound.Filename.Edit,0x000c,UIntPtr.Zero,path,QueryFlags,1000,out result)==IntPtr.Zero||result.ToUInt64()!=1)return false;
+        return Requalify(bound)&&ReadExactPath(bound,path);
+    }
+    public static bool ClickExactPath(Binding bound,string path) {
+        if(!ValidFixtureText(path)||!Requalify(bound)||!ReadExactPath(bound,path)||
+            PositiveButton(bound.Modal,bound.Owner,bound.Pid,bound.Expected)!=bound.Button||
+            !UniqueModal(bound.Modal,bound.Owner,bound.Pid))return false;
+        UIntPtr result;
+        // BM_CLICK has no result value and may destroy the real affirmative
+        // dialog. Do NOT retry, synthesize WM_COMMAND/global keys, or treat
+        // transport as the successful import/save. The existing actual app
+        // receipts and byte checks after this exact action are mandatory.
+        // Do not request SMTO_ERRORONEXIT for an intentionally closing dialog.
+        if(QueryMessage(bound.Button,0x00f5,UIntPtr.Zero,IntPtr.Zero,0x03,2000,out result)==IntPtr.Zero)return false;
+        var after=Observe(bound.Pid,bound.Owner);
+        return after.Complete&&(after.Dialogs.Length==0||(after.Dialogs.Length==1&&after.Dialogs[0]==bound.Modal&&Modal(bound.Modal,bound.Owner,bound.Pid)));
+    }
+}
 '@
 $root=(Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../..')).FullName
 $release=(Get-Item -LiteralPath (Join-Path (Join-Path (Join-Path $root 'target') 'x86_64-pc-windows-msvc') 'release')).FullName
@@ -135,7 +541,7 @@ Write-NewFixture $bad $invalid
 $sourceHash=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
 $badHash=(Get-FileHash -LiteralPath $bad -Algorithm SHA256).Hash
 $script:process=$null;$script:hwnd=0L;$script:english=$false;$script:importStage='startup';$startupLog=$null;$ok=$false
-$script:modalExpectedButton=$null;$script:modalProviderShown=$false;$script:modalWaitProbe=$null
+$script:modalExpectedButton=$null;$script:modalProviderShown=$false;$script:modalWaitProbe=$null;$script:retainedModalHwnd=0L
 $clipBefore=Get-Clipboard -Raw
 $desc=[Windows.Automation.TreeScope]::Descendants
 function Find-Id($doc,[string]$id){
@@ -309,8 +715,10 @@ function Show-ImportDiagnostic {
             $script:modalProviderShown=$true
             if($null -ne $script:modalWaitProbe){
                 Write-Host "UIA_IMPORT_PROVIDER stage=$script:importStage lastModalEligible=$($script:modalWaitProbe.Eligible) lastRootMatched=$($script:modalWaitProbe.RootMatched) lastExactButtons=$($script:modalWaitProbe.Buttons) lastExactEdits=$($script:modalWaitProbe.Edits)"
+                Write-Host "NATIVE_IMPORT_PROVIDER stage=$script:importStage firstComplete=$($script:modalWaitProbe.NativeFirstComplete) secondComplete=$($script:modalWaitProbe.NativeSecondComplete) firstPositive=$($script:modalWaitProbe.NativeFirstPositive) secondPositive=$($script:modalWaitProbe.NativeSecondPositive) firstAffirmative=$($script:modalWaitProbe.NativeFirstButton) secondAffirmative=$($script:modalWaitProbe.NativeSecondButton) stable=$($script:modalWaitProbe.NativeStable)"
             }
-            if($observation.Complete -and $observation.OwnerValid -and $observation.Dialogs.Count -eq 1){
+            if($observation.Complete -and $observation.OwnerValid -and $observation.Dialogs.Count -eq 1 -and
+               ($script:retainedModalHwnd -eq 0 -or $observation.Dialogs[0].ToInt64() -eq $script:retainedModalHwnd)){
                 Show-ModalProviderDiagnostic ($observation.Dialogs[0].ToInt64()) $script:modalExpectedButton
             }else{Write-Host "UIA_IMPORT_PROVIDER stage=$script:importStage nativeModal=unavailable-or-ambiguous"}
         }
@@ -325,14 +733,14 @@ function Observe-Modal {
     }
     return $observation
 }
-function Wait-Receipt([scriptblock]$predicate,[string]$description,[int]$seconds=30){
+function Wait-Receipt([scriptblock]$predicate,[string]$description,[int]$seconds=30,[string]$receiptKind='UIA'){
     $timer=[Diagnostics.Stopwatch]::StartNew()
     do{
         try{$value=& $predicate;if($null -ne $value -and $value -ne $false){return $value}}catch [Windows.Automation.ElementNotAvailableException]{}
         Start-Sleep -Milliseconds 100
     }while($timer.Elapsed.TotalSeconds -lt $seconds)
     Show-ImportDiagnostic
-    throw "Exact owned UIA receipt unavailable: $description"
+    throw "Exact owned $receiptKind receipt unavailable: $description"
 }
 function Control([string]$id,[string]$name=''){
     Wait-Receipt {
@@ -352,55 +760,86 @@ function Invoke-Button([string]$id,[string]$name){
     Assert-Current $item $script:hwnd
     $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
-function Assert-CurrentDialog($item,[long]$hwnd,[Windows.Automation.ControlType]$role,[string]$exactName=''){
-    Assert-Current $item $hwnd
+function Assert-ExpectedFixturePath([string]$caption,[string]$candidatePath){
+    # This hosted fixture can name exactly these three private leaves, never
+    # a caller-selected arbitrary destination or an existing export.
+    $expected=if($script:importStage -ceq 'choose-source' -and $caption -ceq 'Select standalone lab JSON'){$source}
+        elseif($script:importStage -ceq 'choose-export' -and $caption -ceq 'Save'){$saved}
+        elseif($script:importStage -ceq 'choose-malformed' -and $caption -ceq 'Select standalone lab JSON'){$bad}
+        else{throw 'Unexpected exact owned modal stage.'}
+    if($candidatePath -cne $expected -or [IO.Path]::GetFullPath($candidatePath) -cne $candidatePath -or
+       [IO.Path]::GetDirectoryName($candidatePath) -cne $work -or $candidatePath.Length -gt 2048){throw 'Expected exact private fixture leaf.'}
+    $directory=Get-Item -LiteralPath $work
+    if(!$directory.PSIsContainer -or $directory.FullName -cne $work -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Private fixture directory changed.'}
+    if($script:importStage -ceq 'choose-export'){
+        if(Test-Path -LiteralPath $candidatePath){throw 'Expected absent new export leaf; refusing overwrite.'}
+    }else{
+        $file=Get-Item -LiteralPath $candidatePath
+        $expectedHash=if($script:importStage -ceq 'choose-source'){$sourceHash}else{$badHash}
+        if($file.FullName -cne $candidatePath -or $file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+           (Get-FileHash -LiteralPath $candidatePath -Algorithm SHA256).Hash -cne $expectedHash){throw 'Exact private input fixture changed.'}
+    }
+}
+function Assert-CurrentNativeModal([long]$nativeHwnd){
+    Assert-GgeUiaProcess $script:process $manager.FullName
     $observation=Observe-Modal
-    if($observation.Dialogs.Count -ne 1 -or $observation.Dialogs[0].ToInt64() -ne $hwnd -or
-       ![GgeOwnedNativeWindows]::Owns([IntPtr]$script:hwnd,[uint32]$script:process.Id) -or
-       ![GgeOwnedNativeWindows]::IsWindowVisible([IntPtr]$script:hwnd) -or
-       ![GgeOwnedNativeWindows]::Owns([IntPtr]$hwnd,[uint32]$script:process.Id) -or
-       ![GgeOwnedNativeWindows]::IsWindowVisible([IntPtr]$hwnd) -or
-       ![GgeOwnedLabDialog]::IsOwnedFileDialog([IntPtr]$hwnd,[IntPtr]$script:hwnd)){throw 'Exact modal owner or dialog class changed.'}
-    Assert-Current $item $hwnd
-    if($item.Current.ControlType -ne $role -or
-       ($role -eq [Windows.Automation.ControlType]::Edit -and $item.Current.Name -cnotin @('File name:','File name')) -or
-       ($role -eq [Windows.Automation.ControlType]::Button -and $item.Current.Name -cne $exactName)){throw 'Exact modal control role or name changed.'}
+    if($observation.Dialogs.Count -ne 1 -or $observation.Dialogs[0].ToInt64() -ne $nativeHwnd -or
+       !(Test-DiagnosticModal $nativeHwnd) -or $null -eq (Read-RetainedRoot $nativeHwnd) -or !(Test-DiagnosticModal $nativeHwnd)){
+        throw 'Exact current retained native dialog root/owner changed.'
+    }
+    Assert-GgeUiaProcess $script:process $manager.FullName
 }
 function Dialog-Path([string]$okName,[string]$path){
-    $script:modalExpectedButton=$okName;$script:modalProviderShown=$false
-    # Pinned GPUI 0.3.0 uses IFileOpenDialog and sets our unique OK label;
-    # Save uses IFileSaveDialog. Only the exact visible same-PID #32770
-    # directly owned by the retained main is eligible for a provider query.
+    Assert-ExpectedFixturePath $okName $path
+    $script:modalExpectedButton=$okName;$script:modalProviderShown=$false;$script:retainedModalHwnd=0L
+    # GPUI still opens its actual IFileOpenDialog/IFileSaveDialog using
+    # existing Manager UIA controls. The hosted provider has no usable
+    # semantic child role/name/handle bridge; the actual v3 native identity
+    # witness instead proved the exact ComboBoxEx->Combo->Edit, Static
+    # filename label/forward tab stop, and default IDOK+expected caption.
+    # This equivalent native control route never acts on UIA unnamed controls.
     $dialog=Wait-Receipt {
-        # Observe the actual existing predicate without changing its decision.
-        $script:modalWaitProbe=[pscustomobject]@{Eligible=$false;RootMatched=$false;Buttons=-1;Edits=-1}
+        $script:modalWaitProbe=[pscustomobject]@{Eligible=$false;RootMatched=$false;Buttons=-1;Edits=-1;NativeFirstComplete=$false;NativeSecondComplete=$false;NativeFirstPositive=0;NativeSecondPositive=0;NativeFirstButton=$false;NativeSecondButton=$false;NativeStable=$false}
         $observation=Observe-Modal
         if($observation.Dialogs.Count -ne 1){return}
         $modalHwnd=$observation.Dialogs[0].ToInt64()
         if(![GgeOwnedLabDialog]::IsOwnedFileDialog([IntPtr]$modalHwnd,[IntPtr]$script:hwnd)){return}
+        if($script:retainedModalHwnd -ne 0 -and $script:retainedModalHwnd -ne $modalHwnd){throw 'Retained exact native modal replaced.'}
+        $script:retainedModalHwnd=$modalHwnd
         $script:modalWaitProbe.Eligible=$true
         $modalRoot=Read-RetainedRoot $modalHwnd
-        if($null -eq $modalRoot -or ![GgeOwnedLabDialog]::IsOwnedFileDialog([IntPtr]$modalHwnd,[IntPtr]$script:hwnd)){return}
+        if($null -eq $modalRoot -or !(Test-DiagnosticModal $modalHwnd)){return}
         $script:modalWaitProbe.RootMatched=$true
-        $buttons=@($modalRoot.FindAll($desc,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)) | Where-Object {$_.Current.Name -ceq $okName -and $_.Current.ProcessId -eq $script:process.Id})
-        $script:modalWaitProbe.Buttons=$buttons.Count
-        if($buttons.Count -gt 1){throw 'Ambiguous owned modal affirmative control.'}
-        if($buttons.Count -ne 1){return}
-        $edit=@($modalRoot.FindAll($desc,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)) | Where-Object {$_.Current.Name -cin @('File name:','File name') -and $_.Current.ProcessId -eq $script:process.Id})
-        $script:modalWaitProbe.Edits=$edit.Count
-        if($edit.Count -gt 1){throw 'Ambiguous owned modal file-name editor.'}
-        if($edit.Count -eq 1){[pscustomobject]@{Hwnd=$modalHwnd;Edit=$edit[0];Button=$buttons[0]}}
-    } 'native file dialog'
+        Assert-GgeUiaProcess $script:process $manager.FullName
+        $native=[GgeOwnedLabModalControls]::Qualify([IntPtr]$modalHwnd,[IntPtr]$script:hwnd,[uint32]$script:process.Id,$okName)
+        Assert-GgeUiaProcess $script:process $manager.FullName
+        $script:modalWaitProbe.NativeFirstComplete=$native.FirstComplete;$script:modalWaitProbe.NativeSecondComplete=$native.SecondComplete
+        $script:modalWaitProbe.NativeFirstPositive=$native.FirstPositive;$script:modalWaitProbe.NativeSecondPositive=$native.SecondPositive
+        $script:modalWaitProbe.NativeFirstButton=$native.FirstButton;$script:modalWaitProbe.NativeSecondButton=$native.SecondButton;$script:modalWaitProbe.NativeStable=$native.Stable
+        if($native.FirstPositive -gt 1 -or $native.SecondPositive -gt 1){throw 'Ambiguous positively labelled native filename controls.'}
+        if($null -ne $native.Bound){Assert-CurrentNativeModal $modalHwnd;return [pscustomobject]@{Hwnd=$modalHwnd;Bound=$native.Bound}}
+    } 'native file dialog exact positive controls' 30 'native control'
     Show-ModalObservation (Observe-Modal)
-    Assert-CurrentDialog $dialog.Edit $dialog.Hwnd ([Windows.Automation.ControlType]::Edit)
-    $value=$dialog.Edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
-    if($value.Current.IsReadOnly){throw 'Native owned file-name field is read-only.'}
-    $value.SetValue($path)
-    if($value.Current.Value -cne $path){throw 'Exact explicit dialog path was not set.'}
-    Assert-CurrentDialog $dialog.Button $dialog.Hwnd ([Windows.Automation.ControlType]::Button) $okName
-    $dialog.Button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-    $script:modalExpectedButton=$null;$script:modalWaitProbe=$null
+    Write-Host "NATIVE_IMPORT_DIALOG stage=$script:importStage ownerRootExact=True filenamePositiveTwice=True affirmativePositiveTwice=True"
+    Assert-ExpectedFixturePath $okName $path
+    Assert-CurrentNativeModal $dialog.Hwnd
+    if(![GgeOwnedLabModalControls]::SetExactPath($dialog.Bound,$path)){throw 'Exact owned native filename entry or ordinal readback refused; no retry.'}
+    Assert-CurrentNativeModal $dialog.Hwnd
+    Write-Host "NATIVE_IMPORT_DIALOG stage=$script:importStage exactPrivatePathReadback=True"
+    Assert-ExpectedFixturePath $okName $path
+    Assert-CurrentNativeModal $dialog.Hwnd
+    if(![GgeOwnedLabModalControls]::ClickExactPath($dialog.Bound,$path)){throw 'Exact owned native affirmative action refused or uncertain; no retry.'}
+    # The affirmative can close its own modal. Keep exact process/main lease,
+    # refuse any different modal, then require all original actual UIA/data
+    # receipts; message transport alone cannot count as import/export success.
+    Assert-GgeUiaProcess $script:process $manager.FullName
+    $after=Observe-Modal
+    if($after.Dialogs.Count -eq 1 -and $after.Dialogs[0].ToInt64() -ne $dialog.Hwnd){throw 'Unexpected modal after exact native affirmative.'}
+    if($null -eq (Read-RetainedRoot $script:hwnd)){throw 'Retained Manager root changed during native dialog action.'}
+    Write-Host "NATIVE_IMPORT_DIALOG stage=$script:importStage exactNativeAffirmativeOnce=True"
+    $script:modalExpectedButton=$null;$script:modalWaitProbe=$null;$script:retainedModalHwnd=0L
 }
+
 try{
     $startupLog=New-GgeUiaStartupLog $work
     $script:process=Start-Process -FilePath $manager.FullName -PassThru -WindowStyle Normal -RedirectStandardError $startupLog.Stderr
@@ -458,7 +897,7 @@ try{
        (Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash -cne $savedHash -or (Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash -cne $managerHash -or
        (Get-FileHash -LiteralPath $recorder.FullName -Algorithm SHA256).Hash -cne $recorderHash){throw 'Fixture inputs/export or actual build artifacts changed.'}
     $ok=$true
-    Write-Output 'PASS actual standalone WARP source, exact owned Manager modal import, all 11 summary+4 raw row controls, explicit copy/new JSON, malformed refusal, no runtime/game authority.'
+    Write-Output 'PASS actual standalone WARP source, exact owned Manager native modal import, all 11 summary+4 raw UIA row controls, explicit copy/new JSON, malformed refusal, no runtime/game authority.'
 } catch {
     Show-ImportDiagnostic
     throw

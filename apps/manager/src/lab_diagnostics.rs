@@ -2,9 +2,11 @@
 //! No runtime session target, device observation, game authority or input path
 //! appears in the presentation/export. Only one chooser/worker per operation.
 use crate::advanced_diagnostics::{ExportBytes, ReportStatus};
-use gge_installer::native::NativeRoot;
-use gge_ipc::diagnostics::{ImportedLabReport, MAX_DIAGNOSTIC_BYTES};
-use std::{io::Read, path::Path};
+use crate::selected_json::{self, Kind};
+use gge_ipc::diagnostics::ImportedLabReport;
+#[cfg(test)]
+use gge_ipc::diagnostics::MAX_DIAGNOSTIC_BYTES;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Status {
@@ -124,28 +126,7 @@ impl LabDiagnostics {
 /// the held file verifies all identities and absence of named streams before
 /// and after bounded reading. Never opens a writer or stores the selected path.
 pub(crate) fn read_selected(path: &Path) -> Result<ImportedLabReport, ()> {
-    if !path.is_absolute() || path.extension().and_then(|s| s.to_str()) != Some("json") {
-        return Err(());
-    }
-    let root = NativeRoot::open(path.parent().ok_or(())?).map_err(|_| ())?;
-    let name = path.file_name().and_then(|s| s.to_str()).ok_or(())?;
-    let mut file = root.open_file(name).map_err(|_| ())?.ok_or(())?;
-    let max = MAX_DIAGNOSTIC_BYTES + 2;
-    if file.is_empty() || file.len() > max as u64 {
-        return Err(());
-    }
-    file.verify_no_named_streams().map_err(|_| ())?;
-    let mut data = Vec::new();
-    data.try_reserve_exact(file.len() as usize)
-        .map_err(|_| ())?;
-    (&mut file)
-        .take(max as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| ())?;
-    if data.len() > max || data.len() as u64 != file.len() {
-        return Err(());
-    }
-    file.verify_no_named_streams().map_err(|_| ())?;
+    let data = selected_json::read_selected(path, Kind::OwnedLab)?;
     ImportedLabReport::parse_stdout(&data).map_err(|_| ())
 }
 

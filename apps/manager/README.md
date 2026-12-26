@@ -168,3 +168,29 @@ Reset a typed field from the validated original profile (the existing safe v1
 baseline rules apply) or the current exact owned lab revision. Existing JSON
 Save/Send, revision CAS and acknowledged runtime receipts remain the only
 persistence/application paths. Typed edits alone neither write nor send.
+
+### Explicit preset JSON files
+
+Choose one ordinary local lowercase `.json` file (at most 16 KiB). The native
+read-only pin rejects aliases/reparse points, named streams and unsafe names.
+The existing v1/v2 parser validates it and presents a canonical preview without
+changing the editor or the selected profile. **Import file as new profile**
+explicitly consumes that preview through the existing catalogue store/revision
+CAS, preserving schema and original/current intent in a separate custom ID.
+A changed catalogue, failed/canceled replacement or unsettled operation cannot
+retarget a previous preview.
+
+For a saved selected profile, choose **Save current JSON to new file** or
+**Save original JSON to new file** independently of an unsaved draft. The
+filename must be directly in the actual current-user Documents Known Folder;
+the retained native parent and create-new writer refuse an existing name,
+alias, reparse point or unsafe path. A redirected Documents folder at or below
+an explicitly selected game root, or an ancestor with a fixed GTA executable
+or archive marker (including ambiguous/inaccessible checks), is refused before
+creation. No game content is read by this conservative path check. The file is the exact validated saved
+preset schema including its display name, not a store ID, path or runtime
+receipt. Unconfirmed publication leaves any possible file in place, never
+overwrites or retries automatically. A catalogue change before write admission
+refuses the export; a write already admitted retains its exact selected bytes
+and reports an earlier selected copy if the current selection has changed.
+No network, game file changes, runtime requests or automatic Save/Send.

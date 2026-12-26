@@ -11,15 +11,74 @@ Add-Type -AssemblyName UIAutomationTypes
 . (Join-Path $PSScriptRoot '../../../scripts/owned-native-uia.ps1')
 Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class GgeOwnedLabDialog {
+    private delegate bool EnumProc(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll", ExactSpelling=true, SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(EnumProc callback, IntPtr param);
+    [DllImport("user32.dll", ExactSpelling=true)] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", ExactSpelling=true)]
+    [return: MarshalAs(UnmanagedType.Bool)] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll", ExactSpelling=true)] static extern IntPtr GetWindow(IntPtr hwnd, uint command);
     [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] static extern int GetClassNameW(IntPtr hwnd, StringBuilder name, int maximum);
+    static bool Owns(IntPtr hwnd, uint pid) {
+        uint actual;
+        return hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out actual) != 0 && pid != 0 && actual == pid;
+    }
+    static bool IsDialogClass(IntPtr hwnd, out bool observed) {
+        var name = new StringBuilder(32);
+        int length = GetClassNameW(hwnd, name, name.Capacity);
+        observed = length > 0;
+        return length == 6 && String.Equals(name.ToString(), "#32770", StringComparison.Ordinal);
+    }
     public static bool IsOwnedFileDialog(IntPtr dialog, IntPtr owner) {
         if(dialog == IntPtr.Zero || owner == IntPtr.Zero || dialog == owner || GetWindow(dialog, 4) != owner) return false; // GW_OWNER
-        var name = new StringBuilder(32);
-        return GetClassNameW(dialog, name, name.Capacity) == 6 && String.Equals(name.ToString(), "#32770", StringComparison.Ordinal);
+        bool observed;
+        return IsDialogClass(dialog, out observed);
+    }
+    public sealed class Observation {
+        public int SamePid { get; internal set; }
+        public int Visible { get; internal set; }
+        public int DialogClass { get; internal set; }
+        public int DirectOwner { get; internal set; }
+        public bool OwnerValid { get; internal set; }
+        public bool Complete { get; internal set; }
+        public IntPtr[] Dialogs { get; internal set; }
+    }
+    // A separate modal-specific enumeration, never the shared all-HWND Exact.
+    // Count only our retained process's windows and bound both total and
+    // visible counts. Hidden helpers are counted for the bound/diagnostic,
+    // never queried for class or used as UIA candidates. No other PID's
+    // class, name, owner or provider is inspected.
+    public static Observation Observe(uint pid, IntPtr owner) {
+        var result = new Observation();
+        var dialogs = new List<IntPtr>();
+        result.OwnerValid = Owns(owner, pid) && IsWindowVisible(owner);
+        bool validOwnerAtStart = result.OwnerValid;
+        EnumProc callback = (hwnd, param) => {
+            if (!Owns(hwnd, pid)) return true;
+            if (++result.SamePid > 128) return false;
+            if (!IsWindowVisible(hwnd)) return true;
+            if (++result.Visible > 16) return false;
+            if (!Owns(hwnd, pid) || !IsWindowVisible(hwnd)) return false;
+            bool observed;
+            bool isDialog = IsDialogClass(hwnd, out observed);
+            if (!observed || !Owns(hwnd, pid) || !IsWindowVisible(hwnd)) return false;
+            if (!isDialog) return true;
+            ++result.DialogClass;
+            if (validOwnerAtStart && hwnd != owner && GetWindow(hwnd, 4) == owner) {
+                ++result.DirectOwner;
+                dialogs.Add(hwnd);
+            }
+            return true;
+        };
+        result.Complete = EnumWindows(callback, IntPtr.Zero);
+        result.OwnerValid = validOwnerAtStart && Owns(owner, pid) && IsWindowVisible(owner);
+        result.Dialogs = dialogs.ToArray();
+        return result;
     }
 }
 '@
@@ -75,7 +134,7 @@ if($invalid -ceq $text){throw 'Nonvacuous malformed fixture required.'}
 Write-NewFixture $bad $invalid
 $sourceHash=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
 $badHash=(Get-FileHash -LiteralPath $bad -Algorithm SHA256).Hash
-$script:process=$null;$script:hwnd=0L;$script:english=$false;$startupLog=$null;$ok=$false
+$script:process=$null;$script:hwnd=0L;$script:english=$false;$script:importStage='startup';$startupLog=$null;$ok=$false
 $clipBefore=Get-Clipboard -Raw
 $desc=[Windows.Automation.TreeScope]::Descendants
 function Find-Id($doc,[string]$id){
@@ -85,11 +144,37 @@ function Find-Id($doc,[string]$id){
     if($all.Count -eq 1){return $all[0]}
     return $null
 }
+# Directly ask the provider of an already retained, exact visible owned HWND.
+# The shared strict initial main discovery remains unchanged, but never
+# re-enumerate all of the process's top-level helpers once it is bound.
+function Read-RetainedRoot([long]$nativeHwnd) {
+    Assert-GgeUiaProcess $script:process $manager.FullName
+    $native=[IntPtr]$nativeHwnd
+    if(![GgeOwnedNativeWindows]::Owns($native,[uint32]$script:process.Id) -or
+       ![GgeOwnedNativeWindows]::IsWindowVisible($native)){return $null}
+    try {
+        $element=[Windows.Automation.AutomationElement]::FromHandle($native)
+        if($null -eq $element -or $element.Current.ProcessId -ne $script:process.Id -or
+           [long]$element.Current.NativeWindowHandle -ne $nativeHwnd -or
+           ![GgeOwnedNativeWindows]::Owns($native,[uint32]$script:process.Id) -or
+           ![GgeOwnedNativeWindows]::IsWindowVisible($native)){return $null}
+        Assert-GgeUiaProcess $script:process $manager.FullName
+        return $element
+    }catch [Windows.Automation.ElementNotAvailableException]{return $null}
+}
 function Read-Document {
-    $docs=@(foreach($window in (Get-OwnedUiaRoots $script:process $manager.FullName $script:hwnd)){
-        $doc=Find-OwnedDocument $window.Root 'manager-main'
-        if($null -ne $doc){[pscustomobject]@{Doc=$doc;Hwnd=$window.Hwnd}}
-    })
+    if($script:hwnd -eq 0){
+        $docs=@(foreach($window in (Get-OwnedUiaRoots $script:process $manager.FullName)){
+            $doc=Find-OwnedDocument $window.Root 'manager-main'
+            if($null -ne $doc){[pscustomobject]@{Doc=$doc;Hwnd=$window.Hwnd}}
+        })
+    }else{
+        $retainedRoot=Read-RetainedRoot $script:hwnd
+        if($null -eq $retainedRoot){return $null}
+        $retainedDoc=Find-OwnedDocument $retainedRoot 'manager-main'
+        if($null -eq $retainedDoc){return $null}
+        $docs=@([pscustomobject]@{Doc=$retainedDoc;Hwnd=$script:hwnd})
+    }
     if($docs.Count -gt 1){throw 'Ambiguous owned Manager workspace.'}
     if($docs.Count -ne 1){return $null}
     $doc=$docs[0].Doc
@@ -98,8 +183,30 @@ function Read-Document {
     $peer=if($script:english){'No lab connection.'}else{'Нет соединения со стендом.'}
     if($null -eq $off -or $null -eq $lab -or $null -eq $install -or $off.Current.Name -cne $engine -or $lab.Current.Name -cne $peer){return $null}
     if($install.Current.IsEnabled -or $null -ne (Find-Id $doc 'lab-session') -or $null -ne (Find-Id $doc 'lab-ack')){throw 'Imported file must never acquire live/game authority.'}
-    if($script:hwnd -eq 0){$script:hwnd=$docs[0].Hwnd}
+    if($script:hwnd -eq 0){
+        $script:hwnd=$docs[0].Hwnd
+        Write-Host 'UIA_IMPORT_STAGE main-bound'
+    }
     return $doc
+}
+function Show-ModalObservation($observation) {
+    Write-Host "UIA_IMPORT_DIAG stage=$script:importStage retainedMain=$($script:hwnd -ne 0) ownerValid=$($observation.OwnerValid) complete=$($observation.Complete) samePid=$($observation.SamePid) visible=$($observation.Visible) class32770=$($observation.DialogClass) directOwner=$($observation.DirectOwner)"
+}
+function Show-ImportDiagnostic {
+    try {
+        if($null -eq $script:process){return}
+        Assert-GgeUiaProcess $script:process $manager.FullName
+        Show-ModalObservation ([GgeOwnedLabDialog]::Observe([uint32]$script:process.Id,[IntPtr]$script:hwnd))
+    }catch{Write-Host "UIA_IMPORT_DIAG stage=$script:importStage observation=unavailable"}
+}
+function Observe-Modal {
+    Assert-GgeUiaProcess $script:process $manager.FullName
+    $observation=[GgeOwnedLabDialog]::Observe([uint32]$script:process.Id,[IntPtr]$script:hwnd)
+    if(!$observation.Complete -or !$observation.OwnerValid -or $observation.Dialogs.Count -gt 1){
+        Show-ModalObservation $observation
+        throw 'Bounded exact owned visible modal observation refused or ambiguous.'
+    }
+    return $observation
 }
 function Wait-Receipt([scriptblock]$predicate,[string]$description,[int]$seconds=30){
     $timer=[Diagnostics.Stopwatch]::StartNew()
@@ -107,7 +214,7 @@ function Wait-Receipt([scriptblock]$predicate,[string]$description,[int]$seconds
         try{$value=& $predicate;if($null -ne $value -and $value -ne $false){return $value}}catch [Windows.Automation.ElementNotAvailableException]{}
         Start-Sleep -Milliseconds 100
     }while($timer.Elapsed.TotalSeconds -lt $seconds)
-    Show-OwnedUiaFailure $script:process $manager.FullName $script:hwnd 'imported lab'
+    Show-ImportDiagnostic
     throw "Exact owned UIA receipt unavailable: $description"
 }
 function Control([string]$id,[string]$name=''){
@@ -128,48 +235,62 @@ function Invoke-Button([string]$id,[string]$name){
     Assert-Current $item $script:hwnd
     $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
-function Assert-CurrentDialog($item,[long]$hwnd){
+function Assert-CurrentDialog($item,[long]$hwnd,[Windows.Automation.ControlType]$role,[string]$exactName=''){
     Assert-Current $item $hwnd
-    if(![GgeOwnedNativeWindows]::Owns([IntPtr]$script:hwnd,[uint32]$script:process.Id) -or
+    $observation=Observe-Modal
+    if($observation.Dialogs.Count -ne 1 -or $observation.Dialogs[0].ToInt64() -ne $hwnd -or
+       ![GgeOwnedNativeWindows]::Owns([IntPtr]$script:hwnd,[uint32]$script:process.Id) -or
        ![GgeOwnedNativeWindows]::IsWindowVisible([IntPtr]$script:hwnd) -or
+       ![GgeOwnedNativeWindows]::Owns([IntPtr]$hwnd,[uint32]$script:process.Id) -or
+       ![GgeOwnedNativeWindows]::IsWindowVisible([IntPtr]$hwnd) -or
        ![GgeOwnedLabDialog]::IsOwnedFileDialog([IntPtr]$hwnd,[IntPtr]$script:hwnd)){throw 'Exact modal owner or dialog class changed.'}
+    Assert-Current $item $hwnd
+    if($item.Current.ControlType -ne $role -or
+       ($role -eq [Windows.Automation.ControlType]::Edit -and $item.Current.Name -cnotin @('File name:','File name')) -or
+       ($role -eq [Windows.Automation.ControlType]::Button -and $item.Current.Name -cne $exactName)){throw 'Exact modal control role or name changed.'}
 }
 function Dialog-Path([string]$okName,[string]$path){
     # Pinned GPUI 0.3.0 uses IFileOpenDialog and sets our unique OK label;
-    # Save uses IFileSaveDialog. Find the specific visible owned modal, never
-    # desktop-global input/search; exact standard labeled File name Edit.
+    # Save uses IFileSaveDialog. Only the exact visible same-PID #32770
+    # directly owned by the retained main is eligible for a provider query.
     $dialog=Wait-Receipt {
-        $matches=@(foreach($window in (Get-OwnedUiaRoots $script:process $manager.FullName)){
-            if(![GgeOwnedLabDialog]::IsOwnedFileDialog([IntPtr]$window.Hwnd,[IntPtr]$script:hwnd)){continue}
-            $buttons=@($window.Root.FindAll($desc,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)) | Where-Object {$_.Current.Name -ceq $okName -and $_.Current.ProcessId -eq $script:process.Id})
-            if($buttons.Count -gt 1){throw 'Ambiguous owned modal affirmative control.'}
-            if($buttons.Count -ne 1){continue}
-            $edit=@($window.Root.FindAll($desc,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)) | Where-Object {$_.Current.Name -cin @('File name:','File name') -and $_.Current.ProcessId -eq $script:process.Id})
-            if($edit.Count -gt 1){throw 'Ambiguous owned modal file-name editor.'}
-            if($edit.Count -eq 1){[pscustomobject]@{Hwnd=$window.Hwnd;Edit=$edit[0];Button=$buttons[0]}}
-        })
-        if($matches.Count -gt 1){throw 'Ambiguous owned file modal.'}
-        if($matches.Count -eq 1){return $matches[0]}
+        $observation=Observe-Modal
+        if($observation.Dialogs.Count -ne 1){return}
+        $modalHwnd=$observation.Dialogs[0].ToInt64()
+        if(![GgeOwnedLabDialog]::IsOwnedFileDialog([IntPtr]$modalHwnd,[IntPtr]$script:hwnd)){return}
+        $modalRoot=Read-RetainedRoot $modalHwnd
+        if($null -eq $modalRoot -or ![GgeOwnedLabDialog]::IsOwnedFileDialog([IntPtr]$modalHwnd,[IntPtr]$script:hwnd)){return}
+        $buttons=@($modalRoot.FindAll($desc,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)) | Where-Object {$_.Current.Name -ceq $okName -and $_.Current.ProcessId -eq $script:process.Id})
+        if($buttons.Count -gt 1){throw 'Ambiguous owned modal affirmative control.'}
+        if($buttons.Count -ne 1){return}
+        $edit=@($modalRoot.FindAll($desc,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)) | Where-Object {$_.Current.Name -cin @('File name:','File name') -and $_.Current.ProcessId -eq $script:process.Id})
+        if($edit.Count -gt 1){throw 'Ambiguous owned modal file-name editor.'}
+        if($edit.Count -eq 1){[pscustomobject]@{Hwnd=$modalHwnd;Edit=$edit[0];Button=$buttons[0]}}
     } 'native file dialog'
-    Assert-CurrentDialog $dialog.Edit $dialog.Hwnd
+    Show-ModalObservation (Observe-Modal)
+    Assert-CurrentDialog $dialog.Edit $dialog.Hwnd ([Windows.Automation.ControlType]::Edit)
     $value=$dialog.Edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
     if($value.Current.IsReadOnly){throw 'Native owned file-name field is read-only.'}
     $value.SetValue($path)
     if($value.Current.Value -cne $path){throw 'Exact explicit dialog path was not set.'}
-    Assert-CurrentDialog $dialog.Button $dialog.Hwnd
+    Assert-CurrentDialog $dialog.Button $dialog.Hwnd ([Windows.Automation.ControlType]::Button) $okName
     $dialog.Button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 try{
     $startupLog=New-GgeUiaStartupLog $work
     $script:process=Start-Process -FilePath $manager.FullName -PassThru -WindowStyle Normal -RedirectStandardError $startupLog.Stderr
     Assert-GgeUiaProcess $script:process $manager.FullName
+    $script:importStage='initial-main-discovery'
     [void](Control 'engine-status' 'Движок не подключён')
+    $script:importStage='main-offline-controls'
     Invoke-Button 'language' 'Switch to English';$script:english=$true
     [void](Control 'engine-status' 'Engine disconnected')
     Invoke-Button 'advanced-toggle' 'Advanced diagnostics'
     if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled){throw 'No export before explicit import.'}
+    $script:importStage='choose-source'
     Invoke-Button 'imported-lab-open' 'Open standalone lab report'
     Dialog-Path 'Select standalone lab JSON' $source
+    $script:importStage='source-receipt'
     [void](Control 'imported-lab-status' 'Imported report structure checked. Source unauthenticated.')
     [void](Control 'imported-lab-source' 'Unauthenticated source: WARP (software adapter) · D3D11 FL 11_0')
     for($i=0;$i -lt 11;$i++){
@@ -191,15 +312,19 @@ try{
     Set-Clipboard -Value 'GGE_OWNED_IMPORT_CLIPBOARD_SENTINEL'
     Invoke-Button 'imported-lab-copy' 'Copy imported JSON'
     [void](Wait-Receipt {if((Get-Clipboard -Raw) -ceq $text){return $true}} 'exact regenerated clipboard bytes')
+    $script:importStage='choose-export'
     Invoke-Button 'imported-lab-save' 'Save new imported JSON'
     Dialog-Path 'Save' $saved
+    $script:importStage='export-receipt'
     [void](Control 'imported-lab-status' 'New file saved and verified.')
     if([IO.File]::ReadAllText($saved) -cne $text){throw 'Explicit new JSON differs from exact checked canonical source.'}
     $savedHash=(Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash
     $canonicalHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text)))
     if($savedHash -cne $canonicalHash){throw 'Explicit saved bytes are not exact canonical UTF-8.'}
+    $script:importStage='choose-malformed'
     Invoke-Button 'imported-lab-open' 'Open standalone lab report'
     Dialog-Path 'Select standalone lab JSON' $bad
+    $script:importStage='malformed-receipt'
     [void](Control 'imported-lab-status' 'Operation refused; source and existing files unchanged.')
     if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or $null -ne (Find-Id (Read-Document) 'imported-lab-source')){throw 'Rejected replacement retained an actionable prior report.'}
     if((Get-Clipboard -Raw) -cne $text){throw 'Invalid import wrote clipboard.'}
@@ -209,8 +334,11 @@ try{
        (Get-FileHash -LiteralPath $recorder.FullName -Algorithm SHA256).Hash -cne $recorderHash){throw 'Fixture inputs/export or actual build artifacts changed.'}
     $ok=$true
     Write-Output 'PASS actual standalone WARP source, exact owned Manager modal import, all 11 summary+4 raw row controls, explicit copy/new JSON, malformed refusal, no runtime/game authority.'
+} catch {
+    Show-ImportDiagnostic
+    throw
 } finally {
-    try{if($null -ne $script:process){Stop-GgeUiaProcess $script:process $manager.FullName -Graceful}}catch{if($ok){throw};Write-Warning 'Owned process cleanup failed; fixture preserved.'}
+    try{if($null -ne $script:process){Stop-GgeUiaProcess $script:process $manager.FullName}}catch{if($ok){throw};Write-Warning 'Owned process cleanup failed; fixture preserved.'}
     try{Set-Clipboard -Value $(if($null -eq $clipBefore){''}else{$clipBefore})}catch{if($ok){throw};Write-Warning 'Clipboard restoration failed.'}
     if($null -ne $startupLog){if(!$ok){Show-GgeUiaStartupLog $startupLog}else{Remove-GgeUiaStartupLog $startupLog}}
     if($ok){

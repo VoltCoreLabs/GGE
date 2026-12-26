@@ -30,6 +30,11 @@ use windows::{
 };
 
 mod cloud_temporal;
+mod depth_hierarchy;
+pub use depth_hierarchy::{
+    DEPTH_HIERARCHY_CONSTANT_BYTES, DepthHierarchyConstants, DepthHierarchyControlError,
+    DepthHierarchyRecipe,
+};
 mod contact;
 mod fog;
 mod g01_display;
@@ -71,6 +76,7 @@ pub enum GraphError {
     Native(i32),
     InvalidRecipe(PlanId, PassId),
     InvalidWaterControls(PlanId, PassId),
+    InvalidDepthHierarchyControls(PlanId, PassId),
     RecipeCount,
     BindingCount,
     BindingRole(ResourceId),
@@ -157,6 +163,10 @@ pub struct GraphicsRecipe<'a> {
 #[derive(Clone, Copy)]
 pub enum PassRecipe<'a> {
     Compute(ComputeRecipe<'a>),
+    /// Actual current forward D32 to the first half-size metric range.
+    DepthHierarchySeed(DepthHierarchyRecipe<'a>),
+    /// Exact predecessor range to the next half-size current level.
+    DepthHierarchyReduce(DepthHierarchyRecipe<'a>),
     /// Existing verified histogram: t0 qualified HDR, u0 exact private typed
     /// bins. Guard clears the whole admitted buffer before the actual dispatch.
     LuminanceHistogram(ComputeRecipe<'a>),
@@ -217,6 +227,7 @@ impl PassRecipe<'_> {
     fn key(self) -> (PlanId, PassId) {
         match self {
             Self::MaterialLighting(r) => (r.plan, r.pass),
+            Self::DepthHierarchySeed(r) | Self::DepthHierarchyReduce(r) => (r.plan, r.pass),
             Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
             Self::Compute(r)
             | Self::LuminanceHistogram(r)
@@ -683,6 +694,7 @@ pub struct GraphExecutor<'a> {
     profile_keys: Vec<(PlanId, PassId, profiling::Kind)>,
     // G07 exact current controls are checked before any active-frame admission.
     fog_controls: Vec<(PlanId, PassId, &'a FogConstants)>,
+    depth_hierarchy_controls: Vec<depth_hierarchy::Registration<'a>>,
     // G11 exact current controls are checked before any active-frame admission.
     weather_controls: Vec<(PlanId, PassId, &'a WeatherConstants)>,
     water_controls: Vec<(PlanId, PassId, &'a WaterConstants)>,
@@ -1214,6 +1226,7 @@ impl<'a> GraphExecutor<'a> {
         let mut reflection_lineages = Vec::new();
         let mut diffuse_lineages = Vec::new();
         let mut fog_controls = Vec::new();
+        let mut depth_hierarchy_controls = Vec::new();
         let mut contact_lineages = Vec::new();
         let mut weather_controls = Vec::new();
         let mut water_controls = Vec::new();
@@ -1253,6 +1266,8 @@ impl<'a> GraphExecutor<'a> {
                     }
                     let required = match recipe {
                         PassRecipe::Compute(_)
+                        | PassRecipe::DepthHierarchySeed(_)
+                        | PassRecipe::DepthHierarchyReduce(_)
                         | PassRecipe::LuminanceHistogram(_)
                         | PassRecipe::ExposureResolve(_)
                         | PassRecipe::AmbientOcclusionGather(_)
@@ -1325,6 +1340,7 @@ impl<'a> GraphExecutor<'a> {
                             p.shape.is_histogram()
                                 || p.shape.is_exposure_meter()
                                 || p.shape.is_g01_display_domain()
+                                || p.shape.is_depth_hierarchy()
                                 || p.shape.is_ao_domain()
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
@@ -1341,6 +1357,20 @@ impl<'a> GraphExecutor<'a> {
                         checked.push(Recipe::Compute {
                             recipe: r,
                             groups: [extent[0].div_ceil(tx), extent[1].div_ceil(ty), 1],
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::DepthHierarchySeed(r) | PassRecipe::DepthHierarchyReduce(r) => {
+                        let (recipe, groups, registration) = depth_hierarchy::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            depth_hierarchy_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
                             clear_histogram: false,
                             null_read_tail: 0,
                         });
@@ -1666,6 +1696,7 @@ impl<'a> GraphExecutor<'a> {
                             p.shape.is_histogram()
                                 || p.shape.is_exposure_meter()
                                 || p.shape.is_g01_display_domain()
+                                || p.shape.is_depth_hierarchy()
                                 || p.shape.is_ao_domain()
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
@@ -1737,6 +1768,7 @@ impl<'a> GraphExecutor<'a> {
                 })
                 .collect(),
             fog_controls,
+            depth_hierarchy_controls,
             weather_controls,
             water_controls,
             material_controls,
@@ -1748,6 +1780,43 @@ impl<'a> GraphExecutor<'a> {
             issued_dispatches: 0,
             issued_draws: 0,
         })
+    }
+    /// Prepare exactly this executor's current hierarchy plan/source. Call only
+    /// for a planned active hierarchy frame, not master OFF. All levels share
+    /// the preallocated private setup and actual seed projection; no texture or
+    /// shader creation on the frame path. The stamp is consumed once after
+    /// successful native and logical resource admission.
+    /// # Safety
+    /// Same legitimately owned serial native context as `execute_frame`.
+    /// `projection` is the actual current qualified forward-perspective D32
+    /// producer convention, not a guessed camera. No concurrent alias calls.
+    pub unsafe fn prepare_depth_hierarchy(
+        &self,
+        plan: PlanId,
+        epoch: GraphEpoch,
+        submission: u64,
+        projection: gge_core::frame_graph::depth_hierarchy::DepthProjection,
+    ) -> Result<(), DepthHierarchyControlError> {
+        let registration = self
+            .depth_hierarchy_controls
+            .iter()
+            .find(|r| r.plan == plan)
+            .ok_or(DepthHierarchyControlError::UnknownPlan)?;
+        if let Err(error) = self.session.preflight_submission(plan, epoch, submission) {
+            registration.controls.clear_owner(self.session.ticket());
+            return Err(DepthHierarchyControlError::Logical(error));
+        }
+        unsafe {
+            registration.controls.prepare(
+                self.context,
+                self.session.ticket(),
+                plan,
+                registration.source,
+                epoch,
+                submission,
+                projection,
+            )
+        }
     }
     fn required_view(&self, plan: &CheckedExecutionPlan, id: ResourceId) -> RequiredView {
         for pass in plan.passes() {
@@ -1956,6 +2025,22 @@ impl<'a> GraphExecutor<'a> {
             .session
             .plan(id)
             .ok_or(ExecutionError::UnknownPlan(id))?;
+        // The shared depth hierarchy has an exact owner/plan/source/current
+        // projection proof. No active registration or upload on OFF.
+        let depth_owner = self.session.ticket();
+        let active_depth = self
+            .depth_hierarchy_controls
+            .iter()
+            .find(|r| r.plan == id)
+            .copied();
+        if let Some(active) = active_depth
+            && !active.current(depth_owner, epoch, submission)
+        {
+            return Err(GraphError::InvalidDepthHierarchyControls(
+                active.plan,
+                active.pass,
+            ));
+        }
         // G07's shader can return before writing if a native CB declares a
         // different extent. The private control upload proof is exact to the
         // admitted current submission, and is checked before any bindings or
@@ -2182,6 +2267,19 @@ impl<'a> GraphExecutor<'a> {
         let mut frame = self
             .session
             .begin_frame(id, epoch, submission, &self.binding_buffer)?;
+        // Native loans and this exact CPU frame are admitted. Consume only
+        // here; invalid native inputs permit rightful same-stamp retry. A
+        // subsequent failure/unwind cannot resurrect the old upload.
+        if let Some(active) = active_depth {
+            active.consume(depth_owner, epoch, submission)?;
+        }
+        for registration in &self.depth_hierarchy_controls {
+            if active_depth
+                .is_none_or(|active| !std::ptr::eq(active.controls, registration.controls))
+            {
+                registration.controls.clear_owner(depth_owner);
+            }
+        }
         // A qualified cloud upload is a one-attempt proof. Only this real
         // logical admission consumes it; invalid bindings retain retry ability.
         // Preflight (including future paired G08 volume checks) remains above.

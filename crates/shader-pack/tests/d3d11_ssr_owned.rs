@@ -751,6 +751,42 @@ fn actual_ssr_fxcs_reflection_and_owned_d32_motion_warp_all_quality() {
     let b = scratch.path().join("b");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
     let compiler = fxc();
+    let hierarchy = scratch.path().join("shared-depth");
+    let built = bounded(
+        Command::new(env!("CARGO_BIN_EXE_gge-shader-pack"))
+            .args(["build-depth-hierarchy-owned-lab", "--fxc"])
+            .arg(&compiler)
+            .arg("--shaders")
+            .arg(root.join("common"))
+            .arg("--out")
+            .arg(&hierarchy),
+        "shared depth developer SDK FXC build",
+    );
+    assert!(
+        built.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let hierarchy = gge_shader_pack::verify_depth_hierarchy_bundle(&hierarchy).unwrap();
+    reflect(
+        &hierarchy.seed,
+        Some((
+            "DepthHierarchy",
+            &[("Projection", D3D_SVT_FLOAT), ("SourceLevel", D3D_SVT_UINT)],
+        )),
+        &["DeviceDepth"],
+        &["MetricRange"],
+    );
+    reflect(
+        &hierarchy.reduce,
+        Some((
+            "DepthHierarchy",
+            &[("Reserved", D3D_SVT_FLOAT), ("SourceLevel", D3D_SVT_UINT)],
+        )),
+        &["PreviousRange"],
+        &["MetricRange"],
+    );
     build(&a, &compiler, &root.join("ssr"));
     build(&b, &compiler, &root.join("ssr"));
     let p = verify_ssr_owned_bundle(&a).unwrap();

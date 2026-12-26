@@ -3,6 +3,8 @@
 //! No COM access, resource allocation on a GPU, shader execution or implicit resolve.
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod depth_hierarchy;
+
 pub const MAX_RESOURCES: usize = 128;
 pub const MAX_PASSES: usize = 64;
 pub const MAX_PORTS_PER_PASS: usize = 32;
@@ -46,6 +48,9 @@ pub enum Domain {
     AmbientOcclusionFactor,
     /// Reconstructed metric view-space XYZ and validity for owned forward depth.
     MetricViewPosition,
+    /// Half-first metric min/max Z and exact valid/inbounds source-pixel counts.
+    /// Shared current-frame internal data, never a scene color, sky, or depth import.
+    MetricDepthRange,
     /// AO history weight, prior pixel X/Y and closed rejection reason.
     AmbientOcclusionDiagnostic,
     /// Explicit owned roughness, reflectivity, validity and reserved zero.
@@ -293,7 +298,16 @@ impl Shape {
                 | Domain::CloudTemporalDiagnostic
         )
     }
+    pub const fn is_depth_hierarchy(self) -> bool {
+        matches!(self.domain, Domain::MetricDepthRange)
+    }
     fn valid(self) -> bool {
+        if self.is_depth_hierarchy() {
+            return self.samples == 1
+                && self.format == Format::Rgba32Float
+                && (1..=depth_hierarchy::MAX_DEPTH_AXIS / 2).contains(&self.width)
+                && (1..=depth_hierarchy::MAX_DEPTH_AXIS / 2).contains(&self.height);
+        }
         if self.is_g01_display_domain() {
             return self.samples == 1
                 && self.format == Format::Rgba8Unorm
@@ -575,6 +589,11 @@ pub fn compile(
         }
         // Histogram is a dedicated per-frame overwritten arena resource, not
         // a transient texture slot, external loan, or previous/next history.
+        if r.shape.is_depth_hierarchy()
+            && !matches!(r.storage, Storage::Retained | Storage::Transient)
+        {
+            return Err(PlanError::InternalOnly(r.id));
+        }
         if r.shape.is_histogram() && r.storage != Storage::Retained {
             return Err(PlanError::InternalOnly(r.id));
         }
@@ -843,6 +862,7 @@ pub fn compile(
         }
         if res[&id].shape.is_histogram()
             || res[&id].shape.domain == Domain::G01HudDisplay
+            || res[&id].shape.is_depth_hierarchy()
             || res[&id].shape.is_ao_domain()
             || res[&id].shape.is_ssr_domain()
             || res[&id].shape.is_gi_domain()

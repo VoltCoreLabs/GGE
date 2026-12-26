@@ -283,6 +283,71 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::DepthHierarchyOwnedLab => {
+            let seed = "depth_hierarchy_seed_cs";
+            let reduce = "depth_hierarchy_reduce_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |program: &str, name, format| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )
+            };
+            let field = |program: &str, name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                )
+            };
+            let output = |program: &str, name| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-depth-hierarchy",
+                vec![
+                    resource(seed, "current_forward_device_depth", "R32_FLOAT"),
+                    field(seed, "metric_projection_near_far_zeros", "FLOAT4", 0),
+                    field(seed, "original_extent_level1_zero", "UINT4", 16),
+                    resource(reduce, "exact_previous_metric_range", f),
+                    field(reduce, "reserved_zero", "FLOAT4", 0),
+                    field(reduce, "original_extent_current_level_zero", "UINT4", 16),
+                ],
+                vec![
+                    output(seed, "half_first_metric_range"),
+                    output(reduce, "next_metric_range"),
+                ],
+                vec![
+                    "owned_current_forward_d32_metric_projection",
+                    "t0_u0_b0_32_bytes_8x8_compute",
+                    "distinct_single_mip_ceil_half_levels",
+                    "metric_min_max_valid_count_footprint_count",
+                    "invalid_is_not_sky_or_inferred_depth",
+                    "bounded_4096_axis_12_levels_no_history",
+                ],
+                "compute_no_viewport",
+                "forward_metric_depth_range",
+                0,
+                0,
+            )
+        }
         Layout::CloudShadowLab => {
             let program = "cloud_shadow_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -1539,6 +1604,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::CloudWeatherReference
                     | Layout::CloudTemporalLab
                     | Layout::AoOwnedLab
+                    | Layout::DepthHierarchyOwnedLab
                     | Layout::SsrOwnedLab
                     | Layout::DiffuseOwnedLab
                     | Layout::ContactOwnedLab

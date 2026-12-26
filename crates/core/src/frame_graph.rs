@@ -3,6 +3,8 @@
 //! No COM access, resource allocation on a GPU, shader execution or implicit resolve.
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod depth_hierarchy;
+
 pub const MAX_RESOURCES: usize = 128;
 pub const MAX_PASSES: usize = 64;
 pub const MAX_PORTS_PER_PASS: usize = 32;
@@ -26,6 +28,12 @@ pub enum Format {
 pub enum Domain {
     SceneLinearRec709,
     DisplayEncodedSrgb,
+    /// Explicit post-tone-map, pre-transfer/Pre-HUD display-linear Rec709.
+    /// This is not encoded sRGB and must never be inferred from texture format.
+    DisplayLinearRec709,
+    /// Explicit immutable unit RGB 3D LUT atlas, x=r+g*N, y=b, N=2..33.
+    /// Input only; this is never display color or a graph export.
+    DisplayLutAtlas,
     WorldNormalAndValid,
     /// xy = previousUV-currentUV, Y down; z/w validity/rejection.
     UvMotionStatus,
@@ -44,8 +52,13 @@ pub enum Domain {
     DiffuseAmbient,
     /// Visibility, accepted support, validity, reserved; never scene color.
     AmbientOcclusionFactor,
+    /// Internal half-resolution visibility/support and actual representative full pixel XY.
+    AoReducedSample,
     /// Reconstructed metric view-space XYZ and validity for owned forward depth.
     MetricViewPosition,
+    /// Half-first metric min/max Z and exact valid/inbounds source-pixel counts.
+    /// Shared current-frame internal data, never a scene color, sky, or depth import.
+    MetricDepthRange,
     /// AO history weight, prior pixel X/Y and closed rejection reason.
     AmbientOcclusionDiagnostic,
     /// Explicit owned roughness, reflectivity, validity and reserved zero.
@@ -175,6 +188,12 @@ impl Shape {
     pub const fn is_exposure_meter(self) -> bool {
         matches!(self.domain, Domain::ExposureMeter)
     }
+    pub const fn is_display_lut_atlas(self) -> bool {
+        matches!(self.domain, Domain::DisplayLutAtlas)
+    }
+    pub const fn is_display_grade_domain(self) -> bool {
+        matches!(self.domain, Domain::DisplayLinearRec709)
+    }
     pub const fn is_g01_display_domain(self) -> bool {
         matches!(self.domain, Domain::G01SceneDisplay | Domain::G01HudDisplay)
     }
@@ -183,6 +202,7 @@ impl Shape {
             self.domain,
             Domain::DiffuseAmbient
                 | Domain::AmbientOcclusionFactor
+                | Domain::AoReducedSample
                 | Domain::MetricViewPosition
                 | Domain::AmbientOcclusionDiagnostic
         )
@@ -293,7 +313,32 @@ impl Shape {
                 | Domain::CloudTemporalDiagnostic
         )
     }
+    pub const fn is_depth_hierarchy(self) -> bool {
+        matches!(self.domain, Domain::MetricDepthRange)
+    }
     fn valid(self) -> bool {
+        if self.is_display_lut_atlas() {
+            return self.samples == 1
+                && self.format == Format::Rgba32Float
+                && (2..=33).contains(&self.height)
+                && self.width == self.height * self.height;
+        }
+        if self.is_display_grade_domain() {
+            return self.samples == 1
+                && self.format == Format::Rgba32Float
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 262144);
+        }
+        if self.is_depth_hierarchy() {
+            return self.samples == 1
+                && self.format == Format::Rgba32Float
+                && (1..=depth_hierarchy::MAX_DEPTH_AXIS / 2).contains(&self.width)
+                && (1..=depth_hierarchy::MAX_DEPTH_AXIS / 2).contains(&self.height);
+        }
         if self.is_g01_display_domain() {
             return self.samples == 1
                 && self.format == Format::Rgba8Unorm
@@ -575,6 +620,11 @@ pub fn compile(
         }
         // Histogram is a dedicated per-frame overwritten arena resource, not
         // a transient texture slot, external loan, or previous/next history.
+        if r.shape.is_depth_hierarchy()
+            && !matches!(r.storage, Storage::Retained | Storage::Transient)
+        {
+            return Err(PlanError::InternalOnly(r.id));
+        }
         if r.shape.is_histogram() && r.storage != Storage::Retained {
             return Err(PlanError::InternalOnly(r.id));
         }
@@ -585,6 +635,19 @@ pub fn compile(
             && !matches!(
                 r.storage,
                 Storage::PreviousHistory { .. } | Storage::NextHistory
+            )
+        {
+            return Err(PlanError::InternalOnly(r.id));
+        }
+        if r.shape.is_display_lut_atlas() && !matches!(r.storage, Storage::Input { .. }) {
+            return Err(PlanError::InternalOnly(r.id));
+        }
+        // A declared display-linear source is explicit current input; a grade
+        // result is private current storage/export, never fabricated history.
+        if r.shape.is_display_grade_domain()
+            && !matches!(
+                r.storage,
+                Storage::Input { .. } | Storage::Transient | Storage::Retained
             )
         {
             return Err(PlanError::InternalOnly(r.id));
@@ -611,7 +674,9 @@ pub fn compile(
                         | Storage::PreviousHistory { .. }
                         | Storage::NextHistory
                 ),
-                Domain::MetricViewPosition | Domain::AmbientOcclusionDiagnostic => {
+                Domain::MetricViewPosition
+                | Domain::AmbientOcclusionDiagnostic
+                | Domain::AoReducedSample => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,
@@ -842,7 +907,9 @@ pub fn compile(
             });
         }
         if res[&id].shape.is_histogram()
+            || res[&id].shape.is_display_lut_atlas()
             || res[&id].shape.domain == Domain::G01HudDisplay
+            || res[&id].shape.is_depth_hierarchy()
             || res[&id].shape.is_ao_domain()
             || res[&id].shape.is_ssr_domain()
             || res[&id].shape.is_gi_domain()

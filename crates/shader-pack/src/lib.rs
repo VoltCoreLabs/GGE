@@ -12,6 +12,8 @@ use std::path::Path;
 pub mod ao;
 pub mod cloud;
 pub mod cloud_shadow;
+pub mod color_grade;
+pub mod color_lut;
 pub mod contact;
 mod contract;
 pub mod diffuse;
@@ -112,6 +114,8 @@ pub enum Layout {
     CloudTemporalLab,
     AoOwnedLab,
     AoRuntimeLab,
+    DepthHierarchyOwnedLab,
+    AoReducedOwnedLab,
     SsrOwnedLab,
     DiffuseOwnedLab,
     ContactOwnedLab,
@@ -120,6 +124,8 @@ pub enum Layout {
     WaterOwnedLab,
     MaterialOwnedLab,
     CloudShadowLab,
+    ColorGradeOwnedLab,
+    ColorLutOwnedLab,
 }
 
 impl Layout {
@@ -136,6 +142,8 @@ impl Layout {
             Self::CloudTemporalLab => "gge.d3d11.cloud-temporal-lab.v1",
             Self::AoOwnedLab => "gge.d3d11.ao-owned-lab.v1",
             Self::AoRuntimeLab => "gge.d3d11.ao-runtime-lab.v1",
+            Self::DepthHierarchyOwnedLab => "gge.d3d11.depth-hierarchy-owned-lab.v1",
+            Self::AoReducedOwnedLab => "gge.d3d11.ao-reduced-owned-lab.v1",
             Self::SsrOwnedLab => "gge.d3d11.ssr-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
@@ -144,6 +152,8 @@ impl Layout {
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
+            Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
+            Self::ColorLutOwnedLab => "gge.d3d11.color-lut-owned-lab.v1",
         }
     }
     pub fn specs(self) -> &'static [ShaderSpec] {
@@ -189,6 +199,22 @@ impl Layout {
                 entry: "CSCloudShadow",
                 profile: "cs_5_0",
                 file: "cloud_shadow_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::ColorLutOwnedLab => &[ShaderSpec {
+                id: "owned_color_lut_cs",
+                source: "owned_color_lut_cs.hlsl",
+                entry: "CSOwnedColorLut",
+                profile: "cs_5_0",
+                file: "owned_color_lut_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::ColorGradeOwnedLab => &[ShaderSpec {
+                id: "owned_color_grade_cs",
+                source: "owned_color_grade_cs.hlsl",
+                entry: "CSOwnedColorGrade",
+                profile: "cs_5_0",
+                file: "owned_color_grade_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::MaterialOwnedLab => &[ShaderSpec {
@@ -303,6 +329,42 @@ impl Layout {
             ],
             Self::AoOwnedLab => &AO_SHADERS,
             Self::AoRuntimeLab => &AO_RUNTIME_SHADERS,
+            Self::AoReducedOwnedLab => &[
+                ShaderSpec {
+                    id: "ao_reduced_gather_cs",
+                    source: "ao_reduced_gather_cs.hlsl",
+                    entry: "CSAoReducedGather",
+                    profile: "cs_5_0",
+                    file: "ao_reduced_gather_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "ao_edge_upsample_cs",
+                    source: "ao_edge_upsample_cs.hlsl",
+                    entry: "CSAoEdgeUpsample",
+                    profile: "cs_5_0",
+                    file: "ao_edge_upsample_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
+            Self::DepthHierarchyOwnedLab => &[
+                ShaderSpec {
+                    id: "depth_hierarchy_seed_cs",
+                    source: "depth_hierarchy_seed_cs.hlsl",
+                    entry: "CSDepthHierarchySeed",
+                    profile: "cs_5_0",
+                    file: "depth_hierarchy_seed_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "depth_hierarchy_reduce_cs",
+                    source: "depth_hierarchy_reduce_cs.hlsl",
+                    entry: "CSDepthHierarchyReduce",
+                    profile: "cs_5_0",
+                    file: "depth_hierarchy_reduce_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::CloudTemporalLab => &[
                 ShaderSpec {
                     id: "cloud_temporal_march_cs",
@@ -783,6 +845,19 @@ pub fn verify_water_owned_bundle(dir: &Path) -> Result<WaterOwnedPack, PackError
     Ok(WaterOwnedPack { water })
 }
 
+/// Exact first-party owned display-linear LUT program, not publisher authentication.
+pub fn verify_color_lut_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [lut] = read_fixed(dir, Layout::ColorLutOwnedLab)?;
+    Ok(lut)
+}
+
+/// Exact first-party owned display-linear grade bundle. Integrity is not publisher
+/// authentication or native reflection of arbitrary bytecode.
+pub fn verify_color_grade_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [grade] = read_fixed(dir, Layout::ColorGradeOwnedLab)?;
+    Ok(grade)
+}
+
 /// Exact checked owned material lighting development program.
 #[derive(Debug)]
 pub struct MaterialOwnedPack {
@@ -801,6 +876,28 @@ pub struct CloudShadowPack {
 pub fn verify_cloud_shadow_bundle(dir: &Path) -> Result<CloudShadowPack, PackError> {
     let [shadow] = read_fixed(dir, Layout::CloudShadowLab)?;
     Ok(CloudShadowPack { shadow })
+}
+
+/// Fixed trusted-development shared depth hierarchy. The verified bytes are
+/// handed to the explicit owned adapter; integrity metadata is not publisher
+/// identity or proof of arbitrary bytecode semantics.
+pub struct DepthHierarchyPack {
+    pub seed: Box<[u8]>,
+    pub reduce: Box<[u8]>,
+}
+pub fn verify_depth_hierarchy_bundle(dir: &Path) -> Result<DepthHierarchyPack, PackError> {
+    let [seed, reduce] = read_fixed(dir, Layout::DepthHierarchyOwnedLab)?;
+    Ok(DepthHierarchyPack { seed, reduce })
+}
+
+/// The additional trusted-development half gather/full upsample only. Original full AO and shared depth bundles are independently fixed and unchanged.
+pub struct AoReducedPack {
+    pub gather: Box<[u8]>,
+    pub upsample: Box<[u8]>,
+}
+pub fn verify_ao_reduced_bundle(dir: &Path) -> Result<AoReducedPack, PackError> {
+    let [gather, upsample] = read_fixed(dir, Layout::AoReducedOwnedLab)?;
+    Ok(AoReducedPack { gather, upsample })
 }
 
 fn read_fixed<const N: usize>(dir: &Path, layout: Layout) -> Result<[Box<[u8]>; N], PackError> {

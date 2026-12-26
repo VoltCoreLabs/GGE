@@ -331,6 +331,147 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::AoReducedOwnedLab => {
+            let gather = "ao_reduced_gather_cs";
+            let upsample = "ao_edge_upsample_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |program: &str, name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |program: &str, name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                )
+            };
+            let output = |program: &str, name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let mut inputs = Vec::new();
+            for program in [gather, upsample] {
+                inputs.extend([
+                    resource(program, "current_forward_device_depth", "R32_FLOAT", 0),
+                    resource(program, "current_world_normal_valid", f, 1),
+                    resource(program, "actual_current_level1_metric_range", f, 2),
+                    field(program, "qualified_projection", "FLOAT4", 0),
+                    field(program, "radius_bias_strength_zero", "FLOAT4", 16),
+                    field(program, "full_extent_kernel", "UINT4", 32),
+                ]);
+            }
+            inputs.push(resource(
+                upsample,
+                "actual_reduced_representative_sample",
+                f,
+                3,
+            ));
+            (
+                "gge.reference.owned-ao-reduced",
+                inputs,
+                vec![
+                    output(gather, "half_visibility_support_representative_xy", 0),
+                    output(upsample, "full_fresh_ao", 0),
+                    output(upsample, "full_metric_view_position", 1),
+                ],
+                vec![
+                    "owned_same_frame_forward_d32_normal_actual_shared_depth_level1",
+                    "coherent_fully_valid_odd_footprint_representative",
+                    "t0_t2_u0_b0_48_bytes_gather_8x8_compute",
+                    "t0_t3_u0_u1_b0_48_bytes_upsample_8x8_compute",
+                    "compatible_metric_depth_normal_weighted_neutral_fallback",
+                    "cold_only_ambient_composite_no_game_inputs",
+                ],
+                "compute_no_viewport",
+                "forward_metric_depth_range",
+                0,
+                0,
+            )
+        }
+        Layout::DepthHierarchyOwnedLab => {
+            let seed = "depth_hierarchy_seed_cs";
+            let reduce = "depth_hierarchy_reduce_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |program: &str, name, format| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )
+            };
+            let field = |program: &str, name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                )
+            };
+            let output = |program: &str, name| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-depth-hierarchy",
+                vec![
+                    resource(seed, "current_forward_device_depth", "R32_FLOAT"),
+                    field(seed, "metric_projection_near_far_zeros", "FLOAT4", 0),
+                    field(seed, "original_extent_level1_zero", "UINT4", 16),
+                    resource(reduce, "exact_previous_metric_range", f),
+                    field(reduce, "reserved_zero", "FLOAT4", 0),
+                    field(reduce, "original_extent_current_level_zero", "UINT4", 16),
+                ],
+                vec![
+                    output(seed, "half_first_metric_range"),
+                    output(reduce, "next_metric_range"),
+                ],
+                vec![
+                    "owned_current_forward_d32_metric_projection",
+                    "t0_u0_b0_32_bytes_8x8_compute",
+                    "distinct_single_mip_ceil_half_levels",
+                    "metric_min_max_valid_count_footprint_count",
+                    "invalid_is_not_sky_or_inferred_depth",
+                    "bounded_4096_axis_12_levels_no_history",
+                ],
+                "compute_no_viewport",
+                "forward_metric_depth_range",
+                0,
+                0,
+            )
+        }
         Layout::CloudShadowLab => {
             let program = "cloud_shadow_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -408,6 +549,105 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 ],
                 "compute_no_viewport",
                 "actual_native_forward_d32_geometry_only",
+                0,
+                0,
+            )
+        }
+        Layout::ColorLutOwnedLab => {
+            let program = "owned_color_lut_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-display-linear-color-lut",
+                vec![
+                    resource("owned_post_tone_map_display_linear_rec709", 0),
+                    resource("immutable_unit_3d_lut_atlas_r_fastest_g_b", 1),
+                ],
+                vec![port(
+                    "lut_display_linear_rec709_original_alpha",
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )],
+                vec![
+                    "explicit_post_tone_map_display_linear_rec709_before_transfer",
+                    "explicit_owner_known_unit_display_linear_lut_space",
+                    "immutable_srv_only_f4_atlas_width_n_squared_height_n_2_to_33",
+                    "bounded_eight_texel_trilinear_r_then_g_then_b",
+                    "off_or_exact_grid_identity_original_no_optional_work",
+                    "raw_original_alpha_and_unqualified_pixel_fallback",
+                    "no_exposure_tone_mapping_transfer_hud_or_game_authority",
+                    "no_constants_or_sampler_fixed_8x8_at_most_262144_lab_pixels",
+                ],
+                "compute_no_viewport",
+                "none",
+                0,
+                0,
+            )
+        }
+        Layout::ColorGradeOwnedLab => {
+            let program = "owned_color_grade_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-display-linear-color-grade",
+                vec![
+                    port(
+                        "owned_post_tone_map_display_linear_rec709",
+                        f,
+                        Binding::ProgramResource {
+                            stage: "compute".into(),
+                            slot: 0,
+                            program: program.into(),
+                        },
+                    ),
+                    field("white_balance_gains_and_saturation", "FLOAT4", 0),
+                    field("contrast_reserved", "FLOAT4", 16),
+                    field("extent_reserved", "UINT4", 32),
+                ],
+                vec![port(
+                    "graded_display_linear_rec709_original_alpha",
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )],
+                vec![
+                    "explicit_post_tone_map_display_linear_rec709_before_transfer",
+                    "bounded_rgb_gains_saturation_monotone_contrast",
+                    "uniform_peak_then_common_chroma_gamut_compression",
+                    "off_or_neutral_original_no_optional_work",
+                    "raw_original_alpha_and_unqualified_pixel_fallback",
+                    "no_exposure_tone_mapping_transfer_hud_or_game_authority",
+                    "compute_b0_48_bytes",
+                    "fixed_work_8x8_at_most_262144_lab_pixels",
+                ],
+                "compute_no_viewport",
+                "none",
                 0,
                 0,
             )
@@ -1587,6 +1827,8 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::CloudWeatherReference
                     | Layout::CloudTemporalLab
                     | Layout::AoOwnedLab
+                    | Layout::DepthHierarchyOwnedLab
+                    | Layout::AoReducedOwnedLab
                     | Layout::SsrOwnedLab
                     | Layout::DiffuseOwnedLab
                     | Layout::ContactOwnedLab
@@ -1595,6 +1837,8 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::WaterOwnedLab
                     | Layout::MaterialOwnedLab
                     | Layout::CloudShadowLab
+                    | Layout::ColorGradeOwnedLab
+                    | Layout::ColorLutOwnedLab
             ) {
                 "compute_only"
             } else if matches!(layout, Layout::AutoExposure) {
@@ -1614,6 +1858,10 @@ pub(super) fn expected(layout: Layout) -> Effect {
         },
         dependencies: match layout {
             Layout::LitWater => vec!["gge.d3d11.surface-motion.v1:surface_vs".into()],
+            Layout::AoReducedOwnedLab => vec![
+                "gge.d3d11.depth-hierarchy-owned-lab.v1".into(),
+                "gge.d3d11.ao-owned-lab.v1".into(),
+            ],
             Layout::PreviewSdr | Layout::AutoExposure => {
                 vec!["gge.d3d11.copy.v1:fullscreen_vs".into()]
             }
@@ -1647,10 +1895,32 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 unit: unit.into(),
             })
             .collect()
+        } else if matches!(layout, Layout::ColorGradeOwnedLab) {
+            [
+                ("white_balance_gain_r", 1., 0.5, 2., "linear_gain"),
+                ("white_balance_gain_g", 1., 0.5, 2., "linear_gain"),
+                ("white_balance_gain_b", 1., 0.5, 2., "linear_gain"),
+                ("saturation", 1., 0., 2., "relative_chroma"),
+                ("contrast", 1., 0.5, 1.5, "relative_midpoint_slope"),
+            ]
+            .into_iter()
+            .map(|(name, default, min, max, unit)| Tunable {
+                name: name.into(),
+                default,
+                min,
+                max,
+                unit: unit.into(),
+            })
+            .collect()
         } else {
             vec![]
         },
-        quality: if matches!(layout, Layout::CloudShadowLab) {
+        quality: if matches!(layout, Layout::AoReducedOwnedLab) {
+            Quality {
+                applicability: "owned_lab_half_resolution_coherent_metric_kernel".into(),
+                levels: vec!["performance_8".into(), "balanced_16".into()],
+            }
+        } else if matches!(layout, Layout::CloudShadowLab) {
             Quality {
                 applicability: "owned_lab_exact_cloud_density_bounded_sun_ray_midpoint_steps"
                     .into(),

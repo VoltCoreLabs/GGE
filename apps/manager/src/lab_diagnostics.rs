@@ -1,0 +1,153 @@
+//! Explicit, read-only import of a separate, unauthenticated owned lab report.
+//! No runtime session target, device observation, game authority or input path
+//! appears in the presentation/export. Only one chooser/worker per operation.
+use crate::advanced_diagnostics::{ExportBytes, ReportStatus};
+use gge_installer::native::NativeRoot;
+use gge_ipc::diagnostics::{ImportedLabReport, MAX_DIAGNOSTIC_BYTES};
+use std::{io::Read, path::Path};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Status {
+    #[default]
+    Empty,
+    ChoosingImport,
+    Reading,
+    Ready,
+    CopyRequested,
+    ChoosingExport,
+    Writing,
+    Saved,
+    Canceled,
+    Refused,
+    Uncertain,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ticket(u64);
+#[derive(Default)]
+pub(crate) struct LabDiagnostics {
+    sequence: u64,
+    pub(crate) status: Status,
+    report: Option<ImportedLabReport>,
+}
+impl LabDiagnostics {
+    pub(crate) fn binding(&self) -> (u64, Status) {
+        (self.sequence, self.status)
+    }
+    pub(crate) fn busy(&self) -> bool {
+        matches!(
+            self.status,
+            Status::ChoosingImport | Status::Reading | Status::ChoosingExport | Status::Writing
+        )
+    }
+    pub(crate) fn report(&self) -> Option<&ImportedLabReport> {
+        self.report.as_ref()
+    }
+    pub(crate) fn can_export(&self) -> bool {
+        !self.busy() && self.report.is_some()
+    }
+    fn begin(&mut self, status: Status) -> Option<Ticket> {
+        if self.busy() {
+            return None;
+        }
+        self.sequence = self.sequence.checked_add(1)?;
+        self.status = status;
+        Some(Ticket(self.sequence))
+    }
+    fn is(&self, ticket: Ticket, status: Status) -> bool {
+        self.binding() == (ticket.0, status)
+    }
+    pub(crate) fn begin_import(&mut self) -> Option<Ticket> {
+        let ticket = self.begin(Status::ChoosingImport)?;
+        self.report = None; // old data cannot remain actionable on failed replacement
+        Some(ticket)
+    }
+    pub(crate) fn admit_read(&mut self, ticket: Ticket) -> bool {
+        if !self.is(ticket, Status::ChoosingImport) {
+            return false;
+        }
+        self.status = Status::Reading;
+        true
+    }
+    pub(crate) fn finish_import(
+        &mut self,
+        ticket: Ticket,
+        result: Option<Result<ImportedLabReport, ()>>,
+    ) {
+        if !self.is(ticket, Status::Reading) && !self.is(ticket, Status::ChoosingImport) {
+            return;
+        }
+        self.status = match result {
+            Some(Ok(report)) if self.is(ticket, Status::Reading) => {
+                self.report = Some(report);
+                Status::Ready
+            }
+            Some(_) => Status::Refused,
+            None => Status::Canceled,
+        };
+    }
+    pub(crate) fn copy(&mut self) -> Option<ExportBytes> {
+        if !self.can_export() {
+            return None;
+        }
+        let export = ExportBytes::from_imported(self.report.as_ref()?)?;
+        self.status = Status::CopyRequested;
+        Some(export)
+    }
+    pub(crate) fn begin_export(&mut self) -> Option<Ticket> {
+        if !self.can_export() {
+            return None;
+        }
+        self.begin(Status::ChoosingExport)
+    }
+    pub(crate) fn admit_write(&mut self, ticket: Ticket) -> Option<ExportBytes> {
+        if !self.is(ticket, Status::ChoosingExport) {
+            return None;
+        }
+        let export = ExportBytes::from_imported(self.report.as_ref()?)?;
+        self.status = Status::Writing;
+        Some(export)
+    }
+    pub(crate) fn finish_export(&mut self, ticket: Ticket, status: ReportStatus) {
+        if !self.is(ticket, Status::ChoosingExport) && !self.is(ticket, Status::Writing) {
+            return;
+        }
+        self.status = match status {
+            ReportStatus::Saved if self.is(ticket, Status::Writing) => Status::Saved,
+            ReportStatus::Uncertain if self.is(ticket, Status::Writing) => Status::Uncertain,
+            ReportStatus::Canceled => Status::Canceled,
+            _ => Status::Refused,
+        };
+    }
+}
+/// Exactly the selected existing ordinary local .json file. NativeRoot rejects
+/// links/aliases, ADS path syntax, noncanonical prefixes and foreign namespace;
+/// the held file verifies all identities and absence of named streams before
+/// and after bounded reading. Never opens a writer or stores the selected path.
+pub(crate) fn read_selected(path: &Path) -> Result<ImportedLabReport, ()> {
+    if !path.is_absolute() || path.extension().and_then(|s| s.to_str()) != Some("json") {
+        return Err(());
+    }
+    let root = NativeRoot::open(path.parent().ok_or(())?).map_err(|_| ())?;
+    let name = path.file_name().and_then(|s| s.to_str()).ok_or(())?;
+    let mut file = root.open_file(name).map_err(|_| ())?.ok_or(())?;
+    let max = MAX_DIAGNOSTIC_BYTES + 2;
+    if file.is_empty() || file.len() > max as u64 {
+        return Err(());
+    }
+    file.verify_no_named_streams().map_err(|_| ())?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(file.len() as usize)
+        .map_err(|_| ())?;
+    (&mut file)
+        .take(max as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| ())?;
+    if data.len() > max || data.len() as u64 != file.len() {
+        return Err(());
+    }
+    file.verify_no_named_streams().map_err(|_| ())?;
+    ImportedLabReport::parse_stdout(&data).map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests;

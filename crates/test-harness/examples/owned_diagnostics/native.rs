@@ -148,6 +148,18 @@ mod tests {
     #[test]
     fn actual_warp_g01_owned_example_reports_raw_queries_and_full_ring_without_fake_metrics() {
         let bytes = run(true).unwrap();
+        // Exact actual native producer output, not synthetic parser fixture.
+        let imported = gge_ipc::diagnostics::ImportedLabReport::parse_stdout(&bytes).unwrap();
+        assert_eq!(imported.canonical_bytes(), bytes);
+        assert_eq!(imported.adapter().unwrap().backend, Backend::Warp);
+        assert_eq!(imported.samples().len(), 4);
+        assert!(imported.counts()[0].valid > 0);
+        assert_eq!(imported.counts()[0].skipped, 2);
+        assert!(
+            imported.samples()[2..]
+                .iter()
+                .all(|row| row.elapsed_ns.is_none())
+        );
         let value = json(&bytes);
         let observation = &value["lab"]["observation"];
         assert_eq!(value["runtime"]["status"], "unavailable");

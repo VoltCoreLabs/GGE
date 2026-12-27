@@ -45,6 +45,12 @@ The historical P00.3 wireframes are design references, not shipped UI code.
   selection, create/duplicate/rename/import/save/reset/reset-effect/migrate, and
   restore as a separate newer revision retain the exact store identity and CAS
   expected revision. Built-ins remain immutable; copy them before editing.
+  Explicit read-only review and separate confirmation can remove one inactive
+  custom from the current catalogue as a new immutable local revision. The
+  actual native root/current record and exact inactive profile identity/name
+  are retained and requalified; selection, other profile records, history,
+  and the unsaved draft remain intact. Select another profile first to remove
+  the selected one. No file deletion, runtime change or external remove command.
   Read-only recovery preserves last-good data, current/original export and
   explicit profile selection. JSON import/export remains bounded plain text
   (paste/copy) and the original local preset files/format are unchanged.

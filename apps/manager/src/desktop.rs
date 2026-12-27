@@ -9,6 +9,7 @@ use crate::offline_support::{self, FileStatus as SupportFileStatus, SupportBytes
 use crate::parameter_controls::{self, Reason, Scope};
 use crate::preset_files::{self, PresetFile, PresetFiles, SavedSource, Status as PresetFileStatus};
 use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveTarget};
+use crate::profile_removal::{self, Panel as RemovalPanel};
 use crate::release_preflight::{self, Outcome as ReleaseOutcome};
 use crate::runtime_live;
 use crate::state::{self, GpuObservation, ManagerState, RuntimeAction};
@@ -105,6 +106,7 @@ impl NumericEditors {
             cx.observe(field, move |this, _, cx| {
                 if scope == Scope::Local {
                     this.retire_history_preview(cx);
+                    this.retire_removal_preview(cx);
                 }
                 cx.notify();
             })
@@ -193,6 +195,7 @@ struct Desktop {
     safety_sequence: u64,
     safety_confirmation: Option<SafetyConfirmation>,
     history_preview: HistoryPreview,
+    removal: RemovalPanel,
     support_file: SupportFile,
     stale_action: bool,
 }
@@ -211,6 +214,11 @@ struct ButtonBinding {
     safety_sequence: u64,
     safety_confirmation: Option<SafetyConfirmation>,
     history_preview: (u64, history_preview::Status),
+    removal: (
+        u64,
+        profile_removal::Status,
+        Option<profile_removal::Binding>,
+    ),
     support_file: (u64, SupportFileStatus),
 }
 /// Exact completed observation and local authority captured at file selection.
@@ -292,11 +300,13 @@ impl Desktop {
         .detach();
         cx.observe(&name, |this, _, cx| {
             this.retire_history_preview(cx);
+            this.retire_removal_preview(cx);
             cx.notify();
         })
         .detach();
         cx.observe(&rollback, |this, _, cx| {
             this.retire_history_preview(cx);
+            this.retire_removal_preview(cx);
             cx.notify();
         })
         .detach();
@@ -307,8 +317,9 @@ impl Desktop {
                 this.state.local_draft.text = text.clone();
                 this.state.local_draft.dirty = true;
             }
-            let retired = this.retire_history_preview(cx);
-            if changed || retired {
+            let history_retired = this.retire_history_preview(cx);
+            let removal_retired = this.retire_removal_preview(cx);
+            if changed || history_retired || removal_retired {
                 cx.notify();
             }
         })
@@ -379,6 +390,7 @@ impl Desktop {
             safety_sequence: 0,
             safety_confirmation: None,
             history_preview: HistoryPreview::default(),
+            removal: RemovalPanel::default(),
             support_file: SupportFile::default(),
             stale_action: false,
         }
@@ -468,6 +480,7 @@ impl Desktop {
         self.preset_files
             .retire_if_stale(self.state.preset_file_binding().as_ref());
         self.retire_history_preview(cx);
+        self.retire_removal_preview(cx);
         if self.safety_confirmation.as_ref().is_some_and(|pending| {
             self.state.preset_file_binding().as_ref() != Some(&pending.catalog)
                 || !self.can_create_safety_profile()
@@ -549,6 +562,7 @@ impl Desktop {
             safety_sequence: self.safety_sequence,
             safety_confirmation: self.safety_confirmation.clone(),
             history_preview: self.history_preview.binding(),
+            removal: self.removal.binding(),
             support_file: self.support_file.binding(),
         }
     }
@@ -940,6 +954,106 @@ impl Desktop {
     fn retire_history_preview(&mut self, cx: &Context<Self>) -> bool {
         let bound = self.history_binding(cx);
         self.history_preview.retire_if_stale(bound.as_ref())
+    }
+    fn removal_binding(
+        &self,
+        profile: &str,
+        cx: &Context<Self>,
+    ) -> Option<profile_removal::Binding> {
+        if self.preset_files.busy() || self.history_preview.busy() {
+            return None;
+        }
+        self.state.removal_binding(
+            profile,
+            [
+                self.name.read(cx).edit_generation(),
+                self.rollback.read(cx).edit_generation(),
+                self.local_editor.read(cx).edit_generation(),
+                self.local_numeric.fields[0].read(cx).edit_generation(),
+                self.local_numeric.fields[1].read(cx).edit_generation(),
+            ],
+        )
+    }
+    fn retire_removal_preview(&mut self, cx: &Context<Self>) -> bool {
+        let current = self
+            .removal
+            .bound()
+            .and_then(|bound| self.removal_binding(&bound.profile, cx));
+        self.removal.retire_if_stale(current.as_ref())
+    }
+    fn request_remove_local(&mut self, profile: &str, cx: &mut Context<Self>) {
+        let Some(binding) = self.removal_binding(profile, cx) else {
+            self.stale_action = true;
+            return;
+        };
+        let Some(snapshot) = self.state.confirmed_saved_comparison_snapshot().cloned() else {
+            return;
+        };
+        let profile = binding.profile.clone();
+        let name = binding.name.clone();
+        let Some(ticket) = self.removal.begin(binding) else {
+            self.stale_action = true;
+            return;
+        };
+        let expected_profile = profile.clone();
+        let work = cx.background_executor().spawn(async move {
+            local_data_root().and_then(|root| {
+                preset_store::preview_removal_local(&root, &snapshot, &profile, &name)
+            })
+        });
+        cx.spawn(async move |entity, cx| {
+            let outcome = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                let current = this.removal_binding(&expected_profile, cx);
+                this.removal.finish(ticket, current.as_ref(), outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn cancel_remove_local(&mut self, cx: &mut Context<Self>) {
+        let current = self
+            .removal
+            .bound()
+            .and_then(|bound| self.removal_binding(&bound.profile, cx));
+        if !self.removal.cancel(current.as_ref()) {
+            self.retire_removal_preview(cx);
+            self.stale_action = true;
+        }
+    }
+    fn confirm_remove_local(&mut self, cx: &mut Context<Self>) {
+        let current = self
+            .removal
+            .bound()
+            .and_then(|bound| self.removal_binding(&bound.profile, cx));
+        let Some(snapshot) = self.state.confirmed_saved_comparison_snapshot().cloned() else {
+            self.retire_removal_preview(cx);
+            self.stale_action = true;
+            return;
+        };
+        let Some(preview) = self.removal.confirm(current.as_ref()) else {
+            self.stale_action = true;
+            return;
+        };
+        let Some(ticket) = self.state.begin_local() else {
+            self.removal.refused_after_admission();
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            local_data_root()
+                .and_then(|root| preset_store::confirm_removal_local(&root, &snapshot, preview))
+        });
+        self.local_deadline(ticket, cx);
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.state.finish_local(ticket, result, false);
+                this.sync_editors(cx);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn preview_history(&mut self, cx: &mut Context<Self>) {
         let Some(binding) = self.history_binding(cx) else {
@@ -2384,6 +2498,29 @@ impl Desktop {
                 .child(row().child(self.button("preset-safety-confirm",self.label("Подтвердить локальное создание и выбор","Confirm local create and select"),can_create,Self::confirm_safety_profile,cx))
                 .child(self.button("preset-safety-cancel",self.label("Отмена","Cancel"),true,Self::cancel_safety_profile,cx))))
     }
+    fn removal_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let title = self.label(
+            "Удаление неактивного пользовательского пресета",
+            "Remove an inactive custom preset",
+        );
+        let snapshot = self.state.local_snapshot.as_ref();
+        div().id("preset-removal-panel").accessibility_id("preset-removal-panel").role(Role::Group).aria_label(title)
+            .flex().flex_col().gap_1().child(title)
+            .child(self.label("Можно убрать только неактивный пользовательский профиль. Для выбранного сначала явно выберите другой профиль. История и файлы не удаляются, игра и runtime не меняются.", "Only an inactive custom profile can be removed. To remove the selected profile, explicitly select another first. History and files are not deleted; game and runtime are unchanged."))
+            .child(status("preset-remove-status",self.removal.status().label(self.english)))
+            .when_some(snapshot, |el, snapshot| el.child(row().children(snapshot.profiles.iter()
+                .filter(|profile| !profile.builtin && Some(&profile.id) != snapshot.active_profile.as_ref())
+                .map(|profile| {
+                    let id = profile.id.clone();
+                    let label = format!("{} · {} · {}", self.label("Проверить удаление","Review removal"),profile.name,&id[id.len().saturating_sub(8)..]);
+                    self.button(format!("preset-remove-request-{id}"),label,!self.removal.pending()&&self.removal_binding(&id,cx).is_some(),move|this,cx|this.request_remove_local(&id,cx),cx)
+                }))))
+            .when_some(self.removal.bound().filter(|bound|self.removal.ready(self.removal_binding(&bound.profile,cx).as_ref())),|el,bound|el
+                .child(status("preset-remove-confirmation",format!("{}: {} · {}. {}",self.label("Убрать из текущего каталога","Remove from the current catalogue"),bound.name,&bound.profile[bound.profile.len().saturating_sub(8)..],self.label("Будет создана одна новая локальная версия. Выбранный профиль и несохранённый черновик сохранятся; прежние ревизии не меняются.","One new local revision will be created. The selected profile and unsaved draft are preserved; earlier revisions are unchanged."))))
+                .child(row()
+                    .child(self.button("preset-remove-confirm",self.label("Подтвердить удаление из каталога","Confirm removal from catalogue"),true,Self::confirm_remove_local,cx))
+                    .child(self.button("preset-remove-cancel",self.label("Отмена","Cancel"),true,Self::cancel_remove_local,cx))))
+    }
     fn preset_file_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let binding = self.state.preset_file_binding();
         let file_busy = self.preset_files.busy();
@@ -2546,6 +2683,7 @@ impl Desktop {
                         self.button(format!("profile-{id}"),label,!busy&&!selected,move|this,cx|this.change_local(Operation::Select{profile:id.clone()},cx),cx)
                     })))
                     .child(self.safety_profile_panel(cx))
+                    .child(self.removal_panel(cx))
                     .child(field_label(self.label("Имя нового / выбранного пресета","Name for a new / selected preset"))).child(self.name.clone())
                     .child(row()
                         .child(self.button("preset-create",self.label("Создать","Create"),!busy&&valid_name,Self::create_local,cx))

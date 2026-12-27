@@ -723,6 +723,29 @@ impl ManagerState {
             request_sequence: self.local_request.sequence,
         })
     }
+    pub(crate) fn removal_binding(
+        &self,
+        profile: &str,
+        editor_generations: [u64; 5],
+    ) -> Option<crate::profile_removal::Binding> {
+        let snapshot = self.confirmed_saved_comparison_snapshot()?;
+        let catalogue = self.preset_file_binding()?;
+        if snapshot.revision >= gge_presets::storage::MAX_REVISIONS || catalogue.profile == profile
+        {
+            return None;
+        }
+        let row = snapshot
+            .profiles
+            .iter()
+            .find(|row| row.id == profile && !row.builtin)?;
+        Some(crate::profile_removal::Binding {
+            catalogue,
+            profile: row.id.clone(),
+            name: row.name.clone(),
+            editor_generations,
+            draft_generation: self.local_draft.generation,
+        })
+    }
     pub(crate) fn capture_target(&self) -> Option<LocalOrigin> {
         let target = self.local_origin()?;
         self.local_snapshot

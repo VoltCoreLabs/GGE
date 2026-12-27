@@ -41,6 +41,9 @@ pub mod graph_scratch;
 pub mod graph_retained;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod graph_storage;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod owned_lifecycle;
 
 #[cfg(all(windows, target_arch = "x86_64"))]

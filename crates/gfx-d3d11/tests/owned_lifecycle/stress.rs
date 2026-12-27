@@ -102,16 +102,27 @@ fn as_float(color: [u8; 4]) -> [f32; 4] {
 
 #[test]
 fn actual_owned_warp_repeated_resize_recipe_switch_and_retirement_stress() {
+    run(Driver::Warp);
+}
+
+#[test]
+#[ignore = "requires an explicitly requested physical D3D11 FL11.0/11.1 hardware device"]
+fn actual_owned_hardware_repeated_resize_recipe_switch_and_retirement_stress() {
+    run(Driver::Hardware);
+}
+
+fn run(driver: Driver) {
     let start = Instant::now();
     let mut owner = OwnedLifecycle::new().unwrap();
     let mut counts = Counts::default();
     let mut prior: Option<Prior> = None;
-    for _ in 0..DEVICE_SESSIONS {
+    let mut adapters = [None; DEVICE_SESSIONS];
+    for adapter_witness in &mut adapters {
         deadline(start);
         let host = Window::new();
         let mut chain: Option<IDXGISwapChain1> = None;
         let mut sentinel: Option<NativeState> = None;
-        let mut state = owner.start(Driver::Warp, budget()).unwrap();
+        let mut state = owner.start(driver, budget()).unwrap();
         assert_eq!(owner.phase(), Phase::Active);
         assert!(owner.generation().is_none());
         if let Some(old) = prior.as_ref() {
@@ -162,7 +173,9 @@ fn actual_owned_warp_repeated_resize_recipe_switch_and_retirement_stress() {
                     assert!(chain.is_none()&&sentinel.is_none());
                     // Initial native buffers exist before the first genuine
                     // ResizeBuffers, including the same-extent witness.
-                    chain=Some(swapchain(&device,host.0,layout(4,3)));
+                    let (new_chain,witness)=swapchain_for_driver(&device,host.0,layout(4,3),driver);
+                    chain=Some(new_chain);
+                    *adapter_witness=Some(witness);
                     sentinel=Some(set_sentinel(&device,&ctx));
                 }
                 let chain=chain.as_ref().unwrap();
@@ -206,6 +219,11 @@ fn actual_owned_warp_repeated_resize_recipe_switch_and_retirement_stress() {
                 }
                 let mut local_draws=0;
                 let mut last_color=[0;4];
+                // Canonical identity values only; no extra retained COM references.
+                // The exact current arena owns both export backings/views throughout
+                // this generation; identity is never compared across retired layouts.
+                let mut off_export_ids=None;
+                let mut on_export_ids=None;
                 for _ in 0..FRAMES_PER_LAYOUT {
                     deadline(start);
                     let global=counts.submitted;
@@ -224,7 +242,11 @@ fn actual_owned_warp_repeated_resize_recipe_switch_and_retirement_stress() {
                         let export=receipt.exports().next().unwrap();
                         assert_eq!(export.receipt().submission(),submission);
                         assert_eq!(export.receipt().origin(),if enabled{ExportOrigin::DeclaredWrite}else{ExportOrigin::OriginalInput});
-                        assert_eq!(identity(export.texture())==original_id,!enabled);
+                        let selected_id=identity(export.texture());
+                        assert_eq!(selected_id==original_id,!enabled);
+                        let ids=(selected_id.as_raw() as usize,identity(export.srv()).as_raw() as usize);
+                        let stable=if enabled{&mut on_export_ids}else{&mut off_export_ids};
+                        assert_eq!(*stable.get_or_insert(ids),ids);
                         // Actual native selected image and actual hidden backbuffer
                         // contents, full readback outside graph guard. Never Present.
                         pixels(&device,&ctx,export.texture(),expected);
@@ -315,7 +337,7 @@ fn actual_owned_warp_repeated_resize_recipe_switch_and_retirement_stress() {
     assert_eq!(owner.phase(), Phase::Shutdown);
     assert!(owner.state().is_none() && owner.generation().is_none());
     assert!(matches!(
-        owner.start(Driver::Warp, budget()),
+        owner.start(driver, budget()),
         Err(LifecycleError::State(StateError::ShutDown))
     ));
     assert_eq!(counts.devices, 4);
@@ -331,6 +353,25 @@ fn actual_owned_warp_repeated_resize_recipe_switch_and_retirement_stress() {
     // Actual successful native witness counts, direct locked stdout even under
     // ordinary CI libtest capture. Not measured FPS, VRAM or leak data.
     let mut stdout = std::io::stdout().lock();
-    writeln!(stdout,"owned_lifecycle_stress driver=warp devices={} resize_buffers={} same_extent={} zero_suspends={} retired_arenas={} stale_effect_refused={} foreign_effect_refused={} submissions={} off={} on={} actual_draws={} consumed_stamp_refused={} pixels_state=verified owner_ref_counts=retired presentation=not_attempted",counts.devices,counts.actual_resizes,counts.same_extent_resizes,counts.zero_suspensions,counts.retired_layouts,counts.stale_effect_refusals,counts.foreign_effect_refusals,counts.submitted,counts.off,counts.on,counts.draws,counts.consumed_replay_refusals).unwrap();
+    let driver_label = match driver {
+        Driver::Warp => "warp",
+        Driver::Hardware => "hardware",
+    };
+    for (index, witness) in adapters.into_iter().enumerate() {
+        let witness = witness.expect("actual qualified adapter for every completed device");
+        if driver == Driver::Hardware {
+            writeln!(
+                stdout,
+                "owned_lifecycle_stress_adapter driver=hardware device_ordinal={} feature_level={} vendor_id={:04x} device_id={:04x} software={}",
+                index + 1,
+                witness.feature_level,
+                witness.vendor_id,
+                witness.device_id,
+                witness.software
+            )
+            .unwrap();
+        }
+    }
+    writeln!(stdout,"owned_lifecycle_stress driver={} devices={} resize_buffers={} same_extent={} zero_suspends={} retired_arenas={} stale_effect_refused={} foreign_effect_refused={} submissions={} off={} on={} actual_draws={} consumed_stamp_refused={} pixels_state=verified owner_ref_counts=retired presentation=not_attempted",driver_label,counts.devices,counts.actual_resizes,counts.same_extent_resizes,counts.zero_suspensions,counts.retired_layouts,counts.stale_effect_refusals,counts.foreign_effect_refusals,counts.submitted,counts.off,counts.on,counts.draws,counts.consumed_replay_refusals).unwrap();
     stdout.flush().unwrap();
 }

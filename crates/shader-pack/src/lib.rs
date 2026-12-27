@@ -45,6 +45,12 @@ pub struct ShaderSpec {
     version: u32,
 }
 
+/// Separate current supported joint diffuse spatial development program.
+pub fn verify_diffuse_spatial_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [spatial] = read_fixed(dir, Layout::DiffuseSpatialOwnedLab)?;
+    Ok(spatial)
+}
+
 pub const SHADERS: [ShaderSpec; 2] = [
     ShaderSpec {
         id: "fullscreen_vs",
@@ -116,6 +122,7 @@ pub enum Layout {
     CloudReference,
     CloudWeatherReference,
     CloudTemporalLab,
+    CloudReducedOwnedLab,
     AoOwnedLab,
     AoSpatialOwnedLab,
     AoRuntimeLab,
@@ -126,6 +133,7 @@ pub enum Layout {
     SsrHierarchyOwnedLab,
     DiffuseOwnedLab,
     DiffuseHierarchyOwnedLab,
+    DiffuseSpatialOwnedLab,
     ContactOwnedLab,
     ContactDiskOwnedLab,
     WeatherLightLab,
@@ -158,6 +166,7 @@ impl Layout {
             Self::CloudReference => "gge.d3d11.cloud-reference.v1",
             Self::CloudWeatherReference => "gge.d3d11.cloud-weather-reference.v1",
             Self::CloudTemporalLab => "gge.d3d11.cloud-temporal-lab.v1",
+            Self::CloudReducedOwnedLab => "gge.d3d11.cloud-reduced-owned-lab.v1",
             Self::AoOwnedLab => "gge.d3d11.ao-owned-lab.v1",
             Self::AoSpatialOwnedLab => "gge.d3d11.ao-spatial-owned-lab.v1",
             Self::AoRuntimeLab => "gge.d3d11.ao-runtime-lab.v1",
@@ -168,6 +177,7 @@ impl Layout {
             Self::SsrHierarchyOwnedLab => "gge.d3d11.ssr-hierarchy-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
             Self::DiffuseHierarchyOwnedLab => "gge.d3d11.diffuse-hierarchy-owned-lab.v1",
+            Self::DiffuseSpatialOwnedLab => "gge.d3d11.diffuse-spatial-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
             Self::ContactDiskOwnedLab => "gge.d3d11.contact-disk-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
@@ -457,6 +467,14 @@ impl Layout {
                 file: "diffuse_hierarchy_gather_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::DiffuseSpatialOwnedLab => &[ShaderSpec {
+                id: "diffuse_spatial_cs",
+                source: "diffuse_spatial_cs.hlsl",
+                entry: "CSDiffuseSpatial",
+                profile: "cs_5_0",
+                file: "diffuse_spatial_cs.dxbc",
+                version: 0x0005_0050,
+            }],
             Self::DiffuseOwnedLab => &[
                 ShaderSpec {
                     id: "diffuse_gather_cs",
@@ -586,6 +604,24 @@ impl Layout {
                     entry: "CSCloudTemporalResolve",
                     profile: "cs_5_0",
                     file: "cloud_temporal_resolve_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
+            Self::CloudReducedOwnedLab => &[
+                ShaderSpec {
+                    id: "cloud_reduced_march_cs",
+                    source: "cloud_reduced_march_cs.hlsl",
+                    entry: "CSCloudReducedMarch",
+                    profile: "cs_5_0",
+                    file: "cloud_reduced_march_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "cloud_reduced_compose_cs",
+                    source: "cloud_reduced_compose_cs.hlsl",
+                    entry: "CSCloudReducedCompose",
+                    profile: "cs_5_0",
+                    file: "cloud_reduced_compose_cs.dxbc",
                     version: 0x0005_0050,
                 },
             ],
@@ -922,6 +958,17 @@ pub fn verify_cloud_temporal_bundle(dir: &Path) -> Result<CloudTemporalPack, Pac
         resolve,
         manifest: manifest.into_boxed_slice(),
     })
+}
+
+/// Separate current-only quarter-area cloud scratch and full fallback programs.
+#[derive(Debug)]
+pub struct CloudReducedPack {
+    pub march: Box<[u8]>,
+    pub compose: Box<[u8]>,
+}
+pub fn verify_cloud_reduced_owned_bundle(dir: &Path) -> Result<CloudReducedPack, PackError> {
+    let [march, compose] = read_fixed(dir, Layout::CloudReducedOwnedLab)?;
+    Ok(CloudReducedPack { march, compose })
 }
 
 /// Exact optional current-frame AO filter, distinct from the original three-program bundle.

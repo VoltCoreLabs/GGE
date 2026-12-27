@@ -135,3 +135,102 @@ generation, and identity 1 without setup resources. A self-consistent bundle
 with the wrong actual copy-PS ABI, missing program, invalid gain and actual
 foreign source fail before optional draw. Existing native observations and
 named test count are unchanged; cross-compilation is not native execution.
+
+## Own-host RTV-only presentation loan
+
+The optional `owned_color_bridge::presentation` path is a developer-owned
+D3D11 host fixture, not a game adapter. Its closed 40-byte `HostOfferV1`
+requires the exact owned-source and final display-encoded sRGB / no-HUD
+tags, extent, generation and nonzero submission. The separate opaque
+generation token establishes membership in this actual owner scope; tags
+and texture descriptors never prove another application's identity,
+currentness, color transfer or stage. No wire parser, exported ABI, loader,
+interception, platform discovery, GTA access or adapter approval is added.
+
+The owner lends one exact ordinary single-sample, one-layer, one-mip
+`RGBA8_UNORM` RTV-only texture and its exact native RTV for the generation.
+The device, view backing and shape are actually checked against the owner.
+Unrelated, stale, shared or replacement resources do not qualify. An active
+generation allocates one distinct private SRV-only normalization texture up
+front. Its bytes, the existing gain result and the immutable gain CB are
+bounded together by 64 MiB. Only a selected nonidentity gain checks actual
+whole-resource read/output bindings and issues a same-format `CopyResource`
+to that private texture, checks device health, then invokes the existing
+verified gain draw. The actual original is never written. If a later
+operation fails, already-issued private copying is not an accepted frame
+or a completion claim.
+
+OFF and gain 1 lend the actual original directly to the synchronous owner
+consumption callback. They issue no normalization copy, no optional draw
+and no fabricated graph receipt. The owner consumes into a separate
+destination; the last accepted serial advances only after returned
+success and actual health. The scope retires on a failed or unwound
+qualified attempt. Leave the generation before replacing its source,
+resizing or resetting the owner device. This path does not clear pipeline
+state, wait, map, compile, allocate in the frame path or present on behalf
+of the owner.
+
+The existing owned WARP fixture now authors a real RTV-only source, an
+OFF / gain / OFF sequence with actual owner backbuffer copy and Present,
+exact original/alpha checks, a still-bound refusal, and a real owner
+resize before a distinct no-optional-work generation. This does not claim
+physical display, timing, a GTA renderer route or P01.5 H1 acceptance.
+
+
+## Explicit own-host PreUI world and separate HUD
+
+The additive `with_pre_hud_gain_generation` route binds the same exact
+ordinary RTV-only world source and one distinct ordinary SRV-only encoded
+RGBA8, straight-alpha HUD source from this cooperating developer host.
+Its closed 48-byte `HostPreHudOfferV1` has explicit own-source, PreUI-world
+and HUD semantics, exact extent/generation/submission and zero reserved
+field. The independent `HudFrame` has the same opaque owner generation and
+nonzero submission; it is not guessed from pixels, a title, an HWND, DXGI
+format, an external provider or a game. The unsafe owner contract attests
+that both layers were actually produced for that submission. Setup verifies
+the exact same-device native texture and view identities, extent, format,
+mip and binding domain; neither layer may alias the other or private gain
+resources.
+
+The joint generation only exposes its paired submit route. The existing
+monotonic attempt, actual device-health and retirement latch validate both
+fixed native sources and their exact current offers before any optional
+copy/draw. Actual getter-only overlap admission also includes the HUD on
+OFF and ON; no rebind, ClearState, Flush, wait, allocation or readback is
+introduced in the GGE frame path. Stale/foreign or malformed joint offers
+cannot consume a later layer or authorize an optional effect; the last
+accepted submission advances only after the actual paired callback and
+device health succeed. No GGE operation writes, grades, resamples or
+reconstructs the HUD.
+
+The synchronous consumer receives the exact selected world and the exact
+authored HUD loan, and the cooperating owner remains responsible for its
+separate actual composition and native submission/Present. The bridge
+does not claim the callback composed/displayed either layer. OFF and
+identity retain the exact original world with zero optional GGE
+copies/draws; active gain changes only world color in the existing distinct
+private output. The original owner composition still runs on both paths.
+It is not the optional GGE gain operation and its work is counted separately.
+A distinct owner compositor's own staging/target lifetimes end before
+native ResizeBuffers or teardown.
+
+The existing actual owned WARP fixture now additionally produces independent
+current LDR world and HUD textures, and uses its preallocated owner
+world-SRV staging and separate output to execute a real guarded fullscreen
+two-input HUD draw. Its test-only strict SM5 entry reuses the original
+`owned_hud_composite_ps.hlsl` sRGB transfer functions with the same
+display-linear straight-alpha source-over and exact transparent/opaque
+endpoints, but it is a separate **own-host LDR** entry. The original G01
+four-input shader, actual HDR/current meter, validity checks and checked
+recipe lineage remain unchanged; no dummy HDR/meter or re-tagged G01
+receipt is supplied. The actual host then copies its composed output into
+the separately owned swapchain buffer and calls Present. OFF/ON/OFF
+preserves the original HUD bytes and opaque HUD output exactly, transparent
+pixels use the selected world exactly, partial alpha is checked against an
+independent f64 oracle, and OFF restores the original world+HUD composite.
+The fixture also rejects a different native HUD or a stale HUD submission,
+observes actual state and actual owner resize to a fresh identity
+generation, and keeps mandatory host copies/draws distinct from optional
+gain counts. This remains developer-owned H0 evidence only; it is not H1
+adapter/source authority, an actual GTA PreUI identification, physical
+display or game effect evidence.

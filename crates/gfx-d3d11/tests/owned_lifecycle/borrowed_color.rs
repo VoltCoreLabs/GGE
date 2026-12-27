@@ -8,7 +8,13 @@ use gge_gfx_d3d11::{
     owned_color_bridge::{
         BridgeError, Choice, ColorFrame, ColorMeaning, FrameError, LdrGain, LdrGainSetup,
         OwnedColorBridge, Setup,
+        presentation::{
+            HostOfferV1, HostPreHudOfferV1, HudFrame, PreHudFrame, PreHudReceipt, PreHudSetup,
+            PresentationChoice, PresentationError, PresentationFrame, PresentationFrameError,
+            PresentationRoute, PresentationSetup,
+        },
     },
+    pass_state::{Bindings, Graphics, PassOutcome, PassScope, Range, Shader},
 };
 use std::io::Write;
 use windows::{Win32::Foundation::DXGI_STATUS_OCCLUDED, core::HRESULT};
@@ -738,8 +744,973 @@ fn gain_witness(
             assert_eq!(stats.native_refs, 0);
         }
     }
+    rtv_presentation_witness(bridge, device, context, chain, &program, &chart, before);
+    pre_hud_witness(bridge, device, context, chain, &program, &chart, before);
     assert_eq!(statuses.len(), 5);
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout,"OWNED_FINAL_LDR_GAIN_OK actual_owner_present_statuses={:?} active_gain_draws=2 identity_off=1 off_after_gain=2 applied_effects=0 game=0", statuses.iter().map(|hr|hr.0).collect::<Vec<_>>()).unwrap();
+    stdout.flush().unwrap();
+}
+
+struct RtvColor {
+    texture: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    extent: [u32; 2],
+}
+impl RtvColor {
+    fn new(device: &ID3D11Device, [width, height]: [u32; 2], chart: &[[u8; 4]; 12]) -> Self {
+        assert_eq!(width * height, chart.len() as u32);
+        let mut texture = None;
+        unsafe {
+            device
+                .CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: width,
+                        Height: height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                        ..Default::default()
+                    },
+                    Some(&D3D11_SUBRESOURCE_DATA {
+                        pSysMem: chart.as_ptr().cast(),
+                        SysMemPitch: width * 4,
+                        ..Default::default()
+                    }),
+                    Some(&mut texture),
+                )
+                .unwrap();
+        }
+        let texture = texture.unwrap();
+        let mut rtv = None;
+        unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut rtv)) }.unwrap();
+        Self {
+            texture,
+            rtv: rtv.unwrap(),
+            extent: [width, height],
+        }
+    }
+
+    fn setup<'a>(&'a self, gain: LdrGainSetup<'a>) -> PresentationSetup<'a> {
+        PresentationSetup {
+            original: &self.texture,
+            rtv: &self.rtv,
+            extent: self.extent,
+            gain,
+        }
+    }
+
+    fn offer(
+        &self,
+        token: gge_gfx_d3d11::owned_color_bridge::ColorGenerationToken,
+        serial: u64,
+    ) -> PresentationFrame<'_> {
+        PresentationFrame {
+            subject: Subject::OwnedSyntheticHost,
+            generation: token,
+            offer: HostOfferV1::owned_final_srgb_no_hud(
+                self.extent,
+                token,
+                NonZeroU64::new(serial).unwrap(),
+            ),
+            original: &self.texture,
+            rtv: &self.rtv,
+        }
+    }
+}
+
+fn rtv_presentation_witness(
+    bridge: &mut OwnedColorBridge,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    chain: &IDXGISwapChain1,
+    program: &gge_shader_pack::VerifiedLdrGainProgram,
+    chart: &[[u8; 4]; 12],
+    before: &NativeState,
+) {
+    let subject = Subject::OwnedSyntheticHost;
+    let original = RtvColor::new(device, [4, 3], chart);
+    let scalar = 1.5;
+    let mut statuses = Vec::new();
+    let first = unsafe {
+        bridge.with_presentation_gain_generation(
+            subject,
+            device,
+            context,
+            original.setup(LdrGainSetup {
+                gain: LdrGain::new(scalar).unwrap(),
+                program: Some(program),
+            }),
+            |g| {
+                let token = g.token();
+                let mut active = 0;
+                for (serial, choice) in (1..=3).zip([
+                    PresentationChoice::Off,
+                    PresentationChoice::Gain,
+                    PresentationChoice::Off,
+                ]) {
+                    let is_gain = choice == PresentationChoice::Gain;
+                    let status = g
+                        .submit(original.offer(token, serial), choice, |receipt| {
+                            let selected = receipt.texture();
+                            assert_eq!(receipt.generation(), token);
+                            assert_eq!(receipt.submission().get(), serial);
+                            assert_eq!(
+                                receipt.route(),
+                                if is_gain {
+                                    PresentationRoute::Gain
+                                } else {
+                                    PresentationRoute::Original
+                                },
+                            );
+                            assert_eq!(identity(selected) == identity(&original.texture), !is_gain);
+                            assert_eq!(&snapshot(context), before);
+                            let actual = chart_pixels(device, context, selected);
+                            if is_gain {
+                                assert_eq!(actual.len(), chart.len());
+                                for (src, dst) in chart.iter().zip(&actual) {
+                                    assert_eq!(dst[3], src[3]);
+                                    for c in 0..3 {
+                                        let expected = expected_gain(src[c], scalar);
+                                        assert!(dst[c].abs_diff(expected) <= 1);
+                                    }
+                                }
+                                assert_ne!(actual.as_slice(), chart);
+                            } else {
+                                assert_eq!(actual.as_slice(), chart);
+                            }
+                            Ok::<_, ()>(present_chart(device, context, chain, selected, &actual))
+                        })
+                        .unwrap();
+                    active += u64::from(is_gain);
+                    assert_eq!((g.issued_copies(), g.issued_draws()), (active, active));
+                    assert_eq!(g.last_accepted().unwrap().get(), serial);
+                    statuses.push(status.0);
+                }
+                let mut rtvs: [Option<ID3D11RenderTargetView>; 8] = std::array::from_fn(|_| None);
+                let mut depth = None;
+                context.OMGetRenderTargets(Some(&mut rtvs), Some(&mut depth));
+                context.OMSetRenderTargets(
+                    Some(&[Some(original.rtv.clone())]),
+                    None::<&ID3D11DepthStencilView>,
+                );
+                let bound = snapshot(context);
+                assert_ne!(&bound, before);
+                assert!(matches!(
+                    g.submit(original.offer(token, 4), PresentationChoice::Gain, |_| {
+                        panic!("still-bound loan consumer")
+                    }),
+                    Err::<(), _>(PresentationFrameError::<()>::Rejected(
+                        PresentationError::StillBound
+                    ))
+                ));
+                assert_eq!(snapshot(context), bound);
+                assert_eq!(g.last_accepted().unwrap().get(), 3);
+                assert_eq!((g.issued_copies(), g.issued_draws()), (1, 1));
+                context.OMSetRenderTargets(Some(&rtvs), depth.as_ref());
+                assert_eq!(&snapshot(context), before);
+                assert_eq!(
+                    chart_pixels(device, context, &original.texture).as_slice(),
+                    chart
+                );
+                (g.issued_copies(), g.issued_draws())
+            },
+        )
+    }
+    .unwrap();
+    assert!(first.rejected_or_faulted);
+    assert_eq!(first.retired_arena.unwrap().native_refs, 0);
+
+    let extent = [3, 4];
+    // The own host performs a real resize only after the previous closure ends.
+    unsafe {
+        chain.ResizeBuffers(
+            0,
+            extent[0],
+            extent[1],
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_SWAP_CHAIN_FLAG(0),
+        )
+    }
+    .unwrap();
+    let resized = RtvColor::new(device, extent, chart);
+    assert_ne!(identity(&resized.texture), identity(&original.texture));
+    let identity_end = unsafe {
+        bridge.with_presentation_gain_generation(
+            subject,
+            device,
+            context,
+            resized.setup(LdrGainSetup {
+                gain: LdrGain::new(1.0).unwrap(),
+                program: None,
+            }),
+            |g| {
+                let token = g.token();
+                assert_ne!(token, first.token);
+                assert!(matches!(
+                    g.submit(
+                        resized.offer(first.token, 1),
+                        PresentationChoice::Gain,
+                        |_| { panic!("stale presentation token callback") }
+                    ),
+                    Err::<(), _>(PresentationFrameError::<()>::Rejected(
+                        PresentationError::Bridge(BridgeError::StaleGeneration)
+                    ))
+                ));
+                statuses.push(
+                    g.submit(
+                        resized.offer(token, 1),
+                        PresentationChoice::Gain,
+                        |receipt| {
+                            assert_eq!(receipt.route(), PresentationRoute::Original);
+                            assert_eq!(identity(receipt.texture()), identity(&resized.texture));
+                            Ok::<_, ()>(present_chart(
+                                device,
+                                context,
+                                chain,
+                                receipt.texture(),
+                                chart,
+                            ))
+                        },
+                    )
+                    .unwrap()
+                    .0,
+                );
+                let mut unknown = resized.offer(token, 2);
+                unknown.offer.stage_tag = 0;
+                assert!(matches!(
+                    g.submit(unknown, PresentationChoice::Off, |_| panic!(
+                        "unverified stage callback"
+                    )),
+                    Err::<(), _>(PresentationFrameError::<()>::Rejected(
+                        PresentationError::InvalidOffer
+                    ))
+                ));
+                assert_eq!((g.issued_copies(), g.issued_draws()), (0, 0));
+                assert_eq!(g.last_accepted().unwrap().get(), 1);
+                assert_eq!(&snapshot(context), before);
+            },
+        )
+    }
+    .unwrap();
+    assert!(identity_end.rejected_or_faulted);
+    assert!(identity_end.retired_arena.is_none());
+    assert_eq!(statuses.len(), 4);
+    let mut stdout = std::io::stdout().lock();
+    writeln!(
+        stdout,
+        "OWNED_RTV_ONLY_PRESENTATION_OK owner_present_statuses={statuses:?} native_copies={} native_draws={} applied_effects=0 game=0",
+        first.value.0,
+        first.value.1,
+    )
+    .unwrap();
+    stdout.flush().unwrap();
+}
+
+// This is the developer host's own display composition, not the G01
+// ExposurePreview/HudComposite graph. The original HUD HLSL remains exact:
+// its real HDR/meter guards apply to that original entry only. The test
+// host has an independently produced encoded LDR world and a separate HUD,
+// so compile a distinct strict two-input entry with the same transfer math.
+fn compiled_host_hud(device: &ID3D11Device) -> ID3D11PixelShader {
+    const HUD: &str = include_str!("../../../../shaders/post/owned_hud_composite_ps.hlsl");
+    const ENTRY: &str = r#"
+float4 PSOwnedHostHud(float4 screen:SV_Position):SV_Target0
+{
+    uint w,h,hw,hh;
+    SceneDisplay.GetDimensions(w,h);HudDisplay.GetDimensions(hw,hh);
+    uint2 p=uint2(screen.xy);
+    if(w!=hw||h!=hh||w==0u||h==0u||w>4096u||h>4096u||any(p>=uint2(w,h))) discard;
+    float4 scene=SceneDisplay.Load(int3(p,0));
+    float4 hud=HudDisplay.Load(int3(p,0));
+    if(hud.a==0.f) return scene;
+    if(hud.a==1.f||scene.a==0.f) return hud;
+    float keep=scene.a*(1.f-hud.a);
+    float alpha=hud.a+keep;
+    float3 rgb=(decodeSrgb(hud.rgb)*hud.a+decodeSrgb(scene.rgb)*keep)/alpha;
+    return float4(encodeSrgb(rgb),round(saturate(alpha)*255.f)/255.f);
+}
+"#;
+    let source = format!("{HUD}\n{ENTRY}");
+    let (mut code, mut diagnostic) = (None, None);
+    if let Err(e) = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            s!("gge-owned-host-hud.hlsl"),
+            None,
+            None::<&ID3DInclude>,
+            s!("PSOwnedHostHud"),
+            s!("ps_5_0"),
+            D3DCOMPILE_ENABLE_STRICTNESS
+                | D3DCOMPILE_OPTIMIZATION_LEVEL3
+                | D3DCOMPILE_WARNINGS_ARE_ERRORS,
+            0,
+            &mut code,
+            Some(&mut diagnostic),
+        )
+    } {
+        let detail = diagnostic.map(|b| unsafe {
+            String::from_utf8_lossy(std::slice::from_raw_parts(
+                b.GetBufferPointer().cast::<u8>(),
+                b.GetBufferSize(),
+            ))
+            .into_owned()
+        });
+        panic!("actual strict own-host two-input HUD compile {e:?} {detail:?}");
+    }
+    let code = code.unwrap();
+    let bytes = unsafe {
+        std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+    };
+    assert!(bytes.len() <= 1024 * 1024 && bytes.starts_with(b"DXBC"));
+    let mut raw = std::ptr::null_mut();
+    unsafe {
+        D3DReflect(
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            &ID3D11ShaderReflection::IID,
+            &mut raw,
+        )
+        .unwrap();
+    }
+    assert!(!raw.is_null());
+    let reflection = unsafe { ID3D11ShaderReflection::from_raw(raw) };
+    let mut desc = D3D11_SHADER_DESC::default();
+    unsafe { reflection.GetDesc(&mut desc).unwrap() };
+    assert_eq!(
+        (
+            desc.Version,
+            desc.ConstantBuffers,
+            desc.BoundResources,
+            desc.InputParameters,
+            desc.OutputParameters
+        ),
+        (0x50, 0, 2, 1, 1),
+    );
+    let mut seen = [false; 2];
+    for i in 0..2 {
+        let mut b = D3D11_SHADER_INPUT_BIND_DESC::default();
+        unsafe { reflection.GetResourceBindingDesc(i, &mut b).unwrap() };
+        assert_eq!(
+            (b.Type, b.Dimension, b.ReturnType, b.BindCount),
+            (
+                D3D_SIT_TEXTURE,
+                D3D_SRV_DIMENSION_TEXTURE2D,
+                D3D_RETURN_TYPE_FLOAT,
+                1
+            )
+        );
+        let slot = b.BindPoint as usize;
+        assert!(slot < seen.len() && !seen[slot]);
+        assert_eq!(
+            unsafe { b.Name.to_string().unwrap() },
+            ["SceneDisplay", "HudDisplay"][slot]
+        );
+        seen[slot] = true;
+    }
+    assert_eq!(seen, [true; 2]);
+    let (mut input, mut output) = (
+        D3D11_SIGNATURE_PARAMETER_DESC::default(),
+        D3D11_SIGNATURE_PARAMETER_DESC::default(),
+    );
+    unsafe {
+        reflection.GetInputParameterDesc(0, &mut input).unwrap();
+        reflection.GetOutputParameterDesc(0, &mut output).unwrap();
+    }
+    assert_eq!(
+        (
+            input.SystemValueType,
+            input.SemanticIndex,
+            input.ComponentType
+        ),
+        (D3D_NAME_POSITION, 0, D3D_REGISTER_COMPONENT_FLOAT32)
+    );
+    assert_eq!(
+        (
+            output.SystemValueType,
+            output.SemanticIndex,
+            output.ComponentType,
+            output.Mask
+        ),
+        (D3D_NAME_TARGET, 0, D3D_REGISTER_COMPONENT_FLOAT32, 15)
+    );
+    let mut ps = None;
+    unsafe {
+        device
+            .CreatePixelShader(bytes, None::<&ID3D11ClassLinkage>, Some(&mut ps))
+            .unwrap()
+    };
+    ps.unwrap()
+}
+
+struct SampledColor {
+    texture: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+}
+impl SampledColor {
+    fn new(device: &ID3D11Device, [width, height]: [u32; 2]) -> Self {
+        let mut texture = None;
+        unsafe {
+            device
+                .CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: width,
+                        Height: height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut texture),
+                )
+                .unwrap();
+        }
+        let texture = texture.unwrap();
+        let mut srv = None;
+        unsafe {
+            device
+                .CreateShaderResourceView(&texture, None, Some(&mut srv))
+                .unwrap()
+        };
+        Self {
+            texture,
+            srv: srv.unwrap(),
+        }
+    }
+}
+
+fn expected_hud(world: [u8; 4], hud: [u8; 4]) -> [u8; 4] {
+    if hud[3] == 0 {
+        return world;
+    }
+    if hud[3] == 255 || world[3] == 0 {
+        return hud;
+    }
+    let decode = |code: u8| {
+        let x = f64::from(code) / 255.0;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let encode = |linear: f64| {
+        let x = linear.clamp(0.0, 1.0);
+        let y = if x <= 0.0031308 {
+            12.92 * x
+        } else {
+            1.055 * x.powf(1.0 / 2.4) - 0.055
+        };
+        (y * 255.0).round_ties_even() as u8
+    };
+    let ha = f64::from(hud[3]) / 255.0;
+    let keep = f64::from(world[3]) / 255.0 * (1.0 - ha);
+    let alpha = ha + keep;
+    let mut result = [0; 4];
+    for c in 0..3 {
+        result[c] = encode((decode(hud[c]) * ha + decode(world[c]) * keep) / alpha);
+    }
+    result[3] = (alpha * 255.0).round_ties_even() as u8;
+    result
+}
+
+/// All host-side resources are allocated before its own generation.
+/// A world SRV staging copy plus a real guarded HUD draw are the mandatory
+/// original host composition on OFF and ON, not optional GGE work.
+struct HostHudComposer {
+    hud: SampledColor,
+    world: SampledColor,
+    output: HostColor,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    raster: ID3D11RasterizerState,
+    extent: [u32; 2],
+}
+impl HostHudComposer {
+    fn new(device: &ID3D11Device, extent: [u32; 2]) -> Self {
+        let (mut vs, mut raster) = (None, None);
+        unsafe {
+            device
+                .CreateVertexShader(VS, None::<&ID3D11ClassLinkage>, Some(&mut vs))
+                .unwrap();
+            device
+                .CreateRasterizerState(
+                    &D3D11_RASTERIZER_DESC {
+                        FillMode: D3D11_FILL_SOLID,
+                        CullMode: D3D11_CULL_NONE,
+                        DepthClipEnable: true.into(),
+                        ScissorEnable: true.into(),
+                        ..Default::default()
+                    },
+                    Some(&mut raster),
+                )
+                .unwrap();
+        }
+        Self {
+            hud: SampledColor::new(device, extent),
+            world: SampledColor::new(device, extent),
+            output: source(device, extent),
+            vs: vs.unwrap(),
+            ps: compiled_host_hud(device),
+            raster: raster.unwrap(),
+            extent,
+        }
+    }
+
+    fn setup<'a>(&'a self, world: &'a RtvColor, gain: LdrGainSetup<'a>) -> PreHudSetup<'a> {
+        PreHudSetup {
+            world: world.setup(gain),
+            hud: &self.hud.texture,
+            hud_srv: &self.hud.srv,
+        }
+    }
+    fn frame<'a>(
+        &'a self,
+        world: &'a RtvColor,
+        token: gge_gfx_d3d11::owned_color_bridge::ColorGenerationToken,
+        serial: u64,
+    ) -> PreHudFrame<'a> {
+        let submission = NonZeroU64::new(serial).unwrap();
+        PreHudFrame {
+            offer: HostPreHudOfferV1::owned_world_and_hud(self.extent, token, submission),
+            world: world.offer(token, serial),
+            hud: HudFrame {
+                subject: Subject::OwnedSyntheticHost,
+                generation: token,
+                submission,
+                texture: &self.hud.texture,
+                srv: &self.hud.srv,
+            },
+        }
+    }
+
+    fn produce(
+        &self,
+        context: &ID3D11DeviceContext,
+        world: &RtvColor,
+        colors: &[[u8; 4]; 12],
+        hud: &[[u8; 4]; 12],
+    ) {
+        // This cooperating owner actually writes both independent stages
+        // before each submission; the bridge does not manufacture either.
+        unsafe {
+            context.UpdateSubresource(
+                &world.texture,
+                0,
+                None,
+                colors.as_ptr().cast(),
+                self.extent[0] * 4,
+                0,
+            );
+            context.UpdateSubresource(
+                &self.hud.texture,
+                0,
+                None,
+                hud.as_ptr().cast(),
+                self.extent[0] * 4,
+                0,
+            );
+        }
+    }
+
+    fn compose(
+        &self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        receipt: PreHudReceipt<'_>,
+    ) -> Vec<[u8; 4]> {
+        let selected = receipt.world().texture();
+        let ids = [
+            identity(selected),
+            identity(receipt.hud()),
+            identity(&self.world.texture),
+            identity(&self.output.texture),
+        ];
+        for (i, id) in ids.iter().enumerate() {
+            assert!(!ids[..i].contains(id));
+        }
+        assert_eq!(identity(receipt.hud()), identity(&self.hud.texture));
+        assert_eq!(identity(receipt.hud_srv()), identity(&self.hud.srv));
+        // Owner's separate preallocated staging copy is mandatory for its
+        // compositor even when the exact original world is RTV-only.
+        unsafe {
+            context.CopyResource(&self.world.texture, selected);
+            device.GetDeviceRemovedReason().unwrap();
+        }
+        let [w, h] = self.extent;
+        let reads = [
+            Some(self.world.srv.clone()),
+            Some(receipt.hud_srv().clone()),
+        ];
+        let targets = [Some(self.output.rtv.clone())];
+        let viewports = [D3D11_VIEWPORT {
+            Width: w as f32,
+            Height: h as f32,
+            MaxDepth: 1.0,
+            ..Default::default()
+        }];
+        let scissors = [RECT {
+            right: w as i32,
+            bottom: h as i32,
+            ..Default::default()
+        }];
+        let pass = Graphics {
+            vertex: Shader {
+                shader: &self.vs,
+                classes: &[],
+            },
+            pixel: Shader {
+                shader: &self.ps,
+                classes: &[],
+            },
+            vertex_bindings: Bindings::default(),
+            pixel_bindings: Bindings {
+                reads: Range {
+                    start: 0,
+                    values: &reads,
+                },
+                ..Default::default()
+            },
+            targets: &targets,
+            depth: None,
+            blend: None,
+            blend_factor: [0.0; 4],
+            sample_mask: u32::MAX,
+            depth_stencil: None,
+            stencil_ref: 0,
+            rasterizer: Some(&self.raster),
+            viewports: &viewports,
+            scissors: &scissors,
+        };
+        let mut scope = unsafe { PassScope::attach(context) }.unwrap();
+        assert!(matches!(
+            unsafe { scope.with_graphics(true, &pass, |draw| draw.draw()) }.unwrap(),
+            PassOutcome::Executed(())
+        ));
+        drop(scope);
+        chart_pixels(device, context, &self.output.texture)
+    }
+}
+
+fn pre_hud_witness(
+    bridge: &mut OwnedColorBridge,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    chain: &IDXGISwapChain1,
+    program: &gge_shader_pack::VerifiedLdrGainProgram,
+    chart: &[[u8; 4]; 12],
+    before: &NativeState,
+) {
+    // The previous RTV-only witness left this actual chain at 3x4.
+    let subject = Subject::OwnedSyntheticHost;
+    let extent = [3, 4];
+    let hud = std::array::from_fn::<_, 12, _>(|i| {
+        [
+            (i * 19 + 5) as u8,
+            (i * 13 + 49) as u8,
+            93,
+            [0, 255, 64, 128, 191][i % 5],
+        ]
+    });
+    let (mut statuses, mut host_work) = (Vec::new(), 0u64);
+    let first = {
+        let original = RtvColor::new(device, extent, chart);
+        let host = HostHudComposer::new(device, extent);
+        let replacement = SampledColor::new(device, extent);
+        let gain = 1.5;
+        let end = unsafe {
+            bridge.with_pre_hud_gain_generation(
+                subject,
+                device,
+                context,
+                host.setup(
+                    &original,
+                    LdrGainSetup {
+                        gain: LdrGain::new(gain).unwrap(),
+                        program: Some(program),
+                    },
+                ),
+                |g| {
+                    let token = g.token();
+                    let mut original_composite = None;
+                    for (serial, choice) in (1..=3).zip([
+                        PresentationChoice::Off,
+                        PresentationChoice::Gain,
+                        PresentationChoice::Off,
+                    ]) {
+                        host.produce(context, &original, chart, &hud);
+                        let active = choice == PresentationChoice::Gain;
+                        let status = g
+                            .submit(host.frame(&original, token, serial), choice, |receipt| {
+                                let world = receipt.world();
+                                assert_eq!(
+                                    (world.generation(), world.submission().get()),
+                                    (token, serial)
+                                );
+                                assert_eq!(
+                                    world.route(),
+                                    if active {
+                                        PresentationRoute::Gain
+                                    } else {
+                                        PresentationRoute::Original
+                                    }
+                                );
+                                assert_eq!(
+                                    identity(world.texture()) == identity(&original.texture),
+                                    !active
+                                );
+                                assert_eq!(&snapshot(context), before);
+                                let selected = chart_pixels(device, context, world.texture());
+                                for (src, dst) in chart.iter().zip(&selected) {
+                                    assert_eq!(dst[3], src[3]);
+                                    for c in 0..3 {
+                                        if active {
+                                            assert!(
+                                                dst[c].abs_diff(expected_gain(src[c], gain)) <= 1
+                                            );
+                                        } else {
+                                            assert_eq!(dst[c], src[c]);
+                                        }
+                                    }
+                                }
+                                if active {
+                                    assert_ne!(selected.as_slice(), chart);
+                                }
+                                let actual = host.compose(device, context, receipt);
+                                for ((world, hud_pixel), result) in
+                                    selected.iter().zip(&hud).zip(&actual)
+                                {
+                                    let expected = expected_hud(*world, *hud_pixel);
+                                    if matches!(hud_pixel[3], 0 | 255) || world[3] == 0 {
+                                        assert_eq!(*result, expected);
+                                    } else {
+                                        assert!(
+                                            result
+                                                .iter()
+                                                .zip(expected)
+                                                .all(|(a, b)| a.abs_diff(b) <= 1)
+                                        );
+                                    }
+                                }
+                                if let Some(old) = &original_composite {
+                                    if active {
+                                        assert_ne!(&actual, old);
+                                    } else {
+                                        assert_eq!(&actual, old);
+                                    }
+                                } else {
+                                    original_composite = Some(actual.clone());
+                                }
+                                assert_eq!(
+                                    chart_pixels(device, context, &original.texture).as_slice(),
+                                    chart
+                                );
+                                assert_eq!(
+                                    chart_pixels(device, context, &host.hud.texture).as_slice(),
+                                    &hud
+                                );
+                                assert_eq!(&snapshot(context), before);
+                                let status = present_chart(
+                                    device,
+                                    context,
+                                    chain,
+                                    &host.output.texture,
+                                    &actual,
+                                );
+                                host_work += 1;
+                                Ok::<_, ()>(status)
+                            })
+                            .unwrap();
+                        let count = u64::from(serial >= 2);
+                        assert_eq!((g.issued_copies(), g.issued_draws()), (count, count));
+                        assert_eq!(g.last_accepted().unwrap().get(), serial);
+                        statuses.push(status.0);
+                    }
+                    // Fresh, otherwise exact current pair. The owner
+                    // actually binds its HUD in PS t1 before the attempt;
+                    // both that binding and all prior accepted state survive.
+                    host.produce(context, &original, chart, &hud);
+                    let mut prior = [None];
+                    context.PSGetShaderResources(1, Some(&mut prior));
+                    context.PSSetShaderResources(1, Some(&[Some(host.hud.srv.clone())]));
+                    let bound = snapshot(context);
+                    assert_ne!(&bound, before);
+                    assert!(matches!(
+                        g.submit(
+                            host.frame(&original, token, 4),
+                            PresentationChoice::Gain,
+                            |_| { panic!("still-bound HUD callback") }
+                        ),
+                        Err::<(), _>(PresentationFrameError::<()>::Rejected(
+                            PresentationError::StillBound
+                        ))
+                    ));
+                    assert_eq!(snapshot(context), bound);
+                    assert_eq!((g.issued_copies(), g.issued_draws()), (1, 1));
+                    assert_eq!(g.last_accepted().unwrap().get(), 3);
+                    context.PSSetShaderResources(1, Some(&prior));
+                    assert_eq!(&snapshot(context), before);
+                    (g.issued_copies(), g.issued_draws())
+                },
+            )
+        }
+        .unwrap();
+        assert!(end.rejected_or_faulted);
+        assert_eq!(end.retired_arena.unwrap().native_refs, 0);
+        // Keep the independent fixed-HUD identity refusal as well. A
+        // retired active scope cannot qualify a second attempt; this
+        // identity-only scope needs no optional setup or accepted frame.
+        let rejected = unsafe {
+            bridge.with_pre_hud_gain_generation(
+                subject,
+                device,
+                context,
+                host.setup(
+                    &original,
+                    LdrGainSetup {
+                        gain: LdrGain::new(1.0).unwrap(),
+                        program: None,
+                    },
+                ),
+                |g| {
+                    let mut wrong = host.frame(&original, g.token(), 1);
+                    wrong.hud.texture = &replacement.texture;
+                    wrong.hud.srv = &replacement.srv;
+                    assert!(matches!(
+                        g.submit(wrong, PresentationChoice::Gain, |_| panic!(
+                            "foreign HUD callback"
+                        )),
+                        Err::<(), _>(PresentationFrameError::<()>::Rejected(
+                            PresentationError::WrongHud
+                        ))
+                    ));
+                    assert_eq!((g.issued_copies(), g.issued_draws()), (0, 0));
+                    assert!(g.last_accepted().is_none());
+                    assert_eq!(&snapshot(context), before);
+                },
+            )
+        }
+        .unwrap();
+        assert!(rejected.rejected_or_faulted && rejected.retired_arena.is_none());
+        end
+    };
+    // All previous owner composition and bridge generation resources ended
+    // before native resize. No backbuffer is retained across Present/resize.
+    let extent = [4, 3];
+    unsafe {
+        chain
+            .ResizeBuffers(
+                0,
+                extent[0],
+                extent[1],
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+            .unwrap()
+    };
+    let original = RtvColor::new(device, extent, chart);
+    let host = HostHudComposer::new(device, extent);
+    let identity_end = unsafe {
+        bridge.with_pre_hud_gain_generation(
+            subject,
+            device,
+            context,
+            host.setup(
+                &original,
+                LdrGainSetup {
+                    gain: LdrGain::new(1.0).unwrap(),
+                    program: None,
+                },
+            ),
+            |g| {
+                let token = g.token();
+                assert_ne!(token, first.token);
+                assert!(matches!(
+                    g.submit(
+                        host.frame(&original, first.token, 1),
+                        PresentationChoice::Gain,
+                        |_| panic!("old joint generation")
+                    ),
+                    Err::<(), _>(PresentationFrameError::<()>::Rejected(
+                        PresentationError::Bridge(BridgeError::StaleGeneration)
+                    ))
+                ));
+                host.produce(context, &original, chart, &hud);
+                statuses.push(
+                    g.submit(
+                        host.frame(&original, token, 1),
+                        PresentationChoice::Gain,
+                        |receipt| {
+                            assert_eq!(receipt.world().route(), PresentationRoute::Original);
+                            assert_eq!(
+                                identity(receipt.world().texture()),
+                                identity(&original.texture)
+                            );
+                            let actual = host.compose(device, context, receipt);
+                            for ((world, hud_pixel), result) in chart.iter().zip(&hud).zip(&actual)
+                            {
+                                let expected = expected_hud(*world, *hud_pixel);
+                                if matches!(hud_pixel[3], 0 | 255) || world[3] == 0 {
+                                    assert_eq!(*result, expected);
+                                } else {
+                                    assert!(
+                                        result
+                                            .iter()
+                                            .zip(expected)
+                                            .all(|(a, b)| a.abs_diff(b) <= 1)
+                                    );
+                                }
+                            }
+                            assert_eq!(
+                                chart_pixels(device, context, &host.hud.texture).as_slice(),
+                                &hud
+                            );
+                            assert_eq!(&snapshot(context), before);
+                            host_work += 1;
+                            Ok::<_, ()>(present_chart(
+                                device,
+                                context,
+                                chain,
+                                &host.output.texture,
+                                &actual,
+                            ))
+                        },
+                    )
+                    .unwrap()
+                    .0,
+                );
+                let mut stale = host.frame(&original, token, 2);
+                stale.hud.submission = NonZeroU64::new(1).unwrap();
+                assert!(matches!(
+                    g.submit(stale, PresentationChoice::Off, |_| panic!("old HUD serial")),
+                    Err::<(), _>(PresentationFrameError::<()>::Rejected(
+                        PresentationError::InvalidOffer
+                    ))
+                ));
+                assert_eq!((g.issued_copies(), g.issued_draws()), (0, 0));
+                assert_eq!(g.last_accepted().unwrap().get(), 1);
+                assert_eq!(&snapshot(context), before);
+            },
+        )
+    }
+    .unwrap();
+    assert!(identity_end.rejected_or_faulted && identity_end.retired_arena.is_none());
+    assert_eq!((host_work, statuses.len()), (4, 4));
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout,"OWNED_PREHUD_PRESENTATION_OK owner_present_statuses={statuses:?} native_copies={} native_draws={} host_world_copies={host_work} host_hud_draws={host_work} applied_effects=0 game=0",first.value.0,first.value.1).unwrap();
     stdout.flush().unwrap();
 }

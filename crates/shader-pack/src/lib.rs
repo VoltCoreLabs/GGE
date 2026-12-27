@@ -145,8 +145,10 @@ pub enum Layout {
     FogLocalOwnedLab,
     WaterOwnedLab,
     WaterDetailFoamOwnedLab,
+    WaterMediumOwnedLab,
     MaterialOwnedLab,
     MaterialClearCoatOwnedLab,
+    SkinDiffusionOwnedLab,
     CloudShadowLab,
     CloudSelfShadowOwnedLab,
     ColorGradeOwnedLab,
@@ -193,8 +195,10 @@ impl Layout {
             Self::FogLocalOwnedLab => "gge.d3d11.fog-local-owned-lab.v1",
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::WaterDetailFoamOwnedLab => "gge.d3d11.water-detail-foam-owned-lab.v2",
+            Self::WaterMediumOwnedLab => "gge.d3d11.water-medium-owned-lab.v3",
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::MaterialClearCoatOwnedLab => "gge.d3d11.material-clear-coat-owned-lab.v2",
+            Self::SkinDiffusionOwnedLab => "gge.d3d11.skin-diffusion-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::CloudSelfShadowOwnedLab => "gge.d3d11.cloud-self-shadow-owned-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
@@ -402,6 +406,24 @@ impl Layout {
                 file: "material_clear_coat_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::SkinDiffusionOwnedLab => &[
+                ShaderSpec {
+                    id: "material_lighting_cs",
+                    source: "material_lighting_cs.hlsl",
+                    entry: "CSMaterialLighting",
+                    profile: "cs_5_0",
+                    file: "material_lighting_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "skin_diffusion_cs",
+                    source: "skin_diffusion_cs.hlsl",
+                    entry: "CSSkinDiffusion",
+                    profile: "cs_5_0",
+                    file: "skin_diffusion_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::WaterOwnedLab => &[ShaderSpec {
                 id: "water_wetness_cs",
                 source: "water_wetness_cs.hlsl",
@@ -418,6 +440,24 @@ impl Layout {
                 file: "water_detail_foam_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::WaterMediumOwnedLab => &[
+                ShaderSpec {
+                    id: "water_detail_foam_cs",
+                    source: "water_detail_foam_cs.hlsl",
+                    entry: "CSWaterDetailFoam",
+                    profile: "cs_5_0",
+                    file: "water_detail_foam_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "water_medium_cs",
+                    source: "water_medium_cs.hlsl",
+                    entry: "CSWaterMedium",
+                    profile: "cs_5_0",
+                    file: "water_medium_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::FogReducedOwnedLab => &[
                 ShaderSpec {
                     id: "fog_reduced_seed_cs",
@@ -1231,6 +1271,17 @@ pub fn verify_water_detail_foam_owned_bundle(
     Ok(WaterDetailFoamOwnedPack { water })
 }
 
+/// Exact distinct trusted-development G09 baseline and medium programs.
+#[derive(Debug)]
+pub struct WaterMediumOwnedPack {
+    pub baseline: Box<[u8]>,
+    pub medium: Box<[u8]>,
+}
+pub fn verify_water_medium_owned_bundle(dir: &Path) -> Result<WaterMediumOwnedPack, PackError> {
+    let [baseline, medium] = read_fixed(dir, Layout::WaterMediumOwnedLab)?;
+    Ok(WaterMediumOwnedPack { baseline, medium })
+}
+
 /// Integrity-verified fixed owned final-LDR development layout. This is not
 /// publisher or source-code authentication: use only explicitly trusted
 /// first-party offline compiler output, and qualify the actual native ABI.
@@ -1336,6 +1387,20 @@ pub fn verify_material_clear_coat_owned_bundle(
 ) -> Result<MaterialClearCoatOwnedPack, PackError> {
     let [material] = read_fixed(dir, Layout::MaterialClearCoatOwnedLab)?;
     Ok(MaterialClearCoatOwnedPack { material })
+}
+
+/// Exact distinct trusted-development G10 baseline and skin diffusion programs.
+#[derive(Debug)]
+pub struct SkinDiffusionOwnedPack {
+    pub baseline: Box<[u8]>,
+    pub diffusion: Box<[u8]>,
+}
+pub fn verify_skin_diffusion_owned_bundle(dir: &Path) -> Result<SkinDiffusionOwnedPack, PackError> {
+    let [baseline, diffusion] = read_fixed(dir, Layout::SkinDiffusionOwnedLab)?;
+    Ok(SkinDiffusionOwnedPack {
+        baseline,
+        diffusion,
+    })
 }
 
 /// Exact checked owned direct-light cloud shadow development program.

@@ -200,6 +200,7 @@ struct Desktop {
     removal: RemovalPanel,
     support_file: SupportFile,
     support_preview: SupportPreview<SupportLease>,
+    readonly_copy_request: Option<(u64, ReadonlyJsonSource)>,
     stale_action: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,6 +226,7 @@ struct ButtonBinding {
     ),
     support_file: (u64, SupportFileStatus),
     support_preview: (u64, bool),
+    readonly_copy_request: Option<(u64, ReadonlyJsonSource)>,
 }
 /// Exact completed observation and local authority captured at file selection.
 /// Internal only: no IDs, paths or Candidate enter the report bytes.
@@ -398,6 +400,7 @@ impl Desktop {
             removal: RemovalPanel::default(),
             support_file: SupportFile::default(),
             support_preview: SupportPreview::default(),
+            readonly_copy_request: None,
             stale_action: false,
         }
     }
@@ -573,7 +576,31 @@ impl Desktop {
             removal: self.removal.binding(),
             support_file: self.support_file.binding(),
             support_preview: self.support_preview.binding(),
+            readonly_copy_request: self.readonly_copy_request,
         }
+    }
+    fn copy_readonly_json(
+        &mut self,
+        source: ReadonlyJsonSource,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(generation) = self
+            .readonly_copy_request
+            .map_or(0, |(generation, _)| generation)
+            .checked_add(1)
+        else {
+            self.stale_action = true;
+            return;
+        };
+        if value.is_empty() {
+            self.stale_action = true;
+            return;
+        }
+        // Exactly the previous bound clipboard write, once. This receipt
+        // records only that the request returned, not verified OS bytes.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.to_owned()));
+        self.readonly_copy_request = Some((generation, source));
     }
     fn run_bound<F>(&mut self, binding: &ButtonBinding, action: &F, cx: &mut Context<Self>)
     where
@@ -2032,14 +2059,34 @@ fn field_label(label: &str) -> impl IntoElement {
         .text_color(rgb(0xa6c0bf))
         .child(label.to_owned())
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadonlyJsonSource {
+    PresetFile,
+    LocalCurrent,
+    LocalOriginal,
+    RecoveryCurrent,
+    RecoveryOriginal,
+}
+impl ReadonlyJsonSource {
+    fn id(self) -> &'static str {
+        match self {
+            Self::PresetFile => "preset-file-source",
+            Self::LocalCurrent => "local-current",
+            Self::LocalOriginal => "local-original",
+            Self::RecoveryCurrent => "recovery-current",
+            Self::RecoveryOriginal => "recovery-original",
+        }
+    }
+}
 fn readonly_json(
-    id: &str,
+    source: ReadonlyJsonSource,
     title: &str,
     text: &str,
     english: bool,
     cx: &Context<Desktop>,
     desktop: &Desktop,
 ) -> impl IntoElement {
+    let id = source.id();
     let value = text.to_owned();
     div()
         .id(SharedString::from(id.to_owned()))
@@ -2066,7 +2113,7 @@ fn readonly_json(
                 "Копировать JSON"
             },
             !value.is_empty(),
-            move |_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.clone())),
+            move |this, cx| this.copy_readonly_json(source, &value, cx),
             cx,
         ))
 }
@@ -2655,7 +2702,7 @@ impl Desktop {
             .when_some(self.preset_files.candidate(binding.as_ref()),|el,file|{
                 let preset = file.preset();
                 el.child(status("preset-file-preview",format!("{} · v{} · {}",preset.name(),preset.schema_version(),self.label("Только локальный запрос","Local intent only"))))
-                .child(readonly_json("preset-file-source",self.label("Проверенный JSON файла (предпросмотр)","Validated file JSON (preview)"),file.text(),self.english,cx,self))
+                .child(readonly_json(ReadonlyJsonSource::PresetFile,self.label("Проверенный JSON файла (предпросмотр)","Validated file JSON (preview)"),file.text(),self.english,cx,self))
                 .child(self.button("preset-file-import",self.label("Импортировать файл как новый профиль","Import file as new profile"),!file_busy,Self::import_preset_file,cx))
             })
     }
@@ -2672,6 +2719,52 @@ impl Desktop {
             .when_some(comparison,|el,comparison|el.child(status("preset-compare-status",comparison.status(self.english)))
                 .children(comparison.rows(self.english).map(|(id,label)|status(id,label))))
             .when(unavailable,|el|el.child(status("preset-compare-status",self.label("Сравнение недоступно: нужна текущая подтверждённая локальная квитанция.","Comparison unavailable: a current confirmed local receipt is required."))))
+    }
+    fn draft_comparison_panel(&self, scope: Scope, cx: &Context<Self>) -> impl IntoElement {
+        let (panel_id, status_id, title, explanation, unavailable, exact_editor) = match scope {
+            Scope::Local => (
+                "preset-draft-panel", "preset-draft-status",
+                self.label("Различия черновика перед сохранением", "Draft changes before Save"),
+                self.label("Сохранённые значения → текущий черновик. Только различия полей; форматирование JSON не сравнивается. Ничего не сохраняется автоматически.", "Saved values → current draft. Typed field changes only; JSON formatting is not compared. Nothing is saved automatically."),
+                self.label("Сравнение черновика недоступно: нужна текущая подтверждённая пользовательская версия и корректный связанный черновик.", "Draft comparison unavailable: current confirmed custom profile and valid bound draft required."),
+                self.local_editor.read(cx).text == self.state.local_draft.text,
+            ),
+            Scope::Runtime => (
+                "runtime-draft-panel", "runtime-draft-status",
+                self.label("Различия намерения перед отправкой", "Intent changes before Send"),
+                self.label("Текущая прочитанная или подтверждённая конфигурация стенда → черновик. Это запрос, не применённые эффекты или замеры. Ничего не отправляется автоматически.", "Current read or acknowledged lab configuration → draft. Requested values, not applied effects or measurements. Nothing is sent automatically."),
+                self.label("Сравнение намерения недоступно: нужна текущая подтверждённая конфигурация стенда и корректный связанный черновик.", "Intent comparison unavailable: current confirmed lab configuration and valid bound draft required."),
+                self.runtime_editor.read(cx).text == self.state.runtime.draft.text,
+            ),
+        };
+        let comparison = exact_editor
+            .then(|| crate::preset_compare::DraftComparison::current(&self.state, scope))
+            .flatten();
+        let absent = comparison.is_none();
+        div()
+            .id(panel_id)
+            .accessibility_id(panel_id)
+            .role(Role::Group)
+            .aria_label(title)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(title)
+            .child(explanation)
+            .when_some(comparison, |el, comparison| {
+                el.child(status(status_id, comparison.status(self.english)))
+                    .children(comparison.rows(self.english).map(|(id, label)| {
+                        let id = SharedString::from(id);
+                        div()
+                            .id(id.clone())
+                            .accessibility_id(id)
+                            .role(Role::Status)
+                            .aria_label(label.clone())
+                            .text_color(rgb(0xbacdcb))
+                            .child(label)
+                    }))
+            })
+            .when(absent, |el| el.child(status(status_id, unavailable)))
     }
     fn release_preflight_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let role = self.release.role();
@@ -2792,6 +2885,7 @@ impl Desktop {
             .child(row().child(self.button("preset-open",self.label("Открыть / инициализировать","Open / initialize"),!busy,Self::open_local,cx))
                 .child(self.button("preset-recovery",self.label("Читать последнюю валидную копию","Read last valid copy"),!busy,|this,cx|this.recover_local(None,cx),cx)))
             .child(status("preset-status",self.state.local_status(self.english)))
+            .when_some(self.readonly_copy_request, |el, (generation, source)| el.child(status("readonly-json-copy-receipt", format!("{}: {} · {}: {generation}", self.label("Последний запрос копирования JSON", "Last read-only JSON copy requested"), source.id(), self.label("Запрос", "Request")))))
             .when_some(snapshot,|el,s|{
                 let mut el=el.child(status("preset-local-receipt",format!("{}: {} · {}: {}",self.label("Ревизия","Revision"),s.revision,self.label("Локальная квитанция","Local receipt"),match s.durability{Some("file_synced_and_visible")=>self.label("Файл синхронизирован, публикация видима","File synced and publication visible"),Some("file_and_directory_synced")=>self.label("Файл и каталог синхронизированы","File and directory synced"),_=>"—"})));
                 if s.mode=="legacy"{el=el.child(self.label("Старый одиночный пресет. Миграция только по вашему запросу.","Legacy single preset. Migration only on your request."))
@@ -2819,14 +2913,15 @@ impl Desktop {
                 el.child(field_label(self.label("Версия для восстановления","Revision to restore"))).child(self.rollback.clone())
                     .child(self.history_preview_panel(cx))
                     .child(self.button("preset-exports",self.label("Сохранённый JSON / исходный JSON","Saved JSON / original JSON"),true,|this,_|this.show_local_exports = !this.show_local_exports,cx))
-                    .when(self.show_local_exports,|el|el.child(readonly_json("local-current",self.label("Сохранённый JSON (экспорт)","Saved JSON (export)"),s.current_json.as_deref().unwrap_or(""),self.english,cx,self))
-                       .child(readonly_json("local-original",self.label("Исходный JSON (сравнение)","Original JSON (compare)"),s.original_json.as_deref().unwrap_or(""),self.english,cx,self))
+                    .when(self.show_local_exports,|el|el.child(readonly_json(ReadonlyJsonSource::LocalCurrent,self.label("Сохранённый JSON (экспорт)","Saved JSON (export)"),s.current_json.as_deref().unwrap_or(""),self.english,cx,self))
+                       .child(readonly_json(ReadonlyJsonSource::LocalOriginal,self.label("Исходный JSON (сравнение)","Original JSON (compare)"),s.original_json.as_deref().unwrap_or(""),self.english,cx,self))
                        .child(self.saved_comparison_panel())
                        .child(self.button("preset-use-saved",self.label("Заменить черновик сохранённым JSON","Replace draft with saved JSON"),!busy&&s.current_json.is_some(),Self::use_saved,cx)))
                     .child(field_label(if self.state.local_draft.dirty{self.label("JSON · Несохранённый черновик","JSON · Unsaved draft")}else{self.label("JSON для локального сохранения или импорта","JSON for local save or import")}))
                     .child(self.local_editor.clone())
                     .when(self.state.local_draft.dirty&&!self.state.can_save_local(),|el|el.child(status("preset-stale",self.label("Черновик относится к другому профилю или ревизии, либо JSON некорректен. Черновик сохранён.","Draft is stale or invalid. It remains in the editor."))))
                     .child(self.label("Числа JSON — запрос, не замеренные FPS/VRAM.","JSON numbers are requests, not measured FPS or VRAM."))
+                    .child(self.draft_comparison_panel(Scope::Local,cx))
                     .child(row().child(self.button("preset-save",self.label("Сохранить выбранный","Save selected"),editable&&self.state.can_save_local(),Self::save_local,cx))
                          .child(self.button("preset-import",self.label("Импортировать как новый","Import as new"),!busy&&catalog&&valid_json,Self::import_local,cx)))
                     .when(!s.gates.is_empty(),|el|el.child(self.button("preset-gates",self.label("Доступность","Availability"),true,|this,_|this.show_local_gates = !this.show_local_gates,cx))
@@ -2835,8 +2930,8 @@ impl Desktop {
             .when(snapshot.is_none()&&self.state.local_draft.dirty,|el|el.child(field_label(self.label("Несохранённый черновик (только чтение)","Unsaved draft (read only)"))).child(self.local_editor.clone()))
             .when_some(self.state.recovery.as_ref(),|el,r|el.child(format!("{} · {}",self.label("Последняя валидная локальная копия (только чтение)","Last valid local copy (read only)"),r.revision))
                 .child(row().children(r.profiles.iter().map(|profile|{let target=profile.id.clone();let selected=Some(&target)==r.selected_profile.as_ref();self.button(format!("recovery-{target}"),format!("{} · v{}{}",profile.name,profile.schema_version,if selected{" ✓"}else{""}),!busy&&!selected,move|this,cx|this.recover_local(Some(target.clone()),cx),cx)})))
-                .child(readonly_json("recovery-current",self.label("Сохранённый JSON","Saved JSON"),r.current_json.as_deref().unwrap_or(""),self.english,cx,self))
-                .child(readonly_json("recovery-original",self.label("Исходный JSON","Original JSON"),r.original_json.as_deref().unwrap_or(""),self.english,cx,self)))
+                .child(readonly_json(ReadonlyJsonSource::RecoveryCurrent,self.label("Сохранённый JSON","Saved JSON"),r.current_json.as_deref().unwrap_or(""),self.english,cx,self))
+                .child(readonly_json(ReadonlyJsonSource::RecoveryOriginal,self.label("Исходный JSON","Original JSON"),r.original_json.as_deref().unwrap_or(""),self.english,cx,self)))
     }
     fn yes_no(&self, value: bool) -> &'static str {
         if value {
@@ -3472,6 +3567,7 @@ impl Desktop {
                  .child(field_label(if runtime.draft.dirty{self.label("JSON намерения runtime (v2) · Черновик","Runtime intent JSON (v2) · Draft")}else{self.label("JSON намерения runtime (v2)","Runtime intent JSON (v2)")}))
                  .child(self.runtime_editor.clone())
                  .when(runtime.draft.dirty&&!runtime.can_apply(),|el|el.child(status("runtime-stale",self.label("Черновик относится к другой сессии или ревизии, либо JSON некорректен. Явно загрузите актуальный JSON.","Draft is stale or invalid. Explicitly load current JSON for a new request."))))
+                 .child(self.draft_comparison_panel(Scope::Runtime,cx))
                  .child(row()
                     .child(self.button("lab-use-runtime",self.label("Загрузить текущий JSON runtime","Load current runtime JSON"),available,Self::use_runtime,cx))
                     .child(self.button("lab-use-local",self.label("Загрузить сохранённый локальный пресет v2","Load saved local v2 preset"),available&&!self.state.local_busy()&&local_v2,Self::use_local_runtime,cx))

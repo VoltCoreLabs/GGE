@@ -31,7 +31,7 @@ fn epoch_valid(epoch: GraphEpoch) -> bool {
 /// Exact byte agreement with the approved material SM5 80-byte ABI. In particular
 /// extent mismatch can return *before* any shader output is initialized, and
 /// zero/subnormal effect strength belongs to the original bypass, not ON.
-fn controls_valid(bytes: &[u8; MATERIAL_CONSTANT_BYTES], extent: [u32; 2]) -> bool {
+pub(super) fn controls_valid(bytes: &[u8; MATERIAL_CONSTANT_BYTES], extent: [u32; 2]) -> bool {
     let words: [u32; 20] = std::array::from_fn(|i| {
         u32::from_le_bytes(
             bytes[i * 4..(i + 1) * 4]

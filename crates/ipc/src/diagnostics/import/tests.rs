@@ -97,6 +97,18 @@ fn exact_stdout_rebuilds_wide_interval_counts_missing_and_zero() {
     assert_eq!(parsed.samples()[0].elapsed_ns, Some(1_333_333_333));
     assert_eq!(parsed.samples()[1].elapsed_ns, Some(0));
     assert!(parsed.samples()[2..].iter().all(|s| s.elapsed_ns.is_none()));
+    assert_eq!(
+        parsed.timing_csv().unwrap(),
+        concat!(
+            "scope,source_authentication,backend,feature_level,effect,frame_index,pass_index,outcome,reason,start_tick,end_tick,frequency_hz,elapsed_ns\r\n",
+            "standalone_owned_lab,source_unauthenticated,warp,11_0,G01,0,0,interval,,3,7,3,1333333333\r\n",
+            "standalone_owned_lab,source_unauthenticated,warp,11_0,G01,1,0,interval,,18446744073709551615,18446744073709551615,1,0\r\n",
+            "standalone_owned_lab,source_unauthenticated,warp,11_0,G01,2,0,skipped,ring_full,,,,\r\n",
+            "standalone_owned_lab,source_unauthenticated,warp,11_0,G01,3,0,discarded,clock_disjoint,,,,\r\n",
+            "standalone_owned_lab,source_unauthenticated,warp,11_0,G01,4,0,unavailable,native_queries_unavailable,,,,\r\n",
+            "standalone_owned_lab,source_unauthenticated,warp,11_0,G01,5,0,pending,,,,,\r\n"
+        )
+    );
     let unavailable = export_json(
         &RuntimeReport::unavailable(RuntimeUnavailable::NotRead),
         &LabReport::unavailable(LabUnavailable::NotMeasured),
@@ -106,6 +118,13 @@ fn exact_stdout_rebuilds_wide_interval_counts_missing_and_zero() {
     let parsed = ImportedLabReport::parse_stdout(&unavailable).unwrap();
     assert_eq!(parsed.unavailable(), Some(LabUnavailable::NotMeasured));
     assert!(parsed.adapter().is_none() && parsed.samples().is_empty());
+    assert_eq!(
+        parsed.timing_csv().unwrap(),
+        concat!(
+            "scope,source_authentication,backend,feature_level,effect,frame_index,pass_index,outcome,reason,start_tick,end_tick,frequency_hz,elapsed_ns\r\n",
+            "standalone_owned_lab,source_unauthenticated,,,,,,report_unavailable,not_measured,,,,\r\n"
+        )
+    );
 }
 #[test]
 fn duplicate_unknown_private_and_forged_fields_refuse_not_redact_by_guessing() {
@@ -185,6 +204,14 @@ fn max_samples_and_bounds_recomputed_without_float_or_extra_row_authority() {
     assert_eq!(
         report.samples()[0].elapsed_ns,
         Some(u128::from(u64::MAX) * 1_000_000_000)
+    );
+    let csv = report.timing_csv().unwrap();
+    assert_eq!(csv.lines().count(), MAX_RAW_SAMPLES + 1);
+    assert!(
+        csv.lines()
+            .nth(1)
+            .unwrap()
+            .ends_with(",18446744073709551615,1,18446744073709551615000000000")
     );
     let mut v: Value = serde_json::from_slice(&bytes).unwrap();
     let rows = v["lab"]["observation"]["raw_samples"]
@@ -288,6 +315,31 @@ fn every_closed_missing_reason_and_adapter_kind_roundtrips_without_numeric_timin
             }
         );
         assert!(import.samples().iter().all(|row| row.elapsed_ns.is_none()));
+        let csv = import.timing_csv().unwrap();
+        let original: Value = serde_json::from_slice(&bytes).unwrap();
+        let raw_rows = original["lab"]["observation"]["raw_samples"]
+            .as_array()
+            .unwrap();
+        assert_eq!(csv.lines().count(), raw_rows.len() + 1);
+        for (line, raw) in csv.lines().skip(1).zip(raw_rows) {
+            let fields: Vec<_> = line.split(',').collect();
+            assert_eq!(fields.len(), 13);
+            assert_eq!(
+                &fields[..2],
+                ["standalone_owned_lab", "source_unauthenticated"]
+            );
+            assert_eq!(
+                fields[2],
+                if backend == Backend::Warp {
+                    "warp"
+                } else {
+                    "hardware"
+                }
+            );
+            assert_eq!(fields[7], raw["outcome"]["status"].as_str().unwrap());
+            assert_eq!(fields[8], raw["outcome"]["reason"].as_str().unwrap_or(""));
+            assert_eq!(&fields[9..], ["", "", "", ""]);
+        }
         assert_eq!(
             import
                 .samples()

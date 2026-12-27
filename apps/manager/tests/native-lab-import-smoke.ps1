@@ -628,6 +628,16 @@ for($i=0;$i -lt 4;$i++){
         if([Numerics.BigInteger]::Parse($o.frequency_hz) -le 0 -or $elapsed -lt 0 -or [Numerics.BigInteger]::Divide($elapsed,[Numerics.BigInteger]::Parse($o.frequency_hz)).ToString() -cne $o.elapsed_ns){throw 'Actual source interval arithmetic mismatch.'}
     }elseif($o.Contains('elapsed_ns')){throw 'Missing sample must not supply timing.'}
 }
+$csvLines=@('scope,source_authentication,backend,feature_level,effect,frame_index,pass_index,outcome,reason,start_tick,end_tick,frequency_hz,elapsed_ns')
+foreach($row in $rows){
+    $o=$row.outcome
+    $columns=@('standalone_owned_lab','source_unauthenticated',$observation.lab.observation.adapter.backend,$observation.lab.observation.adapter.feature_level,$row.effect,[string]$row.frame_index,[string]$row.pass_index,$o.status)
+    $tail=@([string]$o.reason,'','','','')
+    if($o.status -ceq 'interval'){$tail=@('',[string]$o.start_tick,[string]$o.end_tick,[string]$o.frequency_hz,[string]$o.elapsed_ns)}
+    if($columns.Count -ne 8 -or $tail.Count -ne 5){throw 'Expected exact closed CSV column count.'}
+    $csvLines+=(($columns+$tail) -join ',')
+}
+$expectedCsv=($csvLines -join "`r`n")+"`r`n"
 function Write-NewFixture([string]$path,[string]$value){
     $data=[Text.Encoding]::UTF8.GetBytes($value)
     $stream=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
@@ -991,7 +1001,7 @@ function Dialog-Path([string]$okName,[string]$path){
                 $currentStatus=Find-Id $currentDoc 'imported-lab-status'
                 if($null -eq $currentStatus -or $currentStatus.Current.ProcessId -ne $script:process.Id -or $currentStatus.Current.Name -cne 'Choose standalone JSON report.' -or
                    $null -ne (Find-Id $currentDoc 'imported-lab-source') -or $null -ne (Find-Id $currentDoc 'stale-action')){return}
-                foreach($controlId in @('imported-lab-copy','imported-lab-save','imported-lab-save-documents')){
+                foreach($controlId in @('imported-lab-copy','imported-lab-copy-csv','imported-lab-save','imported-lab-save-documents')){
                     $controlNode=Find-Id $currentDoc $controlId
                     if($null -eq $controlNode -or $controlNode.Current.ProcessId -ne $script:process.Id -or $controlNode.Current.IsEnabled){return}
                 }
@@ -1035,7 +1045,7 @@ try{
     Invoke-Button 'language' 'Switch to English';$script:english=$true
     [void](Control 'engine-status' 'Engine disconnected')
     Invoke-Button 'advanced-toggle' 'Advanced diagnostics'
-    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or (Control 'imported-lab-save-documents').Current.IsEnabled){throw 'No export before explicit import.'}
+    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-copy-csv').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or (Control 'imported-lab-save-documents').Current.IsEnabled){throw 'No export before explicit import.'}
     $script:importStage='choose-source'
     Invoke-Button 'imported-lab-open' 'Open standalone lab report'
     Dialog-Path 'Select standalone lab JSON' $source
@@ -1059,6 +1069,16 @@ try{
         [void](Control "imported-lab-sample-$($r.effect)-$($r.frame_index)-$($r.pass_index)" "Lab frame $($r.frame_index) · Pass $($r.pass_index) · $detail")
     }
     Set-Clipboard -Value 'GGE_OWNED_IMPORT_CLIPBOARD_SENTINEL'
+    Invoke-Button 'imported-lab-copy-csv' 'Copy reported timing CSV'
+    [void](Wait-Receipt {
+        $doc=Read-Document;if($null -eq $doc){return $null}
+        $statusNode=Find-Id $doc 'imported-lab-status'
+        $copyNode=Find-Id $doc 'imported-lab-copy'
+        if($null -eq $statusNode -or $null -eq $copyNode -or $statusNode.Current.ProcessId -ne $script:process.Id -or $copyNode.Current.ProcessId -ne $script:process.Id -or
+           $statusNode.Current.Name -cne 'Reported timing CSV copy requested.' -or !$copyNode.Current.IsEnabled -or
+           $null -ne (Find-Id $doc 'stale-action') -or (Get-Clipboard -Raw) -cne $expectedCsv){return $null}
+        return $true
+    } 'exact standalone reported timing CSV clipboard and fresh JSON copy control')
     Invoke-Button 'imported-lab-copy' 'Copy imported JSON'
     $freshSave=Wait-Receipt {
         if((Get-Clipboard -Raw) -cne $text){return $null}
@@ -1108,7 +1128,7 @@ try{
     Dialog-Path 'Select standalone lab JSON' $bad
     $script:importStage='malformed-receipt'
     [void](Control 'imported-lab-status' 'Operation refused; source and existing files unchanged.')
-    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or (Control 'imported-lab-save-documents').Current.IsEnabled -or $null -ne (Find-Id (Read-Document) 'imported-lab-source')){throw 'Rejected replacement retained an actionable prior report.'}
+    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-copy-csv').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or (Control 'imported-lab-save-documents').Current.IsEnabled -or $null -ne (Find-Id (Read-Document) 'imported-lab-source')){throw 'Rejected replacement retained an actionable prior report.'}
     if((Get-Clipboard -Raw) -cne $text){throw 'Invalid import wrote clipboard.'}
     $retiredEditor=Control 'imported-lab-export-name' 'New JSON filename in Documents'
     if($retiredEditor.Current.ControlType -ne [Windows.Automation.ControlType]::Edit){throw 'Retired filename editor role changed.'}

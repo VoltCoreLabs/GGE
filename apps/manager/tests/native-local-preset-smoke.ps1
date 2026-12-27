@@ -394,7 +394,12 @@ try{
     Assert-Profile (Profile $v12 $duplicate.id) $dup $dup
     Assert-Profile (Profile $v12 $imported.id) $legacy $migrated
     Set-Editor 'preset-revision' '5'
-    Invoke-Control 'preset-rollback' 'Restore as a new separate revision'
+    Invoke-Control 'preset-preview-revision' 'Preview revision (read only)'
+    Invoke-Control 'preset-rollback-cancel' 'Cancel restore'
+    [void](Get-Control 'history-preview-status' 'Restore canceled. Nothing written.')
+    [void](Read-Store 12)
+    Invoke-Control 'preset-preview-revision' 'Preview revision (read only)'
+    Invoke-Control 'preset-rollback' 'Confirm restore as a new separate revision'
     $v13=Wait-Revision 13
     Assert-Active $v13 $alpha.id 4
     Assert-Profile (Profile $v13 $alpha.id) $alphaOriginal $changed

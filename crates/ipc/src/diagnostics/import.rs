@@ -178,6 +178,166 @@ impl ImportedLabReport {
     pub fn samples(&self) -> &[ImportedSample] {
         &self.samples
     }
+
+    /// Clipboard-ready CSV of this checked but unauthenticated standalone
+    /// report. Only closed labels and exact decimal raw/derived values.
+    /// No live target, device IDs, free text, summary or benchmark claim.
+    pub fn timing_csv(&self) -> Option<String> {
+        let mut output = String::from(
+            "scope,source_authentication,backend,feature_level,effect,frame_index,pass_index,outcome,reason,start_tick,end_tick,frequency_hz,elapsed_ns\r\n",
+        );
+        let (backend, feature) = match (self.adapter, self.unavailable) {
+            (Some(adapter), None) => (
+                match adapter.backend {
+                    Backend::Warp => "warp",
+                    Backend::Hardware => "hardware",
+                },
+                match adapter.feature_level {
+                    FeatureLevel::L11_0 => "11_0",
+                    FeatureLevel::L11_1 => "11_1",
+                },
+            ),
+            (None, Some(reason)) if self.samples.is_empty() => {
+                let reason = match reason {
+                    LabUnavailable::NotCollected => "not_collected",
+                    LabUnavailable::NotMeasured => "not_measured",
+                    LabUnavailable::Unsupported => "unsupported",
+                    LabUnavailable::Refused => "refused",
+                };
+                csv_row(
+                    &mut output,
+                    [
+                        "",
+                        "",
+                        "",
+                        "",
+                        "",
+                        "report_unavailable",
+                        reason,
+                        "",
+                        "",
+                        "",
+                        "",
+                    ],
+                );
+                return Some(output);
+            }
+            _ => return None,
+        };
+        if self.samples.len() > MAX_RAW_SAMPLES {
+            return None;
+        }
+        if self.samples.is_empty() {
+            csv_row(
+                &mut output,
+                [
+                    backend,
+                    feature,
+                    "",
+                    "",
+                    "",
+                    "report_empty",
+                    "no_samples",
+                    "",
+                    "",
+                    "",
+                    "",
+                ],
+            );
+        }
+        for sample in &self.samples {
+            let frame = sample.raw.frame_index.to_string();
+            let pass = sample.raw.pass_index.to_string();
+            let effect = sample.raw.effect.as_str();
+            match sample.raw.outcome {
+                RawGpuOutcome::Interval {
+                    start_tick,
+                    end_tick,
+                    frequency_hz,
+                } => csv_row(
+                    &mut output,
+                    [
+                        backend,
+                        feature,
+                        effect,
+                        &frame,
+                        &pass,
+                        "interval",
+                        "",
+                        &start_tick.to_string(),
+                        &end_tick.to_string(),
+                        &frequency_hz.to_string(),
+                        &sample.elapsed_ns?.to_string(),
+                    ],
+                ),
+                outcome => {
+                    if sample.elapsed_ns.is_some() {
+                        return None;
+                    }
+                    let (status, reason) = csv_missing(outcome)?;
+                    csv_row(
+                        &mut output,
+                        [
+                            backend, feature, effect, &frame, &pass, status, reason, "", "", "", "",
+                        ],
+                    );
+                }
+            }
+        }
+        (output.len() <= MAX_DIAGNOSTIC_BYTES).then_some(output)
+    }
+}
+
+/// All columns are selected from closed ASCII labels or decimal numbers.
+fn csv_row(output: &mut String, columns: [&str; 11]) {
+    output.push_str("standalone_owned_lab,source_unauthenticated");
+    for column in columns {
+        output.push(',');
+        output.push_str(column);
+    }
+    output.push_str("\r\n");
+}
+fn csv_missing(outcome: RawGpuOutcome) -> Option<(&'static str, &'static str)> {
+    Some(match outcome {
+        RawGpuOutcome::Interval { .. } => return None,
+        RawGpuOutcome::Pending => ("pending", ""),
+        RawGpuOutcome::Discarded { reason } => (
+            "discarded",
+            match reason {
+                DiscardReason::ClockDisjoint => "clock_disjoint",
+                DiscardReason::ZeroFrequency => "zero_frequency",
+                DiscardReason::ReversedTicks => "reversed_ticks",
+                DiscardReason::PassFailed => "pass_failed",
+                DiscardReason::PassUnwound => "pass_unwound",
+            },
+        ),
+        RawGpuOutcome::Skipped { reason } => (
+            "skipped",
+            match reason {
+                SkipReason::RingFull => "ring_full",
+                SkipReason::DuplicateOrOlder => "duplicate_or_older",
+                SkipReason::NoDispatch => "no_dispatch",
+                SkipReason::EffectDisabled => "effect_disabled",
+                SkipReason::InputUnavailable => "input_unavailable",
+                SkipReason::Unsupported => "unsupported",
+            },
+        ),
+        RawGpuOutcome::Unavailable { reason } => (
+            "unavailable",
+            match reason {
+                QueryUnavailable::InitSlotCountOutOfRange => "init_slot_count_out_of_range",
+                QueryUnavailable::InitNotImmediateContext => "init_not_immediate_context",
+                QueryUnavailable::InitMissingQuery => "init_missing_query",
+                QueryUnavailable::InitNativeFailure { .. } => "init_native_failure",
+                QueryUnavailable::NativeQueriesUnavailable { .. } => "native_queries_unavailable",
+                QueryUnavailable::AbandonedNativeQueryFailure { .. } => {
+                    "abandoned_native_query_failure"
+                }
+                QueryUnavailable::SubmissionUnavailable => "submission_unavailable",
+                QueryUnavailable::UnresolvedTeardownTimeout => "unresolved_teardown_timeout",
+            },
+        ),
+    })
 }
 fn invalid() -> DiagnosticError {
     DiagnosticError::InvalidImport

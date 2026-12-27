@@ -223,6 +223,52 @@ fn check_kind(info: win::Info, kind: Kind) -> Result<(), NativeError> {
     }
     Ok(())
 }
+/// Query an exact caller-held ordinary directory's physical native identity.
+/// No pathname is opened, no authority is conferred, and unsupported or
+/// inconsistent handle information is refused.
+pub fn held_directory_identity(file: &File) -> Result<FileIdentity, NativeError> {
+    let before = win::info(file)?;
+    check_kind(before, Kind::Directory)?;
+    if before.identity.volume == 0
+        || !file
+            .metadata()
+            .map_err(|error| NativeError::from_io(&error))?
+            .is_dir()
+    {
+        return Err(NativeError::Unusable);
+    }
+    let after = win::info(file)?;
+    check_kind(after, Kind::Directory)?;
+    if after.identity != before.identity || after.attributes != before.attributes {
+        return Err(NativeError::Unusable);
+    }
+    Ok(before.identity)
+}
+/// Read-only check of the exact caller-held ordinary file, including the
+/// bounded stream inventory. It neither opens a pathname nor grants mutation
+/// authority. The before/after observation is not an atomic stream lock.
+pub fn verify_held_regular_file_no_named_streams(
+    file: &File,
+    expected_len: u64,
+) -> Result<(), NativeError> {
+    let before = win::info(file)?;
+    check_kind(before, Kind::File)?;
+    if before.len != expected_len
+        || !file
+            .metadata()
+            .map_err(|error| NativeError::from_io(&error))?
+            .is_file()
+    {
+        return Err(NativeError::Unusable);
+    }
+    win::verify_package_stream(file, Some(expected_len))?;
+    let after = win::info(file)?;
+    check_kind(after, Kind::File)?;
+    if after != before {
+        return Err(NativeError::Unusable);
+    }
+    Ok(())
+}
 impl Pin {
     fn new(path: PathBuf, file: File, kind: Kind) -> Result<Self, NativeError> {
         let info = win::info(&file)?;
@@ -493,6 +539,13 @@ impl NativeRoot {
     }
     pub fn identity(&self) -> FileIdentity {
         self.leaf().info.identity
+    }
+    /// Read-only observation of the exact held root directory's data streams.
+    /// A named stream or unavailable query is refusal, not write authority.
+    pub fn verify_no_named_streams(&self) -> Result<(), NativeError> {
+        self.verify()?;
+        self.leaf().verify_package_stream()?;
+        self.verify()
     }
     pub fn open_subdir(&self, relative: &str) -> Result<Option<Self>, NativeError> {
         let parts = relative_parts(relative, true)?;

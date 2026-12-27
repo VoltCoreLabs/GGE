@@ -23,8 +23,9 @@ use windows::{
     Win32::Graphics::{
         Direct3D11::{D3D11_DEVICE_CONTEXT_IMMEDIATE, ID3D11Device, ID3D11DeviceContext},
         Dxgi::{
-            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
-            IDXGIDevice,
+            DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+            DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1,
+            IDXGIAdapter3, IDXGIDevice,
         },
     },
     core::Interface,
@@ -58,6 +59,173 @@ pub enum ProcessMemoryRead {
     Reported(ProcessVideoMemory),
     UnavailableNative(i32),
     UnavailableZeroBudget,
+}
+
+/// Raw process totals reported by DXGI for one adapter/node/segment only.
+/// None of these fields is GGE-owned bytes, physical residency or VRAM peak.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcessSegmentMemory {
+    pub budget_bytes: NonZeroU64,
+    pub current_usage_bytes: u64,
+    pub available_for_reservation_bytes: u64,
+    pub current_reservation_bytes: u64,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SegmentRead {
+    Reported(ProcessSegmentMemory),
+    UnavailableNative(i32),
+    UnavailableZeroBudget,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryAdapterKind {
+    Hardware,
+    Software,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VideoMemoryUnavailable {
+    DeviceRemoved(i32),
+    AdapterIdentityNative(i32),
+    BackendMismatch,
+    SoftwareAdapter,
+    Adapter3Unavailable(i32),
+}
+/// Explicit one-shot process memory observation, not a live/periodic metric,
+/// timing result, a reservation request, or advice to change allocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnedVideoMemory {
+    Hardware {
+        // Both independently sampled at node zero. Never sum them or infer
+        // physical/dedicated memory from either segment or its absence.
+        local: SegmentRead,
+        non_local: SegmentRead,
+    },
+    Unavailable {
+        observed_adapter: Option<MemoryAdapterKind>,
+        reason: VideoMemoryUnavailable,
+    },
+}
+
+fn read_segment(adapter: &IDXGIAdapter3, group: DXGI_MEMORY_SEGMENT_GROUP) -> SegmentRead {
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: this is the selected actual owned device's IDXGIAdapter3.
+    // The query reads process budget/usage/reservation into a live native
+    // structure, not other processes, and never changes reservations.
+    match unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info) } {
+        Err(e) => SegmentRead::UnavailableNative(e.code().0),
+        Ok(()) => match NonZeroU64::new(info.Budget) {
+            Some(budget_bytes) => SegmentRead::Reported(ProcessSegmentMemory {
+                budget_bytes,
+                current_usage_bytes: info.CurrentUsage,
+                available_for_reservation_bytes: info.AvailableForReservation,
+                current_reservation_bytes: info.CurrentReservation,
+            }),
+            None => SegmentRead::UnavailableZeroBudget,
+        },
+    }
+}
+
+fn memory_health(
+    device: &ID3D11Device,
+    observed_adapter: Option<MemoryAdapterKind>,
+) -> Option<OwnedVideoMemory> {
+    // SAFETY: query this actual live owned device; no context or GPU work.
+    unsafe { device.GetDeviceRemovedReason() }
+        .err()
+        .map(|error| OwnedVideoMemory::Unavailable {
+            observed_adapter,
+            reason: VideoMemoryUnavailable::DeviceRemoved(error.code().0),
+        })
+}
+
+fn memory_unavailable(
+    device: &ID3D11Device,
+    observed_adapter: Option<MemoryAdapterKind>,
+    reason: VideoMemoryUnavailable,
+) -> OwnedVideoMemory {
+    memory_health(device, observed_adapter).unwrap_or(OwnedVideoMemory::Unavailable {
+        observed_adapter,
+        reason,
+    })
+}
+
+/// Explicit selected-owner control/reporting-path observation. Only a
+/// qualified actual hardware device may yield native segment numbers.
+/// QueryVideoMemoryInfo is not a GPU fence, frame timing or allocation
+/// accounting API. LOCAL and NON_LOCAL are independent node-zero process
+/// observations; on UMA neither identifies dedicated physical VRAM.
+///
+/// # Safety
+/// Caller is the genuine local owner of this actual live D3D11 device and
+/// serializes native use on its owner thread. Call outside measured work,
+/// not on each frame. Never pass a game, imported or unknown device.
+pub unsafe fn sample_owned_video_memory(
+    device: &ID3D11Device,
+    requested: Backend,
+) -> OwnedVideoMemory {
+    if let Some(failure) = memory_health(device, None) {
+        return failure;
+    }
+    // Query only the adapter of this exact device; no enumeration, fallback
+    // or description/name/LUID/PCI identity is exported here.
+    let adapter = match device
+        .cast::<IDXGIDevice>()
+        .and_then(|d| unsafe { d.GetAdapter() })
+        .and_then(|a| a.cast::<IDXGIAdapter1>())
+    {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            return memory_unavailable(
+                device,
+                None,
+                VideoMemoryUnavailable::AdapterIdentityNative(error.code().0),
+            );
+        }
+    };
+    let desc = match unsafe { adapter.GetDesc1() } {
+        Ok(desc) => desc,
+        Err(error) => {
+            return memory_unavailable(
+                device,
+                None,
+                VideoMemoryUnavailable::AdapterIdentityNative(error.code().0),
+            );
+        }
+    };
+    let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+    let observed = Some(if software {
+        MemoryAdapterKind::Software
+    } else {
+        MemoryAdapterKind::Hardware
+    });
+    if software != (requested == Backend::Warp) {
+        return memory_unavailable(device, observed, VideoMemoryUnavailable::BackendMismatch);
+    }
+    if software {
+        return memory_unavailable(device, observed, VideoMemoryUnavailable::SoftwareAdapter);
+    }
+    let adapter = match adapter.cast::<IDXGIAdapter3>() {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            return memory_unavailable(
+                device,
+                observed,
+                VideoMemoryUnavailable::Adapter3Unavailable(error.code().0),
+            );
+        }
+    };
+    if let Some(failure) = memory_health(device, observed) {
+        return failure;
+    }
+    let local = read_segment(&adapter, DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+    if let Some(failure) = memory_health(device, observed) {
+        return failure;
+    }
+    let non_local = read_segment(&adapter, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+    if let Some(failure) = memory_health(device, observed) {
+        return failure;
+    }
+    OwnedVideoMemory::Hardware { local, non_local }
 }
 /// A sample from this adapter's actual selected DXGI adapter, bound to one exact
 /// future owner frame and state. Logical bytes are a caller's actual admitted
@@ -345,24 +513,14 @@ impl<'a> OwnedBudget<'a> {
         let sampled_at = Instant::now();
         let process = match &self.memory_adapter {
             Err(hr) => ProcessMemoryRead::UnavailableNative(*hr),
-            Ok(adapter) => {
-                let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                // SAFETY: this is the selected actual owned device's IDXGIAdapter3.
-                // The native API writes a live typed structure; it observes process
-                // budget/usage, not GGE texture memory or an external process.
-                match unsafe {
-                    adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
-                } {
-                    Err(e) => ProcessMemoryRead::UnavailableNative(e.code().0),
-                    Ok(()) => match NonZeroU64::new(info.Budget) {
-                        Some(budget_bytes) => ProcessMemoryRead::Reported(ProcessVideoMemory {
-                            usage_bytes: info.CurrentUsage,
-                            budget_bytes,
-                        }),
-                        None => ProcessMemoryRead::UnavailableZeroBudget,
-                    },
-                }
-            }
+            Ok(adapter) => match read_segment(adapter, DXGI_MEMORY_SEGMENT_GROUP_LOCAL) {
+                SegmentRead::Reported(info) => ProcessMemoryRead::Reported(ProcessVideoMemory {
+                    usage_bytes: info.current_usage_bytes,
+                    budget_bytes: info.budget_bytes,
+                }),
+                SegmentRead::UnavailableNative(hr) => ProcessMemoryRead::UnavailableNative(hr),
+                SegmentRead::UnavailableZeroBudget => ProcessMemoryRead::UnavailableZeroBudget,
+            },
         };
         Ok(MemoryReceipt {
             binding,

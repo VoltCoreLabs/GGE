@@ -129,11 +129,13 @@ pub enum Layout {
     ContactOwnedLab,
     ContactDiskOwnedLab,
     WeatherLightLab,
+    WeatherAtmosphereOwnedLab,
     FogOwnedLab,
     FogReducedOwnedLab,
     WaterOwnedLab,
     WaterDetailFoamOwnedLab,
     MaterialOwnedLab,
+    MaterialClearCoatOwnedLab,
     CloudShadowLab,
     ColorGradeOwnedLab,
     ColorLutOwnedLab,
@@ -169,11 +171,13 @@ impl Layout {
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
             Self::ContactDiskOwnedLab => "gge.d3d11.contact-disk-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
+            Self::WeatherAtmosphereOwnedLab => "gge.d3d11.weather-atmosphere-owned-lab.v2",
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
             Self::FogReducedOwnedLab => "gge.d3d11.fog-reduced-owned-lab.v1",
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::WaterDetailFoamOwnedLab => "gge.d3d11.water-detail-foam-owned-lab.v2",
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
+            Self::MaterialClearCoatOwnedLab => "gge.d3d11.material-clear-coat-owned-lab.v2",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
             Self::ColorLutOwnedLab => "gge.d3d11.color-lut-owned-lab.v1",
@@ -345,6 +349,14 @@ impl Layout {
                 file: "material_lighting_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::MaterialClearCoatOwnedLab => &[ShaderSpec {
+                id: "material_clear_coat_cs",
+                source: "material_clear_coat_cs.hlsl",
+                entry: "CSMaterialClearCoat",
+                profile: "cs_5_0",
+                file: "material_clear_coat_cs.dxbc",
+                version: 0x0005_0050,
+            }],
             Self::WaterOwnedLab => &[ShaderSpec {
                 id: "water_wetness_cs",
                 source: "water_wetness_cs.hlsl",
@@ -401,6 +413,14 @@ impl Layout {
                 entry: "CSContactDisk",
                 profile: "cs_5_0",
                 file: "contact_disk_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::WeatherAtmosphereOwnedLab => &[ShaderSpec {
+                id: "weather_atmosphere_cs",
+                source: "weather_atmosphere_cs.hlsl",
+                entry: "CSWeatherAtmosphere",
+                profile: "cs_5_0",
+                file: "weather_atmosphere_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::ContactOwnedLab => &[
@@ -1029,6 +1049,18 @@ pub fn verify_weather_light_bundle(dir: &Path) -> Result<WeatherLightPack, PackE
     Ok(WeatherLightPack { color })
 }
 
+/// Separate checked owned atmosphere development program.
+#[derive(Debug)]
+pub struct WeatherAtmosphereOwnedPack {
+    pub color: Box<[u8]>,
+}
+pub fn verify_weather_atmosphere_owned_bundle(
+    dir: &Path,
+) -> Result<WeatherAtmosphereOwnedPack, PackError> {
+    let [color] = read_fixed(dir, Layout::WeatherAtmosphereOwnedLab)?;
+    Ok(WeatherAtmosphereOwnedPack { color })
+}
+
 /// Exact checked owned participating-medium development program.
 #[derive(Debug)]
 pub struct FogOwnedPack {
@@ -1161,6 +1193,18 @@ pub struct MaterialOwnedPack {
 pub fn verify_material_owned_bundle(dir: &Path) -> Result<MaterialOwnedPack, PackError> {
     let [material] = read_fixed(dir, Layout::MaterialOwnedLab)?;
     Ok(MaterialOwnedPack { material })
+}
+
+/// Distinct checked owned clear-coat development program (t8 never inferred).
+#[derive(Debug)]
+pub struct MaterialClearCoatOwnedPack {
+    pub material: Box<[u8]>,
+}
+pub fn verify_material_clear_coat_owned_bundle(
+    dir: &Path,
+) -> Result<MaterialClearCoatOwnedPack, PackError> {
+    let [material] = read_fixed(dir, Layout::MaterialClearCoatOwnedLab)?;
+    Ok(MaterialClearCoatOwnedPack { material })
 }
 
 /// Exact checked owned direct-light cloud shadow development program.

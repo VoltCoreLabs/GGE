@@ -58,6 +58,12 @@ fn main() {
                 report.total_changed,
                 report.total_reused
             );
+            if i.kind == cloud_scene::CaptureKind::LightCycle {
+                println!(
+                    "Verified exact authored light-cycle schema; true original no-dispatch rows march={} resolve={}",
+                    report.queries.no_dispatch[0], report.queries.no_dispatch[1]
+                );
+            }
             println!(
                 "No authenticated execution, physical GPU, FPS, video, game, or visual quality acceptance claim."
             );

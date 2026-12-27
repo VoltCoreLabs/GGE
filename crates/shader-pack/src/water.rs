@@ -112,6 +112,7 @@ pub enum Role {
     BackgroundDepth,
     BackgroundNormal,
     BackgroundColor,
+    DetailFoam,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Proven {
@@ -398,6 +399,154 @@ impl Planner {
         Ok(())
     }
 }
+/// Separate current source proof for world optical normals and explicit foam.
+/// A logical dry-only transition can retain its base proof without a detail SRV.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WaveInputs {
+    pub base: Inputs,
+    pub detail: Option<Proven>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaveWork {
+    base: Work,
+    detail: Proven,
+}
+impl WaveWork {
+    pub const fn frame(self) -> Frame {
+        self.base.frame()
+    }
+    pub const fn water(self) -> f32 {
+        self.base.water()
+    }
+    pub const fn wetness(self) -> f32 {
+        self.base.wetness()
+    }
+    pub const fn sun(self) -> [f32; 3] {
+        self.base.sun()
+    }
+    pub fn constants(self) -> [u8; CONSTANT_BYTES] {
+        self.base.constants()
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "bounded owned planning state without allocation"
+)]
+pub enum WaveAction {
+    Original,
+    Apply(WaveWork),
+}
+/// Dedicated owner timeline. Preserve the existing weather transition
+/// semantics, but require a distinct current ninth view for active native work.
+#[derive(Default)]
+pub struct WavePlanner {
+    base: Planner,
+    pending: Option<WaveWork>,
+    committed: Option<WaveWork>,
+}
+impl WavePlanner {
+    pub const fn committed(&self) -> Option<WaveWork> {
+        self.committed
+    }
+    pub fn plan(
+        &mut self,
+        enabled: bool,
+        f: Frame,
+        inputs: Option<WaveInputs>,
+    ) -> Result<WaveAction, Error> {
+        let action = self.base.plan(enabled, f, inputs.map(|i| i.base));
+        if action == Err(Error::Stale) {
+            return Err(Error::Stale);
+        }
+        self.pending = None;
+        self.committed = None;
+        let Action::Apply(base) = action? else {
+            // No optional allocation or dispatch for OFF/a genuine dry state.
+            return Ok(WaveAction::Original);
+        };
+        let i = inputs.expect("base active requires current input proof");
+        let Some(p) = i.detail else {
+            self.base.pending = None;
+            return Err(Error::MissingInputs);
+        };
+        let g = f.weather.geometry;
+        let error = if p.stamp != g.stamp || p.role != Role::DetailFoam {
+            Some(Error::StaleEvidence)
+        } else if !view_ok(p.view, Format::Float4, g.extent) {
+            Some(Error::InvalidViews)
+        } else if [
+            i.base.original,
+            i.base.surface_depth,
+            i.base.surface_normal,
+            i.base.material,
+            i.base.diffuse,
+            i.base.background_depth,
+            i.base.background_normal,
+            i.base.background_color,
+        ]
+        .iter()
+        .any(|a| a.view.resource == p.view.resource)
+        {
+            Some(Error::Aliased)
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            self.base.pending = None;
+            return Err(error);
+        }
+        let work = WaveWork { base, detail: p };
+        self.pending = Some(work);
+        Ok(WaveAction::Apply(work))
+    }
+    pub fn commit(&mut self, work: WaveWork) -> Result<(), Error> {
+        if self.pending != Some(work) {
+            return Err(Error::Uncommitted);
+        }
+        self.base.commit(work.base)?;
+        self.pending = None;
+        self.committed = Some(work);
+        Ok(())
+    }
+}
+
+/// Authored detail for an explicitly owned horizontal analytic water plane.
+/// This is the gradient of two small traveling height waves, not displaced
+/// geometry, a solver or a known GTA source. The caller supplies real world
+/// plane coordinates and the current clock. Only a separately authored
+/// distance to its actual shore boundary enables a smooth foam coverage band.
+pub fn authored_plane_detail(
+    world_xz: [f32; 2],
+    clock_ns: u64,
+    shore_distance_m: Option<f32>,
+) -> Result<[f32; 4], Error> {
+    if !world_xz.into_iter().all(|v| (-4096. ..=4096.).contains(&v))
+        || shore_distance_m.is_some_and(|v| !(0. ..=4096.).contains(&v))
+    {
+        return Err(Error::InvalidSettings);
+    }
+    let [x, z] = world_xz.map(f64::from);
+    let tau = std::f64::consts::TAU;
+    let phase = tau * (clock_ns % 8_000_000_000) as f64 / 8_000_000_000.;
+    let p = tau * (x / 2.5 + z / 3.5) - phase;
+    let q = tau * (-x / 4. + z / 2.75) - phase * 2.;
+    // h=.010*sin(p)+.006*sin(q) metres. Exact analytic spatial gradient.
+    let dx = tau * (0.010 / 2.5 * p.cos() - 0.006 / 4. * q.cos());
+    let dz = tau * (0.010 / 3.5 * p.cos() + 0.006 / 2.75 * q.cos());
+    let norm = (1. + dx * dx + dz * dz).sqrt();
+    let foam = shore_distance_m.map_or(0., |distance| {
+        let band = (1. - f64::from(distance) / 1.2).clamp(0., 1.);
+        0.65 * band * band * (3. - 2. * band) * (0.75 + 0.25 * p.sin())
+    });
+    Ok([
+        (-dx / norm) as f32,
+        (1. / norm) as f32,
+        (-dz / norm) as f32,
+        nonzero(foam as f32),
+    ])
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pixel {
     pub original: [f32; 4],
@@ -539,6 +688,32 @@ fn trace(
     None
 }
 pub fn evaluate(w: Work, px: [u32; 2], image: &[Pixel]) -> Result<Sample, Error> {
+    evaluate_inner(w, px, image, None)
+}
+/// Independent binary32 ray selection and f64 optical/foam energy reference.
+pub fn evaluate_wave(
+    w: WaveWork,
+    px: [u32; 2],
+    image: &[Pixel],
+    detail: &[[f32; 4]],
+) -> Result<Sample, Error> {
+    if detail.len() != image.len() {
+        return Err(Error::InvalidViews);
+    }
+    evaluate_inner(w.base, px, image, Some(detail))
+}
+fn raw_zero(x: f32) -> bool {
+    x.to_bits() & 0x7fff_ffff == 0
+}
+fn raw_normal_or_zero(x: f32) -> bool {
+    raw_zero(x) || x.to_bits() & 0x7fff_ffff >= 0x0080_0000
+}
+fn evaluate_inner(
+    w: Work,
+    px: [u32; 2],
+    image: &[Pixel],
+    detail: Option<&[[f32; 4]]>,
+) -> Result<Sample, Error> {
     let f = w.frame();
     let g = f.weather.geometry;
     let e = g.extent;
@@ -566,6 +741,12 @@ pub fn evaluate(w: Work, px: [u32; 2], image: &[Pixel]) -> Result<Sample, Error>
     let i = normalize(p);
     let facing = dot(n, i).max(-1.);
     if facing >= -0.05 {
+        return Ok(out);
+    }
+    let detail = detail
+        .map(|d| d[index(px, e)])
+        .filter(|d| !d.iter().copied().all(raw_zero));
+    if detail.is_some() && m[0] != 3. {
         return Ok(out);
     }
     if m[0] == 2. {
@@ -623,13 +804,43 @@ pub fn evaluate(w: Work, px: [u32; 2], image: &[Pixel]) -> Result<Sample, Error>
     {
         return Ok(out);
     }
+    let (optical, facing, foam) = if let Some(d) = detail {
+        let v = vec3(d);
+        let w = d[3];
+        let raw_coverage = w.to_bits();
+        if !unit(v)
+            || !v.into_iter().all(raw_normal_or_zero)
+            || !(raw_zero(w)
+                || (f32::MIN_POSITIVE.to_bits()..=1f32.to_bits()).contains(&raw_coverage))
+            || dot(n, v) < 0.94
+        {
+            return Ok(out);
+        }
+        if !raw_zero(w) {
+            let back = point(px, e, metric_z(src.back_depth, g.projection), g.projection);
+            let separation = -dot(n, std::array::from_fn(|j| back[j] - p[j]));
+            if !(0.02..=0.45).contains(&separation) {
+                return Ok(out);
+            }
+        }
+        let facing = dot(v, i).max(-1.);
+        if facing >= -0.05 {
+            return Ok(out);
+        }
+        (v, facing, f64::from(w))
+    } else {
+        (n, facing, 0.)
+    };
     const ETA: f32 = 1. / 1.333;
-    let reflect = offset(i, n, -2. * facing);
+    let reflect = offset(i, optical, -2. * facing);
     let k = 1. - ETA * ETA * (1. - facing * facing);
     if k <= 0. {
         return Ok(out);
     }
-    let transmit = std::array::from_fn(|j| ETA * i[j] - (ETA * facing + k.sqrt()) * n[j]);
+    let transmit = std::array::from_fn(|j| ETA * i[j] - (ETA * facing + k.sqrt()) * optical[j]);
+    if detail.is_some() && (dot(reflect, n) <= 0.05 || dot(transmit, n) >= -0.05) {
+        return Ok(out);
+    }
     let mut samples = 0;
     let rr = trace(w, offset(p, n, 0.06), reflect, image, &mut samples);
     let tr = trace(w, offset(p, n, -0.06), transmit, image, &mut samples);
@@ -643,6 +854,18 @@ pub fn evaluate(w: Work, px: [u32; 2], image: &[Pixel]) -> Result<Sample, Error>
         let attenuation = (-f64::from(f.settings.absorption[j]) * f64::from(tr.t)).exp();
         let target = f64::from(rr.color[j]) * fresnel
             + f64::from(tr.color[j]) * (1. - fresnel) * attenuation;
+        let target = if foam > 0. {
+            let nl = optical
+                .into_iter()
+                .zip(f.light.to_sun)
+                .map(|(a, b)| f64::from(a) * f64::from(b))
+                .sum::<f64>()
+                .max(0.);
+            let foam_lit = 0.78 / std::f64::consts::PI * nl * f64::from(w.sun[j]);
+            (1. - foam) * target + foam * foam_lit
+        } else {
+            target
+        };
         out.color[j] =
             (base + (target - base) * f64::from(w.water)).clamp(0., f64::from(MAX_COLOR));
     }

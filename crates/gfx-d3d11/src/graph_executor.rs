@@ -71,7 +71,9 @@ pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe};
 mod weather;
 pub use weather::{WEATHER_CONSTANT_BYTES, WeatherConstants, WeatherControlError, WeatherRecipe};
 mod water;
-pub use water::{WATER_CONSTANT_BYTES, WaterConstants, WaterControlError, WaterRecipe};
+pub use water::{
+    WATER_CONSTANT_BYTES, WaterConstants, WaterControlError, WaterDetailFoamRecipe, WaterRecipe,
+};
 mod color_lut;
 pub use color_lut::{ColorLutAtlas, ColorLutError, ColorLutRecipe};
 mod color_grade;
@@ -277,6 +279,8 @@ pub enum PassRecipe<'a> {
     WeatherLight(WeatherRecipe<'a>),
     /// Exact owned water/wetness dual optical rays and known diffuse.
     WaterWetness(WaterRecipe<'a>),
+    /// Distinct current native world detail/foam input, not the old water marker.
+    WaterDetailFoam(WaterDetailFoamRecipe<'a>),
     /// Exact material lighting with private validated native b0 per submission.
     MaterialLighting(MaterialRecipe<'a>),
     /// Exact owned post-tone-map display-linear grade before any transfer.
@@ -338,6 +342,7 @@ impl PassRecipe<'_> {
             | Self::ContactResolve(r)
             | Self::ContactComposite(r) => (r.plan, r.pass),
             Self::WaterWetness(r) => (r.plan, r.pass),
+            Self::WaterDetailFoam(r) => (r.plan, r.pass),
             Self::Fullscreen(r)
             | Self::ExposurePreview(r)
             | Self::HudComposite(r)
@@ -1623,6 +1628,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::FogVolume(_)
                         | PassRecipe::WeatherLight(_)
                         | PassRecipe::WaterWetness(_)
+                        | PassRecipe::WaterDetailFoam(_)
                         | PassRecipe::MaterialLighting(_)
                         | PassRecipe::DisplayColorGrade(_)
                         | PassRecipe::DisplayColorLut(_)
@@ -2030,6 +2036,35 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::WaterDetailFoam(r) => {
+                        // This replaces the original water stage. A current
+                        // plan cannot submit both versions and double relight.
+                        if recipes
+                            .iter()
+                            .filter(|other| {
+                                other.key().0 == plan.id()
+                                    && matches!(
+                                        other,
+                                        PassRecipe::WaterWetness(_)
+                                            | PassRecipe::WaterDetailFoam(_)
+                                    )
+                            })
+                            .count()
+                            != 1
+                        {
+                            return Err(err);
+                        }
+                        let (recipe, groups) = water::check_detail_foam_recipe(
+                            context, &device, epoch, plan, pass, r,
+                        )?;
+                        water_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::MaterialLighting(r) => {
                         let (recipe, groups) = material::check_material_recipe(
                             context, &device, epoch, plan, pass, r,
@@ -2275,6 +2310,8 @@ impl<'a> GraphExecutor<'a> {
                 // Any profiling registration of it fails UnsupportedRecipe
                 // before queries rather than labelling only hist/meter.
                 .filter(|r| !r.is_split_g01())
+                // The detail/foam route is not the old per-effect G09 marker.
+                .filter(|r| !matches!(r, PassRecipe::WaterDetailFoam(_)))
                 // The old closed G02 marker schedule does not include the new filter.
                 .filter(|r| !matches!(r, PassRecipe::AmbientOcclusionSpatial(_)))
                 // The old closed SSR marker schedule does not include this filter.

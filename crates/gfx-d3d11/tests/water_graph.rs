@@ -5,8 +5,9 @@
 use gge_core::{execution_plan::*, frame_graph::*};
 use gge_gfx_d3d11::{
     graph_executor::{
-        ComputeRecipe, GraphError, GraphExecutor, NativeBinding, PassRecipe, Source,
-        WATER_CONSTANT_BYTES, WaterConstants, WaterControlError, WaterRecipe,
+        ComputeRecipe, GraphError, GraphExecutor, NativeBinding, PassRecipe, ProfileError, Source,
+        WATER_CONSTANT_BYTES, WaterConstants, WaterControlError, WaterDetailFoamRecipe,
+        WaterRecipe,
     },
     resources::{
         ArenaError, Configured, NativeView, OwnedResources, ResourceDesc, ResourceSet,
@@ -35,6 +36,7 @@ const OFF: PlanId = PlanId(0);
 const ON: PlanId = PlanId(1);
 const PASS: PassId = PassId(10);
 const HLSL: &[u8] = include_bytes!("../../../shaders/water/water_wetness_cs.hlsl");
+const DETAIL_HLSL: &[u8] = include_bytes!("../../../shaders/water/water_detail_foam_cs.hlsl");
 const NEAR: f32 = 0.5;
 const FAR: f32 = 20.;
 const TAN: [f32; 2] = [0.72, 0.54];
@@ -68,6 +70,9 @@ enum Mutation {
     ExternalOutput,
 }
 fn plan(id: PlanId, mutation: Mutation) -> CheckedExecutionPlan {
+    water_plan(id, mutation, false)
+}
+fn water_plan(id: PlanId, mutation: Mutation, detailed: bool) -> CheckedExecutionPlan {
     let mut resources = [
         Domain::SceneLinearRec709,
         Domain::WaterSurfaceDepth,
@@ -107,13 +112,25 @@ fn plan(id: PlanId, mutation: Mutation) -> CheckedExecutionPlan {
             expected: r.shape,
         })
         .collect::<Vec<_>>();
+    if detailed {
+        let shape = shape(Domain::WaterDetailFoam);
+        resources.push(Resource {
+            id: ResourceId(12),
+            shape,
+            storage: Storage::Input { backing: 23 },
+        });
+        reads.push(Port {
+            id: ResourceId(12),
+            expected: shape,
+        });
+    }
     if matches!(mutation, Mutation::SwapDepthRoles) {
         reads.swap(1, 5);
     }
     if matches!(mutation, Mutation::SwapNormalRoles) {
         reads.swap(2, 6);
     }
-    let mut writes = resources[8..]
+    let mut writes = resources[8..12]
         .iter()
         .map(|r| Port {
             id: r.id,
@@ -199,15 +216,24 @@ fn device() -> (ID3D11Device, ID3D11DeviceContext) {
     (d, c.unwrap())
 }
 fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
+    shader_for(d, false)
+}
+fn shader_for(d: &ID3D11Device, detailed: bool) -> ID3D11ComputeShader {
+    let source = if detailed { DETAIL_HLSL } else { HLSL };
+    let entry = if detailed {
+        s!("CSWaterDetailFoam")
+    } else {
+        s!("CSWaterWetness")
+    };
     let (mut code, mut diagnostic) = (None, None);
     let result = unsafe {
         D3DCompile(
-            HLSL.as_ptr().cast(),
-            HLSL.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("gge-exact-water-wetness.hlsl"),
             None,
             None::<&ID3DInclude>,
-            s!("CSWaterWetness"),
+            entry,
             s!("cs_5_0"),
             D3DCOMPILE_ENABLE_STRICTNESS
                 | D3DCOMPILE_OPTIMIZATION_LEVEL3
@@ -250,7 +276,7 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
     }
     assert_eq!(
         (desc.Version, desc.ConstantBuffers, desc.BoundResources),
-        (0x0005_0050, 1, 13)
+        (0x0005_0050, 1, if detailed { 14 } else { 13 })
     );
     let (mut x, mut y, mut z) = (0, 0, 0);
     assert_eq!(
@@ -258,7 +284,7 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
         64
     );
     assert_eq!([x, y, z], [8, 8, 1]);
-    let reads = [
+    let mut reads = vec![
         "Original",
         "SurfaceDepth",
         "SurfaceNormal",
@@ -268,13 +294,16 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
         "BackgroundNormal",
         "BackgroundColor",
     ];
+    if detailed {
+        reads.push("OwnedDetailFoam");
+    }
     let writes = [
         "WaterColor",
         "ReflectionHit",
         "TransmissionHit",
         "Diagnostic",
     ];
-    let mut seen = [false; 13];
+    let mut seen = vec![false; reads.len() + writes.len() + 1];
     for i in 0..desc.BoundResources {
         let mut b = D3D11_SHADER_INPUT_BIND_DESC::default();
         unsafe {
@@ -287,7 +316,7 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
         let index = match b.Type {
             D3D_SIT_CBUFFER => {
                 assert_eq!((name, b.BindPoint), ("WaterWetness", 0));
-                12
+                reads.len() + writes.len()
             }
             D3D_SIT_TEXTURE => {
                 let j = b.BindPoint as usize;
@@ -301,7 +330,7 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
                 assert_eq!(name, writes[j]);
                 assert_eq!(b.Dimension, D3D_SRV_DIMENSION_TEXTURE2D);
                 assert_eq!(b.ReturnType, D3D_RETURN_TYPE_FLOAT);
-                j + 8
+                j + reads.len()
             }
             other => panic!("unexpected actual G09 shader binding {other:?}"),
         };
@@ -762,15 +791,13 @@ impl Sources {
             submission,
         }
     }
-    fn mapped_water(
+    fn owner_frame(
         &self,
-        planner: &mut gge_shader_pack::water::Planner,
-        preset: &gge_presets::Preset,
         water_strength: f32,
         weather: gge_shader_pack::weather_light::Weather,
         quality: gge_shader_pack::water::Quality,
         cut: bool,
-    ) -> gge_shader_pack::water::Action {
+    ) -> gge_shader_pack::water::Frame {
         use gge_shader_pack::{ao, water, weather_light as wl};
         let n = NonZeroU64::new(self.submission).unwrap();
         let stamp = ao::Stamp {
@@ -801,7 +828,7 @@ impl Sources {
         // effective shader wire is SUN; neither is selected from a preset.
         let solar_ns = 12 * 3600 * wl::SECOND_NS;
         const OWNER_RADIANCE: [f32; 3] = [1.8518518, 1.4705882, 1.0869565];
-        let frame = water::Frame {
+        water::Frame {
             weather: wl::Frame {
                 geometry,
                 solar_ns,
@@ -820,34 +847,48 @@ impl Sources {
                 to_sun: SUN_DIRECTION,
                 radiance: OWNER_RADIANCE,
             },
+        }
+    }
+    fn proofs(&self, frame: gge_shader_pack::water::Frame) -> gge_shader_pack::water::Inputs {
+        use gge_shader_pack::{ao, water};
+        let stamp = frame.weather.geometry.stamp;
+        let proven = |i: usize, role, format| water::Proven {
+            stamp,
+            role,
+            view: ao::View {
+                resource: NonZeroU64::new(identity(&self.inputs[i].texture) as u64).unwrap(),
+                format,
+                extent: EXTENT,
+                samples: 1,
+                mip: 0,
+                slice: 0,
+            },
         };
+        use ao::Format::{DepthR32Float as D, Float4 as F};
+        use water::Role as R;
+        water::Inputs {
+            original: proven(0, R::Original, F),
+            surface_depth: proven(1, R::SurfaceDepth, D),
+            surface_normal: proven(2, R::SurfaceNormal, F),
+            material: proven(3, R::Material, F),
+            diffuse: proven(4, R::Diffuse, F),
+            background_depth: proven(5, R::BackgroundDepth, D),
+            background_normal: proven(6, R::BackgroundNormal, F),
+            background_color: proven(7, R::BackgroundColor, F),
+        }
+    }
+    fn mapped_water(
+        &self,
+        planner: &mut gge_shader_pack::water::Planner,
+        preset: &gge_presets::Preset,
+        water_strength: f32,
+        weather: gge_shader_pack::weather_light::Weather,
+        quality: gge_shader_pack::water::Quality,
+        cut: bool,
+    ) -> gge_shader_pack::water::Action {
+        let frame = self.owner_frame(water_strength, weather, quality, cut);
         let enabled = gge_presets::owned_intent::water_wetness_requested(preset).unwrap();
-        let proofs = enabled.then(|| {
-            let proven = |i: usize, role, format| water::Proven {
-                stamp,
-                role,
-                view: ao::View {
-                    resource: NonZeroU64::new(identity(&self.inputs[i].texture) as u64).unwrap(),
-                    format,
-                    extent: EXTENT,
-                    samples: 1,
-                    mip: 0,
-                    slice: 0,
-                },
-            };
-            use ao::Format::{DepthR32Float as D, Float4 as F};
-            use water::Role as R;
-            water::Inputs {
-                original: proven(0, R::Original, F),
-                surface_depth: proven(1, R::SurfaceDepth, D),
-                surface_normal: proven(2, R::SurfaceNormal, F),
-                material: proven(3, R::Material, F),
-                diffuse: proven(4, R::Diffuse, F),
-                background_depth: proven(5, R::BackgroundDepth, D),
-                background_normal: proven(6, R::BackgroundNormal, F),
-                background_color: proven(7, R::BackgroundColor, F),
-            }
-        });
+        let proofs = enabled.then(|| self.proofs(frame));
         planner.plan(enabled, frame, proofs).unwrap()
     }
     fn input(&self, id: usize) -> NativeBinding<'_> {
@@ -1809,8 +1850,338 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     use std::io::Write;
     writeln!(std::io::stdout().lock(),"PASS owned checked G09 WARP actual D32 surface/background native dual hits/miss/rain/known dry matched analytic rays q16={counts16:?} q32={counts32:?} q64={counts64:?} dry={dry_counts:?} wet_only={wet_counts:?} matched_changed_wet={changed} dispatches=5 physical_GPU_timing=not_measured GTA=unverified").unwrap();
     std::io::stdout().lock().flush().unwrap();
+    // The existing named native fixture also checks the distinct detail
+    // route against this actual original WARP output for inactive texels.
+    drop(graph);
+    run_water_detail(&out32);
 }
 
+fn run_water_detail(old: &[Vec<[f32; 4]>; 4]) {
+    use gge_shader_pack::{ao, water, weather_light::Weather};
+    let (d, c) = device();
+    let mut arena = unsafe { OwnedResources::new(&d, NonZeroU64::new(65536).unwrap()).unwrap() };
+    let Configured::Allocated(set) = arena.configure(&[desc(); 4]).unwrap() else {
+        panic!()
+    };
+    let ep = epoch(set.generation());
+    let shader = shader_for(&d, true);
+    let control = unsafe { WaterConstants::new(&c, ep, EXTENT).unwrap() };
+    let recipe = PassRecipe::WaterDetailFoam(WaterDetailFoamRecipe {
+        plan: ON,
+        pass: PASS,
+        shader: &shader,
+        constants: &control,
+    });
+    assert!(matches!(
+        unsafe { GraphExecutor::attach_mixed(&c, ep, plans(), &[recipe]) },
+        Err(GraphError::InvalidRecipe(ON, PASS))
+    ));
+    let mut graph = unsafe {
+        GraphExecutor::attach_mixed(
+            &c,
+            ep,
+            vec![
+                water_plan(OFF, Mutation::None, true),
+                water_plan(ON, Mutation::None, true),
+            ],
+            &[recipe],
+        )
+    }
+    .unwrap();
+    assert!(matches!(
+        unsafe { graph.create_profiler(&[ON], 2) },
+        Err(ProfileError::UnsupportedRecipe(ON, PASS))
+    ));
+    let src = Sources::new(&d, ep, 2);
+    src.verify(&d, &c);
+    let frame = src.owner_frame(1., Weather::Rain, water::Quality::Balanced, false);
+    let clock = frame.weather.geometry.clock_ns;
+    // The test owns a real front depth plane with an explicit far edge z=5.5.
+    // The native opaque wall at z=6 gives a real local clearance. Author a
+    // tangent gradient and foam band only at that boundary, never from RGB.
+    let detail = heap_fixed(src.values.iter().enumerate().map(|(i, p)| {
+        if i == 12 {
+            return [0., 1., 0., 0.4];
+        } // explicit invalid wet-land mask
+        if p.kind != Kind::Water || i.is_multiple_of(4) {
+            return [-0., 0., 0., -0.];
+        }
+        if i == (15 * W + 3) as usize {
+            return [0., -1., 0., 0.4];
+        } // inverted normal
+        if i == (15 * W + 7) as usize {
+            return [0., 1., 0., -f32::from_bits(1)];
+        }
+        if i == (16 * W + 5) as usize {
+            return [0., 1., 0., 0.5];
+        } // excessive local clearance
+        let z = metric(p.surface_depth);
+        let [rx, ry] = ray_xy(i);
+        let gap = -ry * (metric(p.background_depth) - z);
+        let shore = (0.02..=0.45)
+            .contains(&gap)
+            .then(|| (5.5 - z).max(0.) as f32);
+        water::authored_plane_detail([(rx * z) as f32, z as f32], clock, shore).unwrap()
+    }));
+    let native_detail = color(&d, &detail, 0);
+    let detail_pixels = read_color(&d, &c, &native_detail.texture);
+    exact(&detail_pixels, &detail[..]);
+    let proof = water::Proven {
+        stamp: frame.weather.geometry.stamp,
+        role: water::Role::DetailFoam,
+        view: ao::View {
+            resource: NonZeroU64::new(identity(&native_detail.texture) as u64).unwrap(),
+            format: ao::Format::Float4,
+            extent: EXTENT,
+            samples: 1,
+            mip: 0,
+            slice: 0,
+        },
+    };
+    let inputs = water::WaveInputs {
+        base: src.proofs(frame),
+        detail: Some(proof),
+    };
+    let mut invalid = water::WavePlanner::default();
+    let mut alias_proof = proof;
+    alias_proof.view.resource = inputs.base.surface_normal.view.resource;
+    assert_eq!(
+        invalid.plan(
+            true,
+            frame,
+            Some(water::WaveInputs {
+                detail: Some(alias_proof),
+                ..inputs
+            })
+        ),
+        Err(water::Error::Aliased)
+    );
+    // Logical dry transition still needs no optional t8 or GPU receipt.
+    let dry = src.owner_frame(0., Weather::Clear, water::Quality::Balanced, false);
+    let mut dry_planner = water::WavePlanner::default();
+    assert_eq!(
+        dry_planner.plan(
+            true,
+            dry,
+            Some(water::WaveInputs {
+                base: src.proofs(dry),
+                detail: None
+            })
+        ),
+        Ok(water::WaveAction::Original)
+    );
+    assert!(dry_planner.committed().is_none());
+    let mut planner = water::WavePlanner::default();
+    let water::WaveAction::Apply(work) = planner.plan(true, frame, Some(inputs)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        planner.plan(true, frame, Some(inputs)),
+        Err(water::Error::Stale)
+    );
+    assert_eq!(work.constants(), controls(1., 0.75, 32));
+    let binding = NativeBinding {
+        id: ResourceId(12),
+        declared_backing: Some(23),
+        source: Source::Input {
+            texture: &native_detail.texture,
+            srv: &native_detail.srv,
+            producer_epoch: ep,
+            producer_submission: 2,
+        },
+    };
+    let mut rows = src.bindings(&arena, set);
+    rows.push(binding);
+    assert!(matches!(
+        unsafe { graph.execute_frame(ON, ep, 2, Some(&arena), &rows) },
+        Err(GraphError::InvalidWaterControls(ON, PASS))
+    ));
+    unsafe { control.update(&c, ep, 2, &work.constants()) }.unwrap();
+    let mut alias = rows.clone();
+    alias[12].source = alias[2].source;
+    assert!(matches!(
+        unsafe { graph.execute_frame(ON, ep, 2, Some(&arena), &alias) },
+        Err(GraphError::Logical(ExecutionError::Aliased(..)))
+    ));
+    let mut stale = rows.clone();
+    stale[12].source = Source::Input {
+        texture: &native_detail.texture,
+        srv: &native_detail.srv,
+        producer_epoch: ep,
+        producer_submission: 1,
+    };
+    assert!(matches!(
+        unsafe { graph.execute_frame(ON, ep, 2, Some(&arena), &stale) },
+        Err(GraphError::ForeignEpoch(ResourceId(12)))
+    ));
+    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (0, 0));
+    let state = sentinel(&d, &c, &shader);
+    unsafe {
+        c.CSSetShaderResources(8, Some(&[Some(src.inputs[0].srv.clone())]));
+    }
+    let slot = || {
+        let mut s = [None];
+        unsafe {
+            c.CSGetShaderResources(8, Some(&mut s));
+        }
+        s[0].as_ref().map(identity)
+    };
+    let before = slot();
+    let receipt = unsafe { graph.execute_frame(ON, ep, 2, Some(&arena), &rows) }.unwrap();
+    assert_eq!(
+        identity(receipt.exports().next().unwrap().texture()),
+        identity(outputs(&arena, set)[0].0)
+    );
+    let active = observed(&d, &c, &arena, set);
+    planner.commit(work).unwrap();
+    // Source readback was matched raw before submission. The portable oracle
+    // independently chooses the actual D32 ray samples and f64 optical energy.
+    let pixels = src
+        .values
+        .iter()
+        .map(|p| water::Pixel {
+            original: p.original,
+            depth: p.surface_depth,
+            normal: p.surface_normal,
+            material: p.material,
+            diffuse: p.diffuse,
+            back_depth: p.background_depth,
+            back_normal: p.background_normal,
+            back_color: p.background_color,
+        })
+        .collect::<Vec<_>>();
+    let mut positive_wave = 0;
+    let mut positive_foam = 0;
+    let mut refused = 0;
+    let mut changed_wave = 0;
+    let mut inactive = 0;
+    for (i, p) in pixels.iter().enumerate() {
+        let mask = detail_pixels[i];
+        if mask.into_iter().all(|v| v.to_bits() & 0x7fff_ffff == 0) {
+            for j in 0..4 {
+                assert_eq!(
+                    active[j][i].map(f32::to_bits),
+                    old[j][i].map(f32::to_bits),
+                    "raw zero mask matches actual original water path at {i}"
+                );
+            }
+            inactive += 1;
+            continue;
+        }
+        let expected =
+            water::evaluate_wave(work, [i as u32 % W, i as u32 / W], &pixels, &detail_pixels)
+                .unwrap();
+        assert_eq!(active[0][i][3].to_bits(), p.original[3].to_bits());
+        if expected.diagnostic[3] == 0. {
+            assert_eq!(
+                active[0][i].map(f32::to_bits),
+                p.original.map(f32::to_bits),
+                "refused detail {i}"
+            );
+            for lane in &active[1..] {
+                assert_eq!(lane[i], [0.; 4]);
+            }
+            refused += 1;
+            continue;
+        }
+        assert_eq!(expected.diagnostic[0], 3.);
+        assert_eq!(active[3][i][0], 3.);
+        assert_eq!(active[3][i][3], 1.);
+        assert_eq!(active[3][i][2] as f64, expected.diagnostic[2]);
+        for (pair, wanted) in [
+            (active[1][i], expected.reflection),
+            (active[2][i], expected.transmission),
+        ] {
+            assert_eq!(pair[0] as f64, wanted[0]);
+            assert_eq!(pair[1] as f64, wanted[1]);
+            close(pair[2], wanted[2], 0.00015);
+            close(pair[3], wanted[3], 0.0002);
+        }
+        close(active[3][i][1], expected.diagnostic[1], 0.00005);
+        for (a, b) in active[0][i].into_iter().zip(expected.color) {
+            close(a, b, 0.0004);
+        }
+        if mask[3] > 0. {
+            // Actual qualified foam must differ from the unfoamed response
+            // under the same known native hit receipts and actual direct sun.
+            let r = active[1][i];
+            let t = active[2][i];
+            let hit_texel = |v: [f32; 4]| (v[1] as usize * W as usize) + v[0] as usize;
+            let f64_fresnel = f64::from(active[3][i][1]);
+            let unfoamed: [f64; 3] = std::array::from_fn(|k| {
+                f64::from(pixels[hit_texel(r)].back_color[k]) * f64_fresnel
+                    + f64::from(pixels[hit_texel(t)].back_color[k])
+                        * (1. - f64_fresnel)
+                        * (-f64::from(ABSORPTION[k]) * f64::from(t[3])).exp()
+            });
+            if (0..3).any(|k| (f64::from(active[0][i][k]) - unfoamed[k]).abs() > 0.001) {
+                positive_foam += 1;
+            }
+        } else if active[1][i] != old[1][i]
+            || active[2][i] != old[2][i]
+            || active[3][i][1] != old[3][i][1]
+        {
+            changed_wave += 1;
+        }
+        positive_wave += 1;
+    }
+    assert!(
+        positive_wave > 0 && positive_foam > 0 && changed_wave > 0 && inactive > 0 && refused >= 4
+    );
+    for i in [
+        12,
+        (15 * W + 3) as usize,
+        (15 * W + 7) as usize,
+        (16 * W + 5) as usize,
+    ] {
+        assert_eq!(active[3][i], [0.; 4]);
+    }
+    assert_eq!(snapshot(&c), state);
+    assert_eq!(slot(), before);
+    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (1, 0));
+    exact(&read_color(&d, &c, &native_detail.texture), &detail[..]);
+    src.verify(&d, &c);
+    // Fresh original-only owner submission; unlike the registered active
+    // graph, this requires no new optional source texture or control upload.
+    let mut off_frame = frame;
+    let next = NonZeroU64::new(3).unwrap();
+    off_frame.weather.geometry.stamp.frame = next;
+    off_frame.weather.geometry.stamp.submission = next;
+    off_frame.weather.geometry.clock_ns += 20_000_000;
+    assert_eq!(
+        planner.plan(false, off_frame, None),
+        Ok(water::WaveAction::Original)
+    );
+    let off_original = color(&d, &channel(&chart(), |p| p.original), 0);
+    let off = [NativeBinding {
+        id: ResourceId(0),
+        declared_backing: Some(11),
+        source: Source::Input {
+            texture: &off_original.texture,
+            srv: &off_original.srv,
+            producer_epoch: ep,
+            producer_submission: 3,
+        },
+    }];
+    let receipt = unsafe { graph.execute_frame(OFF, ep, 3, None, &off) }.unwrap();
+    assert!(receipt.logical().bypass());
+    assert_eq!(
+        identity(receipt.exports().next().unwrap().texture()),
+        identity(&off_original.texture)
+    );
+    exact(
+        &read_color(&d, &c, &off_original.texture),
+        &channel(&chart(), |p| p.original)[..],
+    );
+    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (1, 0));
+    assert!(planner.committed().is_none());
+    assert_eq!(observed(&d, &c, &arena, set), active);
+    assert_eq!(snapshot(&c), state);
+    assert_eq!(slot(), before);
+    use std::io::Write;
+    writeln!(std::io::stdout().lock(), "PASS owned G09 detail-foam WARP actual_wave={positive_wave} foam_changed={positive_foam} wave_only_changed={changed_wave} raw_zero={inactive} refused={refused} dispatches=1 off_dispatch=0 old_profile=refused physical_GPU_timing=not_measured GTA=unverified").unwrap();
+    std::io::stdout().lock().flush().unwrap();
+}
 /// Exact native G09 lane only, not a frame/FPS estimate. Successful rendering
 /// and an independent actual consumer copy are required before attributing
 /// a raw calibrated interval to the checked graph submission.

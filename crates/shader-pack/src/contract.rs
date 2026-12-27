@@ -1056,6 +1056,93 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::WaterDetailFoamOwnedLab => {
+            let program = "water_detail_foam_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-water-detail-foam-lab",
+                vec![
+                    resource("owned_original_linear", f, 0),
+                    resource("actual_owned_surface_depth", d, 1),
+                    resource("explicit_owned_surface_normal", f, 2),
+                    resource("explicit_dry_wettable_water_material", f, 3),
+                    resource("known_diffuse_component", f, 4),
+                    resource("native_visible_background_depth", d, 5),
+                    resource("native_visible_background_normal", f, 6),
+                    resource("native_visible_background_radiance", f, 7),
+                    resource(
+                        "explicit_owned_water_world_detail_normal_foam_coverage",
+                        f,
+                        8,
+                    ),
+                    field("metric_projection", "FLOAT4", 0),
+                    field("trace_thickness_water_wetness", "FLOAT4", 16),
+                    field("absorption_rgb_reserved", "FLOAT4", 32),
+                    field("unit_sun_reserved", "FLOAT4", 48),
+                    field("sun_radiance_reserved", "FLOAT4", 64),
+                    field("extent_steps_refinement", "UINT4", 80),
+                ],
+                vec![
+                    uav("owned_water_wetness_linear_original_alpha", 0),
+                    uav("actual_reflection_hit_xy_depth_path", 1),
+                    uav("actual_transmission_hit_xy_depth_path", 2),
+                    uav("lane_fresnel_or_wetness_actual_samples_valid", 3),
+                ],
+                vec![
+                    "explicit_owned_water_surface_wettable_dry_material",
+                    "two_bounded_visible_screen_space_rays_snell_schlick_absorption",
+                    "same_facing_unit_detail_normal_geometric_offsets_opposite_ray_hemispheres",
+                    "explicit_owner_foam_coverage_native_local_clearance_guard_known_sun_lambert_partition",
+                    "raw_zero_detail_original_water_wetness_brdf_no_wave_displacement",
+                    "no_offscreen_inferred_sky_or_unqualified_background",
+                    "known_diffuse_and_directional_sun_only_wetness",
+                    "continuous_owned_weather_wetness_zero_parameter_anchor",
+                    "16_32_64_coarse_steps_plus_five_refinement_per_ray",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "compute_b0_96_bytes",
+                    "dry_or_unknown_or_unqualified_hit_exact_original",
+                    "no_game_water_mask_weather_or_physical_timing_claim",
+                ],
+                "compute_no_viewport",
+                "native_depth_clear_is_not_known_background",
+                0,
+                0,
+            )
+        }
         Layout::FogOwnedLab => {
             let program = "fog_volume_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -2340,6 +2427,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::WeatherLightLab
                     | Layout::FogOwnedLab
                     | Layout::WaterOwnedLab
+                    | Layout::WaterDetailFoamOwnedLab
                     | Layout::MaterialOwnedLab
                     | Layout::CloudShadowLab
                     | Layout::ColorGradeOwnedLab

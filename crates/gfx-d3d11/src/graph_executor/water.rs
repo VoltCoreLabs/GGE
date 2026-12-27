@@ -217,6 +217,37 @@ pub struct WaterRecipe<'a> {
     pub constants: &'a WaterConstants,
 }
 
+/// Distinct current owner wave/detail and foam source, not the old G09 marker.
+#[derive(Clone, Copy)]
+pub struct WaterDetailFoamRecipe<'a> {
+    pub plan: PlanId,
+    pub pass: PassId,
+    pub shader: &'a ID3D11ComputeShader,
+    pub constants: &'a WaterConstants,
+}
+pub(super) fn check_detail_foam_recipe<'a>(
+    context: &ID3D11DeviceContext,
+    device: &ID3D11Device,
+    epoch: GraphEpoch,
+    plan: &CheckedExecutionPlan,
+    pass: &PlannedPass,
+    r: WaterDetailFoamRecipe<'a>,
+) -> Result<(ComputeRecipe<'a>, [u32; 3]), GraphError> {
+    check_recipe(
+        context,
+        device,
+        epoch,
+        plan,
+        pass,
+        WaterRecipe {
+            plan: r.plan,
+            pass: r.pass,
+            shader: r.shader,
+            constants: r.constants,
+        },
+        true,
+    )
+}
 pub(super) fn check_water_recipe<'a>(
     context: &ID3D11DeviceContext,
     device: &ID3D11Device,
@@ -225,7 +256,21 @@ pub(super) fn check_water_recipe<'a>(
     pass: &PlannedPass,
     r: WaterRecipe<'a>,
 ) -> Result<(ComputeRecipe<'a>, [u32; 3]), GraphError> {
+    check_recipe(context, device, epoch, plan, pass, r, false)
+}
+fn check_recipe<'a>(
+    context: &ID3D11DeviceContext,
+    device: &ID3D11Device,
+    epoch: GraphEpoch,
+    plan: &CheckedExecutionPlan,
+    pass: &PlannedPass,
+    r: WaterRecipe<'a>,
+    detail: bool,
+) -> Result<(ComputeRecipe<'a>, [u32; 3]), GraphError> {
     let error = GraphError::InvalidRecipe(plan.id(), pass.id());
+    let Some((reads, writes)) = pass.ports().split_at_checked(if detail { 9 } else { 8 }) else {
+        return Err(error);
+    };
     let [
         original,
         surface_depth,
@@ -235,12 +280,12 @@ pub(super) fn check_water_recipe<'a>(
         background_depth,
         background_normal,
         background_color,
-        out,
-        reflection,
-        transmission,
-        diagnostic,
-    ] = pass.ports()
+        ..,
+    ] = reads
     else {
+        return Err(error);
+    };
+    let [out, reflection, transmission, diagnostic] = writes else {
         return Err(error);
     };
     let extent = [original.shape.width, original.shape.height];
@@ -327,7 +372,15 @@ pub(super) fn check_water_recipe<'a>(
             Format::Rgba32Float,
         ),
     ];
-    for (p, role, domain, format) in roles {
+    let detail = reads.get(8).map(|p| {
+        (
+            p,
+            PortRole::Read,
+            Domain::WaterDetailFoam,
+            Format::Rgba32Float,
+        )
+    });
+    for (p, role, domain, format) in roles.into_iter().chain(detail) {
         let storage = plan
             .resources()
             .iter()

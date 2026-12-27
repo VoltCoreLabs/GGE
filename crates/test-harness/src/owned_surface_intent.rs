@@ -32,6 +32,24 @@ pub fn water_wetness(
     planner.plan(enabled, frame, inputs).map_err(Refusal::Owner)
 }
 
+/// Distinct explicit owned wave/detail and foam source. The preset cannot
+/// mint its mask, normal, shoreline, native geometry or weather authority.
+pub fn water_detail_foam(
+    planner: &mut water::WavePlanner,
+    preset: &Preset,
+    frame: water::Frame,
+    inputs: Option<water::WaveInputs>,
+) -> Result<water::WaveAction, Refusal<water::Error>> {
+    let enabled = match owned_intent::water_wetness_requested(preset) {
+        Ok(enabled) => enabled,
+        Err(_) => {
+            planner.plan(false, frame, None).map_err(Refusal::Owner)?;
+            return Err(Refusal::NotV2);
+        }
+    };
+    planner.plan(enabled, frame, inputs).map_err(Refusal::Owner)
+}
+
 /// The owner supplies actual geometry, direct/ambient source and explicitly
 /// classified material/skin input views. No missing classification is
 /// invented. Only commit Apply after actual checked native completion.

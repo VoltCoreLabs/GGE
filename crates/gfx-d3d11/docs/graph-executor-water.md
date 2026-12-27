@@ -61,3 +61,16 @@ and active OFF identity, retained scratch unchanged, expired arena ticket.
 Readback is evidence outside dispatch, not GPU completion by CPU receipt.
 Native execution remains pending Windows CI, no physical hardware or game
 performance claim.
+
+## Explicit detail/foam v2
+
+The separate WaterDetailFoam recipe has the same private exact current 96B
+upload and original eight source/four output roles, plus a ninth current owned
+Rgba32Float input `WaterDetailFoam` (world optical normal and foam coverage).
+It cannot coexist with an original WaterWetness recipe in one execution plan,
+and the existing G09 profile schedule refuses this unregistered variant rather
+than retagging it. Generic compute/fullscreen cannot access the input-only
+detail role. OFF still exports only the actual original and performs no
+optional work. The native graph fixture additionally verifies the real t8
+binding/alias/stale refusal, raw-zero parity with the previous native shader,
+actual qualified wave and foam responses and exact neutral invalid fallback.

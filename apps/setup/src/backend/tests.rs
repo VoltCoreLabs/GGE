@@ -614,6 +614,23 @@ fn interruption_child() {
         nonce,
     )
     .unwrap();
+    if matches!(
+        phase.as_str(),
+        "resume-manager-published" | "resume-manager-backup-removed"
+    ) {
+        roots.cut.set(Some(if phase == "resume-manager-published" {
+            "resume-manager-published"
+        } else {
+            "resume-manager-backup-removed"
+        }));
+        let session = Session::fixture(
+            Bundle::fixture("0.2.0", b"fixture Manager version two"),
+            SelfSource::fixture(temp.join("Setup newer fixture.exe")).unwrap(),
+        );
+        let review = session.review_backup_resume_with(&roots).unwrap();
+        let _ = session.resume_backup_update_with(&roots, review);
+        panic!("expected actual child process exit during resumed Update");
+    }
     let (session, action) = match phase.as_str() {
         "intent" => {
             roots.cut.set(Some("intent"));
@@ -740,7 +757,105 @@ fn actual_process_interruption_after_native_old_payload_move_preserves_backup_an
         old_link
     );
     assert!(f.roots.registration.observe().unwrap().as_ref() == Some(&old_key));
+    // The read-only review binds the original sealed stage files and old
+    // ownership. A foreign object still refuses without touching anything.
+    assert!(f.session.review_backup_resume_with(&f.roots).is_err());
+    let root = f.roots.local.dir.open_dir(INSTALL_ROOT).unwrap().unwrap();
+    let control_dir = root.open_dir(CONTROL).unwrap().unwrap();
+    let manager = root.open_dir(MANAGER).unwrap().unwrap();
+    let maintenance = root.open_dir(MAINTENANCE).unwrap().unwrap();
+    let new_manager = control_dir
+        .observe("m0002.stage", MAX_EXE_BYTES)
+        .unwrap()
+        .unwrap();
+    let new_setup = control_dir
+        .observe("s0002.stage", MAX_EXE_BYTES)
+        .unwrap()
+        .unwrap();
+    let old_names = control_dir.names().unwrap();
+    let wrong_kind = newer.review_backup_resume_with(&f.roots).unwrap();
+    assert!(newer.finalize_update_with(&f.roots, wrong_kind).is_err());
+    let refused = newer.review_backup_resume_with(&f.roots).unwrap();
+    assert_eq!(refused.kind(), RecoveryKind::ManagerBackupCut);
+    assert_eq!(refused.revision(), 2);
+    assert_eq!(refused.old_version(), "0.1.0");
+    assert_eq!(refused.new_version(), "0.2.0");
+    assert_eq!(control_dir.names().unwrap(), old_names);
+    let foreign = control.join("foreign-resume.bin");
+    fs::write(&foreign, b"fixture foreign").unwrap();
+    assert!(newer.resume_backup_update_with(&f.roots, refused).is_err());
+    assert_eq!(fs::read(&foreign).unwrap(), b"fixture foreign");
+    assert!(!installed.install_path.exists());
+    assert!(!control.join("r0002.json").exists());
+    fs::remove_file(&foreign).unwrap();
+    let stale = newer.review_backup_resume_with(&f.roots).unwrap();
+    let reviewed = newer.review_backup_resume_with(&f.roots).unwrap();
+    let status = newer.resume_backup_update_with(&f.roots, reviewed).unwrap();
+    assert_eq!(status.revision, Some(2));
+    assert_eq!(status.installed_version.as_deref(), Some("0.2.0"));
+    assert!(status.can_launch);
+    assert!(newer.resume_backup_update_with(&f.roots, stale).is_err());
+    let mut expected = old_names;
+    for name in ["m0002.old", "m0002.stage", "s0002.stage"] {
+        assert!(expected.remove(name));
+    }
+    expected.insert(receipt_name(2));
+    assert_eq!(control_dir.names().unwrap(), expected);
+    assert_eq!(
+        manager.observe(MANAGER_EXE, MAX_EXE_BYTES).unwrap(),
+        Some(new_manager)
+    );
+    assert_eq!(
+        maintenance.observe(SETUP_EXE, MAX_EXE_BYTES).unwrap(),
+        Some(new_setup)
+    );
+    assert_eq!(
+        fs::read(f.roots.programs.dir.path().join(SHORTCUT)).unwrap(),
+        old_link
+    );
+    assert_eq!(newer.inspect_with(&f.roots).unwrap().token, status.token);
     f.preserve();
+
+    // A second interruption at either mixed cut must not masquerade as
+    // the original backup cut or as fully applied receipt-only finalization.
+    for phase in ["resume-manager-published", "resume-manager-backup-removed"] {
+        let partial = Fixture::new();
+        let installed = partial.install();
+        let newer = partial.newer();
+        cut_process(&partial, "old-manager-backed-up");
+        cut_process(&partial, phase);
+        let control = partial
+            .roots
+            .local
+            .dir
+            .open_dir(INSTALL_ROOT)
+            .unwrap()
+            .unwrap()
+            .open_dir(CONTROL)
+            .unwrap()
+            .unwrap();
+        let before = control.names().unwrap();
+        assert!(!before.contains(&receipt_name(2)));
+        assert_eq!(
+            fs::read(&installed.install_path).unwrap(),
+            b"fixture Manager version two"
+        );
+        if phase == "resume-manager-published" {
+            assert!(before.contains("m0002.old"));
+            assert!(before.contains("s0002.stage"));
+        } else {
+            assert!(!before.contains("m0002.old"));
+            assert!(before.contains("s0002.old"));
+        }
+        assert!(newer.review_backup_resume_with(&partial.roots).is_err());
+        assert!(newer.review_finalization_with(&partial.roots).is_err());
+        assert!(matches!(
+            newer.inspect_with(&partial.roots),
+            Err(Error::Incomplete)
+        ));
+        assert_eq!(control.names().unwrap(), before);
+        partial.preserve();
+    }
 
     // A real process exit one step later leaves all new artifacts and the
     // exact journal applied, with only the final receipt missing.
@@ -789,6 +904,12 @@ fn actual_process_interruption_after_native_old_payload_move_preserves_backup_an
     assert_eq!(
         fs::read(&installed.install_path).unwrap(),
         b"fixture Manager version two"
+    );
+    let wrong_kind = newer.review_finalization_with(&ready.roots).unwrap();
+    assert!(
+        newer
+            .resume_backup_update_with(&ready.roots, wrong_kind)
+            .is_err()
     );
     let refused = newer.review_finalization_with(&ready.roots).unwrap();
     assert_eq!(refused.revision(), 2);

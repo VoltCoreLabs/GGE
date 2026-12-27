@@ -547,6 +547,60 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
     assert_eq!(restored.current_json, restarted.current_json);
     assert_eq!(restored.original_json, restarted.original_json);
     assert_eq!(restored.profiles.len(), safety.profiles.len());
+
+    // The safe profile is now an inactive custom. Review its actual native
+    // owner/current record, never the active dirty draft, and consume once.
+    let target = active(&safety);
+    let name = "GGE Local Safe Mode";
+    let mut manager = ManagerState::default();
+    let local = manager.begin_local().unwrap();
+    manager.finish_local(local, Ok(restored.clone()), false);
+    manager.local_draft.text = "retained unsaved draft".into();
+    manager.local_draft.dirty = true;
+    let draft_origin = manager.local_draft.origin.clone();
+    assert!(
+        manager
+            .removal_binding(&active(&restored), [1; 5])
+            .is_none()
+    );
+    assert!(manager.removal_binding("builtin:natural", [1; 5]).is_none());
+    let bound = manager.removal_binding(&target, [1; 5]).unwrap();
+    let changed = manager.removal_binding(&target, [1, 1, 2, 1, 1]).unwrap();
+    let review = || preview_removal_local(p, &restored, &target, name);
+    let mut panel = crate::profile_removal::Panel::default();
+    let old = panel.begin(bound.clone()).unwrap();
+    panel.finish(old, Some(&changed), review());
+    assert!(panel.confirm(Some(&bound)).is_none());
+    let fresh = panel.begin(bound.clone()).unwrap();
+    panel.finish(fresh, Some(&bound), review());
+    let old_binding = panel.binding();
+    assert!(panel.cancel(Some(&bound)));
+    assert!(panel.confirm(Some(&bound)).is_none());
+    let retry = panel.begin(bound.clone()).unwrap();
+    panel.finish(retry, Some(&bound), review());
+    assert_ne!(panel.binding(), old_binding);
+    assert!(panel.retire_if_stale(Some(&changed)));
+    assert!(panel.confirm(Some(&bound)).is_none());
+    assert_eq!(open_local(p).unwrap().revision, restored.revision);
+    let current = panel.begin(bound.clone()).unwrap();
+    panel.finish(current, Some(&bound), review());
+    let admitted = panel.confirm(Some(&bound)).unwrap();
+    assert!(panel.confirm(Some(&bound)).is_none());
+    let removed = confirm_removal_local(p, &restored, admitted).unwrap();
+    assert_eq!(removed.revision, restored.revision + 1);
+    assert_eq!(removed.active_profile, restored.active_profile);
+    assert_eq!(removed.current_json, restored.current_json);
+    assert_eq!(removed.original_json, restored.original_json);
+    assert_eq!(removed.profiles.len(), restored.profiles.len() - 1);
+    assert!(!removed.profiles.iter().any(|row| row.id == target));
+    let local = manager.begin_local().unwrap();
+    manager.finish_local(local, Ok(removed.clone()), false);
+    assert!(manager.local_draft.dirty);
+    assert_eq!(manager.local_draft.text, "retained unsaved draft");
+    assert_eq!(manager.local_draft.origin, draft_origin);
+    assert!(!manager.can_save_local());
+    assert!(matches!(review(), Err(LocalError::Conflict)));
+    assert_eq!(open_local(p).unwrap().revision, removed.revision);
 }
 
 #[test]
@@ -643,6 +697,7 @@ fn native_edit_command_accepts_only_closed_objects() {
         r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"extra":false,"operation":{"op":"select","profile":"builtin:natural"}}"#,
         r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"select","profile":"builtin:natural","profile":"builtin:performance"}}"#,
         r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"select","profile":"builtin:natural","extra":false}}"#,
+        r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"remove_inactive_custom","profile":"builtin:natural","name":"Natural"}}"#,
         r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"unknown"}}"#,
         r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"create_safety_profile_and_select"}}"#,
     ] {

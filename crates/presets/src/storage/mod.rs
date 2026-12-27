@@ -4,7 +4,7 @@
 mod anchor;
 mod managed;
 
-use super::catalog::{Catalog, MAX_CATALOG_BYTES};
+use super::catalog::{Catalog, MAX_CATALOG_BYTES, ProfileId};
 use super::{MAX_DOCUMENT_BYTES, Preset};
 use anchor::{Dir, DirectoryIdentity};
 pub use managed::MANAGER_APP_ID;
@@ -110,6 +110,24 @@ pub struct HistoricalRestoreReceipt {
 impl std::fmt::Debug for HistoricalRestoreReceipt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HistoricalRestoreReceipt")
+            .finish_non_exhaustive()
+    }
+}
+
+/// One-use, read-only native proof of the exact current catalogue and one
+/// explicitly reviewed inactive custom. No externally constructible or
+/// serializable authority; dropping it releases the retained directory pin.
+pub struct InactiveRemovalReceipt {
+    expected: Version,
+    directory: Arc<Dir>,
+    directory_identity: DirectoryIdentity,
+    current: Vec<u8>,
+    profile: ProfileId,
+    name: String,
+}
+impl std::fmt::Debug for InactiveRemovalReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InactiveRemovalReceipt")
             .finish_non_exhaustive()
     }
 }
@@ -360,15 +378,15 @@ impl Store {
             },
         ))
     }
+    fn check_owner_record(&self) -> Result<(), Error> {
+        let mut file = self.directory.read(ID).map_err(|_| Error::WrongStore)?;
+        if bounded_at(&mut file, MAX_DOCUMENT_BYTES + 128)? != marker(self.id).as_bytes() {
+            return Err(Error::WrongStore);
+        }
+        Ok(())
+    }
     fn read_revision(&self, expected: Version, seq: u16) -> Result<(Payload, Payload), Error> {
-        let check_owner = || {
-            let mut file = self.directory.read(ID).map_err(|_| Error::WrongStore)?;
-            if bounded_at(&mut file, MAX_DOCUMENT_BYTES + 128)? != marker(self.id).as_bytes() {
-                return Err(Error::WrongStore);
-            }
-            Ok(())
-        };
-        check_owner()?;
+        self.check_owner_record()?;
         let before = self.checked_snapshot(expected)?;
         if seq == 0 || seq >= expected.seq {
             return Err(Error::InvalidRevision);
@@ -378,7 +396,7 @@ impl Store {
         let after = self.checked_snapshot(expected)?;
         let current_after = self.payload(expected.seq)?.ok_or(Error::Corrupt)?;
         let chosen_after = self.payload(seq)?.ok_or(Error::Corrupt)?;
-        check_owner()?;
+        self.check_owner_record()?;
         if before.state != current_before.state
             || before.state != after.state
             || after.state != current_after.state
@@ -416,6 +434,101 @@ impl Store {
         }
         self.append(receipt.expected, raw, |_| {})
     }
+    fn read_current_exact(&self, expected: Version) -> Result<Payload, Error> {
+        self.check_owner_record()?;
+        let before = self.checked_snapshot(expected)?;
+        if expected.seq == 0 {
+            return Err(Error::WrongRecord);
+        }
+        let current_before = self.payload(expected.seq)?.ok_or(Error::Corrupt)?;
+        let after = self.checked_snapshot(expected)?;
+        let current_after = self.payload(expected.seq)?.ok_or(Error::Corrupt)?;
+        self.check_owner_record()?;
+        if before.state != current_before.state
+            || before.state != after.state
+            || after.state != current_after.state
+            || current_before.bytes != current_after.bytes
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(current_before)
+    }
+    fn removal_catalog(
+        state: &CatalogState,
+        profile: ProfileId,
+        expected_name: &str,
+    ) -> Result<Catalog, Error> {
+        let CatalogState::Catalog(catalog) = state else {
+            return Err(Error::WrongRecord);
+        };
+        let next = catalog
+            .without_inactive_custom(profile)
+            .ok_or(Error::WrongRecord)?;
+        if catalog
+            .profile(profile)
+            .is_none_or(|target| target.current.name() != expected_name)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(next)
+    }
+    /// Read-only review of the exact existing current record and inactive
+    /// custom, using the same actual native directory identity as restore.
+    pub fn preview_inactive_custom_removal(
+        &self,
+        expected: Version,
+        profile: ProfileId,
+        name: &str,
+    ) -> Result<(CatalogState, InactiveRemovalReceipt), Error> {
+        if expected.seq >= MAX_REVISIONS {
+            return Err(Error::Capacity);
+        }
+        let directory_identity = self.directory.identity().ok_or(Error::WrongStore)?;
+        let current = self.read_current_exact(expected)?;
+        Self::removal_catalog(&current.state, profile, name)?;
+        if self.directory.identity() != Some(directory_identity) {
+            return Err(Error::WrongStore);
+        }
+        Ok((
+            current.state,
+            InactiveRemovalReceipt {
+                expected,
+                directory: Arc::clone(&self.directory),
+                directory_identity,
+                current: current.bytes,
+                profile,
+                name: name.to_owned(),
+            },
+        ))
+    }
+    /// Consume that exact physical-root/current-record proof. Only this
+    /// inactive custom is removed from a cloned healthy catalogue; no file is
+    /// deleted and ordinary save/rollback preservation semantics are unchanged.
+    pub fn remove_inactive_custom_confirmed(
+        &self,
+        receipt: InactiveRemovalReceipt,
+    ) -> Result<Receipt, Error> {
+        if !self
+            .directory
+            .same_identity(&receipt.directory, receipt.directory_identity)
+        {
+            return Err(Error::WrongStore);
+        }
+        let current = self.read_current_exact(receipt.expected)?;
+        if current.bytes != receipt.current {
+            return Err(Error::Conflict);
+        }
+        let next = Self::removal_catalog(&current.state, receipt.profile, &receipt.name)?;
+        let raw = next.encode_record().map_err(|_| Error::Corrupt)?;
+        if !self
+            .directory
+            .same_identity(&receipt.directory, receipt.directory_identity)
+        {
+            return Err(Error::WrongStore);
+        }
+        self.append(receipt.expected, &raw, |_| {})
+    }
+
     /// Explicit rollback on a healthy contiguous history is a new revision, not a destructive
     /// pointer change. The earlier record payload (including schema) is copied byte-for-byte.
     /// Rev zero is not a record; damaged stores are read-only through RecoveryReader.

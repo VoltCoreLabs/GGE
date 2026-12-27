@@ -27,6 +27,8 @@ mod preset_files;
 #[cfg(windows)]
 mod preset_store;
 #[cfg(windows)]
+mod profile_removal;
+#[cfg(windows)]
 mod release_preflight;
 #[cfg(windows)]
 mod runtime_live;

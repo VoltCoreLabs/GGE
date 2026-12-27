@@ -67,7 +67,7 @@ pub use reduced_ao::{
     ReducedAoRecipe,
 };
 mod gi;
-pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe};
+pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe, FogReducedRecipe};
 mod weather;
 pub use weather::{WEATHER_CONSTANT_BYTES, WeatherConstants, WeatherControlError, WeatherRecipe};
 mod water;
@@ -265,6 +265,9 @@ pub enum PassRecipe<'a> {
     DiffuseComposite(ComputeRecipe<'a>),
     /// Exact owned G07 fog with privately uploaded submission-stamped controls.
     FogVolume(FogRecipe<'a>),
+    /// Conservative two-stage current fog, no history or profile attribution.
+    FogReducedSeed(FogReducedRecipe<'a>),
+    FogReducedResolve(FogReducedRecipe<'a>),
     /// Exact owned receiver/caster D32/normal/motion/mask MRT geometry.
     ContactGeometry(GraphicsRecipe<'a>),
     /// Exact directional contact shadow trace using known direct component.
@@ -350,6 +353,7 @@ impl PassRecipe<'_> {
             | Self::DiffuseGeometry(r)
             | Self::ContactGeometry(r) => (r.plan, r.pass),
             Self::FogVolume(r) => (r.plan, r.pass),
+            Self::FogReducedSeed(r) | Self::FogReducedResolve(r) => (r.plan, r.pass),
             Self::WeatherLight(r) => (r.plan, r.pass),
             Self::CloudShadow(r) => (r.plan, r.pass),
         }
@@ -1548,6 +1552,7 @@ impl<'a> GraphExecutor<'a> {
         let mut reflection_lineages = Vec::new();
         let mut diffuse_lineages = Vec::new();
         let mut fog_controls = Vec::new();
+        let mut fog_reduced_registrations = Vec::new();
         let mut depth_hierarchy_controls = Vec::new();
         let mut reduced_ao_controls = Vec::new();
         let mut ssr_hierarchy_controls = Vec::new();
@@ -1621,6 +1626,8 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::ContactResolve(_)
                         | PassRecipe::ContactComposite(_)
                         | PassRecipe::FogVolume(_)
+                        | PassRecipe::FogReducedSeed(_)
+                        | PassRecipe::FogReducedResolve(_)
                         | PassRecipe::WeatherLight(_)
                         | PassRecipe::WaterWetness(_)
                         | PassRecipe::MaterialLighting(_)
@@ -1944,6 +1951,24 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail,
                         });
                     }
+                    PassRecipe::FogReducedSeed(r) | PassRecipe::FogReducedResolve(r) => {
+                        let stage = if matches!(recipe, PassRecipe::FogReducedSeed(_)) {
+                            fog::ReducedStage::Seed
+                        } else {
+                            fog::ReducedStage::Resolve
+                        };
+                        let (recipe, groups, registration) = fog::check_reduced_recipe(
+                            context, &device, epoch, plan, pass, stage, r,
+                        )?;
+                        fog_reduced_registrations.push(registration);
+                        fog_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::FogVolume(r) => {
                         let (recipe, groups) =
                             fog::check_fog_recipe(context, &device, epoch, plan, pass, r)?;
@@ -2206,6 +2231,7 @@ impl<'a> GraphExecutor<'a> {
             // No orphan/mixed bloom stages; exact same original and actual
             // current private controls for the closed four-stage chain.
             bloom::check_plan(plan.id(), &bloom_controls)?;
+            fog::check_reduced_plan(plan, &fog_reduced_registrations)?;
             g01_linear_display::check_plan(plan, recipes)?;
             // Exactly one actual march feeds exactly one resolve in a cloud
             // plan; never allow orphan March work without the paired stamp.
@@ -2279,6 +2305,13 @@ impl<'a> GraphExecutor<'a> {
                 .filter(|r| !matches!(r, PassRecipe::AmbientOcclusionSpatial(_)))
                 // The old closed SSR marker schedule does not include this filter.
                 .filter(|r| !matches!(r, PassRecipe::ReflectionSpatial(_)))
+                // No existing one-stage G07 marker can describe this two-pass route.
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::FogReducedSeed(_) | PassRecipe::FogReducedResolve(_)
+                    )
+                })
                 .map(|r| {
                     let (plan, pass) = r.key();
                     (plan, pass, profiling::Kind::for_recipe(*r))

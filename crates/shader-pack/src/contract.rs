@@ -1056,6 +1056,99 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::FogReducedOwnedLab => {
+            let seed = "fog_reduced_seed_cs";
+            let resolve = "fog_reduced_resolve_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |program: &str, name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |program: &str, name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |program: &str, name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let mut reads = Vec::new();
+            for program in [seed, resolve] {
+                reads.extend([
+                    resource(program, "owned_composed_original", f, 0),
+                    resource(program, "owned_linear_background", f, 1),
+                    resource(program, "native_forward_d32_back_depth", d, 2),
+                    resource(program, "explicit_straight_front_coverage", f, 3),
+                    resource(program, "authored_native_front_depth", d, 4),
+                    resource(program, "explicit_geometry_sky_front_valid_mask", f, 5),
+                    field(program, "metric_projection", "FLOAT4", 0),
+                    field(program, "camera_origin_max_distance", "FLOAT4", 16),
+                    field(program, "density_height_base_anisotropy", "FLOAT4", 32),
+                    field(program, "unit_sun_reserved", "FLOAT4", 48),
+                    field(program, "sun_radiance_reserved", "FLOAT4", 64),
+                    field(program, "ambient_radiance_reserved", "FLOAT4", 80),
+                    field(program, "medium_tint_reserved", "FLOAT4", 96),
+                    field(program, "extent_steps_reserved", "UINT4", 112),
+                ]);
+            }
+            reads.extend([
+                resource(
+                    resolve,
+                    "private_current_half_scatter_rgb_transmission",
+                    f,
+                    6,
+                ),
+                resource(resolve, "private_current_half_raw_depth_class_count", f, 7),
+            ]);
+            (
+                "gge.reference.owned-fog-reduced-lab",
+                reads,
+                vec![
+                    uav(seed, "private_current_half_scatter_rgb_transmission", 0),
+                    uav(seed, "private_current_half_raw_depth_class_count", 1),
+                    uav(resolve, "fog_integrated_color_original_alpha", 0),
+                    uav(resolve, "current_distances_and_approximate_transmission", 1),
+                    uav(resolve, "actual_full_segments_coverage_valid_reuse", 2),
+                ],
+                vec![
+                    "same_six_current_scene_sources_same_private_128_byte_controls",
+                    "coherent_ceil_half_2x2_exact_raw_depth_known_class_no_front",
+                    "seed_actual_even_pixel_ray_and_exact_low_high_depth_bits",
+                    "normalized_bilinear_only_on_matching_positive_current_taps",
+                    "exact_old_full_per_pixel_fallback_and_raw_alpha",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "old_full_integration_on_front_mixed_or_unknown_regions",
+                    "off_or_zero_effective_density_original_no_optional_work",
+                    "no_old_one_stage_fog_marker_no_history_no_game_or_timing_claim",
+                ],
+                "compute_no_viewport",
+                "native_depth_clear_requires_explicit_sky_mask",
+                0,
+                0,
+            )
+        }
         Layout::FogOwnedLab => {
             let program = "fog_volume_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -2339,6 +2432,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::ContactOwnedLab
                     | Layout::WeatherLightLab
                     | Layout::FogOwnedLab
+                    | Layout::FogReducedOwnedLab
                     | Layout::WaterOwnedLab
                     | Layout::MaterialOwnedLab
                     | Layout::CloudShadowLab
@@ -2490,7 +2584,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 applicability: "owned_lab_two_bounded_visible_rays_five_refinement_each".into(),
                 levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
             }
-        } else if matches!(layout, Layout::FogOwnedLab) {
+        } else if matches!(layout, Layout::FogOwnedLab | Layout::FogReducedOwnedLab) {
             Quality {
                 applicability: "owned_lab_bounded_midpoint_steps_optional_front_split".into(),
                 levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],

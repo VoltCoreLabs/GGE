@@ -119,6 +119,14 @@ pub enum Domain {
     FogOpticalDiagnostic,
     /// Fog sample count, front coverage and validity diagnostics.
     FogSampleDiagnostic,
+    /// Private current half-resolution scatter RGB and transmission.
+    FogReducedHalfOptical,
+    /// Private exact raw depth key, source class and actual interval count.
+    FogReducedHalfKey,
+    /// Current-ray distance and reconstructed transmission (or full fallback).
+    FogReducedOpticalDiagnostic,
+    /// Actual full fallback intervals and explicit reduced-reuse bit.
+    FogReducedSampleDiagnostic,
     /// Explicit nonnegative direct component of the same original, W=0.
     ContactDirectComponent,
     /// Owned receiver/caster bits, validity and reserved zero.
@@ -279,6 +287,10 @@ impl Shape {
                 | Domain::FogSurfaceMask
                 | Domain::FogOpticalDiagnostic
                 | Domain::FogSampleDiagnostic
+                | Domain::FogReducedHalfOptical
+                | Domain::FogReducedHalfKey
+                | Domain::FogReducedOpticalDiagnostic
+                | Domain::FogReducedSampleDiagnostic
         )
     }
     pub const fn is_contact_domain(self) -> bool {
@@ -822,7 +834,12 @@ pub fn compile(
                 | Domain::FogFrontLayer
                 | Domain::FogFrontDepth
                 | Domain::FogSurfaceMask => matches!(r.storage, Storage::Input { .. }),
-                Domain::FogOpticalDiagnostic | Domain::FogSampleDiagnostic => {
+                Domain::FogOpticalDiagnostic
+                | Domain::FogSampleDiagnostic
+                | Domain::FogReducedHalfOptical
+                | Domain::FogReducedHalfKey
+                | Domain::FogReducedOpticalDiagnostic
+                | Domain::FogReducedSampleDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

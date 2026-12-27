@@ -326,7 +326,27 @@ pub(super) fn check_fog_recipe<'a>(
     }
     // Requalify the actual privately held CB descriptor and device before
     // registering the closed compute recipe. No arbitrary CB slice admitted.
-    let cb = r.constants.values[0].as_ref().ok_or(error)?;
+    check_actual_cb(r.constants, device, error)?;
+    Ok((
+        ComputeRecipe {
+            plan: r.plan,
+            pass: r.pass,
+            shader: r.shader,
+            classes: &[],
+            constants: &r.constants.values,
+            samplers: &[],
+            threads: [8, 8],
+        },
+        [extent[0].div_ceil(8), extent[1].div_ceil(8), 1],
+    ))
+}
+
+fn check_actual_cb(
+    controls: &FogConstants,
+    device: &ID3D11Device,
+    error: GraphError,
+) -> Result<(), GraphError> {
+    let cb = controls.values[0].as_ref().ok_or(error)?;
     let mut desc = D3D11_BUFFER_DESC::default();
     unsafe {
         cb.GetDesc(&mut desc);
@@ -341,6 +361,158 @@ pub(super) fn check_fog_recipe<'a>(
     {
         return Err(error);
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReducedStage {
+    Seed,
+    Resolve,
+}
+
+/// Closed reduced G07 stages. Seed must use the exact approved half-field
+/// program; resolve must use its matching exact full-resolution program.
+/// The private owner supplies original scene planes and the same stamped
+/// controls to both passes, not arbitrary opaque shaders or a game source.
+#[derive(Clone, Copy)]
+pub struct FogReducedRecipe<'a> {
+    pub plan: PlanId,
+    pub pass: PassId,
+    pub shader: &'a ID3D11ComputeShader,
+    pub constants: &'a FogConstants,
+}
+
+pub(super) struct ReducedRegistration<'a> {
+    pass: PassId,
+    plan: PlanId,
+    stage: ReducedStage,
+    shader: IUnknown,
+    controls: &'a FogConstants,
+    sources: [ResourceId; 6],
+    half: [ResourceId; 2],
+    color: Option<ResourceId>,
+}
+
+pub(super) fn check_reduced_plan(
+    plan: &CheckedExecutionPlan,
+    registrations: &[ReducedRegistration<'_>],
+) -> Result<(), GraphError> {
+    let rows = registrations
+        .iter()
+        .filter(|r| r.plan == plan.id())
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let error = GraphError::InvalidRecipe(plan.id(), rows[0].pass);
+    let [a, b] = rows.as_slice() else {
+        return Err(error);
+    };
+    if plan.passes().len() != 2
+        || !plan.history().is_empty()
+        || a.stage != ReducedStage::Seed
+        || b.stage != ReducedStage::Resolve
+        || a.shader == b.shader
+        || !std::ptr::eq(a.controls, b.controls)
+        || a.sources != b.sources
+        || a.half != b.half
+        || plan.exports().len() != 1
+        || plan.exports().next() != b.color
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(super) fn check_reduced_recipe<'a>(
+    context: &ID3D11DeviceContext,
+    device: &ID3D11Device,
+    epoch: GraphEpoch,
+    plan: &CheckedExecutionPlan,
+    pass: &PlannedPass,
+    stage: ReducedStage,
+    r: FogReducedRecipe<'a>,
+) -> Result<(ComputeRecipe<'a>, [u32; 3], ReducedRegistration<'a>), GraphError> {
+    let error = GraphError::InvalidRecipe(plan.id(), pass.id());
+    let extent = r.constants.extent;
+    if !extent_valid(extent)
+        || r.constants.epoch != epoch
+        || identity(context)? != r.constants.context
+        || identity(device)? != r.constants.device
+        || !same(device, &native(unsafe { r.shader.GetDevice() })?)?
+    {
+        return Err(error);
+    }
+    let half_extent = extent.map(|v| v.div_ceil(2));
+    let full = [
+        Domain::SceneLinearRec709,
+        Domain::FogBackground,
+        Domain::FogBackDepth,
+        Domain::FogFrontLayer,
+        Domain::FogFrontDepth,
+        Domain::FogSurfaceMask,
+    ];
+    let storage = |p: &PlannedPort| {
+        plan.resources()
+            .iter()
+            .find(|r| r.resource.id == p.id)
+            .map(|r| r.resource.storage)
+    };
+    let matches_shape = |p: &PlannedPort, role, domain, [width, height]: [u32; 2]| {
+        let expected = Shape {
+            width,
+            height,
+            samples: 1,
+            format: if matches!(domain, Domain::FogBackDepth | Domain::FogFrontDepth) {
+                Format::R32DepthFamily
+            } else {
+                Format::Rgba32Float
+            },
+            domain,
+        };
+        p.role == role && p.shape == expected
+    };
+    let Some((sources, rest)) = pass.ports().split_at_checked(full.len()) else {
+        return Err(error);
+    };
+    if !sources.iter().zip(full).all(|(p, domain)| {
+        matches_shape(p, PortRole::Read, domain, extent)
+            && matches!(storage(p), Some(Storage::Input { .. }))
+    }) {
+        return Err(error);
+    }
+    let owned = |p: &PlannedPort, role, domain, size| {
+        matches_shape(p, role, domain, size)
+            && matches!(storage(p), Some(Storage::Transient | Storage::Retained))
+    };
+    let half = |a: &PlannedPort, b: &PlannedPort, role| {
+        owned(a, role, Domain::FogReducedHalfOptical, half_extent)
+            && owned(b, role, Domain::FogReducedHalfKey, half_extent)
+    };
+    let (a, b, color, size) = match (stage, rest) {
+        (ReducedStage::Seed, [a, b]) if half(a, b, PortRole::Write) => (a, b, None, half_extent),
+        (ReducedStage::Resolve, [a, b, out, optical, sample])
+            if half(a, b, PortRole::Read)
+                && owned(out, PortRole::Write, Domain::SceneLinearRec709, extent)
+                && owned(
+                    optical,
+                    PortRole::Write,
+                    Domain::FogReducedOpticalDiagnostic,
+                    extent,
+                )
+                && owned(
+                    sample,
+                    PortRole::Write,
+                    Domain::FogReducedSampleDiagnostic,
+                    extent,
+                ) =>
+        {
+            (a, b, Some(out.id), extent)
+        }
+        _ => return Err(error),
+    };
+
+    check_actual_cb(r.constants, device, error)?;
     Ok((
         ComputeRecipe {
             plan: r.plan,
@@ -351,6 +523,16 @@ pub(super) fn check_fog_recipe<'a>(
             samplers: &[],
             threads: [8, 8],
         },
-        [extent[0].div_ceil(8), extent[1].div_ceil(8), 1],
+        [size[0].div_ceil(8), size[1].div_ceil(8), 1],
+        ReducedRegistration {
+            pass: r.pass,
+            plan: r.plan,
+            stage,
+            shader: identity(r.shader)?,
+            controls: r.constants,
+            sources: std::array::from_fn(|i| sources[i].id),
+            half: [a.id, b.id],
+            color,
+        },
     ))
 }

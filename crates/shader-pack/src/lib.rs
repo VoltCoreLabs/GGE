@@ -126,6 +126,7 @@ pub enum Layout {
     ContactOwnedLab,
     WeatherLightLab,
     FogOwnedLab,
+    FogReducedOwnedLab,
     WaterOwnedLab,
     MaterialOwnedLab,
     CloudShadowLab,
@@ -161,6 +162,7 @@ impl Layout {
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
+            Self::FogReducedOwnedLab => "gge.d3d11.fog-reduced-owned-lab.v1",
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
@@ -324,6 +326,24 @@ impl Layout {
                 file: "water_wetness_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::FogReducedOwnedLab => &[
+                ShaderSpec {
+                    id: "fog_reduced_seed_cs",
+                    source: "fog_reduced_cs.hlsl",
+                    entry: "CSFogReducedSeed",
+                    profile: "cs_5_0",
+                    file: "fog_reduced_seed_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "fog_reduced_resolve_cs",
+                    source: "fog_reduced_cs.hlsl",
+                    entry: "CSFogReducedResolve",
+                    profile: "cs_5_0",
+                    file: "fog_reduced_resolve_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::FogOwnedLab => &[ShaderSpec {
                 id: "fog_volume_cs",
                 source: "fog_volume_cs.hlsl",
@@ -968,6 +988,19 @@ pub struct FogOwnedPack {
 pub fn verify_fog_owned_bundle(dir: &Path) -> Result<FogOwnedPack, PackError> {
     let [volume] = read_fixed(dir, Layout::FogOwnedLab)?;
     Ok(FogOwnedPack { volume })
+}
+
+#[derive(Debug)]
+pub struct FogReducedOwnedPack {
+    pub seed: Box<[u8]>,
+    pub resolve: Box<[u8]>,
+}
+
+/// Verifies exact pack layout and byte integrity, not the native shader's
+/// issuing owner or permissions to get frame/depth data.
+pub fn verify_fog_reduced_owned_bundle(dir: &Path) -> Result<FogReducedOwnedPack, PackError> {
+    let [seed, resolve] = read_fixed(dir, Layout::FogReducedOwnedLab)?;
+    Ok(FogReducedOwnedPack { seed, resolve })
 }
 
 /// Exact checked owned water/wetness development program.

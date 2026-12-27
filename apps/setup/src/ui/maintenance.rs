@@ -10,6 +10,8 @@ pub(super) enum Failure {
     Action(Action, Error),
     RecoveryReview(Error),
     RecoveryFinalization(Error),
+    RecoveryResumeReview(Error),
+    RecoveryResume(Error),
     Launch(Error),
 }
 impl Failure {
@@ -20,6 +22,8 @@ impl Failure {
             Self::Action(_, error)
             | Self::RecoveryReview(error)
             | Self::RecoveryFinalization(error)
+            | Self::RecoveryResumeReview(error)
+            | Self::RecoveryResume(error)
             | Self::Launch(error) => error,
         }
     }
@@ -33,6 +37,8 @@ impl Failure {
             Self::Action(Action::Uninstall, _) => "apply_uninstall",
             Self::RecoveryReview(_) => "review_update_finalization",
             Self::RecoveryFinalization(_) => "finalize_update_receipt",
+            Self::RecoveryResumeReview(_) => "review_backup_cut",
+            Self::RecoveryResume(_) => "resume_backup_cut",
             Self::Launch(_) => "launch_manager",
         }
     }

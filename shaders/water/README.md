@@ -129,3 +129,44 @@ known opaque wall and known boundary; actual raw t8 inputs, native dual-hit
 receipts and independent f64 energy, malformed/zero coverage, nonwater,
 current alias/stale/OFF and profile refusal are checked. No GTA material,
 tessellation, physical performance or visual acceptance claim.
+
+## Distinct owned water medium v3
+
+The optional `gge.d3d11.water-medium-owned-lab.v3` is a closed two-dispatch
+owned route: actual unchanged compiled detail/foam v2 with its private 96B
+b0 writes four distinct current-only transient outputs, then a different
+shader receives those exact writer resources and the same current original,
+native opaque D32, background radiance, material and detail/foam source IDs.
+A single private holder pins the actual nine texture/SRV identities and one
+submission, and uploads an exact same 96B prefix plus two additional float4
+rows in a separate private 128B b0. The rows are raw finite nonnegative normal
+or zero RGB scattering coefficients [0,2]/m and explicit effective in-water
+source RGB [0,16], each reserved w=0. No guessed sky, refraction hit, game water
+or physical illumination measurement. All-zero scattering selects the old
+detail/foam route, without a new 128B upload or second dispatch.
+
+The existing actual visible bounded dual hits/Fresnel and foam coverage are
+not retraced. The new pass validates current water lane, actual receipt integer
+texels and bounded positive path lengths with current opaque D32 metric
+concordance. It initializes its four outputs from the raw baseline, retains
+the original alpha, wet/dry/malformed/missed or full-foam output and each
+zero-scattering lane exactly, and only evaluates an eligible lane:
+`sigma_t=sigma_a+sigma_s; T=exp(-sigma_t*d); L_t=L_hit*T + L_source*(sigma_s/sigma_t)*(1-T)`.
+Stable small optical depth evaluation avoids cancellation of the last term.
+The actual reflection colour/Fresnel and known Lambert foam coverage partition
+remain unchanged, then the explicit old water strength blends the result to
+the original (clamped 0–64). This is an independently evaluated bounded
+single-scattering proxy, not a physical multiple-scattering solver. If the
+transmitted lane does not change it retains actual old bits; a zero-source
+positive scattering lane cannot brighten the actual old result due to
+independent rounding. RR/TR/diagnostic are always raw actual baseline copies.
+
+Trusted offline development pack: `build-water-medium-owned-lab` and
+`verify-water-medium-owned-lab` with the same options as v2. Both programs
+are included; manifest integrity does not authenticate a publisher or game
+source. No old profile marker or shipping game CLI. The existing named
+Windows native detail graph fixture reuses the actual v2 native result,
+verifies four baseline outputs raw, actual scattering gain/loss and partial/
+full-foam witnesses against an independent f64 formula, current pinned
+alias/stale/OFF and old marker refusal. No additional named test, measured GPU
+timing, FPS or GTA acceptance claim.

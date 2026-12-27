@@ -180,6 +180,11 @@ pub enum Domain {
     WaterReflectionHit,
     WaterTransmissionHit,
     WaterDiagnostic,
+    /// Current-only internal actual old detail/foam output writer; never history.
+    WaterMediumBaselineColor,
+    WaterMediumBaselineReflection,
+    WaterMediumBaselineTransmission,
+    WaterMediumBaselineDiagnostic,
     /// Explicit owned material receiver forward depth, never inferred.
     MaterialDeviceDepth,
     /// Explicit qualified native normal of the same material receiver.
@@ -365,6 +370,10 @@ impl Shape {
                 | Domain::WaterReflectionHit
                 | Domain::WaterTransmissionHit
                 | Domain::WaterDiagnostic
+                | Domain::WaterMediumBaselineColor
+                | Domain::WaterMediumBaselineReflection
+                | Domain::WaterMediumBaselineTransmission
+                | Domain::WaterMediumBaselineDiagnostic
         )
     }
     pub const fn is_material_domain(self) -> bool {
@@ -956,6 +965,10 @@ pub fn compile(
                 | Domain::WaterDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
+                Domain::WaterMediumBaselineColor
+                | Domain::WaterMediumBaselineReflection
+                | Domain::WaterMediumBaselineTransmission
+                | Domain::WaterMediumBaselineDiagnostic => matches!(r.storage, Storage::Transient),
                 _ => false,
             };
             if !allowed {

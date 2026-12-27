@@ -3,7 +3,7 @@ use gge_presets::capability::production_gate;
 use gge_presets::catalog::{Catalog, CatalogError, ProfileId};
 use gge_presets::storage::{
     CatalogSnapshot, CatalogState, Durability, Error as StorageError, HistoricalRestoreReceipt,
-    MAX_REVISIONS, Receipt, RecoveryReader, Store,
+    InactiveRemovalReceipt, MAX_REVISIONS, Receipt, RecoveryReader, Store,
 };
 use gge_presets::{EffectId, MAX_DOCUMENT_BYTES, MAX_NAME_BYTES, Preset};
 use serde::{Deserialize, Serialize};
@@ -738,6 +738,98 @@ pub(crate) fn restore_local(
         &store,
         store
             .rollback_confirmed(&preview.restore)
+            .map_err(storage_error)?,
+    )
+}
+
+/// The local UI receives only the closed reviewed identity/name and an
+/// opaque one-use physical-root receipt. No new JSON editing operation.
+pub(crate) struct RemovalPreview {
+    pub(crate) store: String,
+    pub(crate) revision: u16,
+    pub(crate) active_profile: String,
+    pub(crate) profile: String,
+    pub(crate) name: String,
+    receipt: InactiveRemovalReceipt,
+}
+pub(crate) fn preview_removal_local(
+    root: &Path,
+    expected: &LocalSnapshot,
+    profile: &str,
+    name: &str,
+) -> Result<RemovalPreview, LocalError> {
+    let active = expected
+        .active_profile
+        .as_ref()
+        .ok_or(LocalError::Invalid)?;
+    if expected.mode != "catalog" || active == profile {
+        return Err(LocalError::Invalid);
+    }
+    let row = expected
+        .profiles
+        .iter()
+        .find(|row| row.id == profile)
+        .ok_or(LocalError::Invalid)?;
+    if row.builtin {
+        return Err(LocalError::ImmutableBuiltin);
+    }
+    if row.name != name {
+        return Err(LocalError::Conflict);
+    }
+    let id = profile_id(profile)?;
+    let store = Store::reopen_managed_in_app_data(root).map_err(storage_error)?;
+    if token(&store) != expected.store_id {
+        return Err(LocalError::Conflict);
+    }
+    let version = store.catalog_snapshot().map_err(storage_error)?.version;
+    if version.revision() != expected.revision {
+        return Err(LocalError::Conflict);
+    }
+    let (state, receipt) = store
+        .preview_inactive_custom_removal(version, id, name)
+        .map_err(storage_error)?;
+    let actual = local_snapshot(&store, CatalogSnapshot { version, state }, "loaded", None)?;
+    if !same_preview_receipt(expected, &actual) {
+        return Err(LocalError::Conflict);
+    }
+    Ok(RemovalPreview {
+        store: actual.store_id,
+        revision: actual.revision,
+        active_profile: active.clone(),
+        profile: profile.to_owned(),
+        name: name.to_owned(),
+        receipt,
+    })
+}
+
+pub(crate) fn confirm_removal_local(
+    root: &Path,
+    expected: &LocalSnapshot,
+    preview: RemovalPreview,
+) -> Result<LocalSnapshot, LocalError> {
+    if preview.store != expected.store_id
+        || preview.revision != expected.revision
+        || expected.active_profile.as_ref() != Some(&preview.active_profile)
+    {
+        return Err(LocalError::Conflict);
+    }
+    let store = Store::reopen_managed_in_app_data(root).map_err(storage_error)?;
+    if token(&store) != expected.store_id {
+        return Err(LocalError::Conflict);
+    }
+    let actual = local_snapshot(
+        &store,
+        store.catalog_snapshot().map_err(storage_error)?,
+        "loaded",
+        None,
+    )?;
+    if !same_preview_receipt(expected, &actual) {
+        return Err(LocalError::Conflict);
+    }
+    finish_saved(
+        &store,
+        store
+            .remove_inactive_custom_confirmed(preview.receipt)
             .map_err(storage_error)?,
     )
 }

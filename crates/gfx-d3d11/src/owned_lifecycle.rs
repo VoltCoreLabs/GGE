@@ -10,8 +10,8 @@ use crate::{
         GraphError, GraphExecutor, NativeBinding, NativeFrameReceipt, PassRecipe, Source,
     },
     resources::{
-        ArenaError, Configured, NativeView, OwnedResources, ResourceDesc, ResourceSet, Stats,
-        TextureFormat, TextureRole, Ticket,
+        ArenaError, CheckedRetireError, Configured, NativeView, OwnedResources, ResourceDesc,
+        ResourceSet, Stats, TextureFormat, TextureRole, Ticket,
     },
 };
 use gge_core::{
@@ -125,6 +125,7 @@ pub enum LifecycleError {
     NativeCreation(i32),
     MissingInterfaces,
     Arena(ArenaError),
+    CheckedRetirement(CheckedRetireError),
     Graph(GraphError),
     InvalidPlans,
     InvalidBindings,
@@ -397,6 +398,34 @@ impl OwnedLifecycle {
         generation: Generation,
         work: impl for<'lease> FnOnce(GenerationLease<'lease>) -> T,
     ) -> Result<GenerationEnd<T>, LifecycleError> {
+        self.with_generation_impl(generation, false, work)
+    }
+
+    /// An owner handoff that additionally verifies the exact old arena is
+    /// actually unbound on its canonical immediate context before publishing
+    /// a successful next-layout state. Same serialized owner contract as
+    /// `with_generation`; the callback must finish all native use first.
+    ///
+    /// A binding/unqualified-state refusal on a healthy device ends this
+    /// private device session and discards the callback value. No next state
+    /// is published; only an explicit fresh device start can recover.
+    /// Actual device removal remains distinct, as does callback unwinding.
+    /// No implicit unbind, ClearState, Flush, wait or claim that all external
+    /// COM references or GPU work have ceased.
+    pub fn with_generation_checked<T>(
+        &mut self,
+        generation: Generation,
+        work: impl for<'lease> FnOnce(GenerationLease<'lease>) -> T,
+    ) -> Result<GenerationEnd<T>, LifecycleError> {
+        self.with_generation_impl(generation, true, work)
+    }
+
+    fn with_generation_impl<T>(
+        &mut self,
+        generation: Generation,
+        checked_retire: bool,
+        work: impl for<'lease> FnOnce(GenerationLease<'lease>) -> T,
+    ) -> Result<GenerationEnd<T>, LifecycleError> {
         if self.generation() != Some(generation) {
             return Err(LifecycleError::StaleGeneration);
         }
@@ -423,10 +452,47 @@ impl OwnedLifecycle {
                 resume_unwind(panic);
             }
         };
-        let retired_arena = self.session.with_current(next.device, |arena, _, _| {
-            arena.suspend();
-            arena.stats()
-        })?;
+        let retired_arena = if checked_retire && !poison.get() {
+            let retired = self.session.with_current(
+                next.device,
+                |arena, _, context| -> Result<Stats, CheckedRetireError> {
+                    // SAFETY: the exact serialized native owner callback has ended.
+                    // This is its actual device/context and old generation's set;
+                    // no graph or arena borrow survives. Only native getters occur.
+                    unsafe { arena.retire_layout_unbound(generation.set, context) }?;
+                    Ok(arena.stats())
+                },
+            )?;
+            match retired {
+                Ok(stats) => stats,
+                Err(error) => {
+                    // In particular, a native DeviceRemoved from the arena
+                    // must not be relabelled as a work fault or guessed from a
+                    // binding refusal. Ask the actual retained session device.
+                    match self.check_health(next)? {
+                        NativeOutcome::Retired(fault) => {
+                            return Err(LifecycleError::DeviceFault(fault));
+                        }
+                        NativeOutcome::Forward(_) => {
+                            // Even an inconsistent removal receipt with a
+                            // healthy actual session is a typed refusal, not
+                            // grounds for reusing this generation/device.
+                            let suspended = self.session.suspend(next.device);
+                            self.clear();
+                            suspended?;
+                            return Err(LifecycleError::CheckedRetirement(error));
+                        }
+                    }
+                }
+            }
+        } else {
+            // Preserve the existing unconditional retirement path, including
+            // the prior behavior for a caught actual inner unwind.
+            self.session.with_current(next.device, |arena, _, _| {
+                arena.suspend();
+                arena.stats()
+            })?
+        };
         let fault = if poison.get() {
             // The caller caught an actual inner unwind, so DeviceSession's
             // outer with_current did not see a panic. Retire the real native
@@ -437,6 +503,9 @@ impl OwnedLifecycle {
         } else {
             match self.check_health(next)? {
                 NativeOutcome::Forward(_) => None,
+                NativeOutcome::Retired(fault) if checked_retire => {
+                    return Err(LifecycleError::DeviceFault(fault));
+                }
                 NativeOutcome::Retired(fault) => Some(fault),
             }
         };

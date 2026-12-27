@@ -45,6 +45,12 @@ The historical P00.3 wireframes are design references, not shipped UI code.
   selection, create/duplicate/rename/import/save/reset/reset-effect/migrate, and
   restore as a separate newer revision retain the exact store identity and CAS
   expected revision. Built-ins remain immutable; copy them before editing.
+  Explicit read-only review and separate confirmation can remove one inactive
+  custom from the current catalogue as a new immutable local revision. The
+  actual native root/current record and exact inactive profile identity/name
+  are retained and requalified; selection, other profile records, history,
+  and the unsaved draft remain intact. Select another profile first to remove
+  the selected one. No file deletion, runtime change or external remove command.
   Read-only recovery preserves last-good data, current/original export and
   explicit profile selection. JSON import/export remains bounded plain text
   (paste/copy) and the original local preset files/format are unchanged.
@@ -205,6 +211,20 @@ overwrites or retries automatically. A catalogue change before write admission
 refuses the export; a write already admitted retains its exact selected bytes
 and reports an earlier selected copy if the current selection has changed.
 No network, game file changes, runtime requests or automatic Save/Send.
+
+### Explicit standalone timing CSV file
+
+The separate imported lab panel labels its checked report as unauthenticated
+historical standalone data, not current game/FPS/VRAM or a benchmark. **Copy
+reported timing CSV** uses the closed exact raw/derived decimal rows. To save
+the same CSV bytes as a new file, enter a lowercase `.csv` name (1–64 ASCII
+letters/digits, `-` or `_`, no path/device alias) and explicitly choose
+**Save new timing CSV in Documents**. A `.json` name only admits the existing
+JSON action. The actual current-user Documents root, selected game identity and
+ancestor-marker guard are retained and checked by the existing native
+create-new writer, with exact post-write identity/hash/stream validation.
+Existing files are never replaced; uncertain output is preserved without retry.
+No network, live runtime measurement or game operation is performed.
 
 ### Offline redacted support summary
 

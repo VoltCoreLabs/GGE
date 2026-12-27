@@ -45,6 +45,7 @@ impl Kind {
             PassRecipe::ReflectionResolve(_) => key(5, 1),
             // New spatial route is excluded from the old profile registration.
             PassRecipe::ReflectionSpatial(_) => Self::Unattributed,
+            PassRecipe::ReflectionFresnelTrace(_)|PassRecipe::ReflectionFresnelResolve(_)|PassRecipe::ReflectionFresnelComposite(_)=>Self::Unattributed,
             PassRecipe::ReflectionComposite(_) => key(5, 2),
             PassRecipe::ContactTrace(_) => key(6, 0),
             // New finite disk route is excluded from old directional profile registration.
@@ -82,6 +83,7 @@ impl Kind {
             | PassRecipe::DisplaySpatialAa(_)
             | PassRecipe::CloudSelfShadowBaseline(_)
             | PassRecipe::CloudSelfShadow(_)
+            | PassRecipe::DepthOfField(_)
             | PassRecipe::DisplaySharpen(_)
             | PassRecipe::Bloom(_)
             // Excluded from profile_keys during graph attachment, so

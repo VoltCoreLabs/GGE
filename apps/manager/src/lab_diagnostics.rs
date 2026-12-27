@@ -15,29 +15,55 @@ pub(crate) struct DocumentName(String);
 impl DocumentName {
     pub(crate) const MAX_BYTES: usize = 64 + 5;
     pub(crate) fn parse(text: &str) -> Option<Self> {
-        let stem = text.strip_suffix(".json")?;
-        if !(1..=64).contains(&stem.len())
-            || !stem.as_bytes()[0].is_ascii_alphanumeric()
-            || !stem
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            return None;
-        }
-        let upper = stem.to_ascii_uppercase();
-        if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || ["COM", "LPT"].into_iter().any(|prefix| {
-                upper
-                    .strip_prefix(prefix)
-                    .is_some_and(|tail| tail.len() == 1 && tail.as_bytes()[0].is_ascii_digit())
-            })
-        {
-            return None;
-        }
-        Some(Self(text.to_owned()))
+        valid_document_name(text, ".json").then(|| Self(text.to_owned()))
     }
     pub(crate) fn as_str(&self) -> &str {
         &self.0
+    }
+}
+/// Separate closed CSV filename; it cannot enter the JSON writer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CsvDocumentName(String);
+impl CsvDocumentName {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        valid_document_name(text, ".csv").then(|| Self(text.to_owned()))
+    }
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+fn valid_document_name(text: &str, suffix: &str) -> bool {
+    let Some(stem) = text.strip_suffix(suffix) else {
+        return false;
+    };
+    if !(1..=64).contains(&stem.len())
+        || !stem.as_bytes()[0].is_ascii_alphanumeric()
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return false;
+    }
+    let upper = stem.to_ascii_uppercase();
+    !(matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].into_iter().any(|prefix| {
+            upper
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.len() == 1 && tail.as_bytes()[0].is_ascii_digit())
+        }))
+}
+
+/// Opaque CSV only from the strict already-validated imported lab report.
+/// It contains no arbitrary caller bytes, path, live target or authority.
+pub(crate) struct TimingCsv(String);
+impl TimingCsv {
+    pub(crate) fn from_imported(report: &ImportedLabReport) -> Option<Self> {
+        let csv = report.timing_csv()?;
+        (!csv.is_empty() && csv.len() <= gge_ipc::diagnostics::MAX_DIAGNOSTIC_BYTES)
+            .then_some(Self(csv))
+    }
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.0.as_bytes()
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,6 +78,9 @@ pub(crate) enum Status {
     ChoosingExport,
     Writing,
     Saved,
+    PreparingCsvExport,
+    WritingCsv,
+    CsvSaved,
     Canceled,
     Refused,
     Uncertain,
@@ -71,7 +100,12 @@ impl LabDiagnostics {
     pub(crate) fn busy(&self) -> bool {
         matches!(
             self.status,
-            Status::ChoosingImport | Status::Reading | Status::ChoosingExport | Status::Writing
+            Status::ChoosingImport
+                | Status::Reading
+                | Status::ChoosingExport
+                | Status::Writing
+                | Status::PreparingCsvExport
+                | Status::WritingCsv
         )
     }
     pub(crate) fn report(&self) -> Option<&ImportedLabReport> {
@@ -132,9 +166,34 @@ impl LabDiagnostics {
         if !self.can_export() {
             return None;
         }
-        let csv = self.report.as_ref()?.timing_csv()?;
+        let csv = TimingCsv::from_imported(self.report.as_ref()?)?;
         self.status = Status::CsvCopyRequested;
+        Some(csv.0)
+    }
+    pub(crate) fn begin_csv_export(&mut self) -> Option<Ticket> {
+        if !self.can_export() {
+            return None;
+        }
+        self.begin(Status::PreparingCsvExport)
+    }
+    pub(crate) fn admit_csv_write(&mut self, ticket: Ticket) -> Option<TimingCsv> {
+        if !self.is(ticket, Status::PreparingCsvExport) {
+            return None;
+        }
+        let csv = TimingCsv::from_imported(self.report.as_ref()?)?;
+        self.status = Status::WritingCsv;
         Some(csv)
+    }
+    pub(crate) fn finish_csv_export(&mut self, ticket: Ticket, status: ReportStatus) {
+        if !self.is(ticket, Status::PreparingCsvExport) && !self.is(ticket, Status::WritingCsv) {
+            return;
+        }
+        self.status = match status {
+            ReportStatus::Saved if self.is(ticket, Status::WritingCsv) => Status::CsvSaved,
+            ReportStatus::Uncertain if self.is(ticket, Status::WritingCsv) => Status::Uncertain,
+            ReportStatus::Canceled => Status::Canceled,
+            _ => Status::Refused,
+        };
     }
     pub(crate) fn begin_export(&mut self) -> Option<Ticket> {
         if !self.can_export() {

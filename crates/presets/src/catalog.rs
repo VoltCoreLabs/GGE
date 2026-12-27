@@ -262,9 +262,26 @@ impl Catalog {
         self.profile(id).ok_or(CatalogError::MissingProfile)
     }
 
+    /// Construct the one permitted removal: an inactive custom only. The
+    /// active selection, builtins and all other original/current records are
+    /// cloned unchanged. Ordinary catalogue saves still reject erasure.
+    pub(crate) fn without_inactive_custom(&self, profile: ProfileId) -> Option<Self> {
+        let ProfileId::Custom(id) = profile else {
+            return None;
+        };
+        if self.active == profile {
+            return None;
+        }
+        let position = self.customs.iter().position(|custom| custom.id == id)?;
+        let mut next = self.clone();
+        next.customs.remove(position);
+        Some(next)
+    }
+
     /// Ordinary updates may add or edit profiles but cannot erase existing IDs, replace their
     /// original baseline, or downgrade their current schema. Full historical replacement is
-    /// intentionally available only through the store's explicit rollback operation.
+    /// intentionally available only through the store's explicit rollback operation;
+    /// single inactive-custom removal has its own separate, narrow CAS.
     pub(crate) fn preserves_profiles(&self, previous: &Self) -> bool {
         self.builtins == previous.builtins
             && previous.customs.iter().all(|before| {
@@ -449,6 +466,22 @@ mod tests {
         let raw = catalog.encode_record().unwrap();
         assert!(Preset::from_json(&raw).is_err());
         assert!(Catalog::decode_record(&raw).unwrap() == catalog);
+        assert!(catalog.without_inactive_custom(a).is_none());
+        assert!(catalog.without_inactive_custom(natural).is_none());
+        let removed = catalog.without_inactive_custom(b).unwrap();
+        assert_eq!(removed.active(), a);
+        assert!(removed.profile(b).is_none());
+        assert!(removed.without_inactive_custom(b).is_none());
+        assert!(!removed.preserves_profiles(&catalog));
+        for profile in catalog
+            .profiles()
+            .into_iter()
+            .filter(|profile| profile.id != b)
+        {
+            let retained = removed.profile(profile.id).unwrap();
+            assert!(retained.original == profile.original && retained.current == profile.current);
+        }
+        assert!(catalog.encode_record().unwrap() == raw);
     }
 
     #[test]

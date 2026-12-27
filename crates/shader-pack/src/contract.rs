@@ -1490,6 +1490,82 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::DiffuseSpatialOwnedLab => {
+            let program = "diffuse_spatial_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs: Vec<_> = [
+                ("current_resolved_diffuse_bounce_rgb_support", f),
+                ("current_resolved_sky_rgb_support", f),
+                ("exact_current_native_forward_d32_depth", "R32_FLOAT"),
+                ("current_world_normal_valid", f),
+                ("current_explicit_diffuse_albedo", f),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (name, format))| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("projection_near_far_tan_xy", "FLOAT4", 0),
+                ("extent_current_enabled_lanes_reserved", "UINT4", 16),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = [
+                "filtered_diffuse_bounce_rgb_current_support",
+                "filtered_sky_rgb_current_support",
+                "accepted_bounce_taps_sky_taps_actual_changed_lane_bits_zero",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, name)| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            (
+                "gge.reference.owned-diffuse-spatial",
+                inputs,
+                outputs,
+                vec![
+                    "compute_b0_32_bytes_t0_to_4_u0_to_2_8x8",
+                    "exact_current_joint_gather_resolve_geometry_projection_lane_mask",
+                    "positive_current_receiver_support_and_exact_albedo_symmetric_depth_normal_plane_continuity",
+                    "bounded_convex_independent_rgb_spatial_support_no_miss_resurrection",
+                    "raw_inactive_channels_and_center_support_preserved",
+                    "separate_filtered_scratch_never_original_temporal_history",
+                    "no_inferred_game_offscreen_radiance_or_timing_claim",
+                ],
+                "compute_no_viewport",
+                "forward_metric_current_same_receiver",
+                0,
+                0,
+            )
+        }
         Layout::DiffuseOwnedLab => {
             let gather = "diffuse_gather_cs";
             let resolve = "diffuse_temporal_cs";
@@ -2423,6 +2499,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::SsrHierarchyOwnedLab
                     | Layout::DiffuseOwnedLab
                     | Layout::DiffuseHierarchyOwnedLab
+                    | Layout::DiffuseSpatialOwnedLab
                     | Layout::ContactOwnedLab
                     | Layout::WeatherLightLab
                     | Layout::FogOwnedLab

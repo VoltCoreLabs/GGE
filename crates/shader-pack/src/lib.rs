@@ -42,6 +42,12 @@ pub struct ShaderSpec {
     version: u32,
 }
 
+/// Separate current supported joint diffuse spatial development program.
+pub fn verify_diffuse_spatial_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [spatial] = read_fixed(dir, Layout::DiffuseSpatialOwnedLab)?;
+    Ok(spatial)
+}
+
 pub const SHADERS: [ShaderSpec; 2] = [
     ShaderSpec {
         id: "fullscreen_vs",
@@ -123,6 +129,7 @@ pub enum Layout {
     SsrHierarchyOwnedLab,
     DiffuseOwnedLab,
     DiffuseHierarchyOwnedLab,
+    DiffuseSpatialOwnedLab,
     ContactOwnedLab,
     WeatherLightLab,
     FogOwnedLab,
@@ -159,6 +166,7 @@ impl Layout {
             Self::SsrHierarchyOwnedLab => "gge.d3d11.ssr-hierarchy-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
             Self::DiffuseHierarchyOwnedLab => "gge.d3d11.diffuse-hierarchy-owned-lab.v1",
+            Self::DiffuseSpatialOwnedLab => "gge.d3d11.diffuse-spatial-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
@@ -382,6 +390,14 @@ impl Layout {
                 entry: "CSDiffuseHierarchyGather",
                 profile: "cs_5_0",
                 file: "diffuse_hierarchy_gather_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::DiffuseSpatialOwnedLab => &[ShaderSpec {
+                id: "diffuse_spatial_cs",
+                source: "diffuse_spatial_cs.hlsl",
+                entry: "CSDiffuseSpatial",
+                profile: "cs_5_0",
+                file: "diffuse_spatial_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::DiffuseOwnedLab => &[

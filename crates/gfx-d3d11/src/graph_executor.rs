@@ -66,7 +66,12 @@ pub use reduced_ao::{
     REDUCED_AO_CONSTANT_BYTES, ReducedAoConstants, ReducedAoControlError, ReducedAoQuality,
     ReducedAoRecipe,
 };
+mod diffuse_spatial;
 mod gi;
+pub use diffuse_spatial::{
+    DIFFUSE_SPATIAL_BYTES, DIFFUSE_SPATIAL_GATHER_BYTES, DIFFUSE_SPATIAL_RESOLVE_BYTES,
+    DiffuseSpatialConstants, DiffuseSpatialControlError, DiffuseSpatialRecipe,
+};
 pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe};
 mod weather;
 pub use weather::{WEATHER_CONSTANT_BYTES, WeatherConstants, WeatherControlError, WeatherRecipe};
@@ -106,6 +111,7 @@ pub enum GraphError {
     InvalidWaterControls(PlanId, PassId),
     InvalidDepthHierarchyControls(PlanId, PassId),
     InvalidReducedAoControls(PlanId, PassId),
+    InvalidDiffuseSpatialControls(PlanId, PassId),
     RecipeCount,
     BindingCount,
     BindingRole(ResourceId),
@@ -265,6 +271,12 @@ pub enum PassRecipe<'a> {
     DiffuseResolve(ComputeRecipe<'a>),
     /// Explicit original base plus both resolved lanes from the same resolve.
     DiffuseComposite(ComputeRecipe<'a>),
+    /// Original gather/resolve shader ABI on paired private current controls.
+    DiffuseSpatialGather(DiffuseSpatialRecipe<'a>),
+    DiffuseSpatialResolve(DiffuseSpatialRecipe<'a>),
+    /// Current-only supported spatial reconstruction, never temporal history.
+    DiffuseSpatialFilter(DiffuseSpatialRecipe<'a>),
+    DiffuseSpatialComposite(ComputeRecipe<'a>),
     /// Exact owned G07 fog with privately uploaded submission-stamped controls.
     FogVolume(FogRecipe<'a>),
     /// Exact owned receiver/caster D32/normal/motion/mask MRT geometry.
@@ -311,6 +323,9 @@ impl PassRecipe<'_> {
         match self {
             Self::ReflectionHierarchyTrace(r) => (r.plan, r.pass),
             Self::DiffuseHierarchyGather(r) => (r.plan, r.pass),
+            Self::DiffuseSpatialGather(r)
+            | Self::DiffuseSpatialResolve(r)
+            | Self::DiffuseSpatialFilter(r) => (r.plan, r.pass),
             Self::MaterialLighting(r) => (r.plan, r.pass),
             Self::DisplayColorGrade(r) => (r.plan, r.pass),
             Self::DisplayColorLut(r) => (r.plan, r.pass),
@@ -338,6 +353,7 @@ impl PassRecipe<'_> {
             | Self::DiffuseGather(r)
             | Self::DiffuseResolve(r)
             | Self::DiffuseComposite(r)
+            | Self::DiffuseSpatialComposite(r)
             | Self::ContactTrace(r)
             | Self::ContactResolve(r)
             | Self::ContactComposite(r) => (r.plan, r.pass),
@@ -811,6 +827,7 @@ pub struct GraphExecutor<'a> {
     reduced_ao_controls: Vec<reduced_ao::Registration<'a>>,
     ssr_hierarchy_controls: Vec<ssr_hierarchy::Registration<'a>>,
     diffuse_hierarchy_controls: Vec<diffuse_hierarchy::Registration<'a>>,
+    diffuse_spatial_controls: Vec<diffuse_spatial::Registration<'a>>,
     // G11 exact current controls are checked before any active-frame admission.
     weather_controls: Vec<(PlanId, PassId, &'a WeatherConstants)>,
     water_controls: Vec<(PlanId, PassId, &'a WaterConstants)>,
@@ -1557,6 +1574,7 @@ impl<'a> GraphExecutor<'a> {
         let mut reduced_ao_controls = Vec::new();
         let mut ssr_hierarchy_controls = Vec::new();
         let mut diffuse_hierarchy_controls = Vec::new();
+        let mut diffuse_spatial_controls = Vec::new();
         let mut contact_lineages = Vec::new();
         let mut weather_controls = Vec::new();
         let mut water_controls = Vec::new();
@@ -1622,6 +1640,10 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::DiffuseHierarchyGather(_)
                         | PassRecipe::DiffuseResolve(_)
                         | PassRecipe::DiffuseComposite(_)
+                        | PassRecipe::DiffuseSpatialGather(_)
+                        | PassRecipe::DiffuseSpatialResolve(_)
+                        | PassRecipe::DiffuseSpatialFilter(_)
+                        | PassRecipe::DiffuseSpatialComposite(_)
                         | PassRecipe::ContactTrace(_)
                         | PassRecipe::ContactResolve(_)
                         | PassRecipe::ContactComposite(_)
@@ -1926,6 +1948,61 @@ impl<'a> GraphExecutor<'a> {
                         diffuse_hierarchy_controls.push(registration);
                         checked.push(Recipe::Compute {
                             recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::DiffuseSpatialGather(r) | PassRecipe::DiffuseSpatialResolve(r) => {
+                        let stage = if matches!(recipe, PassRecipe::DiffuseSpatialGather(_)) {
+                            diffuse_spatial::Stage::Gather
+                        } else {
+                            diffuse_spatial::Stage::Resolve
+                        };
+                        let compute = diffuse_spatial::compute_recipe(
+                            context, &device, epoch, plan, pass, r, stage,
+                        )?;
+                        let (groups, null_read_tail) = gi::check_recipe(
+                            &device,
+                            plan,
+                            pass,
+                            recipe,
+                            compute,
+                            recipes,
+                            &mut diffuse_lineages,
+                        )?;
+                        checked.push(Recipe::Compute {
+                            recipe: compute,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail,
+                        });
+                    }
+                    PassRecipe::DiffuseSpatialFilter(r) => {
+                        let compute = diffuse_spatial::compute_recipe(
+                            context,
+                            &device,
+                            epoch,
+                            plan,
+                            pass,
+                            r,
+                            diffuse_spatial::Stage::Filter,
+                        )?;
+                        let (groups, registration) =
+                            diffuse_spatial::check_filter(plan, pass, r, recipes)?;
+                        diffuse_spatial_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe: compute,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::DiffuseSpatialComposite(r) => {
+                        let groups =
+                            diffuse_spatial::check_composite(&device, plan, pass, r, recipes)?;
+                        checked.push(Recipe::Compute {
+                            recipe: r,
                             groups,
                             clear_histogram: false,
                             null_read_tail: 0,
@@ -2242,6 +2319,7 @@ impl<'a> GraphExecutor<'a> {
             // current private controls for the closed four-stage chain.
             bloom::check_plan(plan.id(), &bloom_controls)?;
             g01_linear_display::check_plan(plan, recipes)?;
+            diffuse_spatial::check_plan(plan.id(), recipes)?;
             // Exactly one actual march feeds exactly one resolve in a cloud
             // plan; never allow orphan March work without the paired stamp.
             let marches = recipes
@@ -2288,6 +2366,7 @@ impl<'a> GraphExecutor<'a> {
                 }
             }
         }
+        diffuse_spatial::check_family(recipes)?;
         layered_color::check_family(&plans, recipes)?;
         if checked.len() != recipes.len() {
             return Err(GraphError::RecipeCount);
@@ -2310,6 +2389,16 @@ impl<'a> GraphExecutor<'a> {
                 // Any profiling registration of it fails UnsupportedRecipe
                 // before queries rather than labelling only hist/meter.
                 .filter(|r| !r.is_split_g01())
+                // No old joint G03/G04 marker for this separate spatial family.
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::DiffuseSpatialGather(_)
+                            | PassRecipe::DiffuseSpatialResolve(_)
+                            | PassRecipe::DiffuseSpatialFilter(_)
+                            | PassRecipe::DiffuseSpatialComposite(_)
+                    )
+                })
                 // The detail/foam route is not the old per-effect G09 marker.
                 .filter(|r| !matches!(r, PassRecipe::WaterDetailFoam(_)))
                 // The old closed G02 marker schedule does not include the new filter.
@@ -2326,6 +2415,7 @@ impl<'a> GraphExecutor<'a> {
             reduced_ao_controls,
             ssr_hierarchy_controls,
             diffuse_hierarchy_controls,
+            diffuse_spatial_controls,
             weather_controls,
             water_controls,
             material_controls,
@@ -2667,6 +2757,9 @@ impl<'a> GraphExecutor<'a> {
                 reduced.plan,
                 reduced.pass,
             ));
+        }
+        for registration in &self.diffuse_spatial_controls {
+            registration.check_current(id, epoch, submission)?;
         }
         // G07's shader can return before writing if a native CB declares a
         // different extent. The private control upload proof is exact to the

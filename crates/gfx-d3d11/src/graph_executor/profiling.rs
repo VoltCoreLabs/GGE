@@ -87,6 +87,7 @@ impl Kind {
             // in the same shader. Refuse rather than double count or arbitrarily
             // label both as one effect. No splitting by host toggles or timing.
             PassRecipe::DiffuseGeometry(_) => Self::JointGeometry,
+            PassRecipe::DiffuseSpatialGather(_)|PassRecipe::DiffuseSpatialResolve(_)|PassRecipe::DiffuseSpatialFilter(_)|PassRecipe::DiffuseSpatialComposite(_)=>Self::Unattributed,
             PassRecipe::DiffuseGather(_) => Self::JointStage(JointDiffuseStage::Gather),
             PassRecipe::DiffuseHierarchyGather(_) => Self::HierarchyGather,
             PassRecipe::DiffuseResolve(_) => Self::JointStage(JointDiffuseStage::Resolve),

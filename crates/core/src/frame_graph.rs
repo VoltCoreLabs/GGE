@@ -105,6 +105,11 @@ pub enum Domain {
     DiffuseVisibilityCounts,
     /// Previous receiver pixel XY and independent lane rejection reasons.
     DiffuseTemporalDiagnostic,
+    /// Current-only filtered bounced and sky lanes, never temporal history.
+    DiffuseSpatialBounce,
+    DiffuseSpatialSky,
+    /// Actual current accepted neighbor taps and changed lanes.
+    DiffuseSpatialDiagnostic,
     /// Explicit same-frame background radiance for the owned fog producer.
     FogBackground,
     /// Distinct ordinary opaque/known-sky D32 source (forward depth).
@@ -269,6 +274,9 @@ impl Shape {
                 | Domain::DiffuseGatherDiagnostic
                 | Domain::DiffuseVisibilityCounts
                 | Domain::DiffuseTemporalDiagnostic
+                | Domain::DiffuseSpatialBounce
+                | Domain::DiffuseSpatialSky
+                | Domain::DiffuseSpatialDiagnostic
         )
     }
     pub const fn is_fog_domain(self) -> bool {
@@ -807,7 +815,10 @@ pub fn compile(
                 ),
                 Domain::DiffuseGatherDiagnostic
                 | Domain::DiffuseTemporalDiagnostic
-                | Domain::DiffuseVisibilityCounts => {
+                | Domain::DiffuseVisibilityCounts
+                | Domain::DiffuseSpatialBounce
+                | Domain::DiffuseSpatialSky
+                | Domain::DiffuseSpatialDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

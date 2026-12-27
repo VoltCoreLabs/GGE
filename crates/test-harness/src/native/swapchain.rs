@@ -5,14 +5,15 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use windows::{
     Win32::{
-        Foundation::{DXGI_STATUS_OCCLUDED, HWND, RECT, S_OK},
+        Foundation::{DXGI_STATUS_OCCLUDED, HINSTANCE, HWND, LPARAM, LRESULT, RECT, S_OK, WPARAM},
         Graphics::{
             Direct3D11::*,
             Dxgi::{Common::*, *},
         },
+        System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::*,
     },
-    core::{HRESULT, w},
+    core::{HRESULT, IUnknown, Interface, w},
 };
 
 const FIRST: (u32, u32) = (37, 19);
@@ -79,6 +80,49 @@ impl Window {
                 )
             },
         )?;
+        Ok(Self {
+            handle,
+            _same_thread: PhantomData,
+        })
+    }
+
+    /// Only the explicit cloud preview uses its own ordinary window class.
+    /// Unlike STATIC controls, the default top-level WndProc can receive
+    /// actual client clicks and the standard nonclient close hit-test.
+    fn new_cloud(size: (u32, u32), visible: bool, instance: HINSTANCE) -> Result<Self, String> {
+        let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        let style = if visible {
+            WS_POPUP | WS_CAPTION | WS_SYSMENU
+        } else {
+            WS_POPUP
+        };
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: i32::try_from(size.0).map_err(|_| "cloud window width")?,
+            bottom: i32::try_from(size.1).map_err(|_| "cloud window height")?,
+        };
+        if visible {
+            checked("cloud AdjustWindowRectEx", unsafe {
+                AdjustWindowRectEx(&mut rect, style, false, ex)
+            })?;
+        }
+        let handle = checked("CreateWindowExW(owned cloud)", unsafe {
+            CreateWindowExW(
+                ex,
+                w!("GgeOwnedCloudTourWindowV1"),
+                w!("GGE owned cloud tour"),
+                style,
+                0,
+                0,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+        })?;
         Ok(Self {
             handle,
             _same_thread: PhantomData,
@@ -257,6 +301,197 @@ fn apply_extent(swap: &IDXGISwapChain1, size: (u32, u32)) -> Result<bool, String
         )
     })?;
     Ok(true)
+}
+
+// A private process class, not a subclass, global hook or external window
+// procedure. No background brush destroys the presented current client image.
+const CLOUD_CANCEL: u32 = WM_APP + 0x31;
+unsafe extern "system" fn cloud_window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if msg == WM_CLOSE {
+        // Synchronous close is delivered to our own bounded owner loop;
+        // retain the HWND until all native chain references are dropped.
+        let _ = unsafe { PostMessageW(Some(hwnd), CLOUD_CANCEL, WPARAM(0), LPARAM(0)) };
+        return LRESULT(0);
+    }
+    // SAFETY: this is our own registered window's ordinary callback.
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+struct CloudWindowClass {
+    instance: HINSTANCE,
+}
+impl CloudWindowClass {
+    fn new() -> Result<Self, String> {
+        let module = checked("cloud window own module", unsafe { GetModuleHandleW(None) })?;
+        let instance = HINSTANCE(module.0);
+        let cursor = checked("cloud window cursor", unsafe {
+            LoadCursorW(None, IDC_ARROW)
+        })?;
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(cloud_window_proc),
+            hInstance: instance,
+            hCursor: cursor,
+            lpszClassName: w!("GgeOwnedCloudTourWindowV1"),
+            ..Default::default()
+        };
+        if unsafe { RegisterClassW(&class) } == 0 {
+            return Err("failed to register private cloud preview window class".into());
+        }
+        Ok(Self { instance })
+    }
+}
+impl Drop for CloudWindowClass {
+    fn drop(&mut self) {
+        // All owned HWNDs/chain references precede this class in drop order.
+        let _ = unsafe { UnregisterClassW(w!("GgeOwnedCloudTourWindowV1"), Some(self.instance)) };
+    }
+}
+
+/// Exclusive fixed-size owned window/flip chain for the optional cloud
+/// preview. Neither a game nor a desktop surface, and no global input hook.
+pub(super) struct CloudPreviewSurface {
+    // Drop the chain before its owned HWND.
+    swap: IDXGISwapChain1,
+    window: Window,
+    _class: CloudWindowClass,
+    device: IUnknown,
+    size: (u32, u32),
+    visible: bool,
+}
+impl CloudPreviewSurface {
+    pub(super) fn new(
+        device: &ID3D11Device,
+        extent: [u32; 2],
+        visible: bool,
+    ) -> Result<Self, String> {
+        let dxgi: IDXGIDevice = checked("cloud preview IDXGIDevice", device.cast())?;
+        let adapter: IDXGIAdapter1 =
+            checked("cloud preview GetAdapter", unsafe { dxgi.GetAdapter() })?
+                .cast()
+                .map_err(|e| format!("cloud preview adapter: {e}"))?;
+        let factory: IDXGIFactory2 = checked("cloud preview actual factory", unsafe {
+            adapter.GetParent()
+        })?;
+        let size = (extent[0], extent[1]);
+        let class = CloudWindowClass::new()?;
+        let window = Window::new_cloud(size, visible, class.instance)?;
+        let swap = chain_for_extent(&factory, device, &window, size)?;
+        let result = Self {
+            swap,
+            window,
+            _class: class,
+            device: checked("cloud preview device identity", device.cast())?,
+            size,
+            visible,
+        };
+        result.title(true, false)?;
+        Ok(result)
+    }
+    pub(super) fn show(&self) -> Result<(), String> {
+        if self.visible {
+            // Explicit optional own window only; do not activate or focus.
+            let _ = unsafe { ShowWindow(self.window.handle, SW_SHOWNOACTIVATE) };
+            if !unsafe { IsWindowVisible(self.window.handle) }.as_bool() {
+                return Err("owned cloud preview did not become visible".into());
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn title(&self, enabled: bool, active: bool) -> Result<(), String> {
+        if !self.visible {
+            return Ok(());
+        }
+        let title = if !enabled {
+            w!("GGE clouds OFF | L:on R:off")
+        } else if active {
+            w!("GGE clouds ON | L:on R:off")
+        } else {
+            w!("GGE clear ON | L:on R:off")
+        };
+        checked("owned cloud preview title", unsafe {
+            SetWindowTextW(self.window.handle, title)
+        })
+    }
+    /// Service only the bounded posted message batch for this exact HWND.
+    /// No foreground activation, global keyboard state, menu/drag modal loop
+    /// or arbitrary command dispatch. Own client clicks are explicit controls.
+    pub(super) fn poll(&self, enabled: &mut bool) -> Result<bool, String> {
+        if !unsafe { IsWindow(Some(self.window.handle)) }.as_bool() {
+            return Ok(false);
+        }
+        let mut msg = MSG::default();
+        for _ in 0..64 {
+            if !unsafe { PeekMessageW(&mut msg, Some(self.window.handle), 0, 0, PM_REMOVE) }
+                .as_bool()
+            {
+                break;
+            }
+            if msg.message == WM_CLOSE
+                || msg.message == WM_QUIT
+                || msg.message == CLOUD_CANCEL
+                || (msg.message == WM_SYSCOMMAND && (msg.wParam.0 & 0xFFF0) == SC_CLOSE as usize)
+                || (msg.message == WM_NCLBUTTONDOWN && msg.wParam.0 == HTCLOSE as usize)
+            {
+                return Ok(false);
+            }
+            match msg.message {
+                WM_LBUTTONDOWN | WM_LBUTTONUP => *enabled = true,
+                WM_RBUTTONDOWN | WM_RBUTTONUP => *enabled = false,
+                WM_PAINT => unsafe {
+                    DispatchMessageW(&msg);
+                },
+                _ => {}
+            }
+        }
+        Ok(self.window.extent()? == self.size
+            && (!self.visible || unsafe { IsWindowVisible(self.window.handle) }.as_bool()))
+    }
+    /// Call the qualified draw/optional evidence callback on the actual
+    /// current RGBA8 backbuffer, then drop every scoped buffer/view before
+    /// Present. The callback must not retain native COM references.
+    pub(super) fn submit(
+        &self,
+        device: &ID3D11Device,
+        draw: impl FnOnce(&ID3D11Texture2D, &ID3D11RenderTargetView) -> Result<(), String>,
+    ) -> Result<&'static str, String> {
+        let identity: IUnknown = checked("cloud preview submit device", device.cast())?;
+        if identity != self.device || self.window.extent()? != self.size {
+            return Err("cloud preview surface owner/extent mismatch".into());
+        }
+        {
+            let back: ID3D11Texture2D = checked("cloud preview GetBuffer(0)", unsafe {
+                self.swap.GetBuffer(0)
+            })?;
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                back.GetDesc(&mut d);
+            }
+            let actual: ID3D11Device = checked("cloud preview backbuffer device", unsafe {
+                back.GetDevice()
+            })?;
+            let actual: IUnknown = checked("cloud preview backbuffer identity", actual.cast())?;
+            if actual != self.device
+                || (d.Width, d.Height) != self.size
+                || d.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+                || d.MipLevels != 1
+                || d.ArraySize != 1
+                || d.SampleDesc.Count != 1
+                || d.SampleDesc.Quality != 0
+            {
+                return Err("unqualified owned cloud backbuffer".into());
+            }
+            let rtv = view(device, &back)?;
+            draw(&back, &rtv)?;
+        }
+        present(&self.swap).map(|(_, status)| status)
+    }
 }
 
 pub(super) fn run_ldr_smoke(options: crate::Options) -> Result<(), String> {

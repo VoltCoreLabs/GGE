@@ -1,6 +1,8 @@
 use super::*;
 use gge_ipc::diagnostics::{
-    LabReport, LabUnavailable, RuntimeReport, RuntimeUnavailable, export_json,
+    AdapterClass, AdapterInfo, Backend, DiscardReason, FeatureLevel, LabReport, LabUnavailable,
+    QueryUnavailable, RawGpuOutcome, RawGpuSample, RuntimeReport, RuntimeUnavailable, SkipReason,
+    export_json,
 };
 use std::{fs, path::PathBuf};
 fn source() -> Vec<u8> {
@@ -41,6 +43,26 @@ fn exact_standalone_import_and_export_lease_never_retargets() {
     ] {
         assert!(DocumentName::parse(name).is_none(), "{name}");
     }
+    for name in [
+        "a.csv",
+        "Lab-01_fixture.csv",
+        &format!("{}.csv", "x".repeat(64)),
+    ] {
+        assert_eq!(CsvDocumentName::parse(name).unwrap().as_str(), name);
+        assert!(DocumentName::parse(name).is_none());
+    }
+    for name in [
+        ".csv",
+        "../a.csv",
+        "a.csv:stream",
+        "a.CSV",
+        "CON.csv",
+        "LPT9.csv",
+        "a.json",
+        &format!("{}.csv", "x".repeat(65)),
+    ] {
+        assert!(CsvDocumentName::parse(name).is_none(), "{name}");
+    }
     let mut s = LabDiagnostics::default();
     assert!(!s.can_export());
     let a = s.begin_import().unwrap();
@@ -65,6 +87,16 @@ fn exact_standalone_import_and_export_lease_never_retargets() {
     assert_eq!(bytes.bytes(), source());
     s.finish_export(save, ReportStatus::Saved);
     assert_eq!(s.status, Status::Saved);
+    let csv_ticket = s.begin_csv_export().unwrap();
+    assert!(s.begin_import().is_none());
+    assert!(s.admit_write(csv_ticket).is_none());
+    assert!(s.admit_csv_write(save).is_none());
+    let saved_csv = s.admit_csv_write(csv_ticket).unwrap();
+    assert_eq!(saved_csv.bytes(), csv.as_bytes());
+    s.finish_export(csv_ticket, ReportStatus::Saved);
+    assert_eq!(s.status, Status::WritingCsv);
+    s.finish_csv_export(csv_ticket, ReportStatus::Saved);
+    assert_eq!(s.status, Status::CsvSaved);
     let b = s.begin_import().unwrap();
     assert!(s.report().is_none());
     s.finish_import(a, Some(Ok(report())));
@@ -79,6 +111,135 @@ fn exact_standalone_import_and_export_lease_never_retargets() {
     assert_eq!(s.status, Status::Canceled);
     assert!(!s.admit_read(c));
     assert!(s.begin_export().is_none());
+    assert!(s.begin_csv_export().is_none());
+
+    use gge_presets::EffectId;
+    let sample = |effect, frame_index, pass_index, outcome| RawGpuSample {
+        effect,
+        frame_index,
+        pass_index,
+        outcome,
+    };
+    let zero = RawGpuOutcome::Interval {
+        start_tick: u64::MAX,
+        end_tick: u64::MAX,
+        frequency_hz: 1,
+    };
+    let a = EffectId::G01;
+    let b = EffectId::G02;
+    let raw = [
+        sample(a, 0, 0, zero),
+        sample(a, 0, 1, RawGpuOutcome::Pending),
+        sample(
+            a,
+            u64::MAX / 2,
+            0,
+            RawGpuOutcome::Discarded {
+                reason: DiscardReason::ClockDisjoint,
+            },
+        ),
+        sample(
+            a,
+            u64::MAX - 2,
+            0,
+            RawGpuOutcome::Skipped {
+                reason: SkipReason::RingFull,
+            },
+        ),
+        sample(
+            a,
+            u64::MAX - 1,
+            0,
+            RawGpuOutcome::Unavailable {
+                reason: QueryUnavailable::NativeQueriesUnavailable { hresult: -1 },
+            },
+        ),
+        sample(
+            a,
+            u64::MAX,
+            0,
+            RawGpuOutcome::Interval {
+                start_tick: 0,
+                end_tick: u64::MAX,
+                frequency_hz: 1,
+            },
+        ),
+        sample(b, 27, 2, zero),
+    ];
+    let bytes = export_json(
+        &RuntimeReport::unavailable(RuntimeUnavailable::NotRead),
+        &LabReport::reported(
+            AdapterInfo::new(
+                Backend::Warp,
+                true,
+                FeatureLevel::L11_0,
+                AdapterClass::NotReported,
+            )
+            .unwrap(),
+            &raw,
+        )
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    let ticket = s.begin_import().unwrap();
+    assert!(s.graph_plot().is_none() && !s.select_graph_pass(0));
+    assert!(s.admit_read(ticket));
+    s.finish_import(
+        ticket,
+        Some(Ok(ImportedLabReport::parse_stdout(&bytes).unwrap())),
+    );
+    let plot = s.graph_plot().unwrap();
+    assert_eq!(plot.series, SeriesKey { effect: a, pass: 0 });
+    assert_eq!(
+        (plot.first_frame, plot.last_frame, plot.max_ns),
+        (0, u64::MAX, Some(u128::from(u64::MAX) * 1_000_000_000))
+    );
+    assert_eq!(plot.points.len(), 5);
+    assert_eq!(plot.points[0].sample.elapsed_ns, Some(0));
+    assert_eq!(
+        (plot.points[0].x, plot.points[0].y),
+        (0, Some(TIMING_SPAN_PX))
+    );
+    assert_eq!((plot.points[1].x, plot.points[1].y), (129, None));
+    assert!(
+        plot.points[1..4]
+            .iter()
+            .all(|p| p.y.is_none() && p.sample.elapsed_ns.is_none())
+    );
+    assert_eq!(
+        (plot.points[4].x, plot.points[4].y),
+        (FRAME_SPAN_PX, Some(0))
+    );
+    let initial = s.graph_binding();
+    assert!(s.select_graph_pass(1));
+    let missing = s.graph_plot().unwrap();
+    assert_eq!(missing.max_ns, None);
+    assert_eq!(missing.points[0].y, None);
+    assert!(!s.select_graph_pass(15));
+    assert!(s.select_graph_pass(0));
+    assert_eq!(s.graph_binding().1, initial.1);
+    assert!(s.graph_binding().0 > initial.0); // A→B→A cannot accept stale callbacks
+    assert!(s.select_graph_effect(b));
+    let zero_only = s.graph_plot().unwrap();
+    assert_eq!(zero_only.series, SeriesKey { effect: b, pass: 2 });
+    assert_eq!(
+        (
+            zero_only.first_frame,
+            zero_only.last_frame,
+            zero_only.max_ns
+        ),
+        (27, 27, Some(0))
+    );
+    assert_eq!(zero_only.points[0].y, Some(TIMING_SPAN_PX));
+    let replacing = s.begin_import().unwrap();
+    assert!(s.graph_plot().is_none() && s.graph_binding().1.is_none());
+    s.finish_import(replacing, None);
+    assert!(s.graph_plot().is_none() && !s.select_graph_effect(a));
+    let failed = s.begin_import().unwrap();
+    assert!(s.admit_read(failed));
+    s.finish_import(failed, Some(Err(())));
+    assert!(s.graph_plot().is_none());
 }
 #[test]
 fn actual_native_read_preserves_bytes_and_refuses_unsafe_or_oversized_input() {

@@ -79,6 +79,8 @@ pub enum Domain {
     AmbientOcclusionDiagnostic,
     /// Explicit owned roughness, reflectivity, validity and reserved zero.
     ReflectionMaterial,
+    /// Explicit current optical RGB F0 and raw validity, never history.
+    ReflectionOpticalF0,
     /// Internal HDR reflected radiance and current confidence, never scene color.
     ReflectionSignal,
     /// Presentation-only spatially filtered current reflection; never temporal history.
@@ -132,6 +134,12 @@ pub enum Domain {
     FogReducedOpticalDiagnostic,
     /// Actual full fallback intervals and explicit reduced-reuse bit.
     FogReducedSampleDiagnostic,
+    /// Actual current original fog output, optics and validity for local emission only.
+    FogLocalBaselineColor,
+    FogLocalBaselineOptical,
+    FogLocalBaselineSamples,
+    /// Actual clipped local emission interval, segment count and front coverage.
+    FogLocalDiagnostic,
     /// Explicit nonnegative direct component of the same original, W=0.
     ContactDirectComponent,
     /// Owned receiver/caster bits, validity and reserved zero.
@@ -286,6 +294,7 @@ impl Shape {
         matches!(
             self.domain,
             Domain::ReflectionMaterial
+                | Domain::ReflectionOpticalF0
                 | Domain::ReflectionSignal
                 | Domain::ReflectionSpatialSignal
                 | Domain::ReflectionHit
@@ -323,6 +332,10 @@ impl Shape {
                 | Domain::FogReducedHalfKey
                 | Domain::FogReducedOpticalDiagnostic
                 | Domain::FogReducedSampleDiagnostic
+                | Domain::FogLocalBaselineColor
+                | Domain::FogLocalBaselineOptical
+                | Domain::FogLocalBaselineSamples
+                | Domain::FogLocalDiagnostic
         )
     }
     pub const fn is_contact_domain(self) -> bool {
@@ -821,6 +834,7 @@ pub fn compile(
         }
         if r.shape.is_ssr_domain() {
             let allowed = match r.shape.domain {
+                Domain::ReflectionOpticalF0 => matches!(r.storage, Storage::Input { .. }),
                 Domain::ReflectionMaterial | Domain::ReflectionHit => matches!(
                     r.storage,
                     Storage::PreviousHistory { .. } | Storage::NextHistory
@@ -887,7 +901,11 @@ pub fn compile(
                 | Domain::FogReducedHalfOptical
                 | Domain::FogReducedHalfKey
                 | Domain::FogReducedOpticalDiagnostic
-                | Domain::FogReducedSampleDiagnostic => {
+                | Domain::FogReducedSampleDiagnostic
+                | Domain::FogLocalBaselineColor
+                | Domain::FogLocalBaselineOptical
+                | Domain::FogLocalBaselineSamples
+                | Domain::FogLocalDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

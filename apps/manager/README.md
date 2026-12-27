@@ -45,6 +45,12 @@ The historical P00.3 wireframes are design references, not shipped UI code.
   selection, create/duplicate/rename/import/save/reset/reset-effect/migrate, and
   restore as a separate newer revision retain the exact store identity and CAS
   expected revision. Built-ins remain immutable; copy them before editing.
+  Explicit read-only review and separate confirmation can remove one inactive
+  custom from the current catalogue as a new immutable local revision. The
+  actual native root/current record and exact inactive profile identity/name
+  are retained and requalified; selection, other profile records, history,
+  and the unsaved draft remain intact. Select another profile first to remove
+  the selected one. No file deletion, runtime change or external remove command.
   Read-only recovery preserves last-good data, current/original export and
   explicit profile selection. JSON import/export remains bounded plain text
   (paste/copy) and the original local preset files/format are unchanged.
@@ -124,6 +130,23 @@ regression remain unverified.
 ссылки, псевдонимы, ADS и коллизии отклоняются. Не создаёт каталоги. После сбоя
 записи возможен неполный новый файл, который не удаляется автоматически.
 Отдельный подлинный GPU-отчёт ещё не подключён к интерфейсу. Не доказательство GTA.
+
+**График заявленных интервалов отдельного стенда.** После импорта
+проверенного по структуре, но неподтверждённого отчёта Manager показывает
+точки только выбранных существующих эффекта и прохода (не более 512 исходных
+строк на отчёт). Горизонтальная ось пропорциональна фактическим индексам
+кадров стенда, а вертикальная — точно вычисленным целым наносекундам от
+нуля до наибольшего валидного интервала выбранной серии. Нулевая длительность
+остаётся точкой на оси; при отсутствии числовых интервалов числовой шкалы нет.
+Отброшенные, пропущенные, ожидающие и недоступные интервалы находятся в
+отдельной полосе без времени, а незаявленные кадры не заполняются. Точки
+не соединяются и не интерполируются; точные исходные тики, частота, длительность
+или причина недоступности остаются доступны через UIA и список строк.
+Выбор серии связан с текущим импортом; начало замены удаляет график и выбор
+даже при отказе или отмене. График не является доказательством производительности,
+игровых FPS, суммарной стоимости эффекта, VRAM или текущего runtime. Контекст
+WARP или заявленного аппаратного адаптера сохраняется. Экспорт JSON/CSV
+не зависит от выбранной серии и не меняется.
 
 **Saved-vs-original comparison.** Open the existing “Saved JSON / original JSON”
 view to see a typed read-only comparison for the current confirmed local
@@ -205,6 +228,20 @@ overwrites or retries automatically. A catalogue change before write admission
 refuses the export; a write already admitted retains its exact selected bytes
 and reports an earlier selected copy if the current selection has changed.
 No network, game file changes, runtime requests or automatic Save/Send.
+
+### Explicit standalone timing CSV file
+
+The separate imported lab panel labels its checked report as unauthenticated
+historical standalone data, not current game/FPS/VRAM or a benchmark. **Copy
+reported timing CSV** uses the closed exact raw/derived decimal rows. To save
+the same CSV bytes as a new file, enter a lowercase `.csv` name (1–64 ASCII
+letters/digits, `-` or `_`, no path/device alias) and explicitly choose
+**Save new timing CSV in Documents**. A `.json` name only admits the existing
+JSON action. The actual current-user Documents root, selected game identity and
+ancestor-marker guard are retained and checked by the existing native
+create-new writer, with exact post-write identity/hash/stream validation.
+Existing files are never replaced; uncertain output is preserved without retry.
+No network, live runtime measurement or game operation is performed.
 
 ### Offline redacted support summary
 

@@ -76,3 +76,11 @@ coverage/split/changed witnesses, analytical homogeneous medium, malformed
 wire/inputs/sentinel, two native devices and stale owner receipts, camera
 movement, weather continuity, OFF/effective zero, cut and resize. Native execution
 is pending Windows CI; no native result inferred from cross-compilation.
+
+## Explicit owned local emissive medium
+
+A separate `FogLocalOwnedLab` bundle uses the exact unchanged native CSFogVolume and a distinct local emission shader. One sealed current owner selects the actual fog planner Work and six native source texture/SRV identities, then uploads private paired 128/160-byte b0s. The appended rows are explicitly authored sphere centre/radius in the existing fixed-axis world metres and bounded RGB effective local source radiance per optical depth. This is a local luminous participating-medium volume, not an external point light, inferred scene visibility or game effect. Absent or exactly zero local radiance chooses the literal existing fog path (no local work); global fog OFF/empty returns Original before optional inputs.
+
+The local pass uses the actual same registered first writer's raw color, metric far/front intervals and known coverage/validity. Closest-point ray-sphere intersection is clipped to actual opaque/known sky and full-front boundaries; invalid/tangent/no support preserves raw old color and alpha. Analytic clamped exponential height optical depth (stable positive slope formulation and base-plane split) attenuates camera-to-entry and local segments. Up to 16 local midpoint radial source samples plus one exact front split integrate bounded nonnegative radiance, blend convexly for separately authored partial front coverage, add only to the actual old baseline and cap RGB at 64. No light behind the applicable opaque endpoint is integrated. Diagnostics count actual local segments (not GPU time). No local light occlusion outside the visible ray, external weather or GTA compatibility is claimed.
+
+Offline `build-fog-local-owned-lab` / `verify-fog-local-owned-lab` use the separate trusted pair, not old G07 profiling markers. The existing native fog fixture checks actual old baseline raw parity, current identity and clipped emissive sphere against independent f64, including zero support and OFF.

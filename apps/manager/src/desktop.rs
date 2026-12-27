@@ -9,6 +9,7 @@ use crate::offline_support::{self, FileStatus as SupportFileStatus, SupportBytes
 use crate::parameter_controls::{self, Reason, Scope};
 use crate::preset_files::{self, PresetFile, PresetFiles, SavedSource, Status as PresetFileStatus};
 use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveTarget};
+use crate::profile_removal::{self, Panel as RemovalPanel};
 use crate::release_preflight::{self, Outcome as ReleaseOutcome};
 use crate::runtime_live;
 use crate::state::{self, GpuObservation, ManagerState, RuntimeAction};
@@ -105,6 +106,7 @@ impl NumericEditors {
             cx.observe(field, move |this, _, cx| {
                 if scope == Scope::Local {
                     this.retire_history_preview(cx);
+                    this.retire_removal_preview(cx);
                 }
                 cx.notify();
             })
@@ -193,6 +195,7 @@ struct Desktop {
     safety_sequence: u64,
     safety_confirmation: Option<SafetyConfirmation>,
     history_preview: HistoryPreview,
+    removal: RemovalPanel,
     support_file: SupportFile,
     stale_action: bool,
 }
@@ -205,12 +208,18 @@ struct ButtonBinding {
     diagnostics: (u64, bool, Option<usize>),
     advanced_open: bool,
     imported_lab: (u64, LabStatus),
+    imported_lab_graph: (u64, Option<lab_diagnostics::SeriesKey>),
     imported_lab_name_generation: u64,
     preset_files: (u64, PresetFileStatus, bool),
     release: (bool, release_preflight::Binding),
     safety_sequence: u64,
     safety_confirmation: Option<SafetyConfirmation>,
     history_preview: (u64, history_preview::Status),
+    removal: (
+        u64,
+        profile_removal::Status,
+        Option<profile_removal::Binding>,
+    ),
     support_file: (u64, SupportFileStatus),
 }
 /// Exact completed observation and local authority captured at file selection.
@@ -268,7 +277,7 @@ impl Desktop {
         let imported_lab_name = cx.new(|cx| {
             Editor::new(
                 "imported-lab-export-name",
-                "Имя нового JSON в Документах",
+                "Имя нового JSON или CSV в Документах",
                 false,
                 lab_diagnostics::DocumentName::MAX_BYTES,
                 cx,
@@ -292,11 +301,13 @@ impl Desktop {
         .detach();
         cx.observe(&name, |this, _, cx| {
             this.retire_history_preview(cx);
+            this.retire_removal_preview(cx);
             cx.notify();
         })
         .detach();
         cx.observe(&rollback, |this, _, cx| {
             this.retire_history_preview(cx);
+            this.retire_removal_preview(cx);
             cx.notify();
         })
         .detach();
@@ -307,8 +318,9 @@ impl Desktop {
                 this.state.local_draft.text = text.clone();
                 this.state.local_draft.dirty = true;
             }
-            let retired = this.retire_history_preview(cx);
-            if changed || retired {
+            let history_retired = this.retire_history_preview(cx);
+            let removal_retired = this.retire_removal_preview(cx);
+            if changed || history_retired || removal_retired {
                 cx.notify();
             }
         })
@@ -379,6 +391,7 @@ impl Desktop {
             safety_sequence: 0,
             safety_confirmation: None,
             history_preview: HistoryPreview::default(),
+            removal: RemovalPanel::default(),
             support_file: SupportFile::default(),
             stale_action: false,
         }
@@ -454,8 +467,8 @@ impl Desktop {
         self.imported_lab_name.update(cx, |field, cx| {
             field.configure(
                 self.label(
-                    "Имя нового JSON в Документах",
-                    "New JSON filename in Documents",
+                    "Имя нового JSON или CSV в Документах",
+                    "New JSON or CSV filename in Documents",
                 ),
                 self.can_edit_imported_lab_name(),
                 cx,
@@ -468,6 +481,7 @@ impl Desktop {
         self.preset_files
             .retire_if_stale(self.state.preset_file_binding().as_ref());
         self.retire_history_preview(cx);
+        self.retire_removal_preview(cx);
         if self.safety_confirmation.as_ref().is_some_and(|pending| {
             self.state.preset_file_binding().as_ref() != Some(&pending.catalog)
                 || !self.can_create_safety_profile()
@@ -539,6 +553,7 @@ impl Desktop {
             diagnostics: self.diagnostics.binding(),
             advanced_open: self.show_advanced_diagnostics,
             imported_lab: self.lab_diagnostics.binding(),
+            imported_lab_graph: self.lab_diagnostics.graph_binding(),
             imported_lab_name_generation: self.imported_lab_name.read(cx).edit_generation(),
             preset_files: self.preset_files.binding(),
             release: (
@@ -549,6 +564,7 @@ impl Desktop {
             safety_sequence: self.safety_sequence,
             safety_confirmation: self.safety_confirmation.clone(),
             history_preview: self.history_preview.binding(),
+            removal: self.removal.binding(),
             support_file: self.support_file.binding(),
         }
     }
@@ -940,6 +956,106 @@ impl Desktop {
     fn retire_history_preview(&mut self, cx: &Context<Self>) -> bool {
         let bound = self.history_binding(cx);
         self.history_preview.retire_if_stale(bound.as_ref())
+    }
+    fn removal_binding(
+        &self,
+        profile: &str,
+        cx: &Context<Self>,
+    ) -> Option<profile_removal::Binding> {
+        if self.preset_files.busy() || self.history_preview.busy() {
+            return None;
+        }
+        self.state.removal_binding(
+            profile,
+            [
+                self.name.read(cx).edit_generation(),
+                self.rollback.read(cx).edit_generation(),
+                self.local_editor.read(cx).edit_generation(),
+                self.local_numeric.fields[0].read(cx).edit_generation(),
+                self.local_numeric.fields[1].read(cx).edit_generation(),
+            ],
+        )
+    }
+    fn retire_removal_preview(&mut self, cx: &Context<Self>) -> bool {
+        let current = self
+            .removal
+            .bound()
+            .and_then(|bound| self.removal_binding(&bound.profile, cx));
+        self.removal.retire_if_stale(current.as_ref())
+    }
+    fn request_remove_local(&mut self, profile: &str, cx: &mut Context<Self>) {
+        let Some(binding) = self.removal_binding(profile, cx) else {
+            self.stale_action = true;
+            return;
+        };
+        let Some(snapshot) = self.state.confirmed_saved_comparison_snapshot().cloned() else {
+            return;
+        };
+        let profile = binding.profile.clone();
+        let name = binding.name.clone();
+        let Some(ticket) = self.removal.begin(binding) else {
+            self.stale_action = true;
+            return;
+        };
+        let expected_profile = profile.clone();
+        let work = cx.background_executor().spawn(async move {
+            local_data_root().and_then(|root| {
+                preset_store::preview_removal_local(&root, &snapshot, &profile, &name)
+            })
+        });
+        cx.spawn(async move |entity, cx| {
+            let outcome = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                let current = this.removal_binding(&expected_profile, cx);
+                this.removal.finish(ticket, current.as_ref(), outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn cancel_remove_local(&mut self, cx: &mut Context<Self>) {
+        let current = self
+            .removal
+            .bound()
+            .and_then(|bound| self.removal_binding(&bound.profile, cx));
+        if !self.removal.cancel(current.as_ref()) {
+            self.retire_removal_preview(cx);
+            self.stale_action = true;
+        }
+    }
+    fn confirm_remove_local(&mut self, cx: &mut Context<Self>) {
+        let current = self
+            .removal
+            .bound()
+            .and_then(|bound| self.removal_binding(&bound.profile, cx));
+        let Some(snapshot) = self.state.confirmed_saved_comparison_snapshot().cloned() else {
+            self.retire_removal_preview(cx);
+            self.stale_action = true;
+            return;
+        };
+        let Some(preview) = self.removal.confirm(current.as_ref()) else {
+            self.stale_action = true;
+            return;
+        };
+        let Some(ticket) = self.state.begin_local() else {
+            self.removal.refused_after_admission();
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            local_data_root()
+                .and_then(|root| preset_store::confirm_removal_local(&root, &snapshot, preview))
+        });
+        self.local_deadline(ticket, cx);
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.state.finish_local(ticket, result, false);
+                this.sync_editors(cx);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn preview_history(&mut self, cx: &mut Context<Self>) {
         let Some(binding) = self.history_binding(cx) else {
@@ -1767,6 +1883,60 @@ impl Desktop {
         })
         .detach();
     }
+    fn save_imported_csv_documents(&mut self, cx: &mut Context<Self>) {
+        if !self.can_edit_imported_lab_name() {
+            return;
+        }
+        let Some(name) =
+            lab_diagnostics::CsvDocumentName::parse(&self.imported_lab_name.read(cx).text)
+        else {
+            return;
+        };
+        let selected = match self.diagnostics.selected() {
+            Some(index) => match self.diagnostics.candidate(index) {
+                Some(candidate) => Some(candidate),
+                None => {
+                    self.lab_diagnostics.status = LabStatus::Refused;
+                    return;
+                }
+            },
+            None => None,
+        };
+        let Some(documents) = current_documents_path()
+            .and_then(|path| gge_installer::native::NativeRoot::open(&path).ok())
+        else {
+            self.lab_diagnostics.status = LabStatus::Refused;
+            return;
+        };
+        let Some(ticket) = self.lab_diagnostics.begin_csv_export() else {
+            return;
+        };
+        let Some(report) = self.lab_diagnostics.admit_csv_write(ticket) else {
+            self.lab_diagnostics
+                .finish_csv_export(ticket, ReportStatus::Refused);
+            return;
+        };
+        // One explicit bound gesture owns exactly this typed CSV, filename
+        // extension, actual Documents root and selected candidate. A later
+        // editor/report/selection change cannot retarget this worker.
+        let work = cx.background_executor().spawn(async move {
+            crate::diagnostic_export::write_imported_csv_documents_new(
+                &documents,
+                &name,
+                &report,
+                selected.as_deref(),
+            )
+        });
+        cx.spawn(async move |entity, cx| {
+            let outcome = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.lab_diagnostics.finish_csv_export(ticket, outcome);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn runtime_deadline(&mut self, ticket: state::Ticket, secs: u64, cx: &mut Context<Self>) {
         let timer = cx
             .background_executor()
@@ -2384,6 +2554,29 @@ impl Desktop {
                 .child(row().child(self.button("preset-safety-confirm",self.label("Подтвердить локальное создание и выбор","Confirm local create and select"),can_create,Self::confirm_safety_profile,cx))
                 .child(self.button("preset-safety-cancel",self.label("Отмена","Cancel"),true,Self::cancel_safety_profile,cx))))
     }
+    fn removal_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let title = self.label(
+            "Удаление неактивного пользовательского пресета",
+            "Remove an inactive custom preset",
+        );
+        let snapshot = self.state.local_snapshot.as_ref();
+        div().id("preset-removal-panel").accessibility_id("preset-removal-panel").role(Role::Group).aria_label(title)
+            .flex().flex_col().gap_1().child(title)
+            .child(self.label("Можно убрать только неактивный пользовательский профиль. Для выбранного сначала явно выберите другой профиль. История и файлы не удаляются, игра и runtime не меняются.", "Only an inactive custom profile can be removed. To remove the selected profile, explicitly select another first. History and files are not deleted; game and runtime are unchanged."))
+            .child(status("preset-remove-status",self.removal.status().label(self.english)))
+            .when_some(snapshot, |el, snapshot| el.child(row().children(snapshot.profiles.iter()
+                .filter(|profile| !profile.builtin && Some(&profile.id) != snapshot.active_profile.as_ref())
+                .map(|profile| {
+                    let id = profile.id.clone();
+                    let label = format!("{} · {} · {}", self.label("Проверить удаление","Review removal"),profile.name,&id[id.len().saturating_sub(8)..]);
+                    self.button(format!("preset-remove-request-{id}"),label,!self.removal.pending()&&self.removal_binding(&id,cx).is_some(),move|this,cx|this.request_remove_local(&id,cx),cx)
+                }))))
+            .when_some(self.removal.bound().filter(|bound|self.removal.ready(self.removal_binding(&bound.profile,cx).as_ref())),|el,bound|el
+                .child(status("preset-remove-confirmation",format!("{}: {} · {}. {}",self.label("Убрать из текущего каталога","Remove from the current catalogue"),bound.name,&bound.profile[bound.profile.len().saturating_sub(8)..],self.label("Будет создана одна новая локальная версия. Выбранный профиль и несохранённый черновик сохранятся; прежние ревизии не меняются.","One new local revision will be created. The selected profile and unsaved draft are preserved; earlier revisions are unchanged."))))
+                .child(row()
+                    .child(self.button("preset-remove-confirm",self.label("Подтвердить удаление из каталога","Confirm removal from catalogue"),true,Self::confirm_remove_local,cx))
+                    .child(self.button("preset-remove-cancel",self.label("Отмена","Cancel"),true,Self::cancel_remove_local,cx))))
+    }
     fn preset_file_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let binding = self.state.preset_file_binding();
         let file_busy = self.preset_files.busy();
@@ -2546,6 +2739,7 @@ impl Desktop {
                         self.button(format!("profile-{id}"),label,!busy&&!selected,move|this,cx|this.change_local(Operation::Select{profile:id.clone()},cx),cx)
                     })))
                     .child(self.safety_profile_panel(cx))
+                    .child(self.removal_panel(cx))
                     .child(field_label(self.label("Имя нового / выбранного пресета","Name for a new / selected preset"))).child(self.name.clone())
                     .child(row()
                         .child(self.button("preset-create",self.label("Создать","Create"),!busy&&valid_name,Self::create_local,cx))
@@ -2587,8 +2781,264 @@ impl Desktop {
             self.label("Нет", "No")
         }
     }
+    fn imported_lab_sample_label(&self, sample: &gge_ipc::diagnostics::ImportedSample) -> String {
+        use gge_ipc::diagnostics::RawGpuOutcome;
+        let raw = sample.raw;
+        let evidence = match raw.outcome {
+            RawGpuOutcome::Interval {
+                start_tick,
+                end_tick,
+                frequency_hz,
+            } => format!(
+                "{} ns · ticks {start_tick}..{end_tick} · {frequency_hz} Hz",
+                sample.elapsed_ns.expect("validated exact interval")
+            ),
+            RawGpuOutcome::Discarded { reason } => format!(
+                "{}: {reason:?}",
+                self.label(
+                    "Отброшено, время недоступно",
+                    "Discarded, timing unavailable"
+                )
+            ),
+            RawGpuOutcome::Skipped { reason } => format!(
+                "{}: {reason:?}",
+                self.label("Пропущено, время недоступно", "Skipped, timing unavailable")
+            ),
+            RawGpuOutcome::Unavailable { reason } => {
+                format!("{}: {reason:?}", self.label("Недоступно", "Unavailable"))
+            }
+            RawGpuOutcome::Pending => self
+                .label("Ожидает, время недоступно", "Pending, timing unavailable")
+                .to_owned(),
+        };
+        format!(
+            "{} {} · {} {} · {evidence}",
+            self.label("Кадр стенда", "Lab frame"),
+            raw.frame_index,
+            self.label("Проход", "Pass"),
+            raw.pass_index
+        )
+    }
+    fn imported_lab_graph(
+        &self,
+        report: &gge_ipc::diagnostics::ImportedLabReport,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        use gge_ipc::diagnostics::{Backend, MAX_PASS_INDEX, RawGpuOutcome};
+        let lab = &self.lab_diagnostics;
+        let mut group = div().id("imported-lab-graph").accessibility_id("imported-lab-graph").role(Role::Group)
+            .aria_label(self.label("График заявленных интервалов отдельного стенда", "Reported standalone lab timing graph"))
+            .flex().flex_col().gap_2()
+            .child(self.label("Заявленные интервалы, источник не подтверждён; не игровой GPU, не FPS и не суммарное время эффекта.", "Reported intervals, source unauthenticated; not game GPU, FPS or aggregate effect timing."));
+        let Some(plot) = lab.graph_plot() else {
+            return group.child(status(
+                "imported-lab-graph-scale",
+                self.label(
+                    "Нет заявленных строк для графика.",
+                    "No reported rows to plot.",
+                ),
+            ));
+        };
+        let source = match report.adapter().map(|a| a.backend) {
+            Some(Backend::Warp) => self.label(
+                "Неподтверждённый источник · WARP (программный адаптер)",
+                "Unauthenticated source · WARP (software adapter)",
+            ),
+            Some(Backend::Hardware) => self.label(
+                "Неподтверждённый источник · аппаратный адаптер (заявлено)",
+                "Unauthenticated source · Hardware adapter (reported)",
+            ),
+            None => self.label(
+                "Неподтверждённый источник · адаптер недоступен",
+                "Unauthenticated source · adapter unavailable",
+            ),
+        };
+        let series = plot.series;
+        let enabled = !lab.busy();
+        group = group
+            .child(status("imported-lab-graph-source", source))
+            .child(field_label(
+                self.label("Эффект (только заявленные)", "Effect (reported only)"),
+            ))
+            .child(
+                row().children(
+                    gge_presets::EffectId::ALL
+                        .into_iter()
+                        .filter(|effect| {
+                            report
+                                .samples()
+                                .iter()
+                                .any(|sample| sample.raw.effect == *effect)
+                        })
+                        .map(|effect| {
+                            let selected = effect == series.effect;
+                            let label = format!(
+                                "{} {}{}",
+                                self.label("Эффект", "Effect"),
+                                effect.as_str(),
+                                if selected {
+                                    self.label(" (выбран)", " (selected)")
+                                } else {
+                                    ""
+                                }
+                            );
+                            self.button(
+                                format!("imported-lab-graph-effect-{}", effect.as_str()),
+                                label,
+                                enabled && !selected,
+                                move |this, _| {
+                                    if !this.lab_diagnostics.select_graph_effect(effect) {
+                                        this.stale_action = true;
+                                    }
+                                },
+                                cx,
+                            )
+                        }),
+                ),
+            )
+            .child(field_label(
+                self.label("Проход (только заявленные)", "Pass (reported only)"),
+            ))
+            .child(
+                row().children(
+                    (0..=MAX_PASS_INDEX)
+                        .filter(|pass| {
+                            report.samples().iter().any(|sample| {
+                                sample.raw.effect == series.effect && sample.raw.pass_index == *pass
+                            })
+                        })
+                        .map(|pass| {
+                            let selected = pass == series.pass;
+                            let label = format!(
+                                "{} {pass}{}",
+                                self.label("Проход", "Pass"),
+                                if selected {
+                                    self.label(" (выбран)", " (selected)")
+                                } else {
+                                    ""
+                                }
+                            );
+                            self.button(
+                                format!("imported-lab-graph-pass-{pass}"),
+                                label,
+                                enabled && !selected,
+                                move |this, _| {
+                                    if !this.lab_diagnostics.select_graph_pass(pass) {
+                                        this.stale_action = true;
+                                    }
+                                },
+                                cx,
+                            )
+                        }),
+                ),
+            );
+        let scale = if let Some(max) = plot.max_ns {
+            format!(
+                "{} 0..{max} ns",
+                self.label("Заявленная шкала времени", "Reported elapsed scale")
+            )
+        } else {
+            self.label("Числовая шкала недоступна", "No numeric scale")
+                .to_owned()
+        };
+        let scale = format!(
+            "{} · {} {} · {} {}..{} · {scale}",
+            series.effect.as_str(),
+            self.label("Проход", "Pass"),
+            series.pass,
+            self.label("Кадры стенда", "Lab frames"),
+            plot.first_frame,
+            plot.last_frame
+        );
+        const DISCARDED_COLOR: u32 = 0xf18a7e;
+        const SKIPPED_COLOR: u32 = 0xf4cb7a;
+        const PENDING_COLOR: u32 = 0xa2c5ef;
+        const UNAVAILABLE_COLOR: u32 = 0xb9a6d8;
+        // Plot pixel coordinates are strictly bounded integers. No line joins,
+        // zero-fill, interpolation or float duration arithmetic.
+        let chart = div()
+            .relative()
+            .w(px(280.))
+            .h(px(156.))
+            .rounded_md()
+            .bg(rgb(0x10191d))
+            .when(plot.max_ns.is_some(), |chart| {
+                chart.child(
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .top(px(8. + f32::from(lab_diagnostics::TIMING_SPAN_PX)))
+                        .w(px(f32::from(lab_diagnostics::FRAME_SPAN_PX)))
+                        .h(px(1.))
+                        .bg(rgb(0x64807f)),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(px(8.))
+                    .top(px(140.))
+                    .w(px(f32::from(lab_diagnostics::FRAME_SPAN_PX)))
+                    .h(px(1.))
+                    .bg(rgb(0x645b48)),
+            )
+            .children(plot.points.iter().map(|point| {
+                let raw = point.sample.raw;
+                let id = SharedString::from(format!(
+                    "imported-lab-graph-point-{}-{}-{}",
+                    raw.effect.as_str(),
+                    raw.frame_index,
+                    raw.pass_index
+                ));
+                let numeric = point.y.is_some();
+                let detail = self.imported_lab_sample_label(&point.sample);
+                let label = format!(
+                    "{} · {detail}",
+                    if numeric {
+                        self.label("Точка", "Point")
+                    } else {
+                        self.label("Разрыв (нет времени)", "Gap (no timing)")
+                    }
+                );
+                let color = match raw.outcome {
+                    RawGpuOutcome::Interval { .. } => 0x89e4c8,
+                    RawGpuOutcome::Discarded { .. } => DISCARDED_COLOR,
+                    RawGpuOutcome::Skipped { .. } => SKIPPED_COLOR,
+                    RawGpuOutcome::Pending => PENDING_COLOR,
+                    RawGpuOutcome::Unavailable { .. } => UNAVAILABLE_COLOR,
+                };
+                let x = 8. + f32::from(point.x) - 3.;
+                let y = point.y.map_or(140., |y| 8. + f32::from(y)) - 3.;
+                div()
+                    .id(id.clone())
+                    .accessibility_id(id)
+                    .role(Role::Group)
+                    .aria_label(label)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(7.))
+                    .h(px(7.))
+                    .bg(rgb(color))
+                    .when(numeric, |el| el.rounded_full())
+            }));
+        let missing_legend = [
+            (DISCARDED_COLOR, self.label("Отброшено", "Discarded")),
+            (SKIPPED_COLOR, self.label("Пропущено", "Skipped")),
+            (PENDING_COLOR, self.label("Ожидает", "Pending")),
+            (UNAVAILABLE_COLOR, self.label("Недоступно", "Unavailable")),
+        ];
+        group.child(status("imported-lab-graph-scale", scale))
+            .child(chart)
+            .child(row().children(missing_legend.into_iter().map(|(color, label)| {
+                div().flex().gap_1().items_center()
+                    .child(div().w(px(7.)).h(px(7.)).bg(rgb(color)))
+                    .child(field_label(label))
+            })))
+            .child(field_label(self.label("Круги — заявленные интервалы (ноль на нижней оси); квадраты в отдельной нижней полосе — без времени. Пустые кадры не заполнены; точки могут перекрываться на экране. Точные исходные строки ниже.", "Circles are reported intervals (zero on the lower numeric axis); squares in the separate lower lane have no timing. Unreported frames stay blank; points may overlap at screen resolution. Exact raw rows below.")))
+    }
     fn imported_lab_panel(&self, cx: &Context<Self>) -> impl IntoElement {
-        use gge_ipc::diagnostics::{Backend, FeatureLevel, RawGpuOutcome};
+        use gge_ipc::diagnostics::{Backend, FeatureLevel};
         let lab = &self.lab_diagnostics;
         let text = match lab.status {
             LabStatus::Empty => self.label(
@@ -2622,6 +3072,14 @@ impl Desktop {
                 "Новый файл сохранён и проверен.",
                 "New file saved and verified.",
             ),
+            LabStatus::PreparingCsvExport => {
+                self.label("Подготавливаем новый CSV…", "Preparing new CSV…")
+            }
+            LabStatus::WritingCsv => self.label("Сохраняем новый CSV…", "Saving new CSV…"),
+            LabStatus::CsvSaved => self.label(
+                "Новый CSV сохранён и проверен.",
+                "New CSV file saved and verified.",
+            ),
             LabStatus::Canceled => self.label("Выбор отменён.", "Selection canceled."),
             LabStatus::Refused => self.label(
                 "Операция отклонена; данные и существующие файлы не изменены.",
@@ -2646,6 +3104,7 @@ impl Desktop {
                     format!("{}: {:?}", self.label("Заявленные измерения недоступны", "Reported measurements unavailable"), report.unavailable().expect("closed unavailable report"))
                 };
                 el.child(status("imported-lab-source", adapter))
+                    .child(self.imported_lab_graph(report, cx))
                     .children(gge_presets::EffectId::ALL.into_iter().zip(report.counts()).map(|(effect, counts)| {
                         let measured = if counts.valid != 0 {
                             self.label("Заявленные действительные интервалы", "Reported valid intervals")
@@ -2659,14 +3118,7 @@ impl Desktop {
                         div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).child(label)
                             .children(report.samples().iter().filter(|sample| sample.raw.effect == effect).map(|sample| {
                                 let raw = sample.raw;
-                                let evidence = match raw.outcome {
-                                    RawGpuOutcome::Interval { start_tick, end_tick, frequency_hz } => format!("{} ns · ticks {start_tick}..{end_tick} · {frequency_hz} Hz", sample.elapsed_ns.expect("validated exact interval")),
-                                    RawGpuOutcome::Discarded { reason } => format!("{}: {reason:?}", self.label("Отброшено, время недоступно", "Discarded, timing unavailable")),
-                                    RawGpuOutcome::Skipped { reason } => format!("{}: {reason:?}", self.label("Пропущено, время недоступно", "Skipped, timing unavailable")),
-                                    RawGpuOutcome::Unavailable { reason } => format!("{}: {reason:?}", self.label("Недоступно", "Unavailable")),
-                                    RawGpuOutcome::Pending => self.label("Ожидает, время недоступно", "Pending, timing unavailable").to_owned(),
-                                };
-                                let label = format!("{} {} · {} {} · {evidence}", self.label("Кадр стенда", "Lab frame"), raw.frame_index, self.label("Проход", "Pass"), raw.pass_index);
+                                let label = self.imported_lab_sample_label(sample);
                                 let id=SharedString::from(format!("imported-lab-sample-{}-{}-{}", effect.as_str(), raw.frame_index, raw.pass_index));
                                 div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).child(label)
                             }))
@@ -2676,14 +3128,16 @@ impl Desktop {
                 .child(self.button("imported-lab-copy", self.label("Копировать импортированный JSON", "Copy imported JSON"), lab.can_export(), Self::copy_imported_lab, cx))
                 .child(self.button("imported-lab-copy-csv", self.label("Копировать заявленные тайминги CSV", "Copy reported timing CSV"), lab.can_export(), Self::copy_imported_timing_csv, cx))
                 .child(self.button("imported-lab-save", self.label("Сохранить новый импортированный JSON", "Save new imported JSON"), lab.can_export(), Self::save_imported_lab, cx)))
-            .child(self.label("Или явно сохраните новый файл только в папке Документы текущего пользователя. Имя: 1–64 латинских букв, цифр, - или _, окончание .json. Без пути или замены файла.", "Or explicitly save a new file only in the current user's Documents folder. Filename: 1–64 ASCII letters, digits, - or _, ending .json. No path or overwrite."))
+            .child(self.label("Или явно сохраните новый файл только в папке Документы текущего пользователя. Имя: 1–64 латинских букв, цифр, - или _, окончание .json или .csv для заявленных таймингов. Без пути или замены файла.", "Or explicitly save a new file only in the current user's Documents folder. Filename: 1–64 ASCII letters, digits, - or _, ending .json or .csv for reported timings. No path or overwrite."))
             .child(self.imported_lab_name.clone())
-            .child(status("imported-lab-export-name-status", if lab_diagnostics::DocumentName::parse(&self.imported_lab_name.read(cx).text).is_some() {
+            .child(status("imported-lab-export-name-status", if lab_diagnostics::DocumentName::parse(&self.imported_lab_name.read(cx).text).is_some() || lab_diagnostics::CsvDocumentName::parse(&self.imported_lab_name.read(cx).text).is_some() {
                 self.label("Имя допустимо; только новый файл.", "Filename accepted; new file only.")
             } else {
-                self.label("Введите допустимое имя нового JSON.", "Enter a valid new JSON filename.")
+                self.label("Введите допустимое имя нового JSON или CSV.", "Enter a valid new JSON or CSV filename.")
             }))
-            .child(self.button("imported-lab-save-documents", self.label("Сохранить новый JSON в Документах", "Save new JSON in Documents"), self.can_edit_imported_lab_name() && lab_diagnostics::DocumentName::parse(&self.imported_lab_name.read(cx).text).is_some(), Self::save_imported_lab_documents, cx))
+            .child(row()
+                .child(self.button("imported-lab-save-documents", self.label("Сохранить новый JSON в Документах", "Save new JSON in Documents"), self.can_edit_imported_lab_name() && lab_diagnostics::DocumentName::parse(&self.imported_lab_name.read(cx).text).is_some(), Self::save_imported_lab_documents, cx))
+                .child(self.button("imported-lab-save-csv-documents", self.label("Сохранить новый CSV таймингов в Документах", "Save new timing CSV in Documents"), self.can_edit_imported_lab_name() && lab_diagnostics::CsvDocumentName::parse(&self.imported_lab_name.read(cx).text).is_some(), Self::save_imported_csv_documents, cx)))
     }
     fn advanced_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let available = self.state.runtime.target().is_some() && !self.state.runtime_busy();

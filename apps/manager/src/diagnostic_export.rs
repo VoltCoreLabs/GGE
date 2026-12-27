@@ -1,9 +1,9 @@
-//! An explicit user-selected new JSON file, not a general writer. Keep exact
+//! Explicit typed new diagnostic, preset and timing CSV files, not a general writer. Keep exact
 //! existing parent identity pinned; create only one leaf, never replace, rename,
 //! delete or create directories. Post-create failure preserves the artifact.
 use crate::{
     advanced_diagnostics::{ExportBytes, ReportStatus},
-    lab_diagnostics::DocumentName,
+    lab_diagnostics::{CsvDocumentName, DocumentName, TimingCsv},
 };
 use gge_installer::discovery::Candidate;
 use gge_installer::native::NativeRoot;
@@ -205,12 +205,64 @@ fn write_imported_documents_with_resolver(
     selected_game: Option<&Candidate>,
     resolve: &dyn Fn() -> Option<PathBuf>,
 ) -> ReportStatus {
+    write_imported_document(
+        documents,
+        ImportedDocument::Json(name, report),
+        selected_game,
+        resolve,
+    )
+}
+
+/// Separate typed CSV output, with the exact same actual Documents/root/game
+/// guard and new-file mechanism. No arbitrary path or bytes are accepted.
+pub(crate) fn write_imported_csv_documents_new(
+    documents: &NativeRoot,
+    name: &CsvDocumentName,
+    report: &TimingCsv,
+    selected_game: Option<&Candidate>,
+) -> ReportStatus {
+    write_imported_csv_documents_with_resolver(
+        documents,
+        name,
+        report,
+        selected_game,
+        &crate::desktop::current_documents_path,
+    )
+}
+fn write_imported_csv_documents_with_resolver(
+    documents: &NativeRoot,
+    name: &CsvDocumentName,
+    report: &TimingCsv,
+    selected_game: Option<&Candidate>,
+    resolve: &dyn Fn() -> Option<PathBuf>,
+) -> ReportStatus {
+    write_imported_document(
+        documents,
+        ImportedDocument::Csv(name, report),
+        selected_game,
+        resolve,
+    )
+}
+enum ImportedDocument<'a> {
+    Json(&'a DocumentName, &'a ExportBytes),
+    Csv(&'a CsvDocumentName, &'a TimingCsv),
+}
+fn write_imported_document(
+    documents: &NativeRoot,
+    document: ImportedDocument<'_>,
+    selected_game: Option<&Candidate>,
+    resolve: &dyn Fn() -> Option<PathBuf>,
+) -> ReportStatus {
+    let (name, bytes) = match document {
+        ImportedDocument::Json(name, report) => (name.as_str(), report.bytes()),
+        ImportedDocument::Csv(name, report) => (name.as_str(), report.bytes()),
+    };
     if documents
         .path()
         .parent()
         .is_none_or(|parent| parent.parent().is_none())
-        || report.bytes().is_empty()
-        || report.bytes().len() > gge_ipc::diagnostics::MAX_DIAGNOSTIC_BYTES
+        || bytes.is_empty()
+        || bytes.len() > gge_ipc::diagnostics::MAX_DIAGNOSTIC_BYTES
     {
         return ReportStatus::Refused;
     }
@@ -233,7 +285,7 @@ fn write_imported_documents_with_resolver(
                 })
         })
     };
-    write_rooted(documents, name.as_str(), report.bytes(), Some(&guard))
+    write_rooted(documents, name, bytes, Some(&guard))
 }
 
 // Private mechanical writer, accessible only through the typed and
@@ -532,6 +584,41 @@ mod tests {
             write_imported_documents_with_resolver(&root, &next, &report, Some(&selected), &exact),
             ReportStatus::Refused
         );
+        let standalone = gge_ipc::diagnostics::export_json(
+            &gge_ipc::diagnostics::RuntimeReport::unavailable(
+                gge_ipc::diagnostics::RuntimeUnavailable::NotRead,
+            ),
+            &gge_ipc::diagnostics::LabReport::unavailable(
+                gge_ipc::diagnostics::LabUnavailable::NotMeasured,
+            ),
+            None,
+        )
+        .unwrap();
+        let imported = gge_ipc::diagnostics::ImportedLabReport::parse_stdout(&standalone).unwrap();
+        let csv = TimingCsv::from_imported(&imported).unwrap();
+        let csv_name = CsvDocumentName::parse("owned-timing.csv").unwrap();
+        let csv_path = docs.join(csv_name.as_str());
+        assert_eq!(
+            write_imported_csv_documents_with_resolver(&root, &csv_name, &csv, None, &exact),
+            ReportStatus::Saved
+        );
+        assert_eq!(fs::read(&csv_path).unwrap(), csv.bytes());
+        assert_eq!(
+            write_imported_csv_documents_with_resolver(&root, &csv_name, &csv, None, &exact),
+            ReportStatus::Refused
+        );
+        let other_csv = CsvDocumentName::parse("other.csv").unwrap();
+        assert_eq!(
+            write_imported_csv_documents_with_resolver(
+                &root,
+                &other_csv,
+                &csv,
+                Some(&selected),
+                &exact
+            ),
+            ReportStatus::Refused
+        );
+        assert!(!docs.join(other_csv.as_str()).exists());
         fs::write(dir.join("GTA5.exe"), b"inert marker only").unwrap();
         assert_eq!(
             write_imported_documents_with_resolver(&root, &next, &report, None, &exact),
@@ -542,6 +629,12 @@ mod tests {
             b"inert marker only"
         );
         assert!(!docs.join(next.as_str()).exists());
+        assert_eq!(
+            write_imported_csv_documents_with_resolver(&root, &other_csv, &csv, None, &exact),
+            ReportStatus::Refused
+        );
+        assert!(!docs.join(other_csv.as_str()).exists());
+        assert_eq!(fs::read(&csv_path).unwrap(), csv.bytes());
         assert_eq!(fs::read(docs.join(name.as_str())).unwrap(), report.bytes());
     }
     #[test]

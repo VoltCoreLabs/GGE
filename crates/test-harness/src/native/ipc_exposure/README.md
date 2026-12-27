@@ -86,3 +86,28 @@ requires coherent actual protocol reads; the export does not assert game or
 physical benchmark authority. No arbitrary file, endpoint, IPC command, FPS,
 VRAM or GPU-completion claim. Existing test sequence verifies each numeric raw
 lane belongs to an actual accepted consumer and validates raw order/calibration.
+
+### Live local aggregate snapshot
+
+The same explicit `--profile-active N` may emit a closed
+`OWNED_EXPOSURE_LIVE_GPU` line when the bounded capture's observable state
+or most recent calibrated result changes. It is projected from the existing
+settled native attempt ledger only, *after* the actual owner submission and
+its existing nonblocking query poll. It neither creates/opens a query,
+polls again, waits for completion, reads a texture nor allocates in the
+measured owner callback. The ordinary no-profile mode is unchanged.
+
+A latest attempt's pending/skipped/discarded/unavailable outcome is not zero
+GPU time. The separately labelled last calibrated aggregate has its exact
+accepted local frame/revision, Cold/Warm route, raw bracket ticks/frequency
+and integer nanoseconds from the native profiler arithmetic. Freshness
+distinguishes the exact latest accepted frame, an earlier same-revision and
+same-route frame, and a historical observation. Disabled or poisoned owner
+state supplies no fake observation. A retired capture cannot label its old
+samples current. Unchanged snapshots (including idle frames beyond the
+finite cap) do not repeat. These are graph-only timings, not GPU utilization,
+per-effect composition cost, Present/frametime, FPS, physical GPU or GTA
+authority. The final bounded raw report and its existing wire-independent
+diagnostic JSON remain unchanged. Protocol v1 `get_metrics` remains the
+separate actual CPU-submission observation; this console projection is not
+a new pipe endpoint or a Manager runtime capability.

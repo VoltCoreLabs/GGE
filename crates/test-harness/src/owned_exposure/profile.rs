@@ -17,6 +17,7 @@ use gge_ipc::diagnostics::{
 };
 use gge_presets::EffectId;
 use gge_profiler::{
+    Sample,
     d3d11::describe_adapter,
     frame_query::{
         Aggregate, FrameReceipt, FrameStatus, PassKey, PassTiming, Reject,
@@ -122,12 +123,177 @@ fn keys() -> [PassKey; LANES] {
     std::array::from_fn(|i| PassKey::new(1, i as u8).unwrap())
 }
 
+/// Read-only state of the finite owned graph capture, not a game/dashboard FPS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveGpuState {
+    Disabled,
+    OwnerPoisoned,
+    WaitingForAuto,
+    Collecting,
+    ActiveTarget,
+    AttemptCap,
+    OwnerStopped,
+    Retired(QueryUnavailable),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveGpuFreshness {
+    ExactAcceptedFrame,
+    EarlierSameRevisionAndRoute,
+    Historical,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LiveGpuAttempt {
+    pub ordinal: usize,
+    pub intended_frame: u64,
+    pub accepted: Option<Submission>,
+    pub outcome: RawGpuOutcome,
+}
+
+/// A calibrated aggregate from one exact accepted local owner receipt. Never
+/// a whole-GPU utilization estimate, Present duration, sum of passes or FPS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LiveGpuInterval {
+    receipt: Submission,
+    sample: Sample,
+    elapsed_ns: u128,
+    freshness: LiveGpuFreshness,
+}
+impl LiveGpuInterval {
+    pub fn receipt(self) -> Submission {
+        self.receipt
+    }
+    pub fn sample(self) -> Sample {
+        self.sample
+    }
+    pub fn elapsed_ns(self) -> u128 {
+        self.elapsed_ns
+    }
+    pub fn freshness(self) -> LiveGpuFreshness {
+        self.freshness
+    }
+}
+
+/// A value copy of the bounded already settled ledger. The last attempted
+/// outcome (which can be pending/skipped/refused) and the last genuine
+/// calibrated sample stay separate. No runtime session identity is exported.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LiveGpuMetrics {
+    pub state: LiveGpuState,
+    pub backend: Option<Backend>,
+    pub latest_attempt: Option<LiveGpuAttempt>,
+    pub latest_calibrated: Option<LiveGpuInterval>,
+}
+impl LiveGpuMetrics {
+    pub(super) fn silent(state: LiveGpuState, backend: Option<Backend>) -> Self {
+        Self {
+            state,
+            backend,
+            latest_attempt: None,
+            latest_calibrated: None,
+        }
+    }
+
+    /// Closed local diagnostic receipt, not the RuntimeOwner wire protocol.
+    /// Call outside the measured owner callback. Noncalibrated outcomes have
+    /// no duration fields, not fabricated zeros.
+    pub fn write_local(self, mut out: impl Write) -> std::io::Result<()> {
+        let state = match self.state {
+            LiveGpuState::Disabled => "disabled",
+            LiveGpuState::OwnerPoisoned => "owner_poisoned",
+            LiveGpuState::WaitingForAuto => "waiting_for_auto",
+            LiveGpuState::Collecting => "collecting",
+            LiveGpuState::ActiveTarget => "active_target",
+            LiveGpuState::AttemptCap => "attempt_cap",
+            LiveGpuState::OwnerStopped => "owner_stopped",
+            LiveGpuState::Retired(_) => "retired",
+        };
+        let backend = match self.backend {
+            Some(Backend::Hardware) => "hardware",
+            Some(Backend::Warp) => "warp",
+            None => "none",
+        };
+        write!(
+            out,
+            "OWNED_EXPOSURE_LIVE_GPU scope=owned_exposure_graph_only_no_present backend={backend} state={state} effects_applied=false game=0"
+        )?;
+        if let LiveGpuState::Retired(reason) = self.state {
+            write!(out, " capture_unavailable={reason:?}")?;
+        }
+        let route = |kind| match kind {
+            Kind::Original => "original",
+            Kind::Cold => "cold",
+            Kind::Warm => "warm",
+        };
+        if let Some(attempt) = self.latest_attempt {
+            write!(
+                out,
+                " attempt={} intended_frame={} accepted={}",
+                attempt.ordinal,
+                attempt.intended_frame,
+                attempt.accepted.is_some()
+            )?;
+            if let Some(accepted) = attempt.accepted {
+                write!(
+                    out,
+                    " attempt_accepted_frame={} attempt_revision={} attempt_route={}",
+                    accepted.frame(),
+                    accepted.revision(),
+                    route(accepted.kind())
+                )?;
+            }
+            match attempt.outcome {
+                RawGpuOutcome::Interval { .. } => write!(out, " attempt_status=calibrated")?,
+                RawGpuOutcome::Pending => write!(out, " attempt_status=pending")?,
+                RawGpuOutcome::Discarded { reason } => {
+                    write!(out, " attempt_status=discarded attempt_reason={reason:?}")?;
+                }
+                RawGpuOutcome::Skipped { reason } => {
+                    write!(out, " attempt_status=skipped attempt_reason={reason:?}")?;
+                }
+                RawGpuOutcome::Unavailable { reason } => {
+                    write!(out, " attempt_status=unavailable attempt_reason={reason:?}")?;
+                }
+            }
+        } else {
+            write!(out, " attempt_status=none")?;
+        }
+        if let Some(interval) = self.latest_calibrated {
+            let freshness = match interval.freshness() {
+                LiveGpuFreshness::ExactAcceptedFrame => "exact_accepted_frame",
+                LiveGpuFreshness::EarlierSameRevisionAndRoute => "earlier_same_revision_and_route",
+                LiveGpuFreshness::Historical => "historical",
+            };
+            let receipt = interval.receipt();
+            let sample = interval.sample();
+            write!(
+                out,
+                " sample_status=calibrated sample_frame={} sample_revision={} sample_route={} sample_freshness={} sample_start_tick={} sample_end_tick={} sample_hz={} sample_elapsed_ns={}",
+                receipt.frame(),
+                receipt.revision(),
+                route(receipt.kind()),
+                freshness,
+                sample.start_tick,
+                sample.end_tick,
+                sample.frequency_hz,
+                interval.elapsed_ns(),
+            )?;
+        } else {
+            write!(out, " sample_status=unavailable")?;
+        }
+        writeln!(out)?;
+        out.flush()
+    }
+}
+
 /// Private ledger has exactly one optional GraphProfiler, FIFO pending indices
 /// and finite preallocated rows. Native ring identity never leaves this module.
 pub(super) struct Capture<'ctx> {
     ring: Option<GraphProfiler<'ctx>>,
     unavailable: QueryUnavailable,
     adapter: AdapterInfo,
+    backend: Backend,
     target: u8,
     active: u8,
     stop: Stop,
@@ -168,6 +334,7 @@ impl<'ctx> Capture<'ctx> {
             ring,
             unavailable,
             adapter,
+            backend,
             target,
             active: 0,
             stop: Stop::Waiting,
@@ -435,6 +602,90 @@ impl<'ctx> Capture<'ctx> {
             }
         }
     }
+    pub(super) fn backend(&self) -> Backend {
+        self.backend
+    }
+
+    /// Project only existing accepted, correlated aggregate receipts. No new
+    /// native call, query poll, allocation or wait. All rows are bounded by
+    /// MAX_ATTEMPTS; a rejected/pending row cannot yield a numeric interval.
+    pub(super) fn live_metrics(&self, latest: Option<Submission>) -> LiveGpuMetrics {
+        let state = if self.ring.is_none() {
+            LiveGpuState::Retired(self.unavailable)
+        } else {
+            match self.stop {
+                Stop::Waiting => LiveGpuState::WaitingForAuto,
+                Stop::Collecting => LiveGpuState::Collecting,
+                Stop::ActiveTarget => LiveGpuState::ActiveTarget,
+                Stop::AttemptCap => LiveGpuState::AttemptCap,
+                Stop::OwnerStopped => LiveGpuState::OwnerStopped,
+            }
+        };
+        let latest_attempt = self.attempts.last().map(|row| LiveGpuAttempt {
+            ordinal: self.attempts.len() - 1,
+            intended_frame: row.intended,
+            accepted: row.accepted,
+            outcome: row.aggregate,
+        });
+        let latest_calibrated = self.attempts.iter().rev().find_map(|row| {
+            let accepted = row.accepted.filter(|r| {
+                r.frame() == row.intended
+                    && Some(r.kind()) == row.kind
+                    && r.kind() != Kind::Original
+            })?;
+            let timing = row.timing?;
+            if timing.admission() != Admission::Recorded
+                || timing.status() != FrameStatus::Complete
+                || timing.frame().get() != accepted.frame()
+            {
+                return None;
+            }
+            let RawGpuOutcome::Interval {
+                start_tick,
+                end_tick,
+                frequency_hz,
+            } = row.aggregate
+            else {
+                return None;
+            };
+            // Only complete() writes an interval here after the actual ring
+            // owner's same-frame aggregate and all ordered lanes qualified.
+            let sample = Sample {
+                frame: accepted.frame(),
+                start_tick,
+                end_tick,
+                frequency_hz,
+            };
+            let elapsed_ns = sample.elapsed_ns()?;
+            let freshness = match latest {
+                Some(r) if self.ring.is_some() && r == accepted => {
+                    LiveGpuFreshness::ExactAcceptedFrame
+                }
+                Some(r)
+                    if self.ring.is_some()
+                        && r.frame() > accepted.frame()
+                        && r.revision() == accepted.revision()
+                        && r.kind() == accepted.kind() =>
+                {
+                    LiveGpuFreshness::EarlierSameRevisionAndRoute
+                }
+                _ => LiveGpuFreshness::Historical,
+            };
+            Some(LiveGpuInterval {
+                receipt: accepted,
+                sample,
+                elapsed_ns,
+                freshness,
+            })
+        });
+        LiveGpuMetrics {
+            state,
+            backend: Some(self.backend),
+            latest_attempt,
+            latest_calibrated,
+        }
+    }
+
     /// Emit one bounded report only after the live owner loop has stopped.
     /// Existing accepted frames already submitted Flush; optional shutdown
     /// polling doesn't flush or wait on a query, and has a cooperative bound.

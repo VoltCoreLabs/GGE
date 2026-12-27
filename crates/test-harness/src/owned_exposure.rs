@@ -12,6 +12,9 @@ use gge_presets::{
     Preset,
     owned_intent::{self, ExposureRefusal, ExposureRoute},
 };
+pub use profile::{
+    LiveGpuAttempt, LiveGpuFreshness, LiveGpuInterval, LiveGpuMetrics, LiveGpuState,
+};
 use std::{
     marker::PhantomData,
     num::NonZeroU64,
@@ -517,6 +520,22 @@ impl Lab<'_> {
     }
     pub fn latest(&self) -> Option<Submission> {
         self.last
+    }
+    /// Current finite owned capture projection, separate from runtime wire-v1
+    /// CPU metrics. Use only after the actual owner submission has settled.
+    /// No new GPU queries, wait, allocation or readback; disabled capture and
+    /// a poisoned owner do not supply timing values.
+    pub fn gpu_metrics_snapshot(&self) -> LiveGpuMetrics {
+        if self.poisoned {
+            return LiveGpuMetrics::silent(
+                LiveGpuState::OwnerPoisoned,
+                self.profile.as_ref().map(profile::Capture::backend),
+            );
+        }
+        self.profile.as_ref().map_or_else(
+            || LiveGpuMetrics::silent(LiveGpuState::Disabled, None),
+            |capture| capture.live_metrics(self.last),
+        )
     }
     /// Explicit optional setup-only common-bracket capture. Never create a
     /// second ring or enable it after this owner has started submissions.

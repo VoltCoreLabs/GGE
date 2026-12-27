@@ -1859,5 +1859,11 @@ mod color_grade;
 #[path = "graph_executor/color_lut.rs"]
 mod color_lut;
 
+#[path = "graph_executor/spatial_aa.rs"]
+mod spatial_aa;
+
+#[path = "graph_executor/sharpen.rs"]
+mod sharpen;
+
 #[path = "graph_executor/bloom.rs"]
 mod bloom;

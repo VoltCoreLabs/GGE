@@ -119,12 +119,24 @@ pub enum Domain {
     FogOpticalDiagnostic,
     /// Fog sample count, front coverage and validity diagnostics.
     FogSampleDiagnostic,
+    /// Private current half-resolution scatter RGB and transmission.
+    FogReducedHalfOptical,
+    /// Private exact raw depth key, source class and actual interval count.
+    FogReducedHalfKey,
+    /// Current-ray distance and reconstructed transmission (or full fallback).
+    FogReducedOpticalDiagnostic,
+    /// Actual full fallback intervals and explicit reduced-reuse bit.
+    FogReducedSampleDiagnostic,
     /// Explicit nonnegative direct component of the same original, W=0.
     ContactDirectComponent,
     /// Owned receiver/caster bits, validity and reserved zero.
     ContactMask,
     /// Internal directional visibility, metric path, validity and reserved zero.
     ContactShadowSignal,
+    /// Cold finite angular disk contact visibility, private presentation only.
+    ContactDiskSignal,
+    /// Actual bounded disk-ray coarse/refined/accepted/attempted counts.
+    ContactDiskDiagnostic,
     /// Discrete blocker texel XY, metric depth and validity.
     ContactBlocker,
     /// Actual coarse/refinement counts and blocker witness.
@@ -279,6 +291,10 @@ impl Shape {
                 | Domain::FogSurfaceMask
                 | Domain::FogOpticalDiagnostic
                 | Domain::FogSampleDiagnostic
+                | Domain::FogReducedHalfOptical
+                | Domain::FogReducedHalfKey
+                | Domain::FogReducedOpticalDiagnostic
+                | Domain::FogReducedSampleDiagnostic
         )
     }
     pub const fn is_contact_domain(self) -> bool {
@@ -287,6 +303,8 @@ impl Shape {
             Domain::ContactDirectComponent
                 | Domain::ContactMask
                 | Domain::ContactShadowSignal
+                | Domain::ContactDiskSignal
+                | Domain::ContactDiskDiagnostic
                 | Domain::ContactBlocker
                 | Domain::ContactTraceDiagnostic
                 | Domain::ContactTemporalDiagnostic
@@ -822,7 +840,12 @@ pub fn compile(
                 | Domain::FogFrontLayer
                 | Domain::FogFrontDepth
                 | Domain::FogSurfaceMask => matches!(r.storage, Storage::Input { .. }),
-                Domain::FogOpticalDiagnostic | Domain::FogSampleDiagnostic => {
+                Domain::FogOpticalDiagnostic
+                | Domain::FogSampleDiagnostic
+                | Domain::FogReducedHalfOptical
+                | Domain::FogReducedHalfKey
+                | Domain::FogReducedOpticalDiagnostic
+                | Domain::FogReducedSampleDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,
@@ -845,7 +868,10 @@ pub fn compile(
                         | Storage::PreviousHistory { .. }
                         | Storage::NextHistory
                 ),
-                Domain::ContactTraceDiagnostic | Domain::ContactTemporalDiagnostic => {
+                Domain::ContactTraceDiagnostic
+                | Domain::ContactTemporalDiagnostic
+                | Domain::ContactDiskSignal
+                | Domain::ContactDiskDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

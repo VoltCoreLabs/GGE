@@ -25,7 +25,7 @@ use windows::{
             },
         },
     },
-    core::{IUnknown, Interface, s},
+    core::{IUnknown, Interface, PCSTR, s},
 };
 const W: u32 = 5;
 const H: u32 = 3;
@@ -183,16 +183,34 @@ fn device() -> (ID3D11Device, ID3D11DeviceContext) {
     assert_eq!(unsafe { d.GetFeatureLevel() }, D3D_FEATURE_LEVEL_11_0);
     (d, c.unwrap())
 }
+const FOG_READS: [&str; 6] = [
+    "Original",
+    "Background",
+    "BackDepth",
+    "FrontLayer",
+    "FrontDepth",
+    "SurfaceMask",
+];
+const FOG_WRITES: [&str; 3] = ["FogColor", "OpticalDiagnostic", "SampleDiagnostic"];
 fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
+    shader_for(d, HLSL, s!("CSFogVolume"), &FOG_READS, &FOG_WRITES)
+}
+fn shader_for(
+    d: &ID3D11Device,
+    source: &[u8],
+    entry: PCSTR,
+    reads: &[&str],
+    writes: &[&str],
+) -> ID3D11ComputeShader {
     let (mut code, mut diagnostic) = (None, None);
     let result = unsafe {
         D3DCompile(
-            HLSL.as_ptr().cast(),
-            HLSL.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("gge-exact-fog-volume.hlsl"),
             None,
             None::<&ID3DInclude>,
-            s!("CSFogVolume"),
+            entry,
             s!("cs_5_0"),
             D3DCOMPILE_ENABLE_STRICTNESS
                 | D3DCOMPILE_OPTIMIZATION_LEVEL3
@@ -235,7 +253,11 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
     }
     assert_eq!(
         (desc.Version, desc.ConstantBuffers, desc.BoundResources),
-        (0x0005_0050, 1, 10)
+        (
+            0x0005_0050,
+            1,
+            u32::try_from(reads.len() + writes.len() + 1).unwrap()
+        )
     );
     let (mut x, mut y, mut z) = (0, 0, 0);
     assert_eq!(
@@ -243,16 +265,8 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
         64
     );
     assert_eq!([x, y, z], [8, 8, 1]);
-    let reads = [
-        "Original",
-        "Background",
-        "BackDepth",
-        "FrontLayer",
-        "FrontDepth",
-        "SurfaceMask",
-    ];
-    let writes = ["FogColor", "OpticalDiagnostic", "SampleDiagnostic"];
-    let mut seen = [false; 10];
+    let cb_index = reads.len() + writes.len();
+    let mut seen = vec![false; cb_index + 1];
     for i in 0..desc.BoundResources {
         let mut b = D3D11_SHADER_INPUT_BIND_DESC::default();
         unsafe {
@@ -265,7 +279,7 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
         let index = match b.Type {
             D3D_SIT_CBUFFER => {
                 assert_eq!((name, b.BindPoint), ("FogVolume", 0));
-                9
+                cb_index
             }
             D3D_SIT_TEXTURE => {
                 let j = b.BindPoint as usize;
@@ -279,7 +293,7 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
                 assert_eq!(name, writes[j]);
                 assert_eq!(b.Dimension, D3D_SRV_DIMENSION_TEXTURE2D);
                 assert_eq!(b.ReturnType, D3D_RETURN_TYPE_FLOAT);
-                j + 6
+                j + reads.len()
             }
             other => panic!("unexpected actual G07 shader binding {other:?}"),
         };
@@ -648,7 +662,14 @@ struct Sources {
 }
 impl Sources {
     fn new(d: &ID3D11Device, epoch: GraphEpoch, submission: u64) -> Self {
-        let values = chart();
+        Self::from_values(d, epoch, submission, chart())
+    }
+    fn from_values(
+        d: &ID3D11Device,
+        epoch: GraphEpoch,
+        submission: u64,
+        values: [Pixel; COUNT],
+    ) -> Self {
         let inputs = [
             color(d, &values.map(|p| p.original), 0),
             color(d, &values.map(|p| p.background), 0),
@@ -1171,10 +1192,13 @@ fn checked_owned_fog_graph_current_controls_fallback_and_guard() {
     unsafe {
         d.GetDeviceRemovedReason().unwrap();
     }
+    reduced_fixture::exercise(&d, &c, &shader);
 }
 
 #[path = "profiled_single_support/mod.rs"]
 mod profiled_single;
+#[path = "fog_graph_reduced/mod.rs"]
+mod reduced_fixture;
 #[test]
 fn actual_profiled_single_g07_closed_marker_and_owner_consumer() {
     use gge_gfx_d3d11::graph_executor::ProfileError;

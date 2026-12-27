@@ -135,3 +135,43 @@ generation, and identity 1 without setup resources. A self-consistent bundle
 with the wrong actual copy-PS ABI, missing program, invalid gain and actual
 foreign source fail before optional draw. Existing native observations and
 named test count are unchanged; cross-compilation is not native execution.
+
+## Own-host RTV-only presentation loan
+
+The optional `owned_color_bridge::presentation` path is a developer-owned
+D3D11 host fixture, not a game adapter. Its closed 40-byte `HostOfferV1`
+requires the exact owned-source and final display-encoded sRGB / no-HUD
+tags, extent, generation and nonzero submission. The separate opaque
+generation token establishes membership in this actual owner scope; tags
+and texture descriptors never prove another application's identity,
+currentness, color transfer or stage. No wire parser, exported ABI, loader,
+interception, platform discovery, GTA access or adapter approval is added.
+
+The owner lends one exact ordinary single-sample, one-layer, one-mip
+`RGBA8_UNORM` RTV-only texture and its exact native RTV for the generation.
+The device, view backing and shape are actually checked against the owner.
+Unrelated, stale, shared or replacement resources do not qualify. An active
+generation allocates one distinct private SRV-only normalization texture up
+front. Its bytes, the existing gain result and the immutable gain CB are
+bounded together by 64 MiB. Only a selected nonidentity gain checks actual
+whole-resource read/output bindings and issues a same-format `CopyResource`
+to that private texture, checks device health, then invokes the existing
+verified gain draw. The actual original is never written. If a later
+operation fails, already-issued private copying is not an accepted frame
+or a completion claim.
+
+OFF and gain 1 lend the actual original directly to the synchronous owner
+consumption callback. They issue no normalization copy, no optional draw
+and no fabricated graph receipt. The owner consumes into a separate
+destination; the last accepted serial advances only after returned
+success and actual health. The scope retires on a failed or unwound
+qualified attempt. Leave the generation before replacing its source,
+resizing or resetting the owner device. This path does not clear pipeline
+state, wait, map, compile, allocate in the frame path or present on behalf
+of the owner.
+
+The existing owned WARP fixture now authors a real RTV-only source, an
+OFF / gain / OFF sequence with actual owner backbuffer copy and Present,
+exact original/alpha checks, a still-bound refusal, and a real owner
+resize before a distinct no-optional-work generation. This does not claim
+physical display, timing, a GTA renderer route or P01.5 H1 acceptance.

@@ -46,6 +46,10 @@ pub use ssr_hierarchy::{
     SsrHierarchyWork,
 };
 mod contact;
+mod contact_disk;
+pub use contact_disk::{
+    CONTACT_DISK_CONSTANT_BYTES, ContactDiskConstants, ContactDiskControlError, ContactDiskRecipe,
+};
 mod fog;
 mod g01_display;
 mod g01_linear_display;
@@ -67,13 +71,19 @@ pub use reduced_ao::{
     ReducedAoRecipe,
 };
 mod gi;
-pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe};
+pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe, FogReducedRecipe};
 mod weather;
 pub use weather::{WEATHER_CONSTANT_BYTES, WeatherConstants, WeatherControlError, WeatherRecipe};
 mod water;
 pub use water::{WATER_CONSTANT_BYTES, WaterConstants, WaterControlError, WaterRecipe};
 mod color_lut;
 pub use color_lut::{ColorLutAtlas, ColorLutError, ColorLutRecipe};
+mod spatial_aa;
+pub use spatial_aa::{
+    SPATIAL_AA_CONSTANT_BYTES, SpatialAaConstants, SpatialAaControlError, SpatialAaRecipe,
+};
+mod sharpen;
+pub use sharpen::{SHARPEN_CONSTANT_BYTES, SharpenConstants, SharpenControlError, SharpenRecipe};
 mod color_grade;
 pub use color_grade::{
     COLOR_GRADE_CONSTANT_BYTES, ColorGradeConstants, ColorGradeControlError, ColorGradeRecipe,
@@ -102,6 +112,7 @@ pub enum GraphError {
     Native(i32),
     InvalidRecipe(PlanId, PassId),
     InvalidWaterControls(PlanId, PassId),
+    InvalidContactDiskControls(PlanId, PassId),
     InvalidDepthHierarchyControls(PlanId, PassId),
     InvalidReducedAoControls(PlanId, PassId),
     RecipeCount,
@@ -123,6 +134,8 @@ pub enum GraphError {
     StaleMaterialControls(PlanId),
     InvalidColorGradeControls(PlanId, PassId),
     InvalidColorLutAtlas(PlanId, PassId),
+    InvalidSpatialAaControls(PlanId, PassId),
+    InvalidSharpenControls(PlanId, PassId),
     InvalidBloomControls(PlanId, PassId),
     /// Exact owned G08 volume and receiver controls not uploaded for this submission.
     InvalidCloudShadowControls(PlanId, PassId),
@@ -265,10 +278,15 @@ pub enum PassRecipe<'a> {
     DiffuseComposite(ComputeRecipe<'a>),
     /// Exact owned G07 fog with privately uploaded submission-stamped controls.
     FogVolume(FogRecipe<'a>),
+    /// Conservative two-stage current fog, no history or profile attribution.
+    FogReducedSeed(FogReducedRecipe<'a>),
+    FogReducedResolve(FogReducedRecipe<'a>),
     /// Exact owned receiver/caster D32/normal/motion/mask MRT geometry.
     ContactGeometry(GraphicsRecipe<'a>),
     /// Exact directional contact shadow trace using known direct component.
     ContactTrace(ComputeRecipe<'a>),
+    /// Cold finite angular light disk with private current eighty-byte controls.
+    ContactDiskTrace(ContactDiskRecipe<'a>),
     /// Exact dual receiver/blocker cold/warm temporal resolve.
     ContactResolve(ComputeRecipe<'a>),
     /// Direct-only attenuation, same original, direct/mask and resolved shadow.
@@ -283,6 +301,10 @@ pub enum PassRecipe<'a> {
     DisplayColorGrade(ColorGradeRecipe<'a>),
     /// Explicit immutable, owner-qualified display-linear 3D LUT atlas.
     DisplayColorLut(ColorLutRecipe<'a>),
+    /// Conservative qualified owned display-linear spatial edge smoothing.
+    DisplaySpatialAa(SpatialAaRecipe<'a>),
+    /// Conservative bounded owned display-linear local luma sharpening.
+    DisplaySharpen(SharpenRecipe<'a>),
     /// Four closed current owned HDR bloom stages with exact shared lineage.
     Bloom(BloomRecipe<'a>),
     /// Exact G08 ground-to-sun cloud field; actual sparse t2..6/u2..4 only.
@@ -314,6 +336,8 @@ impl PassRecipe<'_> {
             Self::AmbientOcclusionReducedGather(r) | Self::AmbientOcclusionUpsample(r) => {
                 (r.plan, r.pass)
             }
+            Self::DisplaySpatialAa(r) => (r.plan, r.pass),
+            Self::DisplaySharpen(r) => (r.plan, r.pass),
             Self::Bloom(r) => (r.plan, r.pass),
             Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
             Self::Compute(r)
@@ -350,6 +374,8 @@ impl PassRecipe<'_> {
             | Self::DiffuseGeometry(r)
             | Self::ContactGeometry(r) => (r.plan, r.pass),
             Self::FogVolume(r) => (r.plan, r.pass),
+            Self::ContactDiskTrace(r) => (r.plan, r.pass),
+            Self::FogReducedSeed(r) | Self::FogReducedResolve(r) => (r.plan, r.pass),
             Self::WeatherLight(r) => (r.plan, r.pass),
             Self::CloudShadow(r) => (r.plan, r.pass),
         }
@@ -802,6 +828,7 @@ pub struct GraphExecutor<'a> {
     profile_keys: Vec<(PlanId, PassId, profiling::Kind)>,
     // G07 exact current controls are checked before any active-frame admission.
     fog_controls: Vec<(PlanId, PassId, &'a FogConstants)>,
+    contact_disk_controls: Vec<(PlanId, PassId, &'a ContactDiskConstants)>,
     depth_hierarchy_controls: Vec<depth_hierarchy::Registration<'a>>,
     reduced_ao_controls: Vec<reduced_ao::Registration<'a>>,
     ssr_hierarchy_controls: Vec<ssr_hierarchy::Registration<'a>>,
@@ -812,6 +839,8 @@ pub struct GraphExecutor<'a> {
     material_controls: Vec<(PlanId, &'a MaterialConstants)>,
     color_grade_controls: Vec<(PlanId, PassId, &'a ColorGradeConstants)>,
     color_lut_atlases: Vec<color_lut::Registration<'a>>,
+    spatial_aa_controls: Vec<(PlanId, PassId, &'a SpatialAaConstants)>,
+    sharpen_controls: Vec<(PlanId, PassId, &'a SharpenConstants)>,
     bloom_controls: Vec<bloom::Registration<'a>>,
     // G08 closed sparse recipe and exact dual-CB upload proof.
     cloud_shadow_controls: Vec<(PlanId, PassId, &'a CloudShadowConstants)>,
@@ -1548,6 +1577,8 @@ impl<'a> GraphExecutor<'a> {
         let mut reflection_lineages = Vec::new();
         let mut diffuse_lineages = Vec::new();
         let mut fog_controls = Vec::new();
+        let mut contact_disk_controls = Vec::new();
+        let mut fog_reduced_registrations = Vec::new();
         let mut depth_hierarchy_controls = Vec::new();
         let mut reduced_ao_controls = Vec::new();
         let mut ssr_hierarchy_controls = Vec::new();
@@ -1558,6 +1589,8 @@ impl<'a> GraphExecutor<'a> {
         let mut material_controls = Vec::new();
         let mut color_grade_controls = Vec::new();
         let mut color_lut_atlases = Vec::new();
+        let mut spatial_aa_controls = Vec::new();
+        let mut sharpen_controls = Vec::new();
         let mut bloom_controls = Vec::new();
         let mut cloud_shadow_controls = Vec::new();
         let mut cloud_temporal_controls = Vec::new();
@@ -1621,11 +1654,16 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::ContactResolve(_)
                         | PassRecipe::ContactComposite(_)
                         | PassRecipe::FogVolume(_)
+                        | PassRecipe::ContactDiskTrace(_)
+                        | PassRecipe::FogReducedSeed(_)
+                        | PassRecipe::FogReducedResolve(_)
                         | PassRecipe::WeatherLight(_)
                         | PassRecipe::WaterWetness(_)
                         | PassRecipe::MaterialLighting(_)
                         | PassRecipe::DisplayColorGrade(_)
                         | PassRecipe::DisplayColorLut(_)
+                        | PassRecipe::DisplaySpatialAa(_)
+                        | PassRecipe::DisplaySharpen(_)
                         | PassRecipe::Bloom(_)
                         | PassRecipe::CloudShadow(_)
                         | PassRecipe::CloudTemporalMarch(_)
@@ -1944,6 +1982,36 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail,
                         });
                     }
+                    PassRecipe::FogReducedSeed(r) | PassRecipe::FogReducedResolve(r) => {
+                        let stage = if matches!(recipe, PassRecipe::FogReducedSeed(_)) {
+                            fog::ReducedStage::Seed
+                        } else {
+                            fog::ReducedStage::Resolve
+                        };
+                        let (recipe, groups, registration) = fog::check_reduced_recipe(
+                            context, &device, epoch, plan, pass, stage, r,
+                        )?;
+                        fog_reduced_registrations.push(registration);
+                        fog_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::ContactDiskTrace(r) => {
+                        let (recipe, groups) = contact_disk::check_recipe(
+                            context, &device, epoch, plan, pass, r, recipes,
+                        )?;
+                        contact_disk_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::FogVolume(r) => {
                         let (recipe, groups) =
                             fog::check_fog_recipe(context, &device, epoch, plan, pass, r)?;
@@ -2000,6 +2068,28 @@ impl<'a> GraphExecutor<'a> {
                         let (recipe, groups, registration) =
                             color_lut::check_recipe(&device, epoch, plan, pass, r)?;
                         color_lut_atlases.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::DisplaySpatialAa(r) => {
+                        let (recipe, groups) =
+                            spatial_aa::check_recipe(context, &device, epoch, plan, pass, r)?;
+                        spatial_aa_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::DisplaySharpen(r) => {
+                        let (recipe, groups) =
+                            sharpen::check_recipe(context, &device, epoch, plan, pass, r)?;
+                        sharpen_controls.push((plan.id(), pass.id(), r.constants));
                         checked.push(Recipe::Compute {
                             recipe,
                             groups,
@@ -2206,6 +2296,7 @@ impl<'a> GraphExecutor<'a> {
             // No orphan/mixed bloom stages; exact same original and actual
             // current private controls for the closed four-stage chain.
             bloom::check_plan(plan.id(), &bloom_controls)?;
+            fog::check_reduced_plan(plan, &fog_reduced_registrations)?;
             g01_linear_display::check_plan(plan, recipes)?;
             // Exactly one actual march feeds exactly one resolve in a cloud
             // plan; never allow orphan March work without the paired stamp.
@@ -2279,12 +2370,22 @@ impl<'a> GraphExecutor<'a> {
                 .filter(|r| !matches!(r, PassRecipe::AmbientOcclusionSpatial(_)))
                 // The old closed SSR marker schedule does not include this filter.
                 .filter(|r| !matches!(r, PassRecipe::ReflectionSpatial(_)))
+                // No existing one-stage G07 marker can describe this two-pass route.
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::FogReducedSeed(_) | PassRecipe::FogReducedResolve(_)
+                    )
+                })
+                // The old closed directional G06 schedule cannot label the new disk route.
+                .filter(|r| !matches!(r, PassRecipe::ContactDiskTrace(_)))
                 .map(|r| {
                     let (plan, pass) = r.key();
                     (plan, pass, profiling::Kind::for_recipe(*r))
                 })
                 .collect(),
             fog_controls,
+            contact_disk_controls,
             depth_hierarchy_controls,
             reduced_ao_controls,
             ssr_hierarchy_controls,
@@ -2294,6 +2395,8 @@ impl<'a> GraphExecutor<'a> {
             material_controls,
             color_grade_controls,
             color_lut_atlases,
+            spatial_aa_controls,
+            sharpen_controls,
             bloom_controls,
             cloud_shadow_controls,
             cloud_temporal_controls,
@@ -2635,6 +2738,12 @@ impl<'a> GraphExecutor<'a> {
         // different extent. The private control upload proof is exact to the
         // admitted current submission, and is checked before any bindings or
         // graph frame are admitted. OFF has no registered fog recipe.
+        // A current exact disk control upload is mandatory before any binding or frame admission.
+        for &(plan_id, pass_id, controls) in &self.contact_disk_controls {
+            if plan_id == id && !controls.is_current(epoch, submission) {
+                return Err(GraphError::InvalidContactDiskControls(plan_id, pass_id));
+            }
+        }
         for &(plan_id, pass_id, controls) in &self.fog_controls {
             if plan_id == id && !controls.is_current(epoch, submission) {
                 return Err(GraphError::InvalidFogControls(plan_id, pass_id));
@@ -2664,6 +2773,16 @@ impl<'a> GraphExecutor<'a> {
         for &(plan_id, pass_id, controls) in &self.color_grade_controls {
             if plan_id == id && !controls.is_current(epoch, submission) {
                 return Err(GraphError::InvalidColorGradeControls(plan_id, pass_id));
+            }
+        }
+        for &(plan_id, pass_id, controls) in &self.spatial_aa_controls {
+            if plan_id == id && !controls.is_current(epoch, submission) {
+                return Err(GraphError::InvalidSpatialAaControls(plan_id, pass_id));
+            }
+        }
+        for &(plan_id, pass_id, controls) in &self.sharpen_controls {
+            if plan_id == id && !controls.is_current(epoch, submission) {
+                return Err(GraphError::InvalidSharpenControls(plan_id, pass_id));
             }
         }
         for registration in &self.bloom_controls {

@@ -75,6 +75,19 @@ const SKY: Shape = Shape {
     domain: Domain::DiffuseSkySignal,
     ..HDR
 };
+const SPATIAL_BOUNCE: Shape = Shape {
+    domain: Domain::DiffuseSpatialBounce,
+    ..HDR
+};
+const SPATIAL_SKY: Shape = Shape {
+    domain: Domain::DiffuseSpatialSky,
+    ..HDR
+};
+const SPATIAL_DIAG: Shape = Shape {
+    domain: Domain::DiffuseSpatialDiagnostic,
+    ..HDR
+};
+const SPATIAL: &str = include_str!("../../../shaders/gi/diffuse_spatial_cs.hlsl");
 const GATHER_DIAG: Shape = Shape {
     domain: Domain::DiffuseGatherDiagnostic,
     ..HDR
@@ -156,6 +169,10 @@ const HISTORY: [HistoryLink; 5] = [
     },
 ];
 fn plan(which: PlanId, alternate_sky: bool) -> CheckedExecutionPlan {
+    plan_for(which, alternate_sky, false)
+}
+fn plan_for(which: PlanId, alternate_sky: bool, spatial: bool) -> CheckedExecutionPlan {
+    assert!(!(alternate_sky && spatial));
     let v = |n| Variant::new(n).unwrap();
     let active = Variants::only(v(1)).union(Variants::only(v(2)));
     let mut decl = DECL.to_vec();
@@ -181,6 +198,25 @@ fn plan(which: PlanId, alternate_sky: bool) -> CheckedExecutionPlan {
             },
         ]);
     }
+    if spatial {
+        decl.extend([
+            resource(24, SPATIAL_BOUNCE, Storage::Retained),
+            resource(25, SPATIAL_SKY, Storage::Retained),
+            resource(26, SPATIAL_DIAG, Storage::Retained),
+        ]);
+    }
+    let spatial_read = [
+        port(10, BOUNCE),
+        port(11, SKY),
+        port(3, DEPTH),
+        port(4, NORMAL),
+        port(6, ALBEDO),
+    ];
+    let spatial_write = [
+        port(24, SPATIAL_BOUNCE),
+        port(25, SPATIAL_SKY),
+        port(26, SPATIAL_DIAG),
+    ];
     let geometry = [
         port(4, NORMAL),
         port(5, MOTION),
@@ -217,11 +253,19 @@ fn plan(which: PlanId, alternate_sky: bool) -> CheckedExecutionPlan {
     ];
     let resolve_write = [port(10, BOUNCE), port(11, SKY), port(12, TEMP_DIAG)];
     let other_write = [port(21, BOUNCE), port(19, SKY), port(23, TEMP_DIAG)];
-    let compose_read = [
-        port(0, HDR),
-        port(10, BOUNCE),
-        port(if alternate_sky { 19 } else { 11 }, SKY),
-    ];
+    let compose_read = if spatial {
+        [
+            port(0, HDR),
+            port(24, SPATIAL_BOUNCE),
+            port(25, SPATIAL_SKY),
+        ]
+    } else {
+        [
+            port(0, HDR),
+            port(10, BOUNCE),
+            port(if alternate_sky { 19 } else { 11 }, SKY),
+        ]
+    };
     let compose_write = [port(13, HDR)];
     let mut passes = vec![
         Pass {
@@ -265,6 +309,16 @@ fn plan(which: PlanId, alternate_sky: bool) -> CheckedExecutionPlan {
             variants: active,
         },
     ];
+    if spatial {
+        passes.push(Pass {
+            id: PassId(35),
+            name: "actual current joint diffuse spatial reconstruction",
+            reads: &spatial_read,
+            writes: &spatial_write,
+            after: &[],
+            variants: active,
+        });
+    }
     if alternate_sky {
         passes.push(Pass {
             id: PassId(32),
@@ -286,7 +340,22 @@ fn plan(which: PlanId, alternate_sky: bool) -> CheckedExecutionPlan {
         (Mode::Execute, &[ResourceId(13)])
     };
     let compiled = compile(&decl, &passes, export, v(which.0)).unwrap();
-    if which != OFF && !alternate_sky {
+    if which != OFF && spatial {
+        assert_eq!(
+            compiled.order,
+            [
+                PassId(10),
+                PassId(20),
+                if which == COLD {
+                    PassId(30)
+                } else {
+                    PassId(31)
+                },
+                PassId(35),
+                PassId(40)
+            ]
+        );
+    } else if which != OFF && !alternate_sky {
         assert_eq!(
             compiled.order,
             [
@@ -1370,7 +1439,10 @@ fn collect_joint(
 #[test]
 fn actual_owned_diffuse_graph_joint_geometry_independent_lanes_and_original_off() {
     run_joint_diffuse(false, false);
+    spatial::run();
 }
+#[path = "diffuse_checked_graph/spatial.rs"]
+mod spatial;
 #[test]
 fn actual_profiled_joint_diffuse_graph_current_native_pixels_and_shared_markers() {
     run_joint_diffuse(true, false);

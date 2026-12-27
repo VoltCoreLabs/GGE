@@ -55,6 +55,7 @@ impl Kind {
             PassRecipe::FogReducedSeed(_) | PassRecipe::FogReducedResolve(_) => Self::Unattributed,
             PassRecipe::CloudTemporalMarch(_) => key(8, 0),
             PassRecipe::CloudTemporalResolve(_) => key(8, 1),
+            PassRecipe::CloudReducedMarch(_)|PassRecipe::CloudReducedCompose(_)=>Self::Unattributed,
             PassRecipe::CloudShadow(_) => key(8, 2),
             PassRecipe::WaterWetness(_) => key(9, 0),
             PassRecipe::WaterDetailFoam(_) => Self::Unattributed,
@@ -92,6 +93,7 @@ impl Kind {
             // in the same shader. Refuse rather than double count or arbitrarily
             // label both as one effect. No splitting by host toggles or timing.
             PassRecipe::DiffuseGeometry(_) => Self::JointGeometry,
+            PassRecipe::DiffuseSpatialGather(_)|PassRecipe::DiffuseSpatialResolve(_)|PassRecipe::DiffuseSpatialFilter(_)|PassRecipe::DiffuseSpatialComposite(_)=>Self::Unattributed,
             PassRecipe::DiffuseGather(_) => Self::JointStage(JointDiffuseStage::Gather),
             PassRecipe::DiffuseHierarchyGather(_) => Self::HierarchyGather,
             PassRecipe::DiffuseResolve(_) => Self::JointStage(JointDiffuseStage::Resolve),

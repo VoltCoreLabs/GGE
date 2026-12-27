@@ -29,7 +29,9 @@ use windows::{
     core::{IUnknown, Interface},
 };
 
+mod cloud_reduced;
 mod cloud_temporal;
+pub use cloud_reduced::{CloudReducedConstants, CloudReducedControlError, CloudReducedRecipe};
 mod depth_hierarchy;
 mod diffuse_hierarchy;
 mod ssr_hierarchy;
@@ -70,7 +72,12 @@ pub use reduced_ao::{
     REDUCED_AO_CONSTANT_BYTES, ReducedAoConstants, ReducedAoControlError, ReducedAoQuality,
     ReducedAoRecipe,
 };
+mod diffuse_spatial;
 mod gi;
+pub use diffuse_spatial::{
+    DIFFUSE_SPATIAL_BYTES, DIFFUSE_SPATIAL_GATHER_BYTES, DIFFUSE_SPATIAL_RESOLVE_BYTES,
+    DiffuseSpatialConstants, DiffuseSpatialControlError, DiffuseSpatialRecipe,
+};
 pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe, FogReducedRecipe};
 mod weather;
 pub use weather::{WEATHER_CONSTANT_BYTES, WeatherConstants, WeatherControlError, WeatherRecipe};
@@ -117,6 +124,7 @@ pub enum GraphError {
     InvalidContactDiskControls(PlanId, PassId),
     InvalidDepthHierarchyControls(PlanId, PassId),
     InvalidReducedAoControls(PlanId, PassId),
+    InvalidDiffuseSpatialControls(PlanId, PassId),
     RecipeCount,
     BindingCount,
     BindingRole(ResourceId),
@@ -142,6 +150,7 @@ pub enum GraphError {
     /// Exact owned G08 volume and receiver controls not uploaded for this submission.
     InvalidCloudShadowControls(PlanId, PassId),
     StaleCloudTemporalControls(PlanId),
+    InvalidCloudReducedControls(PlanId, PassId),
     CombinedCloudMismatch(PlanId, PassId),
     ProfilingSchedule,
 }
@@ -278,6 +287,12 @@ pub enum PassRecipe<'a> {
     DiffuseResolve(ComputeRecipe<'a>),
     /// Explicit original base plus both resolved lanes from the same resolve.
     DiffuseComposite(ComputeRecipe<'a>),
+    /// Original gather/resolve shader ABI on paired private current controls.
+    DiffuseSpatialGather(DiffuseSpatialRecipe<'a>),
+    DiffuseSpatialResolve(DiffuseSpatialRecipe<'a>),
+    /// Current-only supported spatial reconstruction, never temporal history.
+    DiffuseSpatialFilter(DiffuseSpatialRecipe<'a>),
+    DiffuseSpatialComposite(ComputeRecipe<'a>),
     /// Exact owned G07 fog with privately uploaded submission-stamped controls.
     FogVolume(FogRecipe<'a>),
     /// Conservative two-stage current fog, no history or profile attribution.
@@ -317,6 +332,9 @@ pub enum PassRecipe<'a> {
     CloudTemporalMarch(CloudRecipe<'a>),
     /// Exact same current volume, qualified cold/warm ray-cloud history resolve.
     CloudTemporalResolve(CloudRecipe<'a>),
+    /// Quarter-area current cloud optical scratch and exact full fallback.
+    CloudReducedMarch(CloudReducedRecipe<'a>),
+    CloudReducedCompose(CloudReducedRecipe<'a>),
     Fullscreen(GraphicsRecipe<'a>),
 }
 impl PassRecipe<'_> {
@@ -333,6 +351,9 @@ impl PassRecipe<'_> {
         match self {
             Self::ReflectionHierarchyTrace(r) => (r.plan, r.pass),
             Self::DiffuseHierarchyGather(r) => (r.plan, r.pass),
+            Self::DiffuseSpatialGather(r)
+            | Self::DiffuseSpatialResolve(r)
+            | Self::DiffuseSpatialFilter(r) => (r.plan, r.pass),
             Self::MaterialLighting(r) => (r.plan, r.pass),
             Self::DisplayColorGrade(r) => (r.plan, r.pass),
             Self::DisplayColorLut(r) => (r.plan, r.pass),
@@ -344,6 +365,7 @@ impl PassRecipe<'_> {
             Self::DisplaySharpen(r) => (r.plan, r.pass),
             Self::Bloom(r) => (r.plan, r.pass),
             Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
+            Self::CloudReducedMarch(r) | Self::CloudReducedCompose(r) => (r.plan, r.pass),
             Self::Compute(r)
             | Self::LuminanceHistogram(r)
             | Self::ExposureResolve(r)
@@ -362,6 +384,7 @@ impl PassRecipe<'_> {
             | Self::DiffuseGather(r)
             | Self::DiffuseResolve(r)
             | Self::DiffuseComposite(r)
+            | Self::DiffuseSpatialComposite(r)
             | Self::ContactTrace(r)
             | Self::ContactResolve(r)
             | Self::ContactComposite(r) => (r.plan, r.pass),
@@ -838,6 +861,7 @@ pub struct GraphExecutor<'a> {
     reduced_ao_controls: Vec<reduced_ao::Registration<'a>>,
     ssr_hierarchy_controls: Vec<ssr_hierarchy::Registration<'a>>,
     diffuse_hierarchy_controls: Vec<diffuse_hierarchy::Registration<'a>>,
+    diffuse_spatial_controls: Vec<diffuse_spatial::Registration<'a>>,
     // G11 exact current controls are checked before any active-frame admission.
     weather_controls: Vec<(PlanId, PassId, &'a WeatherConstants)>,
     water_controls: Vec<(PlanId, PassId, &'a WaterConstants)>,
@@ -850,6 +874,7 @@ pub struct GraphExecutor<'a> {
     // G08 closed sparse recipe and exact dual-CB upload proof.
     cloud_shadow_controls: Vec<(PlanId, PassId, &'a CloudShadowConstants)>,
     cloud_temporal_controls: Vec<cloud_temporal::Registration<'a>>,
+    cloud_reduced_controls: Vec<cloud_reduced::Registration<'a>>,
     fullscreen: Option<FullscreenStates>,
     binding_buffer: Vec<FrameBinding>,
     arena_set: Option<ResourceSet>,
@@ -1588,6 +1613,7 @@ impl<'a> GraphExecutor<'a> {
         let mut reduced_ao_controls = Vec::new();
         let mut ssr_hierarchy_controls = Vec::new();
         let mut diffuse_hierarchy_controls = Vec::new();
+        let mut diffuse_spatial_controls = Vec::new();
         let mut contact_lineages = Vec::new();
         let mut weather_controls = Vec::new();
         let mut water_controls = Vec::new();
@@ -1599,6 +1625,7 @@ impl<'a> GraphExecutor<'a> {
         let mut bloom_controls = Vec::new();
         let mut cloud_shadow_controls = Vec::new();
         let mut cloud_temporal_controls = Vec::new();
+        let mut cloud_reduced_controls = Vec::new();
         let mut cloud_lineages = Vec::new();
         for plan in &plans {
             for resource in plan.resources() {
@@ -1655,6 +1682,10 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::DiffuseHierarchyGather(_)
                         | PassRecipe::DiffuseResolve(_)
                         | PassRecipe::DiffuseComposite(_)
+                        | PassRecipe::DiffuseSpatialGather(_)
+                        | PassRecipe::DiffuseSpatialResolve(_)
+                        | PassRecipe::DiffuseSpatialFilter(_)
+                        | PassRecipe::DiffuseSpatialComposite(_)
                         | PassRecipe::ContactTrace(_)
                         | PassRecipe::ContactResolve(_)
                         | PassRecipe::ContactComposite(_)
@@ -1673,7 +1704,9 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::Bloom(_)
                         | PassRecipe::CloudShadow(_)
                         | PassRecipe::CloudTemporalMarch(_)
-                        | PassRecipe::CloudTemporalResolve(_) => RequiredView::Uav,
+                        | PassRecipe::CloudTemporalResolve(_)
+                        | PassRecipe::CloudReducedMarch(_)
+                        | PassRecipe::CloudReducedCompose(_) => RequiredView::Uav,
                         PassRecipe::Fullscreen(_)
                         | PassRecipe::ExposurePreview(_)
                         | PassRecipe::HudComposite(_)
@@ -1969,6 +2002,61 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::DiffuseSpatialGather(r) | PassRecipe::DiffuseSpatialResolve(r) => {
+                        let stage = if matches!(recipe, PassRecipe::DiffuseSpatialGather(_)) {
+                            diffuse_spatial::Stage::Gather
+                        } else {
+                            diffuse_spatial::Stage::Resolve
+                        };
+                        let compute = diffuse_spatial::compute_recipe(
+                            context, &device, epoch, plan, pass, r, stage,
+                        )?;
+                        let (groups, null_read_tail) = gi::check_recipe(
+                            &device,
+                            plan,
+                            pass,
+                            recipe,
+                            compute,
+                            recipes,
+                            &mut diffuse_lineages,
+                        )?;
+                        checked.push(Recipe::Compute {
+                            recipe: compute,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail,
+                        });
+                    }
+                    PassRecipe::DiffuseSpatialFilter(r) => {
+                        let compute = diffuse_spatial::compute_recipe(
+                            context,
+                            &device,
+                            epoch,
+                            plan,
+                            pass,
+                            r,
+                            diffuse_spatial::Stage::Filter,
+                        )?;
+                        let (groups, registration) =
+                            diffuse_spatial::check_filter(plan, pass, r, recipes)?;
+                        diffuse_spatial_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe: compute,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::DiffuseSpatialComposite(r) => {
+                        let groups =
+                            diffuse_spatial::check_composite(&device, plan, pass, r, recipes)?;
+                        checked.push(Recipe::Compute {
+                            recipe: r,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::DiffuseGather(r)
                     | PassRecipe::DiffuseResolve(r)
                     | PassRecipe::DiffuseComposite(r) => {
@@ -2179,6 +2267,20 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::CloudReducedMarch(r) | PassRecipe::CloudReducedCompose(r) => {
+                        let (recipe, groups, registration) = cloud_reduced::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            cloud_reduced_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::CloudTemporalMarch(r) | PassRecipe::CloudTemporalResolve(r) => {
                         let (recipe, groups, tail, registration) = cloud_temporal::check_recipe(
                             context,
@@ -2333,6 +2435,8 @@ impl<'a> GraphExecutor<'a> {
             bloom::check_plan(plan.id(), &bloom_controls)?;
             fog::check_reduced_plan(plan, &fog_reduced_registrations)?;
             g01_linear_display::check_plan(plan, recipes)?;
+            diffuse_spatial::check_plan(plan.id(), recipes)?;
+            cloud_reduced::check_plan(plan.id(), recipes)?;
             // Exactly one actual march feeds exactly one resolve in a cloud
             // plan; never allow orphan March work without the paired stamp.
             let marches = recipes
@@ -2379,6 +2483,8 @@ impl<'a> GraphExecutor<'a> {
                 }
             }
         }
+        diffuse_spatial::check_family(recipes)?;
+        cloud_reduced::check_family(recipes)?;
         layered_color::check_family(&plans, recipes)?;
         if checked.len() != recipes.len() {
             return Err(GraphError::RecipeCount);
@@ -2401,6 +2507,23 @@ impl<'a> GraphExecutor<'a> {
                 // Any profiling registration of it fails UnsupportedRecipe
                 // before queries rather than labelling only hist/meter.
                 .filter(|r| !r.is_split_g01())
+                // No old joint G03/G04 marker for this separate spatial family.
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::DiffuseSpatialGather(_)
+                            | PassRecipe::DiffuseSpatialResolve(_)
+                            | PassRecipe::DiffuseSpatialFilter(_)
+                            | PassRecipe::DiffuseSpatialComposite(_)
+                    )
+                })
+                // The separate current-only route must never receive the old G08 ordinals.
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::CloudReducedMarch(_) | PassRecipe::CloudReducedCompose(_)
+                    )
+                })
                 // The detail/foam route is not the old per-effect G09 marker.
                 .filter(|r| !matches!(r, PassRecipe::WaterDetailFoam(_)))
                 // The old closed G02 marker schedule does not include the new filter.
@@ -2427,6 +2550,7 @@ impl<'a> GraphExecutor<'a> {
             reduced_ao_controls,
             ssr_hierarchy_controls,
             diffuse_hierarchy_controls,
+            diffuse_spatial_controls,
             weather_controls,
             water_controls,
             material_controls,
@@ -2437,6 +2561,7 @@ impl<'a> GraphExecutor<'a> {
             bloom_controls,
             cloud_shadow_controls,
             cloud_temporal_controls,
+            cloud_reduced_controls,
             fullscreen,
             binding_buffer: Vec::with_capacity(MAX_RESOURCES),
             arena_set: None,
@@ -2771,6 +2896,12 @@ impl<'a> GraphExecutor<'a> {
                 reduced.pass,
             ));
         }
+        for registration in &self.diffuse_spatial_controls {
+            registration.check_current(id, epoch, submission)?;
+        }
+        for registration in &self.cloud_reduced_controls {
+            registration.check_current(id, epoch, submission)?;
+        }
         // G07's shader can return before writing if a native CB declares a
         // different extent. The private control upload proof is exact to the
         // admitted current submission, and is checked before any bindings or
@@ -3063,6 +3194,11 @@ impl<'a> GraphExecutor<'a> {
                     .admit_current(cloud_owner, epoch, submission, r.history)
             })
             .transpose()?;
+        // The separate current-only cloud proof is also single-attempt, after
+        // actual binding/graph admission and before any native pass.
+        for registration in &self.cloud_reduced_controls {
+            registration.admit(id, epoch, submission)?;
+        }
         if self.arena_set.is_none() {
             self.arena_set = frame_set;
         }

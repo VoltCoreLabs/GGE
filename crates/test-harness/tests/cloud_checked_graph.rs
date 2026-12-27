@@ -22,6 +22,8 @@ use windows::{
     },
     core::{IUnknown, Interface, PCSTR, s},
 };
+#[path = "cloud_checked_graph/reduced.rs"]
+mod reduced_fixture;
 const W: u32 = 17;
 const H: u32 = 13;
 const PIXELS: usize = (W * H) as usize;
@@ -387,11 +389,20 @@ fn read_floats(
     t: &ID3D11Texture2D,
     channels: usize,
 ) -> Vec<f32> {
+    read_floats_extent(d, c, t, channels, [W, H])
+}
+fn read_floats_extent(
+    d: &ID3D11Device,
+    c: &ID3D11DeviceContext,
+    t: &ID3D11Texture2D,
+    channels: usize,
+    extent: [u32; 2],
+) -> Vec<f32> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe {
         t.GetDesc(&mut desc);
     }
-    assert_eq!((desc.Width, desc.Height), (W, H));
+    assert_eq!((desc.Width, desc.Height), (extent[0], extent[1]));
     desc.BindFlags = 0;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -400,14 +411,14 @@ fn read_floats(
         d.CreateTexture2D(&desc, None, Some(&mut stage)).unwrap();
     }
     let stage = stage.unwrap();
-    let row = W as usize * channels;
-    let mut floats = vec![0f32; row * H as usize];
+    let row = extent[0] as usize * channels;
+    let mut floats = vec![0f32; row * extent[1] as usize];
     unsafe {
         c.CopyResource(&stage, t);
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
         c.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
         assert!(!m.pData.is_null() && m.RowPitch as usize >= row * 4);
-        for y in 0..H as usize {
+        for y in 0..extent[1] as usize {
             std::ptr::copy_nonoverlapping(
                 m.pData.cast::<u8>().add(y * m.RowPitch as usize),
                 floats.as_mut_ptr().add(y * row).cast(),
@@ -1194,6 +1205,18 @@ fn actual_warp_cloud_march_and_temporal_graph_preserve_source_and_exact_history(
         assert!(cloud > PIXELS / 2);
         if i == 0 {
             assert_eq!([accepted, blend, reject], [0, 0, 0]);
+            reduced_fixture::run(
+                &d,
+                &c,
+                reduced_fixture::Probe {
+                    inputs: [&base, &ray_inputs[i]],
+                    source: &source,
+                    rays: &ray_charts[i],
+                    camera: cameras[i],
+                    params: parameters[i],
+                    old: &output,
+                },
+            );
             assert!((0..H as usize).any(|y| output.fresh[y * W as usize + 1][3] < 0.999));
             // The identical already-consumed native COLD upload cannot drive
             // a new graph session, even with exact valid current bindings.

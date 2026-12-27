@@ -207,6 +207,32 @@ impl GraphRetainedFamily {
         })
     }
 
+    // Shared only by the checked unified storage family. The original
+    // standalone allocator and ticket qualification remain unchanged.
+    pub(crate) fn retained_descriptors(&self) -> &[ResourceDesc] {
+        &self.descs[..self.retained.len()]
+    }
+
+    pub(crate) fn retained_index(
+        &self,
+        plan: &CheckedExecutionPlan,
+        id: ResourceId,
+    ) -> Result<usize, RetainedError> {
+        if !self.plans.contains(plan) {
+            return Err(RetainedError::WrongPlan);
+        }
+        if !plan
+            .resources()
+            .iter()
+            .any(|r| r.resource.id == id && r.resource.storage == Storage::Retained)
+        {
+            return Err(RetainedError::NotRetained(id));
+        }
+        self.retained
+            .binary_search_by_key(&id, |entry| entry.id)
+            .map_err(|_| RetainedError::NotRetained(id))
+    }
+
     /// The exact ordered checked family and descriptor count are fixed before
     /// any native allocation. An OFF-only/no-retained family never allocates.
     ///
@@ -260,21 +286,7 @@ impl GraphRetainedArena {
         plan: &CheckedExecutionPlan,
         id: ResourceId,
     ) -> Result<Ticket, RetainedError> {
-        if !self.family.plans.contains(plan) {
-            return Err(RetainedError::WrongPlan);
-        }
-        if !plan
-            .resources()
-            .iter()
-            .any(|r| r.resource.id == id && r.resource.storage == Storage::Retained)
-        {
-            return Err(RetainedError::NotRetained(id));
-        }
-        let index = self
-            .family
-            .retained
-            .binary_search_by_key(&id, |entry| entry.id)
-            .map_err(|_| RetainedError::NotRetained(id))?;
+        let index = self.family.retained_index(plan, id)?;
         Ok(self.arena.ticket(self.set, index)?)
     }
 

@@ -28,6 +28,7 @@ use windows::{
     },
     core::{IUnknown, Interface, s},
 };
+#[path = "water_graph/medium.rs"]
 mod medium;
 const W: u32 = 32;
 const H: u32 = 24;

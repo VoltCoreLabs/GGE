@@ -136,6 +136,17 @@ unconfirmed, busy, invalid or failed latest local receipt hides the comparison.
 Unsaved editor text, runtime intent and applied/game state are never substituted.
 The existing JSON view, reset, restore, Save and other actions are unchanged.
 
+**Draft changes before Save / Intent changes before Send.** The separate native
+read-only panels show typed field changes from the current confirmed saved
+custom profile or the current validated owned-lab snapshot/ACK to the exact
+bound editor draft. They use the same 26 fields, numeric bits and v1 absence
+semantics as saved-vs-original without comparing JSON formatting. Invalid,
+stale, busy, failed or uncertain receipts expose no draft rows; a current
+valid draft refreshes the projection on render, and a successful Save or
+Send rebases on its actual new receipt. This does not save, send, initiate a
+worker, change game state, claim applied effects or display measured metrics.
+The existing explicitly qualified Save/Send intent actions are unchanged.
+
 ### Read-only graphics conflict hints
 
 Select a folder/candidate with the existing native discovery controls. The

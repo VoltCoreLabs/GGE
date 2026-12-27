@@ -283,6 +283,8 @@ try{
     Set-Editor 'preset-editor' '{'
     Assert-Disabled 'preset-save'
     Assert-Disabled 'preset-import'
+    [void](Get-Control 'preset-draft-status' 'Draft comparison unavailable: current confirmed custom profile and valid bound draft required.')
+    [void](Wait-Ui {param($doc) if($null -eq (Find-Id $doc 'preset-draft-gpu-ms') -and $null -eq (Find-Id $doc 'preset-draft-G02-intensity')){return $true}} 'invalid draft has no typed preview rows')
     $unchanged=Read-Store 4
     Assert-Active $unchanged $alpha.id 4
     Assert-Profile (Profile $unchanged $alpha.id) $alphaOriginal $renamed
@@ -297,6 +299,9 @@ try{
     Invoke-Control 'preset-effects-G02' 'G02'
     Invoke-Control 'preset-parameter-ao-intensity-choice-1' 'AO intensity: 0.25'
     [void](Get-Control 'preset-parameter-ao-intensity-value' 'AO intensity · Requested: 0.25')
+    [void](Get-Control 'preset-draft-status' 'Saved revision: 4 · Draft field differences: 2 · Field presence changes: 0 · Absent in both v1 documents: 0')
+    [void](Get-Control 'preset-draft-gpu-ms' 'Requested extra GPU budget: 1.5 ms → 1.25 ms')
+    [void](Get-Control 'preset-draft-G02-intensity' 'G02 · AO intensity (0–1): 0 → 0.25')
     $typedDraftOnly=Read-Store 4
     Assert-Active $typedDraftOnly $alpha.id 4
     Assert-Profile (Profile $typedDraftOnly $alpha.id) $alphaOriginal $renamed
@@ -304,6 +309,8 @@ try{
     $v5=Wait-Revision 5
     Assert-Active $v5 $alpha.id 4
     Assert-Profile (Profile $v5 $alpha.id) $alphaOriginal $changed
+    [void](Get-Control 'preset-draft-status' 'Saved revision: 5 · Draft field differences: 0 · Field presence changes: 0 · Absent in both v1 documents: 0')
+    [void](Wait-Ui {param($doc) if($null -eq (Find-Id $doc 'preset-draft-gpu-ms') -and $null -eq (Find-Id $doc 'preset-draft-G02-intensity')){return $true}} 'saved revision clears draft preview rows')
     $raw5=RawPayload 5
     Invoke-Control 'preset-exports' 'Saved JSON / original JSON'
     Copy-Json 'local-current-copy' $changed
@@ -358,7 +365,10 @@ try{
            $staleNode.Current.ProcessId -eq $script:process.Id -and $saveNode.Current.ProcessId -eq $script:process.Id -and
            $staleNode.Current.Name -ceq 'Draft is stale or invalid. It remains in the editor.' -and !$saveNode.Current.IsEnabled){return $true}
     } 'revision11 stale retained draft and disabled Save')
+    [void](Get-Control 'preset-draft-status' 'Draft comparison unavailable: current confirmed custom profile and valid bound draft required.')
+    [void](Wait-Ui {param($doc) if($null -eq (Find-Id $doc 'preset-draft-gpu-ms') -and $null -eq (Find-Id $doc 'preset-draft-G02-intensity')){return $true}} 'stale revision has no typed preview rows')
     Invoke-Control 'preset-use-saved' 'Replace draft with saved JSON'
+    [void](Get-Control 'preset-draft-status' 'Saved revision: 11 · Draft field differences: 0 · Field presence changes: 0 · Absent in both v1 documents: 18')
     $preMigrate=Read-Store 11
     Assert-Active $preMigrate $imported.id 6
     Assert-Profile (Profile $preMigrate $imported.id) $legacy $legacy

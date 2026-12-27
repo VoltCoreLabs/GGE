@@ -2416,6 +2416,52 @@ impl Desktop {
                 .children(comparison.rows(self.english).map(|(id,label)|status(id,label))))
             .when(unavailable,|el|el.child(status("preset-compare-status",self.label("Сравнение недоступно: нужна текущая подтверждённая локальная квитанция.","Comparison unavailable: a current confirmed local receipt is required."))))
     }
+    fn draft_comparison_panel(&self, scope: Scope, cx: &Context<Self>) -> impl IntoElement {
+        let (panel_id, status_id, title, explanation, unavailable, exact_editor) = match scope {
+            Scope::Local => (
+                "preset-draft-panel", "preset-draft-status",
+                self.label("Различия черновика перед сохранением", "Draft changes before Save"),
+                self.label("Сохранённые значения → текущий черновик. Только различия полей; форматирование JSON не сравнивается. Ничего не сохраняется автоматически.", "Saved values → current draft. Typed field changes only; JSON formatting is not compared. Nothing is saved automatically."),
+                self.label("Сравнение черновика недоступно: нужна текущая подтверждённая пользовательская версия и корректный связанный черновик.", "Draft comparison unavailable: current confirmed custom profile and valid bound draft required."),
+                self.local_editor.read(cx).text == self.state.local_draft.text,
+            ),
+            Scope::Runtime => (
+                "runtime-draft-panel", "runtime-draft-status",
+                self.label("Различия намерения перед отправкой", "Intent changes before Send"),
+                self.label("Текущая прочитанная или подтверждённая конфигурация стенда → черновик. Это запрос, не применённые эффекты или замеры. Ничего не отправляется автоматически.", "Current read or acknowledged lab configuration → draft. Requested values, not applied effects or measurements. Nothing is sent automatically."),
+                self.label("Сравнение намерения недоступно: нужна текущая подтверждённая конфигурация стенда и корректный связанный черновик.", "Intent comparison unavailable: current confirmed lab configuration and valid bound draft required."),
+                self.runtime_editor.read(cx).text == self.state.runtime.draft.text,
+            ),
+        };
+        let comparison = exact_editor
+            .then(|| crate::preset_compare::DraftComparison::current(&self.state, scope))
+            .flatten();
+        let absent = comparison.is_none();
+        div()
+            .id(panel_id)
+            .accessibility_id(panel_id)
+            .role(Role::Group)
+            .aria_label(title)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(title)
+            .child(explanation)
+            .when_some(comparison, |el, comparison| {
+                el.child(status(status_id, comparison.status(self.english)))
+                    .children(comparison.rows(self.english).map(|(id, label)| {
+                        let id = SharedString::from(id);
+                        div()
+                            .id(id.clone())
+                            .accessibility_id(id)
+                            .role(Role::Status)
+                            .aria_label(label.clone())
+                            .text_color(rgb(0xbacdcb))
+                            .child(label)
+                    }))
+            })
+            .when(absent, |el| el.child(status(status_id, unavailable)))
+    }
     fn release_preflight_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let role = self.release.role();
         let editor = self.release_receipt.read(cx);
@@ -2569,6 +2615,7 @@ impl Desktop {
                     .child(self.local_editor.clone())
                     .when(self.state.local_draft.dirty&&!self.state.can_save_local(),|el|el.child(status("preset-stale",self.label("Черновик относится к другому профилю или ревизии, либо JSON некорректен. Черновик сохранён.","Draft is stale or invalid. It remains in the editor."))))
                     .child(self.label("Числа JSON — запрос, не замеренные FPS/VRAM.","JSON numbers are requests, not measured FPS or VRAM."))
+                    .child(self.draft_comparison_panel(Scope::Local,cx))
                     .child(row().child(self.button("preset-save",self.label("Сохранить выбранный","Save selected"),editable&&self.state.can_save_local(),Self::save_local,cx))
                          .child(self.button("preset-import",self.label("Импортировать как новый","Import as new"),!busy&&catalog&&valid_json,Self::import_local,cx)))
                     .when(!s.gates.is_empty(),|el|el.child(self.button("preset-gates",self.label("Доступность","Availability"),true,|this,_|this.show_local_gates = !this.show_local_gates,cx))
@@ -2954,6 +3001,7 @@ impl Desktop {
                  .child(field_label(if runtime.draft.dirty{self.label("JSON намерения runtime (v2) · Черновик","Runtime intent JSON (v2) · Draft")}else{self.label("JSON намерения runtime (v2)","Runtime intent JSON (v2)")}))
                  .child(self.runtime_editor.clone())
                  .when(runtime.draft.dirty&&!runtime.can_apply(),|el|el.child(status("runtime-stale",self.label("Черновик относится к другой сессии или ревизии, либо JSON некорректен. Явно загрузите актуальный JSON.","Draft is stale or invalid. Explicitly load current JSON for a new request."))))
+                 .child(self.draft_comparison_panel(Scope::Runtime,cx))
                  .child(row()
                     .child(self.button("lab-use-runtime",self.label("Загрузить текущий JSON runtime","Load current runtime JSON"),available,Self::use_runtime,cx))
                     .child(self.button("lab-use-local",self.label("Загрузить сохранённый локальный пресет v2","Load saved local v2 preset"),available&&!self.state.local_busy()&&local_v2,Self::use_local_runtime,cx))

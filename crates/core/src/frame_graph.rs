@@ -213,6 +213,10 @@ pub enum Domain {
     CloudMarchColor,
     /// Temporal weight, prior pixel XY and rejection reason.
     CloudTemporalDiagnostic,
+    /// Distinct current-only self-shadow premultiplied scatter/transmittance, never history.
+    CloudSelfShadowScatterT,
+    /// Actual current primary/secondary samples and bounded direct optical loss.
+    CloudSelfShadowDiagnostic,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Shape {
@@ -382,6 +386,8 @@ impl Shape {
                 | Domain::CloudGeometry
                 | Domain::CloudMarchColor
                 | Domain::CloudTemporalDiagnostic
+                | Domain::CloudSelfShadowScatterT
+                | Domain::CloudSelfShadowDiagnostic
         )
     }
     pub const fn is_depth_hierarchy(self) -> bool {
@@ -983,7 +989,10 @@ pub fn compile(
                     r.storage,
                     Storage::PreviousHistory { .. } | Storage::NextHistory
                 ),
-                Domain::CloudMarchColor | Domain::CloudTemporalDiagnostic => {
+                Domain::CloudMarchColor
+                | Domain::CloudTemporalDiagnostic
+                | Domain::CloudSelfShadowScatterT
+                | Domain::CloudSelfShadowDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

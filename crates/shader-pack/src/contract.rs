@@ -2458,6 +2458,101 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::CloudSelfShadowOwnedLab => {
+            let march = "cloud_self_shadow_cs";
+            let resource = |name, program: &str, slot| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, program: &str, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, program: &str, slot| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let mut inputs = vec![
+                resource("owned_scene_linear_rec709", march, 0),
+                resource("unit_world_ray_and_opaque_distance_m", march, 1),
+            ];
+            for (name, format, offset) in [
+                ("origin_time", "FLOAT4", 0),
+                ("box_min_extinction_per_meter", "FLOAT4", 16),
+                ("box_max_variation", "FLOAT4", 32),
+                ("wind_scale", "FLOAT4", 48),
+                ("sun_direction_g", "FLOAT4", 64),
+                ("sun_radiance", "FLOAT4", 80),
+                ("ambient", "FLOAT4", 96),
+                ("extent_steps_seed", "UINT4", 112),
+                (
+                    "coverage_extinction_gain_feather_vertical_taper",
+                    "FLOAT4",
+                    128,
+                ),
+                ("light_steps_reserved_zero", "UINT4", 144),
+            ] {
+                inputs.push(field(name, format, march, offset));
+            }
+            let outputs = vec![
+                uav(
+                    "self_shadow_cloud_composite_linear_rec709_current_alpha",
+                    march,
+                    0,
+                ),
+                uav(
+                    "current_self_shadow_premultiplied_scatter_and_transmittance",
+                    march,
+                    1,
+                ),
+                uav(
+                    "actual_primary_secondary_midpoints_direct_loss_total_opacity",
+                    march,
+                    2,
+                ),
+            ];
+            (
+                "gge.reference.cloud-self-shadow-owned-lab",
+                inputs,
+                outputs,
+                vec![
+                    "explicit_current_owned_camera_weather_metric_ray_scene_linear_pair",
+                    "strictly_distinct_native_current_single_mip_equal_extent_views",
+                    "compute_b0_160_bytes_8x8_at_most_262144_lab_pixels",
+                    "literal_original_primary_midpoint_density_tau",
+                    "two_or_four_forward_sun_box_midpoint_samples_per_positive_primary_optical",
+                    "bounded_direct_loss_ambient_and_total_transmittance_preserved",
+                    "actual_separate_primary_secondary_density_sample_counts_not_timing",
+                    "off_or_empty_returns_original_without_dispatch_no_history",
+                    "no_scene_occluder_game_inputs_or_measured_fps",
+                ],
+                "compute_no_viewport",
+                "actual_current_metric_ray_direct_sun_attenuation_only",
+                0,
+                0,
+            )
+        }
         Layout::CloudTemporalLab => {
             let march = "cloud_temporal_march_cs";
             let resolve = "cloud_temporal_resolve_cs";
@@ -2884,6 +2979,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::MaterialOwnedLab
                     | Layout::MaterialClearCoatOwnedLab
                     | Layout::CloudShadowLab
+                    | Layout::CloudSelfShadowOwnedLab
                     | Layout::ColorGradeOwnedLab
                     | Layout::ColorLutOwnedLab
                     | Layout::SpatialAaOwnedLab
@@ -3068,6 +3164,12 @@ pub(super) fn expected(layout: Layout) -> Effect {
             Quality {
                 applicability: "owned_lab_half_resolution_coherent_metric_kernel".into(),
                 levels: vec!["performance_8".into(), "balanced_16".into()],
+            }
+        } else if matches!(layout, Layout::CloudSelfShadowOwnedLab) {
+            Quality {
+                applicability:
+                    "owned_lab_primary_16_32_64_secondary_2_or_4_midpoint_density_samples".into(),
+                levels: vec!["secondary_2".into(), "secondary_4".into()],
             }
         } else if matches!(layout, Layout::CloudShadowLab) {
             Quality {

@@ -337,3 +337,11 @@ The multiplier is **incompatible with** `--export-cloud`, even at 1.
 The original default full-scale fixture and exact 1800-frame capture schema,
 motion/video verifier and physical acceptance requirements are unchanged.
 No game rendering, hardware performance comparison or FPS claim.
+
+### Owned current-only volumetric self-shadow
+
+A separate `CloudSelfShadowOwnedLab` shader and bundle preserves the original 144-byte weather prefix and appends an exact 16-byte count/reserved row (160 bytes total). The owner explicitly selects the same current authored Weather/Camera, scene-linear color and metric world ray/depth pair; current native texture and SRV identities must match the one-use sealed constants. OFF or empty weather returns Original before optional source evidence or dispatch. The original, reduced and temporal routes are unchanged and cannot be retagged as this route.
+
+Each original primary positive optical midpoint may trace 2 or 4 additional midpoint samples through the same actual advected density field to the forward sun box exit (400 km conservative finite clip). Direct single-scattering loss is front-to-back optical weighting; ambient and total primary transmittance remain the original integral. Zero direct or zero loss returns literal original scatter/color, source alpha preserved. The diagnostic records actual primary/secondary density evaluations, direct loss and total opacity; worst case 64+64×4 = 320 evaluations per ray, at most 83,886,080 for the bounded 262,144-pixel lab. These are sample counts, not measured GPU time/FPS. No external scene/ground occlusion, multiple scattering, history, game weather or GTA compatibility is inferred. The existing native sparse cloud fixture compares actual old/new shader output and an independent f64 oracle; no new named test.
+
+Build/verify the separate trusted offline `build-cloud-self-shadow-owned-lab` / `verify-cloud-self-shadow-owned-lab` bundle from the owned shader source directory; the old markers and profiles do not authorize this distinct mode.

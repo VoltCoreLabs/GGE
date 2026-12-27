@@ -79,6 +79,7 @@ impl Kind {
             | PassRecipe::AmbientOcclusionReducedGather(_)
             | PassRecipe::AmbientOcclusionUpsample(_)
             | PassRecipe::DisplaySpatialAa(_)
+            | PassRecipe::CloudSelfShadow(_)
             | PassRecipe::DisplaySharpen(_)
             | PassRecipe::Bloom(_)
             // Excluded from profile_keys during graph attachment, so

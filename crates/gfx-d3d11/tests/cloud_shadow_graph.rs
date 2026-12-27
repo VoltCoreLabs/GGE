@@ -33,6 +33,8 @@ use windows::{
     },
     core::{Error, HRESULT, IUnknown, Interface, PCSTR, s},
 };
+#[path = "cloud_shadow_graph/self_shadow.rs"]
+mod self_shadow_fixture;
 const W: u32 = 5;
 const H: u32 = 3;
 const EXTENT: [u32; 2] = [W, H];
@@ -1540,6 +1542,7 @@ fn checked_sparse_cloud_shadow_graph_original_march_equivalence_and_prefix_guard
     source.verify(&d, &c);
     arena.suspend();
     assert!(matches!(arena.view(ticket), Err(ArenaError::StaleTicket)));
+    self_shadow_fixture::run(&d, &c, &march, &sentinel);
     assert_eq!(arena.stats().allocations, 0);
     unsafe {
         d.GetDeviceRemovedReason().unwrap();

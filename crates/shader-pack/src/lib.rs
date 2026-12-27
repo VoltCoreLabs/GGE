@@ -137,6 +137,7 @@ pub enum Layout {
     MaterialOwnedLab,
     MaterialClearCoatOwnedLab,
     CloudShadowLab,
+    CloudSelfShadowOwnedLab,
     ColorGradeOwnedLab,
     ColorLutOwnedLab,
     SpatialAaOwnedLab,
@@ -179,6 +180,7 @@ impl Layout {
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::MaterialClearCoatOwnedLab => "gge.d3d11.material-clear-coat-owned-lab.v2",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
+            Self::CloudSelfShadowOwnedLab => "gge.d3d11.cloud-self-shadow-owned-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
             Self::ColorLutOwnedLab => "gge.d3d11.color-lut-owned-lab.v1",
             Self::SpatialAaOwnedLab => "gge.d3d11.spatial-aa-owned-lab.v1",
@@ -223,6 +225,14 @@ impl Layout {
                 entry: "CSCloudWeatherReference",
                 profile: "cs_5_0",
                 file: "cloud_weather_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::CloudSelfShadowOwnedLab => &[ShaderSpec {
+                id: "cloud_self_shadow_cs",
+                source: "cloud_self_shadow_cs.hlsl",
+                entry: "CSCloudSelfShadow",
+                profile: "cs_5_0",
+                file: "cloud_self_shadow_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::CloudShadowLab => &[ShaderSpec {
@@ -1211,6 +1221,11 @@ pub fn verify_material_clear_coat_owned_bundle(
 #[derive(Debug)]
 pub struct CloudShadowPack {
     pub shadow: Box<[u8]>,
+}
+/// Separate current-only cloud self-shadow bundle; no old G08 marker alias.
+pub fn verify_cloud_self_shadow_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [shader] = read_fixed(dir, Layout::CloudSelfShadowOwnedLab)?;
+    Ok(shader)
 }
 pub fn verify_cloud_shadow_bundle(dir: &Path) -> Result<CloudShadowPack, PackError> {
     let [shadow] = read_fixed(dir, Layout::CloudShadowLab)?;

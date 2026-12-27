@@ -158,9 +158,13 @@ fn actual_owned_install_repair_update_uninstall_and_reinstall_preserves_user_byt
     let session = &f.session;
     let absent = f.inspect();
     assert!(absent.can_install && !absent.can_uninstall);
+    assert_eq!(absent.update_readiness(), UpdateReadiness::NoActive);
     let installed = f.install();
     assert!(installed.can_launch && installed.can_uninstall && !installed.can_install);
     assert_eq!(installed.revision, Some(1));
+    assert_eq!(installed.update_readiness(), UpdateReadiness::SamePayload);
+    assert!(!installed.can_update);
+    assert_eq!(installed.package_sha256, installed.installed_sha256);
     assert_eq!(
         fs::read(&installed.install_path).unwrap(),
         b"fixture Manager version one data"
@@ -188,6 +192,7 @@ fn actual_owned_install_repair_update_uninstall_and_reinstall_preserves_user_byt
     fs::remove_file(&installed.install_path).unwrap();
     let missing = f.inspect();
     assert!(missing.repair_needed && missing.can_repair && !missing.can_launch);
+    assert_eq!(missing.update_readiness(), UpdateReadiness::RepairRequired);
     let repaired = session
         .apply_with(&f.roots, Action::Repair, missing.token)
         .unwrap();
@@ -200,10 +205,32 @@ fn actual_owned_install_repair_update_uninstall_and_reinstall_preserves_user_byt
     let newer = f.newer();
     let candidate = newer.inspect_with(&f.roots).unwrap();
     assert!(candidate.can_update);
+    assert_eq!(candidate.update_readiness(), UpdateReadiness::EligibleNewer);
+    assert_eq!(candidate.revision, Some(2));
+    assert_eq!(candidate.installed_version.as_deref(), Some("0.1.0"));
+    assert_eq!(candidate.package_version.as_deref(), Some("0.2.0"));
+    assert_ne!(candidate.package_sha256, candidate.installed_sha256);
+    // Same-version/different digest retains the existing admission policy,
+    // but must never be reported as a newer release. Observe only, no apply.
+    let same_version = Session::fixture(
+        Bundle::fixture("0.1.0", b"fixture Manager version two"),
+        newer.source.clone(),
+    );
+    let same = same_version.inspect_with(&f.roots).unwrap();
+    assert!(same.can_update);
+    assert_eq!(
+        same.update_readiness(),
+        UpdateReadiness::EligibleSameVersion
+    );
+    assert_eq!(same.token, candidate.token);
     let updated = newer
         .apply_with(&f.roots, Action::Update, candidate.token)
         .unwrap();
     assert_eq!(updated.installed_version.as_deref(), Some("0.2.0"));
+    assert_eq!(updated.update_readiness(), UpdateReadiness::SamePayload);
+    let older = session.inspect_with(&f.roots).unwrap();
+    assert!(!older.can_update);
+    assert_eq!(older.update_readiness(), UpdateReadiness::OlderPackage);
     assert_eq!(
         fs::read(&updated.install_path).unwrap(),
         b"fixture Manager version two"
@@ -382,6 +409,10 @@ fn native_history_reserves_last_revision_for_uninstall_and_never_strands_active_
     let newer = f.newer();
     let candidate = newer.inspect_with(&f.roots).unwrap();
     assert!(!candidate.can_update && candidate.can_uninstall);
+    assert_eq!(
+        candidate.update_readiness(),
+        UpdateReadiness::HistoryReserve
+    );
     assert!(matches!(
         newer.apply_with(&f.roots, Action::Update, candidate.token),
         Err(Error::WrongAction)
@@ -649,6 +680,10 @@ fn actual_process_interruption_after_intent_preserves_zero_live_writes() {
         f.session.inspect_with(&f.roots),
         Err(Error::Incomplete)
     ));
+    let failure = f.session.inspect_diagnostic(&f.roots).unwrap_err();
+    assert_eq!(failure.stage(), StartupStage::OwnedJournal);
+    assert_eq!(failure.error(), Error::Incomplete);
+    assert_eq!(failure.code(), "incomplete");
     assert!(!f.roots.paths().0.exists());
     assert!(f.roots.registration.observe().unwrap().is_none());
     assert!(f.roots.programs.dir.open_file(SHORTCUT).unwrap().is_none());
@@ -676,6 +711,10 @@ fn actual_process_interruption_after_native_old_payload_move_preserves_backup_an
         f.session.inspect_with(&f.roots),
         Err(Error::Incomplete)
     ));
+    let failure = f.session.inspect_diagnostic(&f.roots).unwrap_err();
+    assert_eq!(failure.stage(), StartupStage::OwnedJournal);
+    assert_eq!(failure.error(), Error::Incomplete);
+    assert_eq!(failure.code(), "incomplete");
     assert!(!installed.install_path.exists());
     let control = f.roots.local.dir.path().join(INSTALL_ROOT).join(CONTROL);
     assert_eq!(

@@ -8,6 +8,10 @@ use gge_gfx_d3d11::{
     owned_color_bridge::{
         BridgeError, Choice, ColorFrame, ColorMeaning, FrameError, LdrGain, LdrGainSetup,
         OwnedColorBridge, Setup,
+        presentation::{
+            HostOfferV1, PresentationChoice, PresentationError, PresentationFrame,
+            PresentationFrameError, PresentationRoute, PresentationSetup,
+        },
     },
 };
 use std::io::Write;
@@ -738,8 +742,270 @@ fn gain_witness(
             assert_eq!(stats.native_refs, 0);
         }
     }
+    rtv_presentation_witness(bridge, device, context, chain, &program, &chart, before);
     assert_eq!(statuses.len(), 5);
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout,"OWNED_FINAL_LDR_GAIN_OK actual_owner_present_statuses={:?} active_gain_draws=2 identity_off=1 off_after_gain=2 applied_effects=0 game=0", statuses.iter().map(|hr|hr.0).collect::<Vec<_>>()).unwrap();
+    stdout.flush().unwrap();
+}
+
+struct RtvColor {
+    texture: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    extent: [u32; 2],
+}
+impl RtvColor {
+    fn new(device: &ID3D11Device, [width, height]: [u32; 2], chart: &[[u8; 4]; 12]) -> Self {
+        assert_eq!(width * height, chart.len() as u32);
+        let mut texture = None;
+        unsafe {
+            device
+                .CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: width,
+                        Height: height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                        ..Default::default()
+                    },
+                    Some(&D3D11_SUBRESOURCE_DATA {
+                        pSysMem: chart.as_ptr().cast(),
+                        SysMemPitch: width * 4,
+                        ..Default::default()
+                    }),
+                    Some(&mut texture),
+                )
+                .unwrap();
+        }
+        let texture = texture.unwrap();
+        let mut rtv = None;
+        unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut rtv)) }.unwrap();
+        Self {
+            texture,
+            rtv: rtv.unwrap(),
+            extent: [width, height],
+        }
+    }
+
+    fn setup<'a>(&'a self, gain: LdrGainSetup<'a>) -> PresentationSetup<'a> {
+        PresentationSetup {
+            original: &self.texture,
+            rtv: &self.rtv,
+            extent: self.extent,
+            gain,
+        }
+    }
+
+    fn offer(
+        &self,
+        token: gge_gfx_d3d11::owned_color_bridge::ColorGenerationToken,
+        serial: u64,
+    ) -> PresentationFrame<'_> {
+        PresentationFrame {
+            subject: Subject::OwnedSyntheticHost,
+            generation: token,
+            offer: HostOfferV1::owned_final_srgb_no_hud(
+                self.extent,
+                token,
+                NonZeroU64::new(serial).unwrap(),
+            ),
+            original: &self.texture,
+            rtv: &self.rtv,
+        }
+    }
+}
+
+fn rtv_presentation_witness(
+    bridge: &mut OwnedColorBridge,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    chain: &IDXGISwapChain1,
+    program: &gge_shader_pack::VerifiedLdrGainProgram,
+    chart: &[[u8; 4]; 12],
+    before: &NativeState,
+) {
+    let subject = Subject::OwnedSyntheticHost;
+    let original = RtvColor::new(device, [4, 3], chart);
+    let scalar = 1.5;
+    let mut statuses = Vec::new();
+    let first = unsafe {
+        bridge.with_presentation_gain_generation(
+            subject,
+            device,
+            context,
+            original.setup(LdrGainSetup {
+                gain: LdrGain::new(scalar).unwrap(),
+                program: Some(program),
+            }),
+            |g| {
+                let token = g.token();
+                let mut active = 0;
+                for (serial, choice) in (1..=3).zip([
+                    PresentationChoice::Off,
+                    PresentationChoice::Gain,
+                    PresentationChoice::Off,
+                ]) {
+                    let is_gain = choice == PresentationChoice::Gain;
+                    let status = g
+                        .submit(original.offer(token, serial), choice, |receipt| {
+                            let selected = receipt.texture();
+                            assert_eq!(receipt.generation(), token);
+                            assert_eq!(receipt.submission().get(), serial);
+                            assert_eq!(
+                                receipt.route(),
+                                if is_gain {
+                                    PresentationRoute::Gain
+                                } else {
+                                    PresentationRoute::Original
+                                },
+                            );
+                            assert_eq!(identity(selected) == identity(&original.texture), !is_gain);
+                            assert_eq!(&snapshot(context), before);
+                            let actual = chart_pixels(device, context, selected);
+                            if is_gain {
+                                assert_eq!(actual.len(), chart.len());
+                                for (src, dst) in chart.iter().zip(&actual) {
+                                    assert_eq!(dst[3], src[3]);
+                                    for c in 0..3 {
+                                        let expected = expected_gain(src[c], scalar);
+                                        assert!(dst[c].abs_diff(expected) <= 1);
+                                    }
+                                }
+                                assert_ne!(actual.as_slice(), chart);
+                            } else {
+                                assert_eq!(actual.as_slice(), chart);
+                            }
+                            Ok::<_, ()>(present_chart(device, context, chain, selected, &actual))
+                        })
+                        .unwrap();
+                    active += u64::from(is_gain);
+                    assert_eq!((g.issued_copies(), g.issued_draws()), (active, active));
+                    assert_eq!(g.last_accepted().unwrap().get(), serial);
+                    statuses.push(status.0);
+                }
+                let mut rtvs: [Option<ID3D11RenderTargetView>; 8] = std::array::from_fn(|_| None);
+                let mut depth = None;
+                context.OMGetRenderTargets(Some(&mut rtvs), Some(&mut depth));
+                context.OMSetRenderTargets(
+                    Some(&[Some(original.rtv.clone())]),
+                    None::<&ID3D11DepthStencilView>,
+                );
+                let bound = snapshot(context);
+                assert_ne!(&bound, before);
+                assert!(matches!(
+                    g.submit(original.offer(token, 4), PresentationChoice::Gain, |_| {
+                        panic!("still-bound loan consumer")
+                    }),
+                    Err::<(), _>(PresentationFrameError::<()>::Rejected(
+                        PresentationError::StillBound
+                    ))
+                ));
+                assert_eq!(snapshot(context), bound);
+                assert_eq!(g.last_accepted().unwrap().get(), 3);
+                assert_eq!((g.issued_copies(), g.issued_draws()), (1, 1));
+                context.OMSetRenderTargets(Some(&rtvs), depth.as_ref());
+                assert_eq!(&snapshot(context), before);
+                assert_eq!(
+                    chart_pixels(device, context, &original.texture).as_slice(),
+                    chart
+                );
+                (g.issued_copies(), g.issued_draws())
+            },
+        )
+    }
+    .unwrap();
+    assert!(first.rejected_or_faulted);
+    assert_eq!(first.retired_arena.unwrap().native_refs, 0);
+
+    let extent = [3, 4];
+    // The own host performs a real resize only after the previous closure ends.
+    unsafe {
+        chain.ResizeBuffers(
+            0,
+            extent[0],
+            extent[1],
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_SWAP_CHAIN_FLAG(0),
+        )
+    }
+    .unwrap();
+    let resized = RtvColor::new(device, extent, chart);
+    assert_ne!(identity(&resized.texture), identity(&original.texture));
+    let identity_end = unsafe {
+        bridge.with_presentation_gain_generation(
+            subject,
+            device,
+            context,
+            resized.setup(LdrGainSetup {
+                gain: LdrGain::new(1.0).unwrap(),
+                program: None,
+            }),
+            |g| {
+                let token = g.token();
+                assert_ne!(token, first.token);
+                assert!(matches!(
+                    g.submit(
+                        resized.offer(first.token, 1),
+                        PresentationChoice::Gain,
+                        |_| { panic!("stale presentation token callback") }
+                    ),
+                    Err::<(), _>(PresentationFrameError::<()>::Rejected(
+                        PresentationError::Bridge(BridgeError::StaleGeneration)
+                    ))
+                ));
+                statuses.push(
+                    g.submit(
+                        resized.offer(token, 1),
+                        PresentationChoice::Gain,
+                        |receipt| {
+                            assert_eq!(receipt.route(), PresentationRoute::Original);
+                            assert_eq!(identity(receipt.texture()), identity(&resized.texture));
+                            Ok::<_, ()>(present_chart(
+                                device,
+                                context,
+                                chain,
+                                receipt.texture(),
+                                chart,
+                            ))
+                        },
+                    )
+                    .unwrap()
+                    .0,
+                );
+                let mut unknown = resized.offer(token, 2);
+                unknown.offer.stage_tag = 0;
+                assert!(matches!(
+                    g.submit(unknown, PresentationChoice::Off, |_| panic!(
+                        "unverified stage callback"
+                    )),
+                    Err::<(), _>(PresentationFrameError::<()>::Rejected(
+                        PresentationError::InvalidOffer
+                    ))
+                ));
+                assert_eq!((g.issued_copies(), g.issued_draws()), (0, 0));
+                assert_eq!(g.last_accepted().unwrap().get(), 1);
+                assert_eq!(&snapshot(context), before);
+            },
+        )
+    }
+    .unwrap();
+    assert!(identity_end.rejected_or_faulted);
+    assert!(identity_end.retired_arena.is_none());
+    assert_eq!(statuses.len(), 4);
+    let mut stdout = std::io::stdout().lock();
+    writeln!(
+        stdout,
+        "OWNED_RTV_ONLY_PRESENTATION_OK owner_present_statuses={statuses:?} native_copies={} native_draws={} applied_effects=0 game=0",
+        first.value.0,
+        first.value.1,
+    )
+    .unwrap();
     stdout.flush().unwrap();
 }

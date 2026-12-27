@@ -487,6 +487,7 @@ function Confirm-Action([string]$id,[string]$name){
 function Disabled-Update{
     $element=Find-Control 'setup-update' 'Update'
     if($element.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or $element.Current.IsEnabled){throw 'Update must be unavailable for an already installed exact same package.'}
+    [void](Find-Control 'setup-update-readiness' 'Update unavailable: this exact Manager payload is already installed.')
 }
 function Registration-Check{
     if(!(Test-Path -LiteralPath $arpParent)){throw 'Exact shared ARP parent missing after Install.'}
@@ -641,8 +642,14 @@ try{
     ExactHash $installedManager $managerHash;Remove-Item -LiteralPath $installedManager
     Invoke-Control 'setup-refresh' 'Refresh status'
     [void](Find-Control 'setup-status' 'Repair needed')
+    [void](Find-Control 'setup-maintenance-state' 'Expected owned artifacts are missing; verified Repair is available')
     Confirm-Action 'setup-repair' 'Repair'
     [void](Find-Control 'setup-result' 'Manager repaired and verified.')
+    [void](Find-Control 'setup-status' 'Manager installed')
+    $repairRoots=@(Get-OwnedUiaRoots $script:setupProcess $script:setupPath $script:setupHwnd)
+    if($repairRoots.Count -ne 1){throw 'Expected same owned Setup window after verified Repair.'}
+    $repairDoc=Find-OwnedDocument $repairRoots[0].Root 'setup-main'
+    if($null -eq $repairDoc -or $null -eq (Exact-Control $repairDoc 'setup-status' 'Manager installed') -or $null -ne (Exact-Control $repairDoc 'setup-maintenance-state' '')){throw 'Verified repaired status retained stale maintenance advice.'}
     Registration-Check;SameProfile $before
     Write-Output "PASS actual read-only ARP Ready/request/Cancel unchanged; missingInitialParent=$($script:arpInitiallyMissing); confirmed Setup Install established exact own registration and preserved shared parent."
     Write-Output "PASS actual UIA Cancel+Install+Repair, RU/EN/RU/EN, exact same-package Update disabled, native registration and shortcut; Setup SHA256 $setupHash; installed Manager SHA256 $managerHash"

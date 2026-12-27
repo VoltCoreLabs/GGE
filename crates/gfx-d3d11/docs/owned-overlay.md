@@ -20,8 +20,15 @@ handoff and rendering of a supplied current plan.
   old epoch, focus adapter and renderer; HWND arithmetic alone is not identity.
 * Build `OverlayRenderer` during explicit setup, with the current ordinary owned
   D3D11 device and bounded client layout. A changed layout explicitly reallocates
-  the private panel; unsupported size/DPI or device loss fails closed. Never
-  run setup allocation on the normal frame path.
+  the private panel, but only after the actual canonical immediate context's
+  getter-only whole-resource binding scan permits retiring the old arena set.
+  A still-bound or unqualified layout is refused without replacing its panel,
+  CPU pixels/visual cache, resource tickets or frame serial. Reported device
+  removal separately revokes the arena and panel metadata. Once the unbound
+  old set is retired, unsupported size/DPI or allocation failure leaves no
+  panel, as before. The owner serializes the context through this setup step;
+  there is no implicit ClearState, unbind, Flush or wait. Emergency suspend
+  remains unchanged. Never run setup allocation on the normal frame path.
 * When `plan_frame` returns no plan, bypass the renderer and present the original
   host resource. When it returns a current plan and real capture remains
   authorized, pass the immutable associated policy to the renderer. It validates

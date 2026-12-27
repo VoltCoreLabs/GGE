@@ -750,6 +750,114 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::SpatialAaOwnedLab => {
+            let program = "owned_spatial_aa_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-display-linear-spatial-aa",
+                vec![
+                    port(
+                        "owned_post_tone_map_display_linear_rec709",
+                        f,
+                        Binding::ProgramResource {
+                            stage: "compute".into(),
+                            slot: 0,
+                            program: program.into(),
+                        },
+                    ),
+                    field("threshold_strength_reserved", "FLOAT4", 0),
+                    field("extent_reserved", "UINT4", 16),
+                ],
+                vec![port(
+                    "edge_smoothed_display_linear_rec709_original_alpha",
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )],
+                vec![
+                    "explicit_post_tone_map_display_linear_rec709_before_transfer",
+                    "qualified_actual_inbounds_3x3_raw_valid_luma",
+                    "oblique_sobel_and_actual_axial_bracketing_contrast_gate",
+                    "bounded_convex_symmetric_cross_normal_blend_no_history",
+                    "off_or_zero_or_no_3x3_original_no_optional_work",
+                    "border_flat_straight_invalid_and_inactive_raw_original_alpha",
+                    "no_exposure_tone_mapping_transfer_hud_or_game_authority",
+                    "compute_b0_32_bytes_8x8_at_most_262144_lab_pixels",
+                ],
+                "compute_no_viewport",
+                "none",
+                0,
+                0,
+            )
+        }
+        Layout::SharpenOwnedLab => {
+            let program = "owned_sharpen_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-display-linear-sharpen",
+                vec![
+                    port(
+                        "owned_post_tone_map_display_linear_rec709",
+                        f,
+                        Binding::ProgramResource {
+                            stage: "compute".into(),
+                            slot: 0,
+                            program: program.into(),
+                        },
+                    ),
+                    field("threshold_strength_reserved", "FLOAT4", 0),
+                    field("extent_reserved", "UINT4", 16),
+                ],
+                vec![port(
+                    "contrast_sharpened_display_linear_rec709_original_alpha",
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )],
+                vec![
+                    "explicit_post_tone_map_display_linear_rec709_before_transfer",
+                    "qualified_actual_inbounds_3x3_raw_valid_luma",
+                    "normalized_gaussian_1_2_1_cross_luma_highpass",
+                    "bounded_neutral_delta_local_luma_extrema_contrast_eighth_gamut",
+                    "off_or_zero_or_no_3x3_original_no_optional_work",
+                    "border_flat_hard_step_invalid_and_inactive_raw_original_alpha",
+                    "no_exposure_tone_mapping_transfer_hud_or_game_authority",
+                    "compute_b0_32_bytes_8x8_at_most_262144_lab_pixels",
+                ],
+                "compute_no_viewport",
+                "none",
+                0,
+                0,
+            )
+        }
         Layout::ColorGradeOwnedLab => {
             let program = "owned_color_grade_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -1056,6 +1164,99 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::FogReducedOwnedLab => {
+            let seed = "fog_reduced_seed_cs";
+            let resolve = "fog_reduced_resolve_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |program: &str, name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |program: &str, name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |program: &str, name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let mut reads = Vec::new();
+            for program in [seed, resolve] {
+                reads.extend([
+                    resource(program, "owned_composed_original", f, 0),
+                    resource(program, "owned_linear_background", f, 1),
+                    resource(program, "native_forward_d32_back_depth", d, 2),
+                    resource(program, "explicit_straight_front_coverage", f, 3),
+                    resource(program, "authored_native_front_depth", d, 4),
+                    resource(program, "explicit_geometry_sky_front_valid_mask", f, 5),
+                    field(program, "metric_projection", "FLOAT4", 0),
+                    field(program, "camera_origin_max_distance", "FLOAT4", 16),
+                    field(program, "density_height_base_anisotropy", "FLOAT4", 32),
+                    field(program, "unit_sun_reserved", "FLOAT4", 48),
+                    field(program, "sun_radiance_reserved", "FLOAT4", 64),
+                    field(program, "ambient_radiance_reserved", "FLOAT4", 80),
+                    field(program, "medium_tint_reserved", "FLOAT4", 96),
+                    field(program, "extent_steps_reserved", "UINT4", 112),
+                ]);
+            }
+            reads.extend([
+                resource(
+                    resolve,
+                    "private_current_half_scatter_rgb_transmission",
+                    f,
+                    6,
+                ),
+                resource(resolve, "private_current_half_raw_depth_class_count", f, 7),
+            ]);
+            (
+                "gge.reference.owned-fog-reduced-lab",
+                reads,
+                vec![
+                    uav(seed, "private_current_half_scatter_rgb_transmission", 0),
+                    uav(seed, "private_current_half_raw_depth_class_count", 1),
+                    uav(resolve, "fog_integrated_color_original_alpha", 0),
+                    uav(resolve, "current_distances_and_approximate_transmission", 1),
+                    uav(resolve, "actual_full_segments_coverage_valid_reuse", 2),
+                ],
+                vec![
+                    "same_six_current_scene_sources_same_private_128_byte_controls",
+                    "coherent_ceil_half_2x2_exact_raw_depth_known_class_no_front",
+                    "seed_actual_even_pixel_ray_and_exact_low_high_depth_bits",
+                    "normalized_bilinear_only_on_matching_positive_current_taps",
+                    "exact_old_full_per_pixel_fallback_and_raw_alpha",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "old_full_integration_on_front_mixed_or_unknown_regions",
+                    "off_or_zero_effective_density_original_no_optional_work",
+                    "no_old_one_stage_fog_marker_no_history_no_game_or_timing_claim",
+                ],
+                "compute_no_viewport",
+                "native_depth_clear_requires_explicit_sky_mask",
+                0,
+                0,
+            )
+        }
         Layout::FogOwnedLab => {
             let program = "fog_volume_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -1203,6 +1404,88 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 ],
                 "compute_no_viewport",
                 "native_depth_clear_requires_explicit_sky_mask",
+                0,
+                0,
+            )
+        }
+        Layout::ContactDiskOwnedLab => {
+            let program = "contact_disk_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                )
+            };
+            let output = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-contact-angular-disk",
+                vec![
+                    resource("actual_current_native_d32_receiver_caster", "R32_FLOAT", 0),
+                    resource("actual_current_world_normal_valid", f, 1),
+                    resource("explicit_receiver_caster_mask", f, 2),
+                    resource("explicit_owned_known_disk_direct_component", f, 3),
+                    resource("owned_original_linear_base", f, 4),
+                    field("near_far_tan_half_fov_xy", "FLOAT4", 0),
+                    field("known_toward_light_unit_xyz_strength", "FLOAT4", 16),
+                    field("metric_reach_thickness_reserved_zero", "FLOAT4", 32),
+                    field("extent_exact_16_coarse_4_refine", "UINT4", 48),
+                    field(
+                        "known_disk_unit_tangent_xyz_angular_radius_tangent",
+                        "FLOAT4",
+                        64,
+                    ),
+                ],
+                vec![
+                    output(
+                        "private_current_disk_visibility_min_effective_blocker_distance_valid",
+                        0,
+                    ),
+                    output(
+                        "actual_coarse_refinement_accepted_blocker_rays_attempted_rays",
+                        1,
+                    ),
+                ],
+                vec![
+                    "explicit_oriented_finite_angular_light_disk_no_inferred_environment",
+                    "four_equal_symmetric_samples_fixed_denominator_even_unknown_or_offscreen",
+                    "bounded_16_coarse_one_four_probe_refinement_per_ray",
+                    "actual_qualified_distinct_opaque_caster_and_metric_band",
+                    "known_direct_only_composite_raw_other_light_alpha",
+                    "private_current_80_byte_controls_exact_native_submission",
+                    "cold_only_no_directional_history_or_world_shadow_map",
+                    "off_or_zero_strength_original_effective_zero_radius_old_directional",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "no_game_inputs_or_real_performance_claim",
+                ],
+                "compute_no_viewport",
+                "actual_metric_forward_receiver_caster",
                 0,
                 0,
             )
@@ -2337,13 +2620,17 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::DiffuseOwnedLab
                     | Layout::DiffuseHierarchyOwnedLab
                     | Layout::ContactOwnedLab
+                    | Layout::ContactDiskOwnedLab
                     | Layout::WeatherLightLab
                     | Layout::FogOwnedLab
+                    | Layout::FogReducedOwnedLab
                     | Layout::WaterOwnedLab
                     | Layout::MaterialOwnedLab
                     | Layout::CloudShadowLab
                     | Layout::ColorGradeOwnedLab
                     | Layout::ColorLutOwnedLab
+                    | Layout::SpatialAaOwnedLab
+                    | Layout::SharpenOwnedLab
                     | Layout::BloomOwnedLab
             ) {
                 "compute_only"
@@ -2449,6 +2736,52 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 unit: unit.into(),
             })
             .collect()
+        } else if matches!(layout, Layout::SpatialAaOwnedLab) {
+            [
+                (
+                    "contrast_threshold",
+                    0.125,
+                    1. / 256.,
+                    0.5,
+                    "display_linear_rec709_relative",
+                ),
+                ("strength", 0., 0., 0.5, "relative_convex_edge_blend"),
+            ]
+            .into_iter()
+            .map(|(name, default, min, max, unit)| Tunable {
+                name: name.into(),
+                default,
+                min,
+                max,
+                unit: unit.into(),
+            })
+            .collect()
+        } else if matches!(layout, Layout::SharpenOwnedLab) {
+            [
+                (
+                    "contrast_threshold",
+                    0.125,
+                    1. / 256.,
+                    0.5,
+                    "display_linear_rec709_relative",
+                ),
+                (
+                    "strength",
+                    0.,
+                    0.,
+                    0.5,
+                    "relative_bounded_luminance_highpass",
+                ),
+            ]
+            .into_iter()
+            .map(|(name, default, min, max, unit)| Tunable {
+                name: name.into(),
+                default,
+                min,
+                max,
+                unit: unit.into(),
+            })
+            .collect()
         } else if matches!(layout, Layout::BloomOwnedLab) {
             [
                 ("threshold", 1., 0.25, 16., "relative_hdr_luminance"),
@@ -2490,7 +2823,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 applicability: "owned_lab_two_bounded_visible_rays_five_refinement_each".into(),
                 levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
             }
-        } else if matches!(layout, Layout::FogOwnedLab) {
+        } else if matches!(layout, Layout::FogOwnedLab | Layout::FogReducedOwnedLab) {
             Quality {
                 applicability: "owned_lab_bounded_midpoint_steps_optional_front_split".into(),
                 levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],

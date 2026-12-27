@@ -93,25 +93,63 @@ fn open_parent(root: &NativeRoot) -> std::io::Result<File> {
         .open(root.path())
 }
 pub(crate) fn write_new(path: &Path, report: &ExportBytes) -> ReportStatus {
-    let Some(parent) = path.parent().filter(|p| p.parent().is_some()) else {
-        return ReportStatus::Refused;
-    };
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return ReportStatus::Refused;
-    };
-    if path.extension().and_then(|s| s.to_str()) != Some("json")
-        || !path.is_absolute()
-        || name.contains(['/', '\\', ':', '\0'])
-        || !(1..=255).contains(&name.encode_utf16().count())
-        || report.bytes().is_empty()
-        || report.bytes().len() > gge_ipc::diagnostics::MAX_DIAGNOSTIC_BYTES
-    {
+    write_closed(
+        path,
+        report.bytes(),
+        gge_ipc::diagnostics::MAX_DIAGNOSTIC_BYTES,
+        WriteScope::Diagnostic,
+    )
+}
+
+/// A separate opaque validated saved preset, not diagnostic ExportBytes.
+/// The explicit filename must be directly in the actual selected Documents
+/// Known Folder; no arbitrary directory creation or game-target publication.
+pub(crate) fn write_preset_new(
+    path: &Path,
+    documents: &Path,
+    selected_game: Option<&gge_installer::discovery::Candidate>,
+    preset: &crate::preset_files::PresetFile,
+) -> ReportStatus {
+    if path.parent() != Some(documents) {
         return ReportStatus::Refused;
     }
-    let Ok(root) = NativeRoot::open(parent) else {
-        return ReportStatus::Refused;
-    };
-    write_rooted(&root, name, report, None)
+    write_closed(
+        path,
+        preset.bytes(),
+        gge_presets::MAX_DOCUMENT_BYTES,
+        WriteScope::Preset(selected_game),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum WriteScope<'a> {
+    Diagnostic,
+    Preset(Option<&'a gge_installer::discovery::Candidate>),
+}
+
+/// The retained NativeRoot already holds every ordinary physical ancestor
+/// (no reparse/volume crossing). Re-open only those exact ancestor names for
+/// fixed known-shape probes and native-identity comparison. No game bytes,
+/// process, inventory recursion, unrelated file content or compatibility
+/// claim. Any present/ambiguous name or inaccessible ancestor refuses.
+fn preset_destination_clear(root: &NativeRoot, selected: Option<&NativeRoot>) -> bool {
+    fn clear(root: &NativeRoot, selected: Option<&NativeRoot>) -> bool {
+        !selected.is_some_and(|game| game.identity() == root.identity())
+            && [
+                "GTA5.exe",
+                "GTA5_Enhanced.exe",
+                "x64a.rpf",
+                "update/update.rpf",
+            ]
+            .into_iter()
+            .all(|name| matches!(root.open_file(name), Ok(None)))
+    }
+    clear(root, selected)
+        && root
+            .path()
+            .ancestors()
+            .skip(1)
+            .all(|path| NativeRoot::open(path).is_ok_and(|ancestor| clear(&ancestor, selected)))
 }
 
 /// The accessible route is narrower than the existing visual chooser: an
@@ -164,47 +202,59 @@ fn write_imported_documents_with_resolver(
             path == root.path()
                 && NativeRoot::open(&path).is_ok_and(|current| {
                     current.identity() == root.identity()
-                        && documents_destination_clear(root, selected.as_ref())
+                        && preset_destination_clear(root, selected.as_ref())
                 })
         })
     };
-    write_rooted(documents, name.as_str(), report, Some(&guard))
+    write_rooted(documents, name.as_str(), report.bytes(), Some(&guard))
 }
 
-/// Reuse the already reviewed fixed Legacy/Enhanced markers and native
-/// ancestor identity policy. The destination pin retains every ordinary
-/// physical ancestor; no game bytes, scan, launch, or compatibility claim.
-fn documents_destination_clear(root: &NativeRoot, selected: Option<&NativeRoot>) -> bool {
-    fn clear(root: &NativeRoot, selected: Option<&NativeRoot>) -> bool {
-        !selected.is_some_and(|game| game.identity() == root.identity())
-            && [
-                "GTA5.exe",
-                "GTA5_Enhanced.exe",
-                "x64a.rpf",
-                "update/update.rpf",
-            ]
-            .into_iter()
-            .all(|name| matches!(root.open_file(name), Ok(None)))
+// Private mechanical writer, accessible only through the typed and
+// independently bounded wrappers above.
+fn write_closed(path: &Path, bytes: &[u8], max: usize, scope: WriteScope<'_>) -> ReportStatus {
+    let Some(parent) = path.parent().filter(|p| p.parent().is_some()) else {
+        return ReportStatus::Refused;
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return ReportStatus::Refused;
+    };
+    if path.extension().and_then(|s| s.to_str()) != Some("json")
+        || !path.is_absolute()
+        || name.contains(['/', '\\', ':', '\0'])
+        || !(1..=255).contains(&name.encode_utf16().count())
+        || bytes.is_empty()
+        || bytes.len() > max
+    {
+        return ReportStatus::Refused;
     }
-    clear(root, selected)
-        && root
-            .path()
-            .ancestors()
-            .skip(1)
-            .all(|path| NativeRoot::open(path).is_ok_and(|ancestor| clear(&ancestor, selected)))
+    let Ok(root) = NativeRoot::open(parent) else {
+        return ReportStatus::Refused;
+    };
+    // If a game root was explicitly selected, keep its actual native identity
+    // pinned through the write. A missing/unverified selected root is not
+    // treated as disjoint. The destination's own pinned ancestors are retained.
+    let selected = match scope {
+        WriteScope::Preset(Some(candidate)) => match NativeRoot::open(candidate.local_path()) {
+            Ok(game) if candidate.matches_observed_root(&game) => Some(game),
+            _ => return ReportStatus::Refused,
+        },
+        _ => None,
+    };
+    let guard = |root: &NativeRoot| preset_destination_clear(root, selected.as_ref());
+    let guard =
+        matches!(scope, WriteScope::Preset(_)).then_some(&guard as &dyn Fn(&NativeRoot) -> bool);
+    write_rooted(&root, name, bytes, guard)
 }
 
-// Private exact rooted writer; the old visual chooser passes no additional
-// scope, the new typed Documents-only wrapper provides the closed guard.
 fn write_rooted(
     root: &NativeRoot,
     name: &str,
-    report: &ExportBytes,
-    documents_guard: Option<&dyn Fn(&NativeRoot) -> bool>,
+    bytes: &[u8],
+    destination_guard: Option<&dyn Fn(&NativeRoot) -> bool>,
 ) -> ReportStatus {
     // Existing file, case alias, traversal, reserved name, ADS, reparse or invalid
     // parent is refused by the existing exact read-only path gate.
-    if documents_guard.is_some_and(|guard| !guard(root))
+    if destination_guard.is_some_and(|guard| !guard(root))
         || !matches!(root.open_file(name), Ok(None))
     {
         return ReportStatus::Refused;
@@ -218,7 +268,7 @@ fn write_rooted(
     if !root.identity().matches_native_parts(volume, id)
         || !case_insensitive(&directory)
         || !matches!(root.open_file(name), Ok(None))
-        || documents_guard.is_some_and(|guard| !guard(root))
+        || destination_guard.is_some_and(|guard| !guard(root))
     {
         return ReportStatus::Refused;
     }
@@ -275,28 +325,28 @@ fn write_rooted(
     if file_identity.0 != volume {
         return ReportStatus::Uncertain;
     }
-    let mut check = vec![0u8; report.bytes().len()];
-    if file.write_all(report.bytes()).is_err()
+    let mut check = vec![0u8; bytes.len()];
+    if file.write_all(bytes).is_err()
         || file.sync_all().is_err()
         || file.seek(SeekFrom::Start(0)).is_err()
         || file.read_exact(&mut check).is_err()
-        || check != report.bytes()
+        || check != bytes
         || file
             .metadata()
-            .map_or(true, |m| m.len() != report.bytes().len() as u64)
+            .map_or(true, |m| m.len() != bytes.len() as u64)
         || identity(&file, false) != Some(file_identity)
     {
         return ReportStatus::Uncertain;
     }
     drop(file);
-    verify_published(root, &directory, name, file_identity, report, &mut check)
+    verify_published(root, &directory, name, file_identity, bytes, &mut check)
 }
 fn verify_published(
     root: &NativeRoot,
     directory: &File,
     name: &str,
     file_identity: (u64, [u8; 16]),
-    report: &ExportBytes,
+    bytes: &[u8],
     check: &mut [u8],
 ) -> ReportStatus {
     // Reopen with restrictive read sharing under the original pinned root;
@@ -307,10 +357,10 @@ fn verify_published(
     if !pinned
         .identity()
         .matches_native_parts(file_identity.0, file_identity.1)
-        || pinned.len() != report.bytes().len() as u64
+        || pinned.len() != bytes.len() as u64
         || pinned.verify_no_named_streams().is_err()
         || pinned.read_exact(check).is_err()
-        || check != report.bytes()
+        || check != bytes
         || pinned.verify_no_named_streams().is_err()
         || identity(directory, true)
             .is_none_or(|(volume, id)| !root.identity().matches_native_parts(volume, id))
@@ -459,7 +509,7 @@ mod tests {
                 &directory,
                 "received.json",
                 file_identity,
-                &report,
+                report.bytes(),
                 &mut check
             ),
             ReportStatus::Saved
@@ -480,7 +530,7 @@ mod tests {
                 &directory,
                 "received.json",
                 file_identity,
-                &report,
+                report.bytes(),
                 &mut check
             ),
             ReportStatus::Uncertain
@@ -500,7 +550,7 @@ mod tests {
                 &directory,
                 "received.json",
                 file_identity,
-                &report,
+                report.bytes(),
                 &mut check
             ),
             ReportStatus::Uncertain

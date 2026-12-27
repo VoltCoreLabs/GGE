@@ -232,6 +232,22 @@ pub enum ArenaError {
     MissingComObject,
     NativeMismatch,
 }
+/// A refused checked retirement does not change the active set. Actual
+/// retained-device removal is reported separately through `Arena`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckedRetireError {
+    Arena(ArenaError),
+    NotImmediate,
+    ForeignDevice,
+    UnqualifiedState,
+    StillBound,
+}
+impl From<ArenaError> for CheckedRetireError {
+    fn from(error: ArenaError) -> Self {
+        Self::Arena(error)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Stats {
     pub generation: u64,
@@ -410,6 +426,87 @@ impl OwnedResources {
     pub fn retire_device(&mut self) {
         self.active = None;
         self.device = None;
+    }
+
+    /// Explicit non-emergency retirement of this exact active layout, only
+    /// after a getter-only whole-resource binding scan of the arena device's
+    /// actual canonical immediate context. No implicit unbind, wait, Flush,
+    /// ClearState, other-owner destruction or physical memory claim.
+    ///
+    /// Foreign/stale set, wrong context or an unqualified/bound resource
+    /// leaves the active table and tickets unchanged. A genuine reported
+    /// device removal revokes the table via the existing health path.
+    ///
+    /// # Safety
+    /// The caller is the serialized legitimate owning render thread of these
+    /// ordinary resources and this exact actual device/context. No concurrent
+    /// or reentrant native use through any alias during the entire operation.
+    /// No deferred/external/shared/native backing outside the arena contract.
+    /// The result is not proof of GPU completion or absence of other COM refs.
+    pub unsafe fn retire_layout_unbound(
+        &mut self,
+        set: ResourceSet,
+        context: &ID3D11DeviceContext,
+    ) -> Result<(), CheckedRetireError> {
+        // Refuse a stale, foreign or unpublished set before any native query.
+        self.validate_set(set)?;
+        self.check_health()?;
+        let observed = (|| {
+            let device = self.device.as_ref().ok_or(ArenaError::NoDevice)?;
+            let unqualified = |_| CheckedRetireError::UnqualifiedState;
+            let device_id = hazards::identity(device).map_err(unqualified)?;
+            // SAFETY: explicitly owned serialized native device/context. All
+            // calls here are property/identity getters, not context mutation.
+            let slots = unsafe {
+                if context.GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE {
+                    return Err(CheckedRetireError::NotImmediate);
+                }
+                let actual = context
+                    .GetDevice()
+                    .map_err(|_| CheckedRetireError::UnqualifiedState)?;
+                if hazards::identity(&actual).map_err(unqualified)? != device_id {
+                    return Err(CheckedRetireError::ForeignDevice);
+                }
+                let canonical = device
+                    .GetImmediateContext()
+                    .map_err(|_| CheckedRetireError::UnqualifiedState)?;
+                if hazards::identity(context).map_err(unqualified)?
+                    != hazards::identity(&canonical).map_err(unqualified)?
+                {
+                    return Err(CheckedRetireError::NotImmediate);
+                }
+                match device.GetFeatureLevel() {
+                    D3D_FEATURE_LEVEL_11_0 => D3D11_PS_CS_UAV_REGISTER_COUNT as usize,
+                    D3D_FEATURE_LEVEL_11_1 => hazards::UAV,
+                    _ => return Err(CheckedRetireError::UnqualifiedState),
+                }
+            };
+            let mut ids = hazards::Ids::default();
+            for entry in &self.validate_set(set)?.entries {
+                let backing = entry
+                    .objects
+                    .backing()
+                    .map_err(|_| CheckedRetireError::UnqualifiedState)?;
+                ids.push_unique(backing).map_err(unqualified)?;
+            }
+            let binding = |error| match error {
+                hazards::Hazard::Conflict => CheckedRetireError::StillBound,
+                _ => CheckedRetireError::UnqualifiedState,
+            };
+            // Both native read/output scans include the complete applicable
+            // slot bounds; only overlap with this exact table is prohibited.
+            hazards::reject_bound_reads(context, &ids).map_err(binding)?;
+            hazards::Outputs::capture(context, slots)
+                .map_err(binding)?
+                .reject_overlaps(&ids)
+                .map_err(binding)
+        })();
+        // All getter-held COM refs have dropped. Actual native removal
+        // during qualification takes precedence over a binding refusal.
+        self.check_health()?;
+        observed?;
+        self.suspend();
+        Ok(())
     }
     /// # Safety
     /// Same explicit native, single-owner device/thread contract as `new`.

@@ -10,7 +10,7 @@ use std::process::{Command, ExitCode};
 use tempfile::Builder;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const USAGE: &str = "usage: gge-shader-pack <build|build-scene-depth|build-surface-motion|build-lit-water|build-preview-sdr|build-exposure|build-cloud-reference|build-cloud-weather-reference|build-cloud-temporal-lab|build-ao-owned-lab|build-ao-spatial-owned-lab|build-ao-runtime-lab|build-depth-hierarchy-owned-lab|build-ao-reduced-owned-lab|build-ssr-owned-lab|build-ssr-spatial-owned-lab|build-ssr-hierarchy-owned-lab|build-diffuse-owned-lab|build-diffuse-hierarchy-owned-lab|build-contact-owned-lab|build-weather-light-lab|build-fog-owned-lab|build-water-owned-lab|build-material-owned-lab|build-cloud-shadow-lab|build-color-grade-owned-lab|build-color-lut-owned-lab|build-bloom-owned-lab|build-linear-g01-owned-lab|build-ldr-gain-owned-lab> --fxc <absolute SDK fxc.exe> --shaders <source dir> --out <NEW directory> | <verify|verify-scene-depth|verify-surface-motion|verify-lit-water|verify-preview-sdr|verify-exposure|verify-cloud-reference|verify-cloud-weather-reference|verify-cloud-temporal-lab|verify-ao-owned-lab|verify-ao-spatial-owned-lab|verify-ao-runtime-lab|verify-depth-hierarchy-owned-lab|verify-ao-reduced-owned-lab|verify-ssr-owned-lab|verify-ssr-spatial-owned-lab|verify-ssr-hierarchy-owned-lab|verify-diffuse-owned-lab|verify-diffuse-hierarchy-owned-lab|verify-contact-owned-lab|verify-weather-light-lab|verify-fog-owned-lab|verify-water-owned-lab|verify-material-owned-lab|verify-cloud-shadow-lab|verify-color-grade-owned-lab|verify-color-lut-owned-lab|verify-bloom-owned-lab|verify-linear-g01-owned-lab|verify-ldr-gain-owned-lab> --bundle <directory>";
+const USAGE: &str = "usage: gge-shader-pack <build|build-scene-depth|build-surface-motion|build-lit-water|build-preview-sdr|build-exposure|build-cloud-reference|build-cloud-weather-reference|build-cloud-temporal-lab|build-ao-owned-lab|build-ao-spatial-owned-lab|build-ao-runtime-lab|build-depth-hierarchy-owned-lab|build-ao-reduced-owned-lab|build-ssr-owned-lab|build-ssr-spatial-owned-lab|build-ssr-hierarchy-owned-lab|build-diffuse-owned-lab|build-diffuse-hierarchy-owned-lab|build-contact-owned-lab|build-contact-disk-owned-lab|build-weather-light-lab|build-fog-owned-lab|build-fog-reduced-owned-lab|build-water-owned-lab|build-material-owned-lab|build-cloud-shadow-lab|build-color-grade-owned-lab|build-color-lut-owned-lab|build-spatial-aa-owned-lab|build-sharpen-owned-lab|build-bloom-owned-lab|build-linear-g01-owned-lab|build-ldr-gain-owned-lab> --fxc <absolute SDK fxc.exe> --shaders <source dir> --out <NEW directory> | <verify|verify-scene-depth|verify-surface-motion|verify-lit-water|verify-preview-sdr|verify-exposure|verify-cloud-reference|verify-cloud-weather-reference|verify-cloud-temporal-lab|verify-ao-owned-lab|verify-ao-spatial-owned-lab|verify-ao-runtime-lab|verify-depth-hierarchy-owned-lab|verify-ao-reduced-owned-lab|verify-ssr-owned-lab|verify-ssr-spatial-owned-lab|verify-ssr-hierarchy-owned-lab|verify-diffuse-owned-lab|verify-diffuse-hierarchy-owned-lab|verify-contact-owned-lab|verify-contact-disk-owned-lab|verify-weather-light-lab|verify-fog-owned-lab|verify-fog-reduced-owned-lab|verify-water-owned-lab|verify-material-owned-lab|verify-cloud-shadow-lab|verify-color-grade-owned-lab|verify-color-lut-owned-lab|verify-spatial-aa-owned-lab|verify-sharpen-owned-lab|verify-bloom-owned-lab|verify-linear-g01-owned-lab|verify-ldr-gain-owned-lab> --bundle <directory>";
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     File::create_new(path)?.write_all(bytes)?;
@@ -84,6 +84,10 @@ fn command(name: &OsString) -> Option<(bool, Layout)> {
         "verify-cloud-shadow-lab" => Some((false, Layout::CloudShadowLab)),
         "build-color-lut-owned-lab" => Some((true, Layout::ColorLutOwnedLab)),
         "verify-color-lut-owned-lab" => Some((false, Layout::ColorLutOwnedLab)),
+        "build-spatial-aa-owned-lab" => Some((true, Layout::SpatialAaOwnedLab)),
+        "verify-spatial-aa-owned-lab" => Some((false, Layout::SpatialAaOwnedLab)),
+        "build-sharpen-owned-lab" => Some((true, Layout::SharpenOwnedLab)),
+        "verify-sharpen-owned-lab" => Some((false, Layout::SharpenOwnedLab)),
         "build-linear-g01-owned-lab" => Some((true, Layout::LinearG01OwnedLab)),
         "verify-linear-g01-owned-lab" => Some((false, Layout::LinearG01OwnedLab)),
         "build-ldr-gain-owned-lab" => Some((true, Layout::LdrGainOwnedLab)),
@@ -98,8 +102,12 @@ fn command(name: &OsString) -> Option<(bool, Layout)> {
         "verify-water-owned-lab" => Some((false, Layout::WaterOwnedLab)),
         "build-fog-owned-lab" => Some((true, Layout::FogOwnedLab)),
         "verify-fog-owned-lab" => Some((false, Layout::FogOwnedLab)),
+        "build-fog-reduced-owned-lab" => Some((true, Layout::FogReducedOwnedLab)),
+        "verify-fog-reduced-owned-lab" => Some((false, Layout::FogReducedOwnedLab)),
         "build-weather-light-lab" => Some((true, Layout::WeatherLightLab)),
         "verify-weather-light-lab" => Some((false, Layout::WeatherLightLab)),
+        "build-contact-disk-owned-lab" => Some((true, Layout::ContactDiskOwnedLab)),
+        "verify-contact-disk-owned-lab" => Some((false, Layout::ContactDiskOwnedLab)),
         "build-contact-owned-lab" => Some((true, Layout::ContactOwnedLab)),
         "verify-contact-owned-lab" => Some((false, Layout::ContactOwnedLab)),
         "build-diffuse-hierarchy-owned-lab" => Some((true, Layout::DiffuseHierarchyOwnedLab)),

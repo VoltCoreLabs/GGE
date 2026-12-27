@@ -246,34 +246,46 @@ pub(super) fn check_recipe(
             if !read(base, Domain::SceneLinearRec709)
                 || !read(direct, Domain::ContactDirectComponent)
                 || !read(material, Domain::ContactMask)
-                || !read(resolved, Domain::ContactShadowSignal)
                 || !write(out, Domain::SceneLinearRec709)
                 || !input(base.id)
                 || !input(direct.id)
                 || !next(material.id)
-                || !next(resolved.id)
             {
                 return Err(error);
             }
-            let resolve = writer(resolved.id).ok_or(error)?;
-            if !matches!(
-                registered_for(resolve.id()),
+            let producer = writer(resolved.id).ok_or(error)?;
+            match registered_for(producer.id()) {
                 Some(PassRecipe::ContactResolve(_))
-            ) {
-                return Err(error);
-            }
-            let rp = resolve.ports();
-            if rp.get(4).map(|x| x.id) != Some(material.id) {
-                return Err(error);
-            }
-            let trace = writer(rp[0].id).ok_or(error)?;
-            if !matches!(
-                registered_for(trace.id()),
-                Some(PassRecipe::ContactTrace(_))
-            ) || trace.ports().get(3).map(|x| x.id) != Some(direct.id)
-                || trace.ports().get(4).map(|x| x.id) != Some(base.id)
-            {
-                return Err(error);
+                    if read(resolved, Domain::ContactShadowSignal) && next(resolved.id) =>
+                {
+                    let rp = producer.ports();
+                    if rp.get(4).map(|x| x.id) != Some(material.id) {
+                        return Err(error);
+                    }
+                    let trace = writer(rp[0].id).ok_or(error)?;
+                    if !matches!(
+                        registered_for(trace.id()),
+                        Some(PassRecipe::ContactTrace(_))
+                    ) || trace.ports().get(3).map(|x| x.id) != Some(direct.id)
+                        || trace.ports().get(4).map(|x| x.id) != Some(base.id)
+                    {
+                        return Err(error);
+                    }
+                }
+                Some(PassRecipe::ContactDiskTrace(_))
+                    if read(resolved, Domain::ContactDiskSignal) && scratch(resolved.id) =>
+                {
+                    let dp = producer.ports();
+                    if !dp.get(2..5).is_some_and(|ports| {
+                        ports
+                            .iter()
+                            .map(|p| p.id)
+                            .eq([material.id, direct.id, base.id])
+                    }) {
+                        return Err(error);
+                    }
+                }
+                _ => return Err(error),
             }
             (0, 0)
         }

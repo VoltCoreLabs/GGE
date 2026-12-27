@@ -168,11 +168,21 @@ fn evidence(
     set: ResourceSet,
     stamp: ao::Stamp,
 ) -> wl::Inputs {
+    evidence_with_sky(d, source, arena, set, stamp, Role::ExplicitSky)
+}
+fn evidence_with_sky(
+    d: &ID3D11Device,
+    source: &Sources,
+    arena: &OwnedResources,
+    set: ResourceSet,
+    stamp: ao::Stamp,
+    sky_role: Role,
+) -> wl::Inputs {
     let roles = [
         Role::Base,
         Role::Direct,
         Role::Ambient,
-        Role::ExplicitSky,
+        sky_role,
         Role::Mask,
         Role::Depth,
     ];
@@ -640,4 +650,331 @@ fn validated_weather_intent_actual_native_transition_original_and_failure() {
     let mut out = std::io::stdout().lock();
     out.write_all(b"OWNED_G11_VALIDATED_INTENT_OK actual_consumer_accepted=8 config_revision=5 weather_clear_to_rain=continuous_explicit_synthetic_clock solar_day_to_sunset=qualified master_or_effect_off=2 schema_refused=1 missing_stale_time_refused=3 failed_consumer_no_ack=1 scope=owned_WARP_no_game\n").unwrap();
     out.flush().unwrap();
+    drop(out);
+    drop(lab);
+    run_owned_atmosphere();
+}
+
+fn run_owned_atmosphere() {
+    let (d, c) = device();
+    let mut values = chart();
+    // Actual explicitly authored unscattered boundary sky (not a source
+    // inferred from the old completed scene sky).
+    let boundary = Pixel {
+        base: [0.6, 0.8, 1., 0.5],
+        direct: [0.; 4],
+        ambient: [0.; 4],
+        sky: [0.12, 0.16, 0.25, 0.],
+        mask: [0., 1., 1., 0.],
+        depth: 1.,
+        class: 2,
+        base_valid: true,
+    };
+    for i in [1, 2, 5, 8, 9, 10] {
+        values[i] = boundary;
+    }
+    let source = Sources::with_values(&d, values);
+    source.verify(&d, &c);
+    let mut rays = [[0.; 4]; COUNT];
+    rays[1] = [0., 0., 1., 1.];
+    rays[5] = [0., 1., 0., 1.];
+    rays[8] = [0., 0., -1., 0.75];
+    rays[10] = [1., 0., 0., 1.];
+    rays[2] = [0., -1., 0., 1.]; // forbidden downward sky ray
+    rays[0] = [0., 1., 0., 1.]; // forbidden geometry authority
+    rays[4] = [0., 1., 0., 1.]; // invalid sky depth
+    rays[13] = [0., 1., 0., 1.]; // overallocated boundary component
+    let ray = color(&d, &rays, 0);
+    let ray_pixels = read_color(&d, &c, &ray.texture);
+    exact(&ray_pixels, &rays);
+    let mut arena = unsafe { OwnedResources::new(&d, NonZeroU64::new(65536).unwrap()).unwrap() };
+    let Configured::Allocated(set) = arena.configure(&[desc(); 2]).unwrap() else {
+        panic!()
+    };
+    let ep = epoch(set.generation());
+    let day_intent = Intent {
+        enabled: true,
+        weather: Weather::Clear,
+        phase: SolarPhase::Day,
+    };
+    let old_shader = shader(&d);
+    let old_control = unsafe { WeatherConstants::new(&c, ep, EXTENT).unwrap() };
+    let old_recipe = PassRecipe::WeatherLight(WeatherRecipe {
+        plan: ON,
+        pass: PASS,
+        shader: &old_shader,
+        constants: &old_control,
+    });
+    let mut old_graph =
+        unsafe { GraphExecutor::attach_mixed(&c, ep, plans(), &[old_recipe]) }.unwrap();
+    let daylight = wl::solar_profile(day_intent.phase.anchor_seconds() * SECOND_NS).unwrap();
+    unsafe { old_control.update(&c, ep, 1, &daylight.constants(EXTENT).unwrap()) }.unwrap();
+    let rows = source.bindings(&arena, set, ep, 1);
+    let receipt = unsafe { old_graph.execute_frame(ON, ep, 1, Some(&arena), &rows) }.unwrap();
+    assert_eq!(
+        identity(receipt.exports().next().unwrap().texture()),
+        identity(outputs(&arena, set)[0].0)
+    );
+    let old = observed(&d, &c, &arena, set);
+    oracle(&source.values, &old, gains(daylight));
+    drop(old_graph);
+    let shader = shader_for(&d, true);
+    let controls = unsafe { AtmosphereConstants::new(&c, ep, EXTENT) }.unwrap();
+    let recipe = PassRecipe::WeatherAtmosphere(AtmosphereRecipe {
+        plan: ON,
+        pass: PASS,
+        shader: &shader,
+        constants: &controls,
+    });
+    assert!(matches!(
+        unsafe { GraphExecutor::attach_mixed(&c, ep, plans(), &[recipe]) },
+        Err(GraphError::InvalidRecipe(ON, PASS))
+    ));
+    let mut graph = unsafe {
+        GraphExecutor::attach_mixed(
+            &c,
+            ep,
+            vec![
+                weather_plan(OFF, Mutation::None, true),
+                weather_plan(ON, Mutation::None, true),
+            ],
+            &[recipe],
+        )
+    }
+    .unwrap();
+    assert!(matches!(
+        unsafe { graph.create_profiler(&[ON], 2) },
+        Err(ProfileError::UnsupportedRecipe(ON, PASS))
+    ));
+    let state = sentinel(&d, &c, &shader);
+    unsafe {
+        c.CSSetShaderResources(6, Some(&[Some(source.inputs[0].srv.clone())]));
+    }
+    let slot = || {
+        let mut s = [None];
+        unsafe {
+            c.CSGetShaderResources(6, Some(&mut s));
+        }
+        s[0].as_ref().map(identity)
+    };
+    let before = slot();
+    let copy = profiled_single::consumer(&d, EXTENT);
+    let mut planner = wl::AtmospherePlanner::default();
+    let mut previous = None;
+    let mut actual_sky_witnesses = 0;
+    for (submission, clock, phase, density) in [
+        (2, 1, SolarPhase::Day, 0.),
+        (3, 2, SolarPhase::Day, 1.),
+        (4, 202, SolarPhase::Sunset, 1.),
+        (5, 402, SolarPhase::Night, 1.),
+    ] {
+        let f = frame(
+            ep,
+            submission,
+            clock,
+            Intent {
+                enabled: true,
+                weather: Weather::Clear,
+                phase,
+            },
+        );
+        let settings = wl::AtmosphereSettings {
+            to_sun: wl::authored_sun_direction(f.solar_ns).unwrap(),
+            rayleigh_density: density,
+            sun_irradiance: [3.1, 2.7, 2.2],
+            mie_density: 0.65 * density,
+            ambient_radiance: [0.25, 0.35, 0.55],
+        };
+        let base = evidence_with_sky(
+            &d,
+            &source,
+            &arena,
+            set,
+            f.geometry.stamp,
+            Role::BoundarySky,
+        );
+        let proof = wl::Proven {
+            stamp: f.geometry.stamp,
+            role: Role::SkyRay,
+            view: native_view(&d, &ray.texture, &ray.srv, false),
+        };
+        let inputs = wl::AtmosphereInputs { base, ray: proof };
+        if submission == 2 {
+            let mut invalid = wl::AtmospherePlanner::default();
+            let mut wrong = inputs;
+            wrong.base.sky.role = Role::ExplicitSky;
+            assert_eq!(
+                invalid.plan(true, f, Some(settings), Some(wrong)),
+                Err(wl::Error::StaleEvidence)
+            );
+            let mut alias = wl::AtmospherePlanner::default();
+            let mut wrong = inputs;
+            wrong.ray.view.resource = base.sky.view.resource;
+            assert_eq!(
+                alias.plan(true, f, Some(settings), Some(wrong)),
+                Err(wl::Error::Aliased)
+            );
+        }
+        let wl::AtmosphereAction::Apply(work) =
+            planner.plan(true, f, Some(settings), Some(inputs)).unwrap()
+        else {
+            panic!()
+        };
+        let wire = work.constants().unwrap();
+        let mut rows = source.bindings(&arena, set, ep, submission);
+        rows.push(NativeBinding {
+            id: ResourceId(8),
+            declared_backing: Some(19),
+            source: Source::Input {
+                texture: &ray.texture,
+                srv: &ray.srv,
+                producer_epoch: ep,
+                producer_submission: submission,
+            },
+        });
+        if submission == 2 {
+            assert_eq!(wire[..64], daylight.constants(EXTENT).unwrap());
+            let mut invalid = wire;
+            invalid[76..80].copy_from_slice(&(-1f32).to_bits().to_le_bytes());
+            assert_eq!(
+                unsafe { controls.update(&c, ep, 1, &invalid) },
+                Err(WeatherControlError::InvalidControls)
+            );
+            assert!(matches!(
+                unsafe { graph.execute_frame(ON, ep, submission, Some(&arena), &rows) },
+                Err(GraphError::InvalidWeatherControls(ON, PASS))
+            ));
+        }
+        unsafe { controls.update(&c, ep, submission, &wire) }.unwrap();
+        if submission == 2 {
+            let mut alias = rows.clone();
+            alias[8].source = alias[3].source;
+            assert!(matches!(
+                unsafe { graph.execute_frame(ON, ep, submission, Some(&arena), &alias) },
+                Err(GraphError::Logical(ExecutionError::Aliased(..)))
+            ));
+            let mut stale = rows.clone();
+            stale[8].source = Source::Input {
+                texture: &ray.texture,
+                srv: &ray.srv,
+                producer_epoch: ep,
+                producer_submission: 1,
+            };
+            assert!(matches!(
+                unsafe { graph.execute_frame(ON, ep, submission, Some(&arena), &stale) },
+                Err(GraphError::ForeignEpoch(ResourceId(8)))
+            ));
+            assert_eq!(graph.issued_dispatches(), 0);
+        }
+        let receipt =
+            unsafe { graph.execute_frame(ON, ep, submission, Some(&arena), &rows) }.unwrap();
+        let export = receipt.exports().next().unwrap();
+        assert_eq!(
+            identity(export.texture()),
+            identity(outputs(&arena, set)[0].0)
+        );
+        unsafe {
+            c.CopyResource(&copy, export.texture());
+            c.Flush();
+            d.GetDeviceRemovedReason().unwrap();
+        }
+        let actual = observed(&d, &c, &arena, set);
+        exact(&read_color(&d, &c, &copy), &actual[0]);
+        for (i, p) in source.values.iter().enumerate() {
+            let pixel = wl::Pixel {
+                base: p.base,
+                direct: p.direct,
+                ambient: p.ambient,
+                sky: p.sky,
+                mask: p.mask,
+                depth: p.depth,
+            };
+            let expected = wl::apply_atmosphere(work, pixel, ray_pixels[i]);
+            let diag = actual[1][i];
+            let changed = (0..3).any(|k| actual[0][i][k].to_bits() != p.base[k].to_bits());
+            assert_eq!(
+                diag,
+                [
+                    expected.diagnostic[0] as f32,
+                    expected.diagnostic[1] as f32,
+                    if expected.diagnostic[0] == 0. {
+                        0.
+                    } else {
+                        f32::from(u8::from(changed))
+                    },
+                    0.
+                ]
+            );
+            if expected.diagnostic[0] == 0. {
+                assert_eq!(
+                    actual[0][i].map(f32::to_bits),
+                    expected.color.map(|v| (v as f32).to_bits())
+                );
+            } else {
+                assert_eq!(actual[0][i][3].to_bits(), p.base[3].to_bits());
+                for k in 0..3 {
+                    close(actual[0][i][k], expected.color[k], 0.0001);
+                }
+            }
+            let zero = ray_pixels[i]
+                .into_iter()
+                .all(|v| v.to_bits() & 0x7fff_ffff == 0);
+            if submission <= 3 && (zero || (submission == 2 && expected.diagnostic[0] == 1.)) {
+                for lane in 0..2 {
+                    assert_eq!(
+                        actual[lane][i].map(f32::to_bits),
+                        old[lane][i].map(f32::to_bits),
+                        "exact old branch native parity at {i}"
+                    );
+                }
+            }
+            if density > 0. && !zero && expected.diagnostic[1] == 2. {
+                actual_sky_witnesses += 1;
+            }
+        }
+        if submission == 3 {
+            assert_ne!(actual[0][1], actual[0][5]);
+            assert_ne!(actual[0][1], actual[0][8]);
+        }
+        if submission >= 4 {
+            assert_ne!(previous.as_ref().unwrap(), &actual[0][5]);
+        }
+        previous = Some(actual[0][5]);
+        planner.commit(work).unwrap();
+        assert_eq!(planner.committed(), Some(work));
+        assert_eq!(snapshot(&c), state);
+        assert_eq!(slot(), before);
+        exact(&read_color(&d, &c, &ray.texture), &rays);
+        source.verify(&d, &c);
+    }
+    assert!(actual_sky_witnesses >= 12);
+    let retained = observed(&d, &c, &arena, set);
+    let disabled = frame(
+        ep,
+        6,
+        403,
+        Intent {
+            enabled: false,
+            weather: Weather::Clear,
+            phase: SolarPhase::Night,
+        },
+    );
+    assert_eq!(
+        planner.plan(false, disabled, None, None),
+        Ok(wl::AtmosphereAction::Original)
+    );
+    let rows = [source.input(0, ep, 6)];
+    let receipt = unsafe { graph.execute_frame(OFF, ep, 6, None, &rows) }.unwrap();
+    assert!(receipt.logical().bypass());
+    assert_eq!(
+        identity(receipt.exports().next().unwrap().texture()),
+        identity(&source.inputs[0].texture)
+    );
+    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (4, 0));
+    assert!(planner.committed().is_none());
+    exact_outputs(&observed(&d, &c, &arena, set), &retained);
+    assert_eq!(snapshot(&c), state);
+    assert_eq!(slot(), before);
+    writeln!(std::io::stdout().lock(),"PASS owned G11 atmosphere WARP sky_witnesses={actual_sky_witnesses} day_sunset_night=actual zero_density_and_ray=original_component off_dispatch=0 old_profile=refused physical_GPU_timing=not_measured GTA=unverified").unwrap();
+    std::io::stdout().lock().flush().unwrap();
 }

@@ -2,6 +2,7 @@
 //! gameplay clock, whole-frame filter, fog/precipitation, exposure or HUD transform.
 use crate::ao::{Format, Frame as Geometry, Stamp, View};
 pub const CONSTANT_BYTES: usize = 64;
+pub const ATMOSPHERE_CONSTANT_BYTES: usize = 112;
 pub const SECOND_NS: u64 = 1_000_000_000;
 pub const DAY_NS: u64 = 86_400 * SECOND_NS;
 pub const MAX_SOLAR_RATE: u128 = 128;
@@ -240,6 +241,8 @@ pub enum Role {
     Direct,
     Ambient,
     ExplicitSky,
+    BoundarySky,
+    SkyRay,
     Mask,
     Depth,
 }
@@ -278,7 +281,7 @@ pub fn validate_views(e: [u32; 2], v: &[View]) -> Result<(), Error> {
     }
     Ok(())
 }
-fn qualify(f: Frame, i: Inputs) -> Result<(), Error> {
+fn qualify(f: Frame, i: Inputs, sky_role: Role) -> Result<(), Error> {
     let g = f.geometry;
     let v = Format::Float4;
     let check = |p: Proven, r: Role, fmt: Format| {
@@ -294,7 +297,7 @@ fn qualify(f: Frame, i: Inputs) -> Result<(), Error> {
         check(i.base, Role::Base, v)?,
         check(i.direct, Role::Direct, v)?,
         check(i.ambient, Role::Ambient, v)?,
-        check(i.sky, Role::ExplicitSky, v)?,
+        check(i.sky, sky_role, v)?,
         check(i.mask, Role::Mask, v)?,
         check(i.depth, Role::Depth, Format::DepthR32Float)?,
     ];
@@ -387,6 +390,15 @@ impl Planner {
         f: Frame,
         inputs: Option<Inputs>,
     ) -> Result<Action, Error> {
+        self.plan_with_sky(enabled, f, inputs, Role::ExplicitSky)
+    }
+    fn plan_with_sky(
+        &mut self,
+        enabled: bool,
+        f: Frame,
+        inputs: Option<Inputs>,
+        sky_role: Role,
+    ) -> Result<Action, Error> {
         let g = f.geometry;
         if self.last_attempt.is_some_and(|p| {
             let p = p.geometry;
@@ -406,7 +418,7 @@ impl Planner {
             return Ok(Action::Original);
         }
         let target = f.validate()?;
-        qualify(f, inputs.ok_or(Error::MissingInputs)?)?;
+        qualify(f, inputs.ok_or(Error::MissingInputs)?, sky_role)?;
         let clock = g.clock_ns;
         let prior = previous
             .filter(|p| !g.camera_cut && p.frame.geometry.stamp.generation == g.stamp.generation);
@@ -456,6 +468,221 @@ impl Planner {
         Ok(())
     }
 }
+fn raw_zero(x: f32) -> bool {
+    x.to_bits() & 0x7fff_ffff == 0
+}
+fn raw_normal_or_zero(x: f32) -> bool {
+    raw_zero(x) || x.to_bits() & 0x7fff_ffff >= 0x0080_0000
+}
+fn positive_bounded(x: f32, cap: f32) -> bool {
+    raw_zero(x)
+        || (x.to_bits() & 0x8000_0000 == 0 && raw_normal_or_zero(x) && x.is_finite() && x <= cap)
+}
+fn unit(v: [f32; 3]) -> bool {
+    v.into_iter()
+        .all(|x| (-1. ..=1.).contains(&x) && raw_normal_or_zero(x))
+        && (((v[0] * v[0] + v[1] * v[1]) + v[2] * v[2]) - 1.).abs() <= 1e-4
+}
+/// Explicit owner-known finite-column parameters, not inferred meteorology.
+/// Directional incident irradiance and independent uniform ambient radiance
+/// are different authored sources. Density is zero or bounded [.01,2].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtmosphereSettings {
+    pub to_sun: [f32; 3],
+    pub rayleigh_density: f32,
+    pub sun_irradiance: [f32; 3],
+    pub mie_density: f32,
+    pub ambient_radiance: [f32; 3],
+}
+impl AtmosphereSettings {
+    pub fn validate(self) -> Result<(), Error> {
+        let density = |x: f32| raw_zero(x) || (positive_bounded(x, 2.) && x >= 0.01);
+        if unit(self.to_sun)
+            && density(self.rayleigh_density)
+            && density(self.mie_density)
+            && self
+                .sun_irradiance
+                .into_iter()
+                .all(|v| positive_bounded(v, 8.))
+            && self
+                .ambient_radiance
+                .into_iter()
+                .all(|v| positive_bounded(v, 4.))
+        {
+            Ok(())
+        } else {
+            Err(Error::InvalidSettings)
+        }
+    }
+}
+/// Explicit owned orbit for the standalone chart (fixed inclination, no
+/// real latitude, local timezone or game). Horizon anchors are exactly zero.
+pub fn authored_sun_direction(solar_ns: u64) -> Result<[f32; 3], Error> {
+    if solar_ns >= DAY_NS {
+        return Err(Error::InvalidTime);
+    }
+    if solar_ns == 6 * 3600 * SECOND_NS {
+        return Ok([1., 0., 0.]);
+    }
+    if solar_ns == 18 * 3600 * SECOND_NS {
+        return Ok([-1., 0., 0.]);
+    }
+    let angle = std::f64::consts::TAU * (solar_ns as f64 / DAY_NS as f64 - 0.25);
+    let (a, b) = angle.sin_cos();
+    Ok([
+        b as f32,
+        (a * 0.85) as f32,
+        (a * (1f64 - 0.85 * 0.85).sqrt()) as f32,
+    ])
+}
+/// Exact current owned unscattered boundary sky (distinct t3 role) and
+/// separate authored t6 direction/coverage, all six base views still checked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AtmosphereInputs {
+    pub base: Inputs,
+    pub ray: Proven,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtmosphereWork {
+    base: Work,
+    settings: AtmosphereSettings,
+    ray: Proven,
+    boundary: Proven,
+}
+impl AtmosphereWork {
+    pub const fn frame(self) -> Frame {
+        self.base.frame()
+    }
+    pub const fn lighting(self) -> Lighting {
+        self.base.lighting()
+    }
+    pub const fn solar(self) -> Lighting {
+        self.base.solar()
+    }
+    pub const fn weather(self) -> Lighting {
+        self.base.weather()
+    }
+    pub const fn settings(self) -> AtmosphereSettings {
+        self.settings
+    }
+    pub fn progress(self) -> f64 {
+        self.base.progress()
+    }
+    pub fn constants(self) -> Result<[u8; ATMOSPHERE_CONSTANT_BYTES], Error> {
+        let mut b = [0; ATMOSPHERE_CONSTANT_BYTES];
+        b[..CONSTANT_BYTES].copy_from_slice(&self.base.constants()?);
+        let s = self.settings;
+        s.validate()?;
+        let words = [
+            s.to_sun[0].to_bits(),
+            s.to_sun[1].to_bits(),
+            s.to_sun[2].to_bits(),
+            s.rayleigh_density.to_bits(),
+            s.sun_irradiance[0].to_bits(),
+            s.sun_irradiance[1].to_bits(),
+            s.sun_irradiance[2].to_bits(),
+            s.mie_density.to_bits(),
+            s.ambient_radiance[0].to_bits(),
+            s.ambient_radiance[1].to_bits(),
+            s.ambient_radiance[2].to_bits(),
+            0,
+        ];
+        for (i, w) in words.into_iter().enumerate() {
+            b[64 + i * 4..68 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        Ok(b)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "bounded owned planning state without allocation"
+)]
+pub enum AtmosphereAction {
+    Original,
+    Apply(AtmosphereWork),
+}
+#[derive(Default)]
+pub struct AtmospherePlanner {
+    base: Planner,
+    pending: Option<AtmosphereWork>,
+    committed: Option<AtmosphereWork>,
+}
+impl AtmospherePlanner {
+    pub const fn committed(&self) -> Option<AtmosphereWork> {
+        self.committed
+    }
+    pub fn plan(
+        &mut self,
+        enabled: bool,
+        f: Frame,
+        settings: Option<AtmosphereSettings>,
+        inputs: Option<AtmosphereInputs>,
+    ) -> Result<AtmosphereAction, Error> {
+        let action = self
+            .base
+            .plan_with_sky(enabled, f, inputs.map(|i| i.base), Role::BoundarySky);
+        if action == Err(Error::Stale) {
+            return Err(Error::Stale);
+        }
+        self.pending = None;
+        self.committed = None;
+        let Action::Apply(base) = action? else {
+            return Ok(AtmosphereAction::Original);
+        };
+        let Some(settings) = settings else {
+            self.base.pending = None;
+            return Err(Error::InvalidSettings);
+        };
+        if let Err(e) = settings.validate() {
+            self.base.pending = None;
+            return Err(e);
+        }
+        let inputs = inputs.expect("base active requires current source proof");
+        let p = inputs.ray;
+        let error = if p.stamp != f.geometry.stamp || p.role != Role::SkyRay {
+            Some(Error::StaleEvidence)
+        } else if !view_ok(p.view, Format::Float4, f.geometry.extent) {
+            Some(Error::InvalidViews)
+        } else if [
+            inputs.base.base,
+            inputs.base.direct,
+            inputs.base.ambient,
+            inputs.base.sky,
+            inputs.base.mask,
+            inputs.base.depth,
+        ]
+        .iter()
+        .any(|v| v.view.resource == p.view.resource)
+        {
+            Some(Error::Aliased)
+        } else {
+            None
+        };
+        if let Some(e) = error {
+            self.base.pending = None;
+            return Err(e);
+        }
+        let w = AtmosphereWork {
+            base,
+            settings,
+            ray: p,
+            boundary: inputs.base.sky,
+        };
+        self.pending = Some(w);
+        Ok(AtmosphereAction::Apply(w))
+    }
+    pub fn commit(&mut self, w: AtmosphereWork) -> Result<(), Error> {
+        if self.pending != Some(w) {
+            return Err(Error::Uncommitted);
+        }
+        self.base.commit(w.base)?;
+        self.pending = None;
+        self.committed = Some(w);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pixel {
     pub base: [f32; 4],
@@ -499,6 +726,59 @@ fn sum_fits(a: f32, b: f32, base: f32) -> bool {
 /// Independent f64 component-only color evaluation; raw finite decomposition
 /// guards reject invalid channels as a whole; exactly inactive channels remain original.
 pub fn apply(lighting: Lighting, p: Pixel) -> Sample {
+    apply_inner(lighting, p, None)
+}
+/// Independent f64 finite-column spectral proxy, on explicitly owned sky only.
+pub fn apply_atmosphere(w: AtmosphereWork, p: Pixel, ray: [f32; 4]) -> Sample {
+    apply_inner(w.lighting(), p, Some((w.settings(), ray)))
+}
+fn atmosphere_target(
+    lighting: Lighting,
+    settings: AtmosphereSettings,
+    boundary: [f32; 4],
+    ray: [f32; 4],
+) -> [f64; 3] {
+    let mass = |y: f64| {
+        let mu = y.clamp(0., 1.);
+        1. / (mu * mu + 0.0225 * (1. - mu * mu)).sqrt()
+    };
+    let c = ray[..3]
+        .iter()
+        .zip(settings.to_sun)
+        .map(|(&a, b)| f64::from(a) * f64::from(b))
+        .sum::<f64>()
+        .clamp(-1., 1.);
+    let pi = std::f64::consts::PI;
+    let r_phase = 3. * (1. + c * c) / (16. * pi);
+    let g = 0.65f64;
+    let denominator = 1. + g * g - 2. * g * c;
+    let m_phase = (1. - g * g) / (4. * pi * denominator.powf(1.5));
+    let sun_y = f64::from(settings.to_sun[1]);
+    let v = (sun_y / 0.04).clamp(0., 1.);
+    let visibility = v * v * (3. - 2. * v);
+    std::array::from_fn(|k| {
+        let r = [0.062, 0.12, 0.29][k] * f64::from(settings.rayleigh_density);
+        let m = 0.08 * f64::from(settings.mie_density);
+        let tau = r + m;
+        let tv = (-tau * mass(f64::from(ray[1]))).exp();
+        let ts = (-tau * mass(sun_y)).exp();
+        let weighted = (r * r_phase + m * m_phase) / tau;
+        let source = ts
+            * f64::from(settings.sun_irradiance[k])
+            * f64::from(lighting.direct[k])
+            * weighted
+            * visibility
+            + f64::from(settings.ambient_radiance[k]) * f64::from(lighting.ambient[k]);
+        let old = f64::from(boundary[k]) * f64::from(lighting.sky[k]);
+        let atmosphere = tv * old + (1. - tv) * source;
+        old + f64::from(ray[3]) * (atmosphere - old)
+    })
+}
+fn apply_inner(
+    lighting: Lighting,
+    p: Pixel,
+    atmosphere: Option<(AtmosphereSettings, [f32; 4])>,
+) -> Sample {
     let original = p.base.map(f64::from);
     let unchanged = |color| Sample {
         color,
@@ -534,10 +814,36 @@ pub fn apply(lighting: Lighting, p: Pixel) -> Sample {
         }
         2.
     };
+    let atmosphere = if let Some((settings, ray)) = atmosphere {
+        if settings.validate().is_err() {
+            return unchanged(original);
+        }
+        if ray.into_iter().all(raw_zero) {
+            None
+        } else {
+            if lane != 2.
+                || !unit([ray[0], ray[1], ray[2]])
+                || (!raw_zero(ray[1]) && ray[1].to_bits() & 0x8000_0000 != 0)
+                || raw_zero(ray[3])
+                || !positive_bounded(ray[3], 1.)
+            {
+                return unchanged(original);
+            }
+            if raw_zero(settings.rayleigh_density) && raw_zero(settings.mie_density) {
+                None
+            } else {
+                Some(atmosphere_target(lighting, settings, p.sky, ray))
+            }
+        }
+    } else {
+        None
+    };
     let mut color = original;
     let mut changed = false;
     for (k, out) in color.iter_mut().enumerate().take(3) {
-        let delta = if lane == 1. {
+        let delta = if let Some(target) = atmosphere {
+            target[k] - f64::from(p.sky[k])
+        } else if lane == 1. {
             f64::from(p.direct[k]) * (f64::from(lighting.direct[k]) - 1.)
                 + f64::from(p.ambient[k]) * (f64::from(lighting.ambient[k]) - 1.)
         } else {

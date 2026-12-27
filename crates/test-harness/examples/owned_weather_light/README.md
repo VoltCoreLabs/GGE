@@ -38,3 +38,23 @@ laboratory submission, not display FPS, actual game application, or a hardware
 comparison. The existing release workspace tools gate invokes one actual WARP
 transition and one all-OFF sequence using verified offline DXBC; no new
 test binary, stage, duration cap or production capability.
+
+## Explicit sky atmosphere v2
+
+Use `--atmosphere-bundle <TRUSTED_ABSOLUTE_DEV_DIRECTORY>` **instead of**
+`--weather-bundle`. The existing from/to validated v2 presets and synthetic
+clock remain unchanged. The owner uses a distinct unscattered boundary
+chart, current/native explicit world sky rays at horizon/zenith/different
+azimuths and explicitly authored solar orbit, density, direct irradiance and
+independent uniform ambient radiance. It does not infer a game's atmosphere.
+Build/verify using the new separate commands in
+[weather shader documentation](../../../../shaders/weather/README.md).
+
+The route verifies the actual distinct SM5 reflection and new current 112B
+owner wire, submits the actual checked graph and distinct consumer, rejects
+invalid/geometry/downward sky inputs and leaves the original weather route
+and receipt unchanged. `--inspect` verifies native t6 source bytes and
+independent f64 sky/geometry results. The new receipts explicitly name
+`GGE_WEATHER_ATMOSPHERE_...`; they are not the old G11 marker, physical GPU
+performance or any GTA evidence. All-OFF never opens the optional bundle
+or allocates any optional atmosphere source or effect resources.

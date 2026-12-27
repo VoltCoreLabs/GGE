@@ -137,6 +137,10 @@ pub enum Domain {
     WeatherAmbient,
     /// Explicit separately authored sky-light contribution for G11.
     WeatherSky,
+    /// Explicit unscattered current sky boundary radiance, not old sky retagging.
+    WeatherBoundarySky,
+    /// Current upper hemisphere world ray and atmosphere coverage.
+    WeatherSkyRay,
     /// Exactly one authorized geometry/sky lane, validity and reserved bits.
     WeatherSurfaceMask,
     /// Explicit same-frame forward D32 depth, not a clear-depth sky guess.
@@ -298,6 +302,8 @@ impl Shape {
             Domain::WeatherDirect
                 | Domain::WeatherAmbient
                 | Domain::WeatherSky
+                | Domain::WeatherBoundarySky
+                | Domain::WeatherSkyRay
                 | Domain::WeatherSurfaceMask
                 | Domain::WeatherDeviceDepth
                 | Domain::WeatherDiagnostic
@@ -860,6 +866,8 @@ pub fn compile(
                 Domain::WeatherDirect
                 | Domain::WeatherAmbient
                 | Domain::WeatherSky
+                | Domain::WeatherBoundarySky
+                | Domain::WeatherSkyRay
                 | Domain::WeatherSurfaceMask
                 | Domain::WeatherDeviceDepth => matches!(r.storage, Storage::Input { .. }),
                 Domain::WeatherDiagnostic => {

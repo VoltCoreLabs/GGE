@@ -1207,6 +1207,86 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::WeatherAtmosphereOwnedLab => {
+            let program = "weather_atmosphere_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.weather-atmosphere-owned-lab",
+                vec![
+                    resource("owned_linear_base", f, 0),
+                    resource("owned_direct_component", f, 1),
+                    resource("owned_ambient_component", f, 2),
+                    resource("owned_unscattered_boundary_sky_component", f, 3),
+                    resource("explicit_geometry_sky_valid_mask", f, 4),
+                    resource("native_forward_d32_depth", d, 5),
+                    resource("owned_upper_hemisphere_sky_ray_coverage", f, 6),
+                    field("direct_rgb_coefficient_reserved", "FLOAT4", 0),
+                    field("ambient_rgb_coefficient_reserved", "FLOAT4", 16),
+                    field("sky_rgb_coefficient_reserved", "FLOAT4", 32),
+                    field("extent_reserved", "UINT4", 48),
+                    field("sun_direction_rayleigh_density", "FLOAT4", 64),
+                    field("sun_irradiance_mie_density", "FLOAT4", 80),
+                    field("ambient_radiance_reserved", "FLOAT4", 96),
+                ],
+                vec![
+                    uav("weather_component_adjusted_linear_base_alpha", 0),
+                    uav("valid_lane_changed_diagnostic", 1),
+                ],
+                vec![
+                    "explicit_owned_simulation_clock_solar_weather_authority",
+                    "six_closed_weather_modes_six_cyclic_solar_anchors",
+                    "continuously_interrupted_weather_profile_from_exact_current_coefficients",
+                    "raw_exact_component_decomposition",
+                    "known_geometry_and_sky_separate_no_unknown_lighting_or_hud",
+                    "preserve_unclassified_emissive_alpha_raw_inactive",
+                    "8x8_compute_groups_at_most_262144_lab_pixels",
+                    "compute_b0_112_bytes",
+                    "explicit_unscattered_sky_boundary_current_ray_no_geometry_airlight",
+                    "bounded_finite_column_rayleigh_mie_phase_known_sun_ambient_only",
+                    "raw_zero_ray_or_density_original_component_branch",
+                    "off_or_unknown_original_no_optional_work",
+                    "no_game_weather_inference_or_exposure_fog_precipitation_or_performance_claim",
+                ],
+                "compute_no_viewport",
+                "native_depth_clear_requires_explicit_sky_mask",
+                0,
+                0,
+            )
+        }
         Layout::ContactOwnedLab => {
             let trace = "contact_trace_cs";
             let resolve = "contact_temporal_cs";
@@ -2338,6 +2418,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::DiffuseHierarchyOwnedLab
                     | Layout::ContactOwnedLab
                     | Layout::WeatherLightLab
+                    | Layout::WeatherAtmosphereOwnedLab
                     | Layout::FogOwnedLab
                     | Layout::WaterOwnedLab
                     | Layout::MaterialOwnedLab

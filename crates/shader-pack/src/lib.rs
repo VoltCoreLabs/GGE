@@ -125,6 +125,7 @@ pub enum Layout {
     DiffuseHierarchyOwnedLab,
     ContactOwnedLab,
     WeatherLightLab,
+    WeatherAtmosphereOwnedLab,
     FogOwnedLab,
     WaterOwnedLab,
     MaterialOwnedLab,
@@ -160,6 +161,7 @@ impl Layout {
             Self::DiffuseHierarchyOwnedLab => "gge.d3d11.diffuse-hierarchy-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
+            Self::WeatherAtmosphereOwnedLab => "gge.d3d11.weather-atmosphere-owned-lab.v2",
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
@@ -338,6 +340,14 @@ impl Layout {
                 entry: "CSWeatherLight",
                 profile: "cs_5_0",
                 file: "weather_light_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::WeatherAtmosphereOwnedLab => &[ShaderSpec {
+                id: "weather_atmosphere_cs",
+                source: "weather_atmosphere_cs.hlsl",
+                entry: "CSWeatherAtmosphere",
+                profile: "cs_5_0",
+                file: "weather_atmosphere_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::ContactOwnedLab => &[
@@ -958,6 +968,18 @@ pub struct WeatherLightPack {
 pub fn verify_weather_light_bundle(dir: &Path) -> Result<WeatherLightPack, PackError> {
     let [color] = read_fixed(dir, Layout::WeatherLightLab)?;
     Ok(WeatherLightPack { color })
+}
+
+/// Separate checked owned atmosphere development program.
+#[derive(Debug)]
+pub struct WeatherAtmosphereOwnedPack {
+    pub color: Box<[u8]>,
+}
+pub fn verify_weather_atmosphere_owned_bundle(
+    dir: &Path,
+) -> Result<WeatherAtmosphereOwnedPack, PackError> {
+    let [color] = read_fixed(dir, Layout::WeatherAtmosphereOwnedLab)?;
+    Ok(WeatherAtmosphereOwnedPack { color })
 }
 
 /// Exact checked owned participating-medium development program.

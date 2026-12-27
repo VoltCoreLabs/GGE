@@ -69,7 +69,10 @@ pub use reduced_ao::{
 mod gi;
 pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe};
 mod weather;
-pub use weather::{WEATHER_CONSTANT_BYTES, WeatherConstants, WeatherControlError, WeatherRecipe};
+pub use weather::{
+    ATMOSPHERE_CONSTANT_BYTES, AtmosphereConstants, AtmosphereRecipe, WEATHER_CONSTANT_BYTES,
+    WeatherConstants, WeatherControlError, WeatherRecipe,
+};
 mod water;
 pub use water::{WATER_CONSTANT_BYTES, WaterConstants, WaterControlError, WaterRecipe};
 mod color_lut;
@@ -275,6 +278,8 @@ pub enum PassRecipe<'a> {
     ContactComposite(ComputeRecipe<'a>),
     /// Exact owned G11 separated component light with private stamped controls.
     WeatherLight(WeatherRecipe<'a>),
+    /// Explicit current owner sky boundary and ray, not old G11 marker.
+    WeatherAtmosphere(AtmosphereRecipe<'a>),
     /// Exact owned water/wetness dual optical rays and known diffuse.
     WaterWetness(WaterRecipe<'a>),
     /// Exact material lighting with private validated native b0 per submission.
@@ -351,6 +356,7 @@ impl PassRecipe<'_> {
             | Self::ContactGeometry(r) => (r.plan, r.pass),
             Self::FogVolume(r) => (r.plan, r.pass),
             Self::WeatherLight(r) => (r.plan, r.pass),
+            Self::WeatherAtmosphere(r) => (r.plan, r.pass),
             Self::CloudShadow(r) => (r.plan, r.pass),
         }
     }
@@ -808,6 +814,7 @@ pub struct GraphExecutor<'a> {
     diffuse_hierarchy_controls: Vec<diffuse_hierarchy::Registration<'a>>,
     // G11 exact current controls are checked before any active-frame admission.
     weather_controls: Vec<(PlanId, PassId, &'a WeatherConstants)>,
+    atmosphere_controls: Vec<(PlanId, PassId, &'a AtmosphereConstants)>,
     water_controls: Vec<(PlanId, PassId, &'a WaterConstants)>,
     material_controls: Vec<(PlanId, &'a MaterialConstants)>,
     color_grade_controls: Vec<(PlanId, PassId, &'a ColorGradeConstants)>,
@@ -1554,6 +1561,7 @@ impl<'a> GraphExecutor<'a> {
         let mut diffuse_hierarchy_controls = Vec::new();
         let mut contact_lineages = Vec::new();
         let mut weather_controls = Vec::new();
+        let mut atmosphere_controls = Vec::new();
         let mut water_controls = Vec::new();
         let mut material_controls = Vec::new();
         let mut color_grade_controls = Vec::new();
@@ -1622,6 +1630,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::ContactComposite(_)
                         | PassRecipe::FogVolume(_)
                         | PassRecipe::WeatherLight(_)
+                        | PassRecipe::WeatherAtmosphere(_)
                         | PassRecipe::WaterWetness(_)
                         | PassRecipe::MaterialLighting(_)
                         | PassRecipe::DisplayColorGrade(_)
@@ -1985,6 +1994,33 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::WeatherAtmosphere(r) => {
+                        if recipes
+                            .iter()
+                            .filter(|other| {
+                                other.key().0 == plan.id()
+                                    && matches!(
+                                        other,
+                                        PassRecipe::WeatherLight(_)
+                                            | PassRecipe::WeatherAtmosphere(_)
+                                    )
+                            })
+                            .count()
+                            != 1
+                        {
+                            return Err(err);
+                        }
+                        let (recipe, groups) = weather::check_atmosphere_recipe(
+                            context, &device, epoch, plan, pass, r,
+                        )?;
+                        atmosphere_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::WaterWetness(r) => {
                         let (recipe, groups) =
                             water::check_water_recipe(context, &device, epoch, plan, pass, r)?;
@@ -2275,6 +2311,8 @@ impl<'a> GraphExecutor<'a> {
                 // Any profiling registration of it fails UnsupportedRecipe
                 // before queries rather than labelling only hist/meter.
                 .filter(|r| !r.is_split_g01())
+                // The new atmosphere stage cannot be the original G11 marker.
+                .filter(|r| !matches!(r, PassRecipe::WeatherAtmosphere(_)))
                 // The old closed G02 marker schedule does not include the new filter.
                 .filter(|r| !matches!(r, PassRecipe::AmbientOcclusionSpatial(_)))
                 // The old closed SSR marker schedule does not include this filter.
@@ -2290,6 +2328,7 @@ impl<'a> GraphExecutor<'a> {
             ssr_hierarchy_controls,
             diffuse_hierarchy_controls,
             weather_controls,
+            atmosphere_controls,
             water_controls,
             material_controls,
             color_grade_controls,
@@ -2642,6 +2681,12 @@ impl<'a> GraphExecutor<'a> {
         }
         // G11 exact native CB extent and coefficient proof, before bindings.
         for &(plan_id, pass_id, controls) in &self.weather_controls {
+            if plan_id == id && !controls.is_current(epoch, submission) {
+                return Err(GraphError::InvalidWeatherControls(plan_id, pass_id));
+            }
+        }
+        // Separate current exact 112B owner wire before admitting any binding.
+        for &(plan_id, pass_id, controls) in &self.atmosphere_controls {
             if plan_id == id && !controls.is_current(epoch, submission) {
                 return Err(GraphError::InvalidWeatherControls(plan_id, pass_id));
             }

@@ -5,6 +5,7 @@ use super::*;
 use std::{cell::Cell, marker::PhantomData, rc::Rc};
 
 pub const WEATHER_CONSTANT_BYTES: usize = 64;
+pub const ATMOSPHERE_CONSTANT_BYTES: usize = 112;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WeatherControlError {
     InvalidEpoch,
@@ -55,11 +56,44 @@ fn controls_valid(bytes: &[u8; WEATHER_CONSTANT_BYTES], extent: [u32; 2]) -> boo
             .into_iter()
             .all(|i| (i..i + 3).all(coefficient) && reserved_zero(i + 3))
 }
+/// New wire retains exactly the old coefficient/extent prefix, followed by
+/// separately bounded explicit current directional irradiance/density/ambient.
+fn atmosphere_controls_valid(bytes: &[u8; ATMOSPHERE_CONSTANT_BYTES], extent: [u32; 2]) -> bool {
+    let base: &[u8; WEATHER_CONSTANT_BYTES] = bytes[..WEATHER_CONSTANT_BYTES]
+        .try_into()
+        .expect("fixed weather prefix");
+    if !controls_valid(base, extent) {
+        return false;
+    }
+    let bits: [u32; 12] = std::array::from_fn(|i| {
+        u32::from_le_bytes(
+            bytes[64 + i * 4..68 + i * 4]
+                .try_into()
+                .expect("fixed atmosphere ABI"),
+        )
+    });
+    let v = bits.map(f32::from_bits);
+    let zero = |i: usize| bits[i] & 0x7fff_ffff == 0;
+    let normal = |i: usize| zero(i) || bits[i] & 0x7fff_ffff >= 0x0080_0000;
+    let positive = |i: usize, cap: f32| {
+        zero(i) || (bits[i] & 0x8000_0000 == 0 && normal(i) && v[i].is_finite() && v[i] <= cap)
+    };
+    let density = |i: usize| zero(i) || (positive(i, 2.) && v[i] >= 0.01);
+    let [x, y, z] = [v[0], v[1], v[2]];
+    (0..3).all(|i| normal(i) && (-1. ..=1.).contains(&v[i]))
+        && (((x * x + y * y) + z * z) - 1.).abs() <= 1e-4
+        && density(3)
+        && (4..7).all(|i| positive(i, 8.))
+        && density(7)
+        && (8..11).all(|i| positive(i, 4.))
+        && zero(11)
+}
+
 /// One private native constant buffer and one explicit owned immediate-context
 /// identity, fixed to the graph epoch and extent. No public raw CB/view getter;
 /// ordinary updates only between active-frame executions. Not a game/weather
 /// source or a guarantee of opaque shader semantics. This is thread-affine.
-pub struct WeatherConstants {
+struct WeatherNative<const N: usize> {
     values: [Option<ID3D11Buffer>; 1],
     context: IUnknown,
     device: IUnknown,
@@ -69,7 +103,7 @@ pub struct WeatherConstants {
     current: Cell<Option<u64>>,
     _thread: PhantomData<Rc<()>>,
 }
-impl WeatherConstants {
+impl<const N: usize> WeatherNative<N> {
     /// # Safety
     /// Explicit legitimate private native immediate context/device on the owner
     /// thread. No foreign/shared device/context or interleaved raw alias work.
@@ -96,7 +130,7 @@ impl WeatherConstants {
         n(unsafe {
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
-                    ByteWidth: WEATHER_CONSTANT_BYTES as u32,
+                    ByteWidth: N as u32,
                     Usage: D3D11_USAGE_DEFAULT,
                     BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                     ..Default::default()
@@ -127,7 +161,8 @@ impl WeatherConstants {
         context: &ID3D11DeviceContext,
         epoch: GraphEpoch,
         submission: u64,
-        bytes: &[u8; WEATHER_CONSTANT_BYTES],
+        bytes: &[u8; N],
+        valid: fn(&[u8; N], [u32; 2]) -> bool,
     ) -> Result<(), WeatherControlError> {
         self.current.set(None);
         if epoch != self.epoch {
@@ -150,7 +185,7 @@ impl WeatherConstants {
             return Err(WeatherControlError::StaleSubmission);
         }
         self.last_attempt.set(Some(submission));
-        if !controls_valid(bytes, self.extent) {
+        if !valid(bytes, self.extent) {
             return Err(WeatherControlError::InvalidControls);
         }
         n(unsafe { device.GetDeviceRemovedReason() })?;
@@ -174,6 +209,81 @@ impl WeatherConstants {
         epoch == self.epoch && self.current.get() == Some(submission)
     }
 }
+/// Exact original private stamped 64-byte weather wire. Its public API and
+/// original same-context, stale, extent and raw validation are unchanged.
+pub struct WeatherConstants {
+    native: WeatherNative<WEATHER_CONSTANT_BYTES>,
+}
+impl WeatherConstants {
+    /// # Safety
+    /// Same serialized private owned immediate context and device.
+    pub unsafe fn new(
+        context: &ID3D11DeviceContext,
+        epoch: GraphEpoch,
+        extent: [u32; 2],
+    ) -> Result<Self, WeatherControlError> {
+        Ok(Self {
+            native: unsafe { WeatherNative::new(context, epoch, extent) }?,
+        })
+    }
+    /// # Safety
+    /// Update the exact private buffer between owned graph submissions only.
+    pub unsafe fn update(
+        &self,
+        context: &ID3D11DeviceContext,
+        epoch: GraphEpoch,
+        submission: u64,
+        bytes: &[u8; WEATHER_CONSTANT_BYTES],
+    ) -> Result<(), WeatherControlError> {
+        unsafe {
+            self.native
+                .update(context, epoch, submission, bytes, controls_valid)
+        }
+    }
+    pub(super) fn is_current(&self, epoch: GraphEpoch, submission: u64) -> bool {
+        self.native.is_current(epoch, submission)
+    }
+}
+/// Distinct current owner atmosphere wire. Cannot be retagged from an old
+/// 64-byte constant block or a public raw buffer; same native identity guards.
+pub struct AtmosphereConstants {
+    native: WeatherNative<ATMOSPHERE_CONSTANT_BYTES>,
+}
+impl AtmosphereConstants {
+    /// # Safety
+    /// Same serialized private owned immediate context and device.
+    pub unsafe fn new(
+        context: &ID3D11DeviceContext,
+        epoch: GraphEpoch,
+        extent: [u32; 2],
+    ) -> Result<Self, WeatherControlError> {
+        Ok(Self {
+            native: unsafe { WeatherNative::new(context, epoch, extent) }?,
+        })
+    }
+    /// # Safety
+    /// Update the exact private buffer between owned graph submissions only.
+    pub unsafe fn update(
+        &self,
+        context: &ID3D11DeviceContext,
+        epoch: GraphEpoch,
+        submission: u64,
+        bytes: &[u8; ATMOSPHERE_CONSTANT_BYTES],
+    ) -> Result<(), WeatherControlError> {
+        if submission == 0 {
+            self.native.current.set(None);
+            return Err(WeatherControlError::StaleSubmission);
+        }
+        unsafe {
+            self.native
+                .update(context, epoch, submission, bytes, atmosphere_controls_valid)
+        }
+    }
+    pub(super) fn is_current(&self, epoch: GraphEpoch, submission: u64) -> bool {
+        self.native.is_current(epoch, submission)
+    }
+}
+
 /// Closed weather pass: fixed 8×8 groups, t0..t5/u0..u1, private exact b0.
 /// The trusted owner must use the exact approved original G11 program; an
 /// opaque COM shader object by itself is not bytecode authentication.
@@ -185,6 +295,33 @@ pub struct WeatherRecipe<'a> {
     pub constants: &'a WeatherConstants,
 }
 
+/// Separate sky atmosphere pass: fixed t0..t6/u0..u1, own exact 112B b0.
+#[derive(Clone, Copy)]
+pub struct AtmosphereRecipe<'a> {
+    pub plan: PlanId,
+    pub pass: PassId,
+    pub shader: &'a ID3D11ComputeShader,
+    pub constants: &'a AtmosphereConstants,
+}
+pub(super) fn check_atmosphere_recipe<'a>(
+    context: &ID3D11DeviceContext,
+    device: &ID3D11Device,
+    epoch: GraphEpoch,
+    plan: &CheckedExecutionPlan,
+    pass: &PlannedPass,
+    r: AtmosphereRecipe<'a>,
+) -> Result<(ComputeRecipe<'a>, [u32; 3]), GraphError> {
+    check_recipe(
+        context,
+        device,
+        epoch,
+        plan,
+        pass,
+        r.shader,
+        &r.constants.native,
+    )
+}
+
 pub(super) fn check_weather_recipe<'a>(
     context: &ID3D11DeviceContext,
     device: &ID3D11Device,
@@ -193,17 +330,46 @@ pub(super) fn check_weather_recipe<'a>(
     pass: &PlannedPass,
     r: WeatherRecipe<'a>,
 ) -> Result<(ComputeRecipe<'a>, [u32; 3]), GraphError> {
+    check_recipe(
+        context,
+        device,
+        epoch,
+        plan,
+        pass,
+        r.shader,
+        &r.constants.native,
+    )
+}
+fn check_recipe<'a, const N: usize>(
+    context: &ID3D11DeviceContext,
+    device: &ID3D11Device,
+    epoch: GraphEpoch,
+    plan: &CheckedExecutionPlan,
+    pass: &PlannedPass,
+    shader: &'a ID3D11ComputeShader,
+    constants: &'a WeatherNative<N>,
+) -> Result<(ComputeRecipe<'a>, [u32; 3]), GraphError> {
     let error = GraphError::InvalidRecipe(plan.id(), pass.id());
-    let [original, direct, ambient, sky, mask, depth, out, diagnostic] = pass.ports() else {
+    let atmosphere = N == ATMOSPHERE_CONSTANT_BYTES;
+    let Some((reads, writes)) = pass
+        .ports()
+        .split_at_checked(if atmosphere { 7 } else { 6 })
+    else {
+        return Err(error);
+    };
+    let [original, direct, ambient, sky, mask, depth, ..] = reads else {
+        return Err(error);
+    };
+    let [out, diagnostic] = writes else {
         return Err(error);
     };
     let extent = [original.shape.width, original.shape.height];
     if !extent_valid(extent)
-        || r.constants.extent != extent
-        || r.constants.epoch != epoch
-        || identity(context)? != r.constants.context
-        || identity(device)? != r.constants.device
-        || !same(device, &native(unsafe { r.shader.GetDevice() })?)?
+        || constants.extent != extent
+        || constants.epoch != epoch
+        || identity(context)? != constants.context
+        || identity(device)? != constants.device
+        || !same(device, &native(unsafe { shader.GetDevice() })?)?
     {
         return Err(error);
     }
@@ -226,7 +392,16 @@ pub(super) fn check_weather_recipe<'a>(
             Domain::WeatherAmbient,
             Format::Rgba32Float,
         ),
-        (sky, PortRole::Read, Domain::WeatherSky, Format::Rgba32Float),
+        (
+            sky,
+            PortRole::Read,
+            if atmosphere {
+                Domain::WeatherBoundarySky
+            } else {
+                Domain::WeatherSky
+            },
+            Format::Rgba32Float,
+        ),
         (
             mask,
             PortRole::Read,
@@ -252,7 +427,15 @@ pub(super) fn check_weather_recipe<'a>(
             Format::Rgba32Float,
         ),
     ];
-    for (p, role, domain, format) in roles {
+    let ray = reads.get(6).map(|p| {
+        (
+            p,
+            PortRole::Read,
+            Domain::WeatherSkyRay,
+            Format::Rgba32Float,
+        )
+    });
+    for (p, role, domain, format) in roles.into_iter().chain(ray) {
         let storage = plan
             .resources()
             .iter()
@@ -274,12 +457,12 @@ pub(super) fn check_weather_recipe<'a>(
     }
     // Requalify the actual privately held CB descriptor and device before
     // registering the closed compute recipe. No arbitrary CB slice admitted.
-    let cb = r.constants.values[0].as_ref().ok_or(error)?;
+    let cb = constants.values[0].as_ref().ok_or(error)?;
     let mut desc = D3D11_BUFFER_DESC::default();
     unsafe {
         cb.GetDesc(&mut desc);
     }
-    if desc.ByteWidth != WEATHER_CONSTANT_BYTES as u32
+    if desc.ByteWidth != N as u32
         || desc.Usage != D3D11_USAGE_DEFAULT
         || desc.BindFlags != D3D11_BIND_CONSTANT_BUFFER.0 as u32
         || desc.CPUAccessFlags != 0
@@ -291,11 +474,11 @@ pub(super) fn check_weather_recipe<'a>(
     }
     Ok((
         ComputeRecipe {
-            plan: r.plan,
-            pass: r.pass,
-            shader: r.shader,
+            plan: plan.id(),
+            pass: pass.id(),
+            shader,
             classes: &[],
-            constants: &r.constants.values,
+            constants: &constants.values,
             samplers: &[],
             threads: [8, 8],
         },

@@ -4,7 +4,8 @@ use gge_core::{execution_plan::*, frame_graph::*};
 use gge_gfx_d3d11::{
     device_session::{DeviceSession, Driver},
     graph_executor::{
-        GraphExecutor, NativeBinding, PassRecipe, Source, WeatherConstants, WeatherRecipe,
+        AtmosphereConstants, AtmosphereRecipe, GraphExecutor, NativeBinding, PassRecipe, Source,
+        WeatherConstants, WeatherRecipe,
     },
     resources::{
         Configured, NativeView, OwnedResources, ResourceDesc, ResourceSet, TextureFormat,
@@ -13,7 +14,7 @@ use gge_gfx_d3d11::{
 };
 use gge_presets::{DayPhase, Preset, WeatherKind};
 use gge_shader_pack::{
-    ao, sha256_hex, verify_weather_light_bundle,
+    ao, sha256_hex, verify_weather_atmosphere_owned_bundle, verify_weather_light_bundle,
     weather_light::{
         self as wl, Action, DAY_NS, Lighting, Planner, Role, SECOND_NS, SolarPhase, Weather,
     },
@@ -41,7 +42,7 @@ fn ensure(ok: bool, why: &'static str) -> Result<()> {
 fn n(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).expect("positive bounded owner identity")
 }
-const USAGE: &str = "owned_weather_light --warp|--hardware --from-preset-json <v2 JSON> --to-preset-json <v2 JSON> --seconds <1..600> --samples <2..32> [--weather-bundle <TRUSTED_ABSOLUTE_DEV_DIRECTORY>] [--inspect]\nExplicit virtual owner clock, never wall time or game. Both active gates select a smooth forward solar/weather transition. OFF is exact original.";
+const USAGE: &str = "owned_weather_light --warp|--hardware --from-preset-json <v2 JSON> --to-preset-json <v2 JSON> --seconds <1..600> --samples <2..32> [--weather-bundle <TRUSTED_ABSOLUTE_DEV_DIRECTORY> | --atmosphere-bundle <TRUSTED_ABSOLUTE_DEV_DIRECTORY>] [--inspect]\nExplicit virtual owner clock, never wall time or game. Both active gates select a smooth forward solar/weather transition. OFF is exact original.";
 
 #[derive(Clone, Copy, Debug)]
 struct Intent {
@@ -93,11 +94,13 @@ struct Options {
     duration: u64,
     samples: u64,
     bundle: Option<PathBuf>,
+    atmosphere: bool,
     inspect: bool,
 }
 fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
     let (mut driver, mut from, mut to, mut seconds, mut samples, mut bundle, mut inspect) =
         (None, None, None, None, None, None, false);
+    let mut atmosphere = false;
     fn bounded(raw: Option<OsString>, lo: u64, hi: u64) -> Result<u64> {
         let raw = raw.ok_or("missing integer operand")?;
         let s = raw.to_str().ok_or("invalid integer operand")?;
@@ -124,6 +127,12 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
                 let p = PathBuf::from(args.next().ok_or("missing bundle path")?);
                 ensure(p.is_absolute(), "bundle must be absolute")?;
                 bundle = Some(p);
+            }
+            Some("--atmosphere-bundle") if bundle.is_none() => {
+                let p = PathBuf::from(args.next().ok_or("missing atmosphere bundle path")?);
+                ensure(p.is_absolute(), "atmosphere bundle must be absolute")?;
+                bundle = Some(p);
+                atmosphere = true;
             }
             Some("--inspect") if !inspect => inspect = true,
             Some("--help" | "-h") => {
@@ -156,6 +165,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
         duration,
         samples,
         bundle,
+        atmosphere,
         inspect,
     }))
 }
@@ -263,32 +273,56 @@ const DOMAINS: [Domain; 8] = [
     Domain::SceneLinearRec709,
     Domain::WeatherDiagnostic,
 ];
-fn plan(id: PlanId) -> Result<CheckedExecutionPlan> {
-    let resources: [Resource; 8] = std::array::from_fn(|i| Resource {
-        id: ResourceId(i as u16),
-        shape: Shape {
-            width: W,
-            height: H,
-            samples: 1,
-            domain: DOMAINS[i],
-            format: if i == 5 {
-                Format::R32DepthFamily
-            } else {
-                Format::Rgba32Float
+fn plan(id: PlanId, atmosphere: bool) -> Result<CheckedExecutionPlan> {
+    let mut resources: Vec<Resource> = (0..8)
+        .map(|i| Resource {
+            id: ResourceId(i as u16),
+            shape: Shape {
+                width: W,
+                height: H,
+                samples: 1,
+                domain: DOMAINS[i],
+                format: if i == 5 {
+                    Format::R32DepthFamily
+                } else {
+                    Format::Rgba32Float
+                },
             },
-        },
-        storage: if i < 6 {
-            Storage::Input {
-                backing: i as u64 + 1,
-            }
-        } else {
-            Storage::Retained
-        },
-    });
-    let reads: [Port; 6] = std::array::from_fn(|i| Port {
-        id: resources[i].id,
-        expected: resources[i].shape,
-    });
+            storage: if i < 6 {
+                Storage::Input {
+                    backing: i as u64 + 1,
+                }
+            } else {
+                Storage::Retained
+            },
+        })
+        .collect();
+    if atmosphere {
+        resources[3].shape.domain = Domain::WeatherBoundarySky;
+        resources.push(Resource {
+            id: ResourceId(8),
+            shape: Shape {
+                width: W,
+                height: H,
+                samples: 1,
+                domain: Domain::WeatherSkyRay,
+                format: Format::Rgba32Float,
+            },
+            storage: Storage::Input { backing: 9 },
+        });
+    }
+    let mut reads: Vec<Port> = (0..6)
+        .map(|i| Port {
+            id: resources[i].id,
+            expected: resources[i].shape,
+        })
+        .collect();
+    if atmosphere {
+        reads.push(Port {
+            id: resources[8].id,
+            expected: resources[8].shape,
+        });
+    }
     let writes: [Port; 2] = std::array::from_fn(|i| Port {
         id: resources[i + 6].id,
         expected: resources[i + 6].shape,
@@ -335,7 +369,7 @@ fn plan(id: PlanId) -> Result<CheckedExecutionPlan> {
 // The trusted development manifest validates exact selected artifact bytes;
 // actual compiled ABI is independently reflected before creating the shader.
 // No D3DCompile or runtime HLSL(source) path exists here.
-fn shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11ComputeShader> {
+fn shader(device: &ID3D11Device, bytes: &[u8], atmosphere: bool) -> Result<ID3D11ComputeShader> {
     let mut raw = std::ptr::null_mut();
     // SAFETY: verified bounded bytecode and exact COM IID/output; returned
     // reflection stays alive for all its borrowed buffer/variable interfaces.
@@ -352,7 +386,8 @@ fn shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11ComputeShader> {
     let mut desc = D3D11_SHADER_DESC::default();
     checked(unsafe { reflection.GetDesc(&mut desc) })?;
     ensure(
-        (desc.Version, desc.ConstantBuffers, desc.BoundResources) == (0x0005_0050, 1, 9),
+        (desc.Version, desc.ConstantBuffers, desc.BoundResources)
+            == (0x0005_0050, 1, if atmosphere { 10 } else { 9 }),
         "unexpected G11 SM5 resource contract",
     )?;
     let (mut x, mut y, mut z) = (0, 0, 0);
@@ -361,16 +396,24 @@ fn shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11ComputeShader> {
         (x, y, z, total) == (8, 8, 1, 64),
         "unexpected G11 group size",
     )?;
-    let reads = [
+    let mut reads = vec![
         s!("LinearBase"),
         s!("OwnedDirect"),
         s!("OwnedAmbient"),
-        s!("OwnedSky"),
+        if atmosphere {
+            s!("OwnedBoundarySky")
+        } else {
+            s!("OwnedSky")
+        },
         s!("SurfaceMask"),
         s!("DeviceDepth"),
     ];
+    if atmosphere {
+        reads.push(s!("OwnedSkyRay"));
+    }
     let writes = [s!("WeatherColor"), s!("Diagnostic")];
-    let mut seen = [false; 9];
+    let count = reads.len() + writes.len();
+    let mut seen = vec![false; count + 1];
     for i in 0..desc.BoundResources {
         let mut b = D3D11_SHADER_INPUT_BIND_DESC::default();
         checked(unsafe { reflection.GetResourceBindingDesc(i, &mut b) })?;
@@ -380,16 +423,16 @@ fn shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11ComputeShader> {
         )?;
         let j = b.BindPoint as usize;
         let (index, name) = match b.Type {
-            D3D_SIT_CBUFFER if j == 0 => (8, s!("WeatherLight")),
+            D3D_SIT_CBUFFER if j == 0 => (count, s!("WeatherLight")),
             D3D_SIT_TEXTURE if j < reads.len() => (j, reads[j]),
-            D3D_SIT_UAV_RWTYPED if j < writes.len() => (6 + j, writes[j]),
+            D3D_SIT_UAV_RWTYPED if j < writes.len() => (reads.len() + j, writes[j]),
             _ => return Err("unexpected G11 resource kind/slot".into()),
         };
         ensure(
             !seen[index] && unsafe { b.Name.as_bytes() == name.as_bytes() },
             "unexpected G11 binding identity",
         )?;
-        if index < 8 {
+        if index < count {
             ensure(
                 b.Dimension == D3D_SRV_DIMENSION_TEXTURE2D && b.ReturnType == D3D_RETURN_TYPE_FLOAT,
                 "unexpected G11 texture type",
@@ -401,16 +444,24 @@ fn shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11ComputeShader> {
     let cb = missing(unsafe { reflection.GetConstantBufferByName(s!("WeatherLight")) })?;
     let mut bd = D3D11_SHADER_BUFFER_DESC::default();
     checked(unsafe { cb.GetDesc(&mut bd) })?;
-    ensure((bd.Size, bd.Variables) == (64, 4), "unexpected G11 CB")?;
-    for (i, name) in [
+    ensure(
+        (bd.Size, bd.Variables) == if atmosphere { (112, 7) } else { (64, 4) },
+        "unexpected G11 CB",
+    )?;
+    let mut fields = vec![
         s!("DirectCoefficient"),
         s!("AmbientCoefficient"),
         s!("SkyCoefficient"),
         s!("ExtentReserved"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    if atmosphere {
+        fields.extend([
+            s!("SunDirectionRayleighDensity"),
+            s!("SunIrradianceMieDensity"),
+            s!("AmbientRadianceReserved"),
+        ]);
+    }
+    for (i, name) in fields.into_iter().enumerate() {
         let var = missing(unsafe { cb.GetVariableByName(name) })?;
         let mut vd = D3D11_SHADER_VARIABLE_DESC::default();
         checked(unsafe { var.GetDesc(&mut vd) })?;
@@ -477,6 +528,71 @@ fn chart() -> [wl::Pixel; COUNT] {
             ..geometry
         },
     })
+}
+/// Distinct owned boundary chart; the original sky content is never inferred
+/// or silently retagged. The explicit test owner chooses these far sources.
+fn atmosphere_chart() -> ([wl::Pixel; COUNT], [[f32; 4]; COUNT]) {
+    let mut values = chart();
+    let boundary = wl::Pixel {
+        base: [0.6, 0.8, 1., 0.5],
+        sky: [0.12, 0.16, 0.25, 0.],
+        mask: [0., 1., 1., 0.],
+        depth: 1.,
+        direct: [0.; 4],
+        ambient: [0.; 4],
+    };
+    for i in [1, 5, 8, 9, 10] {
+        values[i] = boundary;
+    }
+    let mut rays = [[0.; 4]; COUNT];
+    rays[1] = [0., 0., 1., 1.]; // horizon forward
+    rays[5] = [0., 1., 0., 1.]; // zenith
+    rays[8] = [0., 0., -1., 0.75]; // horizon away
+    rays[10] = [1., 0., 0., 1.]; // east
+    rays[0] = [0., 1., 0., 1.]; // invalid geometry authority
+    rays[4] = [0., 1., 0., 1.]; // invalid sky depth
+    (values, rays)
+}
+#[derive(Clone, Copy)]
+enum ActiveWork {
+    Base(wl::Work),
+    Atmosphere(wl::AtmosphereWork),
+}
+impl ActiveWork {
+    fn frame(self) -> wl::Frame {
+        match self {
+            Self::Base(w) => w.frame(),
+            Self::Atmosphere(w) => w.frame(),
+        }
+    }
+    fn progress(self) -> f64 {
+        match self {
+            Self::Base(w) => w.progress(),
+            Self::Atmosphere(w) => w.progress(),
+        }
+    }
+    fn lighting(self) -> Lighting {
+        match self {
+            Self::Base(w) => w.lighting(),
+            Self::Atmosphere(w) => w.lighting(),
+        }
+    }
+    fn solar(self) -> Lighting {
+        match self {
+            Self::Base(w) => w.solar(),
+            Self::Atmosphere(w) => w.solar(),
+        }
+    }
+    fn weather(self) -> Lighting {
+        match self {
+            Self::Base(w) => w.weather(),
+            Self::Atmosphere(w) => w.weather(),
+        }
+    }
+}
+enum NativeControls {
+    Base(WeatherConstants),
+    Atmosphere(AtmosphereConstants),
 }
 fn identity<T: Interface>(v: &T) -> Result<NonZeroU64> {
     let v: IUnknown = checked(v.cast())?;
@@ -764,10 +880,11 @@ fn inspect(
     c: &ID3D11DeviceContext,
     consumer: &ID3D11Texture2D,
     diag: Option<&ID3D11Texture2D>,
-    values: &[wl::Pixel; COUNT],
-    work: Option<wl::Work>,
+    source: (&[wl::Pixel; COUNT], Option<&[[f32; 4]; COUNT]>, bool),
+    work: Option<ActiveWork>,
     submission: u64,
 ) -> Result<()> {
+    let (values, rays, atmosphere) = source;
     let actual = read::<4>(d, c, consumer)?;
     let original = values.map(|p| p.base);
     let mut lanes = [0u32; 3];
@@ -776,7 +893,22 @@ fn inspect(
         let diagnostics = read::<4>(d, c, diag)?;
         for (i, p) in values.iter().copied().enumerate() {
             let lighting = work.lighting();
-            let expected = wl::apply(lighting, p);
+            let expected = match work {
+                ActiveWork::Base(_) => wl::apply(lighting, p),
+                ActiveWork::Atmosphere(w) => {
+                    wl::apply_atmosphere(w, p, rays.ok_or("missing current sky rays")?[i])
+                }
+            };
+            let old_branch = match work {
+                ActiveWork::Base(_) => true,
+                ActiveWork::Atmosphere(w) => {
+                    let settings = w.settings();
+                    (settings.rayleigh_density == 0. && settings.mie_density == 0.)
+                        || rays.ok_or("missing ray inventory")?[i]
+                            .into_iter()
+                            .all(|v| v.to_bits() & 0x7fff_ffff == 0)
+                }
+            };
             let want = expected.color.map(|x| x as f32);
             let lane = expected.diagnostic[1] as usize;
             // The changed bit describes the exact actual binary32 result,
@@ -804,7 +936,7 @@ fn inspect(
                 // The shader explicitly preserves raw inactive channels at a
                 // zero/underflowed binary32 delta. Don't mistake a f64 result
                 // rounding to the same f32 for proof of that exact condition.
-                let inactive = k < 3 && lane != 0 && {
+                let inactive = old_branch && k < 3 && lane != 0 && {
                     let delta = if lane == 1 {
                         p.direct[k] * (lighting.direct[k] - 1.)
                             + p.ambient[k] * (lighting.ambient[k] - 1.)
@@ -846,7 +978,12 @@ fn inspect(
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     println!(
-        "GGE_WEATHER_INSPECT,submission={submission},source_sha256={},consumer_sha256={},geometry={},sky={},invalid={},changed={changed},raw_rgba32f_le={raw}",
+        "{},submission={submission},source_sha256={},consumer_sha256={},geometry={},sky={},invalid={},changed={changed},raw_rgba32f_le={raw}",
+        if atmosphere {
+            "GGE_WEATHER_ATMOSPHERE_INSPECT"
+        } else {
+            "GGE_WEATHER_INSPECT"
+        },
         hash(&original),
         hash(&actual),
         lanes[1],
@@ -864,23 +1001,19 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     let active = o.from.enabled || o.to.enabled;
     // Explicit bundle only with an active intent. All-OFF never opens it.
     let pack = if active {
-        Some(checked(verify_weather_light_bundle(
-            o.bundle.as_deref().ok_or("missing active bundle")?,
-        ))?)
+        let path = o.bundle.as_deref().ok_or("missing active bundle")?;
+        Some(if o.atmosphere {
+            checked(verify_weather_atmosphere_owned_bundle(path))?.color
+        } else {
+            checked(verify_weather_light_bundle(path))?.color
+        })
     } else {
         None
     };
     let mut owner = checked(DeviceSession::<()>::new())?;
     let ticket = checked(owner.start_with(o.driver, |_, _| Ok::<_, String>(())))?;
     let result = checked(owner.with_current(ticket, |_, d, c| {
-        execute(
-            &o,
-            &steps,
-            pack.as_ref().map(|p| p.color.as_ref()),
-            d,
-            c,
-            ticket.generation(),
-        )
+        execute(&o, &steps, pack.as_deref(), d, c, ticket.generation())
     }))?;
     owner.shutdown();
     result
@@ -899,7 +1032,12 @@ fn execute(
     };
     let observed = checked(gge_profiler::d3d11::describe_adapter(d, backend))?;
     let adapter = observed.metadata();
-    let values = chart();
+    let (values, ray_values) = if o.atmosphere {
+        let (v, r) = atmosphere_chart();
+        (v, Some(r))
+    } else {
+        (chart(), None)
+    };
     let base = Input::color(d, &values.map(|p| p.base))?;
     let copy = consumer(d)?;
     let others = if bytes.is_some() {
@@ -910,6 +1048,14 @@ fn execute(
             Input::color(d, &values.map(|p| p.mask))?,
             Input::depth(d, &values.map(|p| p.depth))?,
         ])
+    } else {
+        None
+    };
+    let ray_input = if bytes.is_some() {
+        ray_values
+            .as_ref()
+            .map(|r| Input::color(d, r))
+            .transpose()?
     } else {
         None
     };
@@ -932,22 +1078,38 @@ fn execute(
         device_generation,
         resource_generation: set.map_or(1, ResourceSet::generation),
     };
-    let cs = bytes.map(|b| shader(d, b)).transpose()?;
+    let cs = bytes.map(|b| shader(d, b, o.atmosphere)).transpose()?;
     let constants = if cs.is_some() {
-        Some(checked(unsafe { WeatherConstants::new(c, epoch, EXTENT) })?)
+        Some(if o.atmosphere {
+            NativeControls::Atmosphere(checked(unsafe {
+                AtmosphereConstants::new(c, epoch, EXTENT)
+            })?)
+        } else {
+            NativeControls::Base(checked(unsafe { WeatherConstants::new(c, epoch, EXTENT) })?)
+        })
     } else {
         None
     };
-    let mut plans = vec![plan(OFF)?];
+    let mut plans = vec![plan(OFF, o.atmosphere)?];
     let mut recipes = Vec::new();
     if let (Some(cs), Some(constants)) = (&cs, &constants) {
-        plans.push(plan(ON)?);
-        recipes.push(PassRecipe::WeatherLight(WeatherRecipe {
-            plan: ON,
-            pass: PASS,
-            shader: cs,
-            constants,
-        }));
+        plans.push(plan(ON, o.atmosphere)?);
+        recipes.push(match constants {
+            NativeControls::Base(constants) => PassRecipe::WeatherLight(WeatherRecipe {
+                plan: ON,
+                pass: PASS,
+                shader: cs,
+                constants,
+            }),
+            NativeControls::Atmosphere(constants) => {
+                PassRecipe::WeatherAtmosphere(AtmosphereRecipe {
+                    plan: ON,
+                    pass: PASS,
+                    shader: cs,
+                    constants,
+                })
+            }
+        });
     }
     let mut graph = checked(unsafe { GraphExecutor::attach_mixed(c, epoch, plans, &recipes) })?;
     let verify_source = || -> Result<()> {
@@ -975,12 +1137,19 @@ fn execute(
                 "actual weather depth changed",
             )?;
         }
+        if let (Some(input), Some(values)) = (&ray_input, &ray_values) {
+            ensure(
+                exact(&read::<4>(d, c, &input.texture)?, values),
+                "actual current atmosphere ray source changed",
+            )?;
+        }
         Ok(())
     };
     if o.inspect {
         verify_source()?;
     }
     let mut planner = Planner::default();
+    let mut atmosphere_planner = wl::AtmospherePlanner::default();
     let mut submitted = 0u64;
     let mut original = 0u64;
     for (i, &step) in steps.iter().enumerate() {
@@ -993,41 +1162,87 @@ fn execute(
                 base: base.evidence(d, stamp, Role::Base)?,
                 direct: other[0].evidence(d, stamp, Role::Direct)?,
                 ambient: other[1].evidence(d, stamp, Role::Ambient)?,
-                sky: other[2].evidence(d, stamp, Role::ExplicitSky)?,
+                sky: other[2].evidence(
+                    d,
+                    stamp,
+                    if o.atmosphere {
+                        Role::BoundarySky
+                    } else {
+                        Role::ExplicitSky
+                    },
+                )?,
                 mask: other[3].evidence(d, stamp, Role::Mask)?,
                 depth: other[4].evidence(d, stamp, Role::Depth)?,
             })
         } else {
             None
         };
-        let action = checked(planner.plan(step.intent.enabled, frame, input))?;
-        let (id, work) = match action {
-            Action::Original if !step.intent.enabled => {
-                original += 1;
-                (OFF, None)
+        let work = if o.atmosphere {
+            let atmosphere_input = if let Some(base) = input {
+                Some(wl::AtmosphereInputs {
+                    base,
+                    ray: ray_input
+                        .as_ref()
+                        .ok_or("missing current atmosphere ray")?
+                        .evidence(d, frame.geometry.stamp, Role::SkyRay)?,
+                })
+            } else {
+                None
+            };
+            let settings = if step.intent.enabled {
+                Some(wl::AtmosphereSettings {
+                    to_sun: checked(wl::authored_sun_direction(step.solar))?,
+                    rayleigh_density: 1.,
+                    sun_irradiance: [3.1, 2.7, 2.2],
+                    mie_density: 0.65,
+                    ambient_radiance: [0.25, 0.35, 0.55],
+                })
+            } else {
+                None
+            };
+            match checked(atmosphere_planner.plan(
+                step.intent.enabled,
+                frame,
+                settings,
+                atmosphere_input,
+            ))? {
+                wl::AtmosphereAction::Original => None,
+                wl::AtmosphereAction::Apply(w) => Some(ActiveWork::Atmosphere(w)),
             }
-            Action::Apply(work) if step.intent.enabled => {
-                let solar = checked(wl::solar_profile(step.solar))?;
-                ensure(
-                    work.frame() == frame
-                        && work.progress().to_bits() == step.progress.to_bits()
-                        && work.weather() == step.weather
-                        && work.solar() == solar
-                        && work.lighting() == product(solar, step.weather),
-                    "weather planner differs from explicit timeline",
-                )?;
-                checked(unsafe {
-                    constants.as_ref().ok_or("missing active controls")?.update(
-                        c,
-                        epoch,
-                        submission,
-                        &checked(work.constants())?,
-                    )
-                })?;
-                submitted += 1;
-                (ON, Some(work))
+        } else {
+            match checked(planner.plan(step.intent.enabled, frame, input))? {
+                Action::Original => None,
+                Action::Apply(w) => Some(ActiveWork::Base(w)),
             }
-            _ => return Err("weather admission differs from explicit owner gate".into()),
+        };
+        ensure(
+            work.is_some() == step.intent.enabled,
+            "weather admission differs from explicit owner gate",
+        )?;
+        let id = if let Some(work) = work {
+            let solar = checked(wl::solar_profile(step.solar))?;
+            ensure(
+                work.frame() == frame
+                    && work.progress().to_bits() == step.progress.to_bits()
+                    && work.weather() == step.weather
+                    && work.solar() == solar
+                    && work.lighting() == product(solar, step.weather),
+                "weather planner differs from explicit timeline",
+            )?;
+            match (work, constants.as_ref().ok_or("missing active controls")?) {
+                (ActiveWork::Base(w), NativeControls::Base(cbs)) => {
+                    checked(unsafe { cbs.update(c, epoch, submission, &checked(w.constants())?) })?
+                }
+                (ActiveWork::Atmosphere(w), NativeControls::Atmosphere(cbs)) => {
+                    checked(unsafe { cbs.update(c, epoch, submission, &checked(w.constants())?) })?
+                }
+                _ => return Err("wrong current weather control route".into()),
+            };
+            submitted += 1;
+            ON
+        } else {
+            original += 1;
+            OFF
         };
         let expected = if id == ON {
             output(
@@ -1043,7 +1258,7 @@ fn execute(
             let other = others.as_ref().ok_or("missing active sources")?;
             let a = arena.as_ref().ok_or("missing arena")?;
             let s = set.ok_or("missing set")?;
-            Some([
+            let mut rows = vec![
                 base_binding,
                 other[0].binding(1, epoch, submission),
                 other[1].binding(2, epoch, submission),
@@ -1064,7 +1279,11 @@ fn execute(
                         ticket: checked(a.ticket(s, 1))?,
                     },
                 },
-            ])
+            ];
+            if let Some(ray) = &ray_input {
+                rows.push(ray.binding(8, epoch, submission));
+            }
+            Some(rows)
         } else {
             None
         };
@@ -1117,14 +1336,25 @@ fn execute(
             }
             checked(unsafe { d.GetDeviceRemovedReason() })?;
         }
-        if let Some(w) = work {
-            checked(planner.commit(w))?;
-            ensure(
-                planner.committed() == Some(w),
-                "weather actual owner did not commit",
-            )?;
-        } else {
-            ensure(planner.committed().is_none(), "OFF retained weather anchor")?;
+        match work {
+            Some(ActiveWork::Base(w)) => {
+                checked(planner.commit(w))?;
+                ensure(
+                    planner.committed() == Some(w),
+                    "weather actual owner did not commit",
+                )?;
+            }
+            Some(ActiveWork::Atmosphere(w)) => {
+                checked(atmosphere_planner.commit(w))?;
+                ensure(
+                    atmosphere_planner.committed() == Some(w),
+                    "atmosphere actual owner did not commit",
+                )?;
+            }
+            None => ensure(
+                planner.committed().is_none() && atmosphere_planner.committed().is_none(),
+                "OFF retained weather anchor",
+            )?,
         }
         ensure(
             graph.issued_dispatches() == submitted && graph.issued_draws() == 0,
@@ -1140,13 +1370,34 @@ fn execute(
             } else {
                 None
             };
-            inspect(d, c, &copy, diag, &values, work, submission)?;
+            inspect(
+                d,
+                c,
+                &copy,
+                diag,
+                (&values, ray_values.as_ref(), o.atmosphere),
+                work,
+                submission,
+            )?;
         }
         println!(
-            "GGE_WEATHER_FRAME,submission={submission},virtual_ns={},solar_ns={},route={},weather={:?},progress={:.6},dispatches={submitted}",
+            "{},submission={submission},virtual_ns={},solar_ns={},route={},weather={:?},progress={:.6},dispatches={submitted}",
+            if o.atmosphere {
+                "GGE_WEATHER_ATMOSPHERE_FRAME"
+            } else {
+                "GGE_WEATHER_FRAME"
+            },
             step.clock,
             step.solar,
-            if id == ON { "weather" } else { "original" },
+            if id == ON {
+                if o.atmosphere {
+                    "weather_atmosphere"
+                } else {
+                    "weather"
+                }
+            } else {
+                "original"
+            },
             step.intent.weather,
             if work.is_some() { step.progress } else { 0. }
         );
@@ -1156,7 +1407,12 @@ fn execute(
     }
     checked(unsafe { d.GetDeviceRemovedReason() })?;
     println!(
-        "GGE_WEATHER_OK driver={backend:?} software={} feature_level={:?} frames={} active={submitted} off={original} dispatches={} draw=0 shader_sha256={} inspect={} scope=owned_synthetic_not_game effects_applied=false",
+        "{} driver={backend:?} software={} feature_level={:?} frames={} active={submitted} off={original} dispatches={} draw=0 shader_sha256={} inspect={} scope=owned_synthetic_not_game effects_applied=false",
+        if o.atmosphere {
+            "GGE_WEATHER_ATMOSPHERE_OK"
+        } else {
+            "GGE_WEATHER_OK"
+        },
         adapter.software,
         adapter.feature_level,
         steps.len(),

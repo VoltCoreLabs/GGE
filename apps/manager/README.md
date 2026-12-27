@@ -221,6 +221,16 @@ and connection changes; the report is reconstructed on click rather than
 cached. Copy affects only the local clipboard on that explicit action; no file,
 network, runtime, installation or support submission is initiated.
 
+**Preview redacted support JSON (read only)** explicitly opens the exact current
+bounded canonical bytes produced by that same support projection (at most
+4096 bytes). The native read-only text and accessible description contain those
+bytes only. It binds the actual selected candidate and existing diagnostics,
+local/runtime, imported-report and preset-file receipts and the exact bytes.
+Recheck, source replacement, a busy or changed receipt, lab connection or
+changed bytes retire the preview; a later equal observation cannot reopen it.
+Close is explicit; opening the preview performs no clipboard, file, network
+or game action. Copy and Save retain their independent fresh qualification.
+
 **Optional support JSON file.** The offline support panel also offers a separate
 explicit **Save new support JSON** chooser. It uses precisely the same closed
 redacted projection as Copy, at most 4 KiB; the report contains no path, user,

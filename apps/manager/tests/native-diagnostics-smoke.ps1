@@ -98,6 +98,13 @@ function Find-Button($doc,[string]$id,[string]$name) {
     if ($matches.Count -eq 1) {return $matches[0]}
     return $null
 }
+function Assert-SupportPreviewRefused($view){
+    $label=if($view.Locale -eq 'ru'){'Просмотреть очищенный JSON поддержки (только чтение)'}else{'Preview redacted support JSON (read only)'}
+    $preview=Find-Button $view.Doc 'offline-support-preview' $label
+    if($null -eq $preview -or $preview.Current.ProcessId -ne $manager.Id -or $preview.Current.IsEnabled -or
+       $view.Doc.FindAll($desc,(IdCondition 'offline-support-preview-json')).Count -ne 0 -or
+       $view.Doc.FindAll($desc,(IdCondition 'offline-support-preview-close')).Count -ne 0){throw 'Unavailable offline support retained preview authority or bytes.'}
+}
 function Positive-U64([string]$value) {
     if ($value -cnotmatch '^[1-9][0-9]{0,19}$') {return $false}
     $number = [UInt64]0
@@ -277,6 +284,9 @@ try {
     $initial=Wait-Phase 'initial' 30
     Invoke-Once $initial 'Connect'
     $connected=Wait-Phase 'connected' 35 $initial.Hwnd $initial.Locale
+    # This fixture has no selected game/root receipt. Do not invent one;
+    # only verify the unavailable native preview while connected/disconnected.
+    Assert-SupportPreviewRefused $connected
     Invoke-Once $connected 'Reset G01'
     $acknowledged=Wait-Phase 'ack' 25 $initial.Hwnd $initial.Locale $connected.Session
     # Prove the privacy check is sensitive to the actual correlated ACK token,
@@ -312,6 +322,7 @@ try {
     $acknowledged=Wait-Phase 'ack' 10 $initial.Hwnd $initial.Locale $connected.Session
     Invoke-Once $acknowledged 'Disconnect'
     $offline=Wait-Phase 'disconnected' 10 $initial.Hwnd $initial.Locale
+    Assert-SupportPreviewRefused $offline
     $noReport=if($initial.Locale -eq 'ru'){'Нет свежего отчёта. Явно прочитайте стенд.'}else{'No current report. Explicitly read the lab.'}
     if(!(Has-Name $offline.Doc 'advanced-status' $noReport)){throw 'Disconnect failed to invalidate diagnostic report.'}
     $copyLabel=if($initial.Locale -eq 'ru'){'Копировать очищенный JSON'}else{'Copy redacted JSON'}

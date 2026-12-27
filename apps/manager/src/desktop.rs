@@ -5,7 +5,9 @@ use crate::editor::{self, Editor};
 use crate::history_preview::{self, Preview as HistoryPreview};
 use crate::lab_diagnostics::{self, LabDiagnostics, Status as LabStatus};
 use crate::language_preference::{self, Language, Snapshot as LanguageSnapshot};
-use crate::offline_support::{self, FileStatus as SupportFileStatus, SupportBytes, SupportFile};
+use crate::offline_support::{
+    self, FileStatus as SupportFileStatus, SupportBytes, SupportFile, SupportPreview,
+};
 use crate::parameter_controls::{self, Reason, Scope};
 use crate::preset_files::{self, PresetFile, PresetFiles, SavedSource, Status as PresetFileStatus};
 use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveTarget};
@@ -194,6 +196,7 @@ struct Desktop {
     safety_confirmation: Option<SafetyConfirmation>,
     history_preview: HistoryPreview,
     support_file: SupportFile,
+    support_preview: SupportPreview<SupportLease>,
     stale_action: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -212,6 +215,7 @@ struct ButtonBinding {
     safety_confirmation: Option<SafetyConfirmation>,
     history_preview: (u64, history_preview::Status),
     support_file: (u64, SupportFileStatus),
+    support_preview: (u64, bool),
 }
 /// Exact completed observation and local authority captured at file selection.
 /// Internal only: no IDs, paths or Candidate enter the report bytes.
@@ -380,6 +384,7 @@ impl Desktop {
             safety_confirmation: None,
             history_preview: HistoryPreview::default(),
             support_file: SupportFile::default(),
+            support_preview: SupportPreview::default(),
             stale_action: false,
         }
     }
@@ -468,6 +473,7 @@ impl Desktop {
         self.preset_files
             .retire_if_stale(self.state.preset_file_binding().as_ref());
         self.retire_history_preview(cx);
+        self.retire_support_preview();
         if self.safety_confirmation.as_ref().is_some_and(|pending| {
             self.state.preset_file_binding().as_ref() != Some(&pending.catalog)
                 || !self.can_create_safety_profile()
@@ -550,6 +556,7 @@ impl Desktop {
             safety_confirmation: self.safety_confirmation.clone(),
             history_preview: self.history_preview.binding(),
             support_file: self.support_file.binding(),
+            support_preview: self.support_preview.binding(),
         }
     }
     fn run_bound<F>(&mut self, binding: &ButtonBinding, action: &F, cx: &mut Context<Self>)
@@ -2209,6 +2216,43 @@ impl Desktop {
                 .and_then(|report| report.export())
                 .is_some_and(|report| report == lease.report)
     }
+    fn current_support_preview(&self) -> Option<&SupportLease> {
+        // The save lease itself permits a settled write in progress; the
+        // read-only preview is hidden and retired as soon as any file action
+        // becomes busy, even if its captured support bytes are identical.
+        self.support_preview
+            .current(|lease| !self.support_file.busy() && self.support_lease_is_current(lease))
+    }
+    fn retire_support_preview(&mut self) {
+        let current = self.current_support_preview().is_some();
+        self.support_preview.retire_if_stale(current);
+    }
+    fn preview_offline_support(&mut self, _: &mut Context<Self>) {
+        self.retire_support_preview();
+        let Some(report) = self
+            .offline_support_report()
+            .ok()
+            .and_then(|report| report.export())
+        else {
+            self.stale_action = true;
+            return;
+        };
+        let Ok(Some(game)) = self.preset_export_game_root() else {
+            self.stale_action = true;
+            return;
+        };
+        let lease = SupportLease {
+            binding: self.support_binding(),
+            game,
+            report,
+        };
+        if !self.support_lease_is_current(&lease) || !self.support_preview.open(lease) {
+            self.stale_action = true;
+        }
+    }
+    fn close_support_preview(&mut self, _: &mut Context<Self>) {
+        self.support_preview.close();
+    }
     fn save_offline_support(&mut self, cx: &mut Context<Self>) {
         let Some(report) = self
             .offline_support_report()
@@ -2232,6 +2276,9 @@ impl Desktop {
         let Some(ticket) = self.support_file.begin() else {
             return;
         };
+        // Retire while Choosing, before a synchronous destination refusal can
+        // settle the file operation without a render observing the busy state.
+        self.retire_support_preview();
         let Ok(directory) = known_folder(&FOLDERID_Documents) else {
             self.support_file
                 .finish(ticket, true, ReportStatus::Refused);
@@ -2305,6 +2352,12 @@ impl Desktop {
     fn offline_support_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let report = self.offline_support_report();
         let title = self.label("Автономный отчёт поддержки", "Offline support summary");
+        let preview = self.current_support_preview();
+        let can_preview = preview.is_none()
+            && report
+                .as_ref()
+                .is_ok_and(|report| report.export().is_some())
+            && matches!(self.preset_export_game_root(), Ok(Some(_)));
         let text = match &report {
             Ok(_) => self.label(
                 "Снимок готов к копированию или отдельному сохранению.",
@@ -2317,7 +2370,18 @@ impl Desktop {
             .child(self.label("Только завершённая проверка выбранной папки, известные имена и локальная квитанция. Без путей, имён профилей, идентификаторов, замеров или подтверждения совместимости. Не отправляется автоматически.", "Completed selected-root observation, known marker names and local receipt only. No paths, profile names, identifiers, measurements or compatibility clearance. Never sent automatically."))
             .child(status("offline-support-status",text))
             .child(row().child(self.button("offline-support-copy",self.label("Копировать очищенный JSON поддержки","Copy redacted support JSON"),report.is_ok(),Self::copy_offline_support,cx))
-                .child(self.button("offline-support-save",self.label("Сохранить новый JSON поддержки","Save new support JSON"),report.as_ref().is_ok_and(|report|report.export().is_some()),Self::save_offline_support,cx)))
+                .child(self.button("offline-support-save",self.label("Сохранить новый JSON поддержки","Save new support JSON"),report.as_ref().is_ok_and(|report|report.export().is_some()),Self::save_offline_support,cx))
+                .child(self.button("offline-support-preview", self.label("Просмотреть очищенный JSON поддержки (только чтение)", "Preview redacted support JSON (read only)"), can_preview, Self::preview_offline_support, cx)))
+            .when_some(preview, |el, lease| {
+                let text = lease.report.as_str().to_owned();
+                el.child(div().id("offline-support-preview-panel").accessibility_id("offline-support-preview-panel").role(Role::Group)
+                    .aria_label(self.label("Текущий очищенный JSON поддержки", "Current redacted support JSON"))
+                    .flex().flex_col().gap_1()
+                    .child(field_label(self.label("Точные текущие байты JSON (только чтение). Ничего не копируется, не сохраняется и не отправляется при просмотре.", "Exact current JSON bytes (read only). Preview does not copy, save or send anything.")))
+                    .child(div().id("offline-support-preview-json").accessibility_id("offline-support-preview-json").role(Role::Group)
+                        .aria_label(text.clone()).overflow_scroll().max_h(px(150.)).p_2().bg(rgb(0x10191d)).font_family("Consolas").text_size(px(12.)).child(text))
+                    .child(self.button("offline-support-preview-close", self.label("Закрыть просмотр", "Close preview"), true, Self::close_support_preview, cx)))
+            })
             .child(self.label("Сохранение — только новое имя JSON непосредственно в папке Документы текущего пользователя, без перезаписи или отправки.", "Save only as a new JSON filename directly in the current user's Documents folder, without overwrite or sharing."))
             .child(status("offline-support-file-status",self.support_file.status().label(self.english)))
     }

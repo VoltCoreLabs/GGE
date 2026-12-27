@@ -120,6 +120,52 @@ impl SupportBytes {
     pub(crate) fn bytes(&self) -> &[u8] {
         self.0.as_bytes()
     }
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One explicit in-process read-only preview. The opaque lease is qualified
+/// by the caller against the current observation, candidate and exact bytes.
+/// The generation distinguishes Close/reopen even for identical content.
+pub(crate) struct SupportPreview<T> {
+    sequence: u64,
+    entry: Option<T>,
+}
+impl<T> Default for SupportPreview<T> {
+    fn default() -> Self {
+        Self {
+            sequence: 0,
+            entry: None,
+        }
+    }
+}
+impl<T> SupportPreview<T> {
+    pub(crate) fn binding(&self) -> (u64, bool) {
+        (self.sequence, self.entry.is_some())
+    }
+    pub(crate) fn open(&mut self, entry: T) -> bool {
+        if self.entry.is_some() {
+            return false;
+        }
+        let Some(next) = self.sequence.checked_add(1) else {
+            return false;
+        };
+        self.sequence = next;
+        self.entry = Some(entry);
+        true
+    }
+    pub(crate) fn current(&self, qualifies: impl FnOnce(&T) -> bool) -> Option<&T> {
+        self.entry.as_ref().filter(|entry| qualifies(entry))
+    }
+    pub(crate) fn close(&mut self) {
+        self.entry = None;
+    }
+    pub(crate) fn retire_if_stale(&mut self, current: bool) {
+        if !current {
+            self.close();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -471,6 +517,45 @@ pub(crate) fn assert_policy_fixture(local: &LocalSnapshot) {
     let text = report.json();
     assert_eq!(report.export().unwrap().bytes(), text.as_bytes());
     assert_eq!(fixture_support_bytes().bytes(), text.as_bytes());
+    let export = report.export().unwrap();
+    assert_eq!(export.as_str(), text);
+    let mut preview = SupportPreview::default();
+    let scope = 7_u64;
+    assert!(preview.open((scope, export.clone())));
+    let first = preview.binding();
+    let qualifies = |entry: &(u64, SupportBytes)| entry.0 == scope && entry.1 == export;
+    assert_eq!(preview.current(qualifies).unwrap().1.as_str(), text);
+    assert!(!preview.open((scope, export.clone())));
+    // Same exact bytes cannot retarget another observation, and even an equal
+    // later qualification cannot resurrect a retired generation.
+    let stale = preview.current(|entry| entry.0 == scope + 1).is_some();
+    preview.retire_if_stale(stale);
+    assert!(preview.current(qualifies).is_none());
+    assert!(preview.open((scope, export.clone())));
+    assert_ne!(preview.binding(), first);
+    let changed = LocalSupportReport {
+        conflicts: fixture_conflicts(),
+        storage: StorageReceipt {
+            mode: "catalog",
+            revision: 8,
+            persistence: "loaded",
+            durability: "not_recorded",
+        },
+    }
+    .export()
+    .unwrap();
+    let current = preview
+        .current(|entry| entry.0 == scope && entry.1 == changed)
+        .is_some();
+    preview.retire_if_stale(current);
+    assert!(preview.current(qualifies).is_none());
+    assert!(preview.open((scope, export.clone())));
+    preview.retire_if_stale(false); // busy or connected
+
+    assert!(preview.current(qualifies).is_none());
+    assert!(preview.open((scope, export.clone())));
+    preview.close();
+    assert!(preview.current(qualifies).is_none());
     let value: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         value,

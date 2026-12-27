@@ -3,7 +3,9 @@
 use gge_core::{execution_plan::*, frame_graph::*};
 use gge_gfx_d3d11::{graph_executor::*, resources::*};
 use gge_presets::{Preset, owned_intent};
-use gge_shader_pack::{ao, material, sha256_hex, verify_material_owned_bundle};
+use gge_shader_pack::{
+    ao, material, sha256_hex, verify_material_clear_coat_owned_bundle, verify_material_owned_bundle,
+};
 use gge_test_harness::owned_surface_intent;
 use std::{ffi::OsString, num::NonZeroU64, path::PathBuf};
 use windows::{
@@ -18,7 +20,7 @@ use windows::{
     core::{IUnknown, Interface, PCSTR},
 };
 
-const USAGE: &str = "owned_material_lighting --warp|--hardware --preset-json <v2 JSON> [--material-bundle <TRUSTED_ABSOLUTE_DEVELOPMENT_DIRECTORY>] [--inspect]\nActive G10 requires the trusted bundle. OFF ignores the optional bundle. --inspect checks and emits only bounded current native raw pixels; never GTA or FPS.";
+const USAGE: &str = "owned_material_lighting --warp|--hardware --preset-json <v2 JSON> [--material-bundle <TRUSTED_ABSOLUTE_DEVELOPMENT_DIRECTORY> | --material-clear-coat-bundle <TRUSTED_ABSOLUTE_DEVELOPMENT_DIRECTORY>] [--inspect]\nActive G10 requires the trusted bundle. OFF ignores the optional bundle. --inspect checks and emits only bounded current native raw pixels; never GTA or FPS.";
 type Result<T> = std::result::Result<T, String>;
 fn native<T>(r: windows::core::Result<T>) -> Result<T> {
     r.map_err(|e| format!("native HRESULT {:#010x}", e.code().0))
@@ -41,10 +43,12 @@ struct Options {
     driver: Driver,
     preset: Preset,
     bundle: Option<PathBuf>,
+    coated: bool,
     inspect: bool,
 }
 fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
     let (mut driver, mut preset, mut bundle, mut inspect) = (None, None, None, false);
+    let mut coated = false;
     while let Some(a) = args.next() {
         match a.to_str() {
             Some("--warp") if driver.is_none() => driver = Some(Driver::Warp),
@@ -67,6 +71,16 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
                 )?;
                 bundle = Some(path);
             }
+            Some("--material-clear-coat-bundle") if bundle.is_none() => {
+                let path =
+                    PathBuf::from(args.next().ok_or("missing --material-clear-coat-bundle")?);
+                ensure(
+                    path.is_absolute(),
+                    "clear-coat bundle must be an absolute path",
+                )?;
+                bundle = Some(path);
+                coated = true;
+            }
             Some("--inspect") if !inspect => inspect = true,
             Some("--help" | "-h") => {
                 println!("{USAGE}");
@@ -79,6 +93,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
         driver: driver.ok_or("choose exactly one --warp or --hardware")?,
         preset: preset.ok_or("--preset-json required")?,
         bundle,
+        coated,
         inspect,
     }))
 }
@@ -127,36 +142,51 @@ const OUTPUT_DOMAINS: [Domain; 4] = [
     Domain::MaterialAmbientTarget,
     Domain::MaterialDiagnostic,
 ];
-fn plan(which: PlanId) -> Result<CheckedExecutionPlan> {
+fn plan(which: PlanId, coated: bool) -> Result<CheckedExecutionPlan> {
     let v = Variant::new(which.0).ok_or("invalid owned material plan")?;
-    let decl: [Resource; 12] = std::array::from_fn(|i| Resource {
-        id: ResourceId(i as u16),
-        shape: Shape {
-            domain: if i < 8 {
-                INPUT_DOMAINS[i]
-            } else {
-                OUTPUT_DOMAINS[i - 8]
+    let mut decl: Vec<Resource> = (0..12)
+        .map(|i| Resource {
+            id: ResourceId(i as u16),
+            shape: Shape {
+                domain: if i < 8 {
+                    INPUT_DOMAINS[i]
+                } else {
+                    OUTPUT_DOMAINS[i - 8]
+                },
+                format: if i == 1 {
+                    Format::R32DepthFamily
+                } else {
+                    Format::Rgba32Float
+                },
+                ..HDR
             },
-            format: if i == 1 {
-                Format::R32DepthFamily
+            storage: if i < 8 {
+                Storage::Input {
+                    backing: 100 + i as u64,
+                }
             } else {
-                Format::Rgba32Float
+                Storage::Retained
             },
-            ..HDR
-        },
-        storage: if i < 8 {
-            Storage::Input {
-                backing: 100 + i as u64,
-            }
-        } else {
-            Storage::Retained
-        },
-    });
+        })
+        .collect();
+    if coated {
+        decl.push(Resource {
+            id: ResourceId(12),
+            shape: Shape {
+                domain: Domain::MaterialClearCoat,
+                ..HDR
+            },
+            storage: Storage::Input { backing: 112 },
+        });
+    }
     let port = |i: usize| Port {
         id: decl[i].id,
         expected: decl[i].shape,
     };
-    let reads: [Port; 8] = std::array::from_fn(port);
+    let mut reads: Vec<_> = (0..8).map(port).collect();
+    if coated {
+        reads.push(port(12));
+    }
     let writes: [Port; 4] = std::array::from_fn(|i| port(i + 8));
     let passes = [Pass {
         id: PASS,
@@ -449,6 +479,22 @@ fn chart(i: usize, depth: f32) -> material::Pixel {
         },
     }
 }
+/// Explicit owned lacquer chart (not a scene-color or GTA material guess).
+/// Retain all original classes, with known active, inactive and invalid coat.
+fn coat_chart(i: usize) -> [f32; 4] {
+    match (i % W as usize, i / W as usize) {
+        (1, 0) => [0.5, 0.3, 0., 1.],
+        (1, 1) => [1., 0.3, 0., 1.],
+        (2, 0) => [1., 0.35, 0., 1.],
+        (2, 1) => [0.5, 0.6, 0., 1.],
+        (5, 0) => [1., 0.2, 0., 1.],
+        (5, 1) => [f32::from_bits(1), 0.5, 0., 1.],
+        (3, 0) => [1., 0.3, 0., 1.], // forbidden on skin
+        (4, _) => [1., 0.3, 0., 1.], // separate invalid decomposition
+        (6, 0) => [1., 0.3, 1., 1.], // forbidden reserved field
+        _ => [0.; 4],
+    }
+}
 fn owner_frame(epoch: GraphEpoch) -> Result<material::Frame> {
     let one = NonZeroU64::MIN;
     Ok(material::Frame {
@@ -487,7 +533,7 @@ fn owner_frame(epoch: GraphEpoch) -> Result<material::Frame> {
 
 // Verified development bytes are explicitly trusted, not publisher-authenticated.
 // Reflection qualifies the complete native ABI before creating the shader.
-fn qualify(bytes: &[u8]) -> Result<()> {
+fn qualify(bytes: &[u8], coated: bool) -> Result<()> {
     let mut raw = std::ptr::null_mut();
     // SAFETY: genuine checked DXBC bytes and exact requested reflection IID.
     native(unsafe {
@@ -504,7 +550,8 @@ fn qualify(bytes: &[u8]) -> Result<()> {
     native(unsafe { r.GetDesc(&mut d) })?;
     let (mut x, mut y, mut z) = (0, 0, 0);
     ensure(
-        (d.Version, d.ConstantBuffers, d.BoundResources) == (0x0005_0050, 1, 13)
+        (d.Version, d.ConstantBuffers, d.BoundResources)
+            == (0x0005_0050, 1, if coated { 14 } else { 13 })
             && unsafe { r.GetThreadGroupSize(Some(&mut x), Some(&mut y), Some(&mut z)) } == 64
             && (x, y, z) == (8, 8, 1),
         "unexpected material shader stage/ABI",
@@ -557,7 +604,7 @@ fn qualify(bytes: &[u8]) -> Result<()> {
             "unexpected material b0 field",
         )?;
     }
-    let reads = [
+    let mut reads = vec![
         "Original",
         "DeviceDepth",
         "WorldNormal",
@@ -567,6 +614,9 @@ fn qualify(bytes: &[u8]) -> Result<()> {
         "OwnedOldAmbient",
         "OwnedSkinProfile",
     ];
+    if coated {
+        reads.push("OwnedClearCoat");
+    }
     let writes = [
         "MaterialColor",
         "DirectTarget",
@@ -602,8 +652,9 @@ fn qualify(bytes: &[u8]) -> Result<()> {
         )?;
         *seen |= 1 << slot;
     }
+    let expected_srvs = if coated { 511 } else { 255 };
     ensure(
-        b0 && srvs == 255 && uavs == 15,
+        b0 && srvs == expected_srvs && uavs == 15,
         "incomplete material program binding",
     )
 }
@@ -760,13 +811,26 @@ fn diagnostic_line(original: &[[f32; 4]], output: &[[f32; 4]], counts: [usize; 3
         counts[2]
     )
 }
+#[derive(Clone, Copy)]
+enum ActiveWork<'a> {
+    Base(material::Work),
+    Coat(material::CoatWork, &'a Input, &'a [[f32; 4]]),
+}
+impl ActiveWork<'_> {
+    fn constants(self) -> [u8; MATERIAL_CONSTANT_BYTES] {
+        match self {
+            Self::Base(w) => w.constants(),
+            Self::Coat(w, ..) => w.constants(),
+        }
+    }
+}
 fn inspect_active(
     d: &ID3D11Device,
     c: &ID3D11DeviceContext,
     inputs: [&Input; 8],
     chart: &[material::Pixel],
     outputs: [&ID3D11Texture2D; 4],
-    work: material::Work,
+    work: ActiveWork<'_>,
 ) -> Result<String> {
     let original = readback::<4>(d, c, &inputs[0].texture)?;
     let depth = readback::<1>(d, c, &inputs[1].texture)?;
@@ -802,6 +866,18 @@ fn inspect_active(
         .iter()
         .map(|t| readback::<4>(d, c, t))
         .collect::<Result<Vec<_>>>()?;
+    let coat = match work {
+        ActiveWork::Base(_) => None,
+        ActiveWork::Coat(_, input, expected) => {
+            let actual = readback::<4>(d, c, &input.texture)?;
+            ensure(
+                exact(&actual, expected),
+                "actual coat source differs from native authored chart",
+            )?;
+            Some(actual)
+        }
+    };
+    let mut coated_count = 0usize;
     let mut counts = [0usize; 3];
     for i in 0..COUNT {
         let p = material::Pixel {
@@ -814,7 +890,22 @@ fn inspect_active(
             old_ambient: actual_fields[4][i],
             skin: actual_fields[5][i],
         };
-        let expected = checked(material::evaluate(work, [i as u32 % W, i as u32 / W], p))?;
+        let px = [i as u32 % W, i as u32 / W];
+        let expected = match work {
+            ActiveWork::Base(w) => checked(material::evaluate(w, px, p))?,
+            ActiveWork::Coat(w, ..) => checked(material::evaluate_coat(
+                w,
+                px,
+                p,
+                coat.as_ref().expect("coat inventory")[i],
+            ))?,
+        };
+        if let Some(coat) = &coat
+            && expected.diagnostic[3] == 1.
+            && coat[i][0] >= f32::MIN_POSITIVE
+        {
+            coated_count += 1;
+        }
         for (image, wanted) in images.iter().zip([
             expected.color,
             expected.direct,
@@ -855,7 +946,24 @@ fn inspect_active(
         counts.iter().all(|&n| n > 0),
         "missing actual material class witness",
     )?;
-    Ok(diagnostic_line(&original, &images[0], counts))
+    let diag = diagnostic_line(&original, &images[0], counts);
+    if let Some(coat) = coat {
+        ensure(
+            coated_count > 0,
+            "missing actual qualified clear-coat witness",
+        )?;
+        Ok(format!(
+            "{},coated={coated_count},coat_source_sha256={}",
+            diag.replacen(
+                "GGE_OWNED_MATERIAL_INSPECT",
+                "GGE_OWNED_MATERIAL_CLEAR_COAT_INSPECT",
+                1
+            ),
+            sha256_hex(&raw(&coat))
+        ))
+    } else {
+        Ok(diag)
+    }
 }
 
 fn render_owned_material_frame(options: Options) -> Result<()> {
@@ -870,10 +978,17 @@ fn render_owned_material_frame(options: Options) -> Result<()> {
             path.is_absolute(),
             "active material bundle must be an absolute path",
         )?;
-        let pack = verify_material_owned_bundle(path)
-            .map_err(|_| "trusted material bundle verification refused")?;
-        qualify(&pack.material)?;
-        Some(pack)
+        let shader = if options.coated {
+            verify_material_clear_coat_owned_bundle(path)
+                .map_err(|_| "trusted clear-coat bundle verification refused")?
+                .material
+        } else {
+            verify_material_owned_bundle(path)
+                .map_err(|_| "trusted material bundle verification refused")?
+                .material
+        };
+        qualify(&shader, options.coated)?;
+        Some(shader)
     } else {
         None
     };
@@ -886,10 +1001,11 @@ fn render_owned_material_frame(options: Options) -> Result<()> {
         "material original/consumer alias",
     )?;
     let mut planner = material::Planner::default();
-    let (dispatches, shader, diagnostic) = if let Some(pack) = pack {
+    let mut coat_planner = material::CoatPlanner::default();
+    let (dispatches, shader, diagnostic) = if let Some(shader_bytes) = pack {
         let mut cs = None;
         native(unsafe {
-            d.CreateComputeShader(&pack.material, None::<&ID3D11ClassLinkage>, Some(&mut cs))
+            d.CreateComputeShader(&shader_bytes, None::<&ID3D11ClassLinkage>, Some(&mut cs))
         })?;
         let cs = missing(cs)?;
         let mut arena =
@@ -938,6 +1054,13 @@ fn render_owned_material_frame(options: Options) -> Result<()> {
             &optional[5],
             &optional[6],
         ];
+        let coat_values = options
+            .coated
+            .then(|| (0..COUNT).map(coat_chart).collect::<Vec<_>>());
+        let coat_input = coat_values
+            .as_ref()
+            .map(|pixels| Input::color(&d, pixels))
+            .transpose()?;
         let frame = owner_frame(epoch)?;
         let proof = |i: usize, role| inputs[i].proof(&d, frame.geometry.stamp, role, i == 1);
         use material::Role as R;
@@ -951,30 +1074,59 @@ fn render_owned_material_frame(options: Options) -> Result<()> {
             old_ambient: proof(6, R::OldAmbient)?,
             skin: proof(7, R::Skin)?,
         };
-        let material::Action::Apply(work) = checked(owned_surface_intent::materials(
-            &mut planner,
-            &options.preset,
-            frame,
-            Some(proofs),
-        ))?
-        else {
-            return Err("active material intent unexpectedly bypassed".into());
+        let work = if let (Some(coat_input), Some(coat_values)) = (&coat_input, &coat_values) {
+            let coat = coat_input.proof(&d, frame.geometry.stamp, R::ClearCoat, false)?;
+            let material::CoatAction::Apply(work) =
+                checked(owned_surface_intent::material_clear_coat(
+                    &mut coat_planner,
+                    &options.preset,
+                    frame,
+                    Some(material::CoatInputs { base: proofs, coat }),
+                ))?
+            else {
+                return Err("active coat intent unexpectedly bypassed".into());
+            };
+            ActiveWork::Coat(work, coat_input, coat_values)
+        } else {
+            let material::Action::Apply(work) = checked(owned_surface_intent::materials(
+                &mut planner,
+                &options.preset,
+                frame,
+                Some(proofs),
+            ))?
+            else {
+                return Err("active material intent unexpectedly bypassed".into());
+            };
+            ActiveWork::Base(work)
         };
         let constants = checked(unsafe { MaterialConstants::new(&c, epoch, EXTENT) })?;
         checked(unsafe { constants.update(&c, epoch, SUBMISSION, &work.constants()) })?;
-        let recipe = PassRecipe::MaterialLighting(MaterialRecipe {
-            plan: ON,
-            pass: PASS,
-            shader: &cs,
-            constants: &constants,
-        });
-        let mut graph =
-            checked(unsafe { GraphExecutor::attach_mixed(&c, epoch, vec![plan(ON)?], &[recipe]) })?;
+        let recipe = if options.coated {
+            PassRecipe::MaterialClearCoat(MaterialClearCoatRecipe {
+                plan: ON,
+                pass: PASS,
+                shader: &cs,
+                constants: &constants,
+            })
+        } else {
+            PassRecipe::MaterialLighting(MaterialRecipe {
+                plan: ON,
+                pass: PASS,
+                shader: &cs,
+                constants: &constants,
+            })
+        };
+        let mut graph = checked(unsafe {
+            GraphExecutor::attach_mixed(&c, epoch, vec![plan(ON, options.coated)?], &[recipe])
+        })?;
         let mut bindings = inputs
             .iter()
             .enumerate()
             .map(|(i, v)| v.binding(i, epoch))
             .collect::<Vec<_>>();
+        if let Some(coat) = &coat_input {
+            bindings.push(coat.binding(12, epoch));
+        }
         bindings.extend(tickets.iter().enumerate().map(|(i, &t)| NativeBinding {
             id: ResourceId((8 + i) as u16),
             declared_backing: None,
@@ -999,7 +1151,10 @@ fn render_owned_material_frame(options: Options) -> Result<()> {
             "unexpected actual material work count",
         )?;
         // Consumer boundary, not a game/render completion ACK.
-        checked(planner.commit(work))?;
+        match work {
+            ActiveWork::Base(w) => checked(planner.commit(w))?,
+            ActiveWork::Coat(w, ..) => checked(coat_planner.commit(w))?,
+        }
         let diagnostic = if options.inspect {
             Some(inspect_active(
                 &d,
@@ -1019,7 +1174,7 @@ fn render_owned_material_frame(options: Options) -> Result<()> {
         };
         (
             graph.issued_dispatches(),
-            sha256_hex(&pack.material),
+            sha256_hex(&shader_bytes),
             diagnostic,
         )
     } else {
@@ -1028,18 +1183,31 @@ fn render_owned_material_frame(options: Options) -> Result<()> {
             device_generation: 1,
             resource_generation: 1,
         };
-        ensure(
-            checked(owned_surface_intent::materials(
-                &mut planner,
-                &options.preset,
-                owner_frame(epoch)?,
-                None,
-            ))? == material::Action::Original,
-            "disabled material intent was not original",
-        )?;
+        if options.coated {
+            ensure(
+                checked(owned_surface_intent::material_clear_coat(
+                    &mut coat_planner,
+                    &options.preset,
+                    owner_frame(epoch)?,
+                    None,
+                ))? == material::CoatAction::Original,
+                "disabled coat intent was not original",
+            )?;
+        } else {
+            ensure(
+                checked(owned_surface_intent::materials(
+                    &mut planner,
+                    &options.preset,
+                    owner_frame(epoch)?,
+                    None,
+                ))? == material::Action::Original,
+                "disabled material intent was not original",
+            )?;
+        }
         // No shader, optional source, arena, constant buffer or active recipe.
-        let mut graph =
-            checked(unsafe { GraphExecutor::attach_mixed(&c, epoch, vec![plan(OFF)?], &[]) })?;
+        let mut graph = checked(unsafe {
+            GraphExecutor::attach_mixed(&c, epoch, vec![plan(OFF, options.coated)?], &[])
+        })?;
         {
             let bindings = [original.binding(0, epoch)];
             let receipt =
@@ -1048,7 +1216,8 @@ fn render_owned_material_frame(options: Options) -> Result<()> {
         }
         ensure(
             (graph.issued_dispatches(), graph.issued_draws()) == (0, 0)
-                && planner.committed().is_none(),
+                && planner.committed().is_none()
+                && coat_planner.committed().is_none(),
             "disabled material submitted optional work",
         )?;
         let diagnostic = if options.inspect {
@@ -1058,7 +1227,16 @@ fn render_owned_material_frame(options: Options) -> Result<()> {
                 exact(&source, &original_pixels) && exact(&source, &output),
                 "disabled material changed native original",
             )?;
-            Some(diagnostic_line(&source, &output, [0; 3]))
+            let diag = diagnostic_line(&source, &output, [0; 3]);
+            Some(if options.coated {
+                diag.replacen(
+                    "GGE_OWNED_MATERIAL_INSPECT",
+                    "GGE_OWNED_MATERIAL_CLEAR_COAT_INSPECT",
+                    1,
+                )
+            } else {
+                diag
+            })
         } else {
             None
         };
@@ -1069,7 +1247,12 @@ fn render_owned_material_frame(options: Options) -> Result<()> {
         println!("{diagnostic}");
     }
     println!(
-        "GGE_OWNED_MATERIAL_OK driver={} adapter_vendor={} adapter_device={} adapter_subsys={} adapter_revision={} feature_level={:#x} software={} route={} dispatches={dispatches} draw=0 shader_sha256={shader} diagnostic_readback={} scope=owned_synthetic_not_game effects_applied=false",
+        "{} driver={} adapter_vendor={} adapter_device={} adapter_subsys={} adapter_revision={} feature_level={:#x} software={} route={} dispatches={dispatches} draw=0 shader_sha256={shader} diagnostic_readback={} scope=owned_synthetic_not_game effects_applied=false",
+        if options.coated {
+            "GGE_OWNED_MATERIAL_CLEAR_COAT_OK"
+        } else {
+            "GGE_OWNED_MATERIAL_OK"
+        },
         if options.driver == Driver::Warp {
             "warp"
         } else {
@@ -1081,7 +1264,15 @@ fn render_owned_material_frame(options: Options) -> Result<()> {
         info.Revision,
         unsafe { d.GetFeatureLevel() }.0,
         info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
-        if enabled { "material" } else { "original" },
+        if enabled {
+            if options.coated {
+                "material_clear_coat"
+            } else {
+                "material"
+            }
+        } else {
+            "original"
+        },
         options.inspect
     );
     Ok(())

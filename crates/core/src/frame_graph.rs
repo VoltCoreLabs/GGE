@@ -167,6 +167,8 @@ pub enum Domain {
     MaterialOldDirect,
     MaterialOldAmbient,
     MaterialSkinProfile,
+    /// Explicit owned lacquer weight/roughness/reserved/validity, never inferred.
+    MaterialClearCoat,
     /// Separate internal target direct/ambient contributions and diagnostic.
     MaterialDirectTarget,
     MaterialAmbientTarget,
@@ -328,6 +330,7 @@ impl Shape {
                 | Domain::MaterialOldDirect
                 | Domain::MaterialOldAmbient
                 | Domain::MaterialSkinProfile
+                | Domain::MaterialClearCoat
                 | Domain::MaterialDirectTarget
                 | Domain::MaterialAmbientTarget
                 | Domain::MaterialDiagnostic
@@ -899,7 +902,8 @@ pub fn compile(
                 | Domain::MaterialAlbedo
                 | Domain::MaterialOldDirect
                 | Domain::MaterialOldAmbient
-                | Domain::MaterialSkinProfile => matches!(r.storage, Storage::Input { .. }),
+                | Domain::MaterialSkinProfile
+                | Domain::MaterialClearCoat => matches!(r.storage, Storage::Input { .. }),
                 Domain::MaterialDirectTarget
                 | Domain::MaterialAmbientTarget
                 | Domain::MaterialDiagnostic => {

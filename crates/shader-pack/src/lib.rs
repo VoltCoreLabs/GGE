@@ -128,6 +128,7 @@ pub enum Layout {
     FogOwnedLab,
     WaterOwnedLab,
     MaterialOwnedLab,
+    MaterialClearCoatOwnedLab,
     CloudShadowLab,
     ColorGradeOwnedLab,
     ColorLutOwnedLab,
@@ -163,6 +164,7 @@ impl Layout {
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
+            Self::MaterialClearCoatOwnedLab => "gge.d3d11.material-clear-coat-owned-lab.v2",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
             Self::ColorLutOwnedLab => "gge.d3d11.color-lut-owned-lab.v1",
@@ -314,6 +316,14 @@ impl Layout {
                 entry: "CSMaterialLighting",
                 profile: "cs_5_0",
                 file: "material_lighting_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::MaterialClearCoatOwnedLab => &[ShaderSpec {
+                id: "material_clear_coat_cs",
+                source: "material_clear_coat_cs.hlsl",
+                entry: "CSMaterialClearCoat",
+                profile: "cs_5_0",
+                file: "material_clear_coat_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::WaterOwnedLab => &[ShaderSpec {
@@ -1055,6 +1065,18 @@ pub struct MaterialOwnedPack {
 pub fn verify_material_owned_bundle(dir: &Path) -> Result<MaterialOwnedPack, PackError> {
     let [material] = read_fixed(dir, Layout::MaterialOwnedLab)?;
     Ok(MaterialOwnedPack { material })
+}
+
+/// Distinct checked owned clear-coat development program (t8 never inferred).
+#[derive(Debug)]
+pub struct MaterialClearCoatOwnedPack {
+    pub material: Box<[u8]>,
+}
+pub fn verify_material_clear_coat_owned_bundle(
+    dir: &Path,
+) -> Result<MaterialClearCoatOwnedPack, PackError> {
+    let [material] = read_fixed(dir, Layout::MaterialClearCoatOwnedLab)?;
+    Ok(MaterialClearCoatOwnedPack { material })
 }
 
 /// Exact checked owned direct-light cloud shadow development program.

@@ -210,6 +210,40 @@ pub struct MaterialRecipe<'a> {
     pub constants: &'a MaterialConstants,
 }
 
+/// Distinct v2 graph route; t8 is a current owned coat mask, never an old G10
+/// source or marker. The private b0 remains the same validated 80-byte wire.
+#[derive(Clone, Copy)]
+pub struct MaterialClearCoatRecipe<'a> {
+    pub plan: PlanId,
+    pub pass: PassId,
+    pub shader: &'a ID3D11ComputeShader,
+    pub constants: &'a MaterialConstants,
+}
+
+pub(super) fn check_clear_coat_recipe<'a>(
+    context: &ID3D11DeviceContext,
+    device: &ID3D11Device,
+    epoch: GraphEpoch,
+    plan: &CheckedExecutionPlan,
+    pass: &PlannedPass,
+    r: MaterialClearCoatRecipe<'a>,
+) -> Result<(ComputeRecipe<'a>, [u32; 3]), GraphError> {
+    check_recipe(
+        context,
+        device,
+        epoch,
+        plan,
+        pass,
+        MaterialRecipe {
+            plan: r.plan,
+            pass: r.pass,
+            shader: r.shader,
+            constants: r.constants,
+        },
+        true,
+    )
+}
+
 pub(super) fn check_material_recipe<'a>(
     context: &ID3D11DeviceContext,
     device: &ID3D11Device,
@@ -218,7 +252,22 @@ pub(super) fn check_material_recipe<'a>(
     pass: &PlannedPass,
     r: MaterialRecipe<'a>,
 ) -> Result<(ComputeRecipe<'a>, [u32; 3]), GraphError> {
+    check_recipe(context, device, epoch, plan, pass, r, false)
+}
+
+fn check_recipe<'a>(
+    context: &ID3D11DeviceContext,
+    device: &ID3D11Device,
+    epoch: GraphEpoch,
+    plan: &CheckedExecutionPlan,
+    pass: &PlannedPass,
+    r: MaterialRecipe<'a>,
+    coated: bool,
+) -> Result<(ComputeRecipe<'a>, [u32; 3]), GraphError> {
     let error = GraphError::InvalidRecipe(plan.id(), pass.id());
+    let Some((reads, writes)) = pass.ports().split_at_checked(if coated { 9 } else { 8 }) else {
+        return Err(error);
+    };
     let [
         original,
         depth,
@@ -228,12 +277,12 @@ pub(super) fn check_material_recipe<'a>(
         old_direct,
         old_ambient,
         skin,
-        out,
-        direct_target,
-        ambient_target,
-        diagnostic,
-    ] = pass.ports()
+        ..,
+    ] = reads
     else {
+        return Err(error);
+    };
+    let [out, direct_target, ambient_target, diagnostic] = writes else {
         return Err(error);
     };
     let extent = [original.shape.width, original.shape.height];
@@ -320,7 +369,15 @@ pub(super) fn check_material_recipe<'a>(
             Format::Rgba32Float,
         ),
     ];
-    for (p, role, domain, format) in roles {
+    let coat = reads.get(8).map(|p| {
+        (
+            p,
+            PortRole::Read,
+            Domain::MaterialClearCoat,
+            Format::Rgba32Float,
+        )
+    });
+    for (p, role, domain, format) in roles.into_iter().chain(coat) {
         let storage = plan
             .resources()
             .iter()

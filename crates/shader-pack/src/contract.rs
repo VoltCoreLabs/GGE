@@ -977,6 +977,93 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::MaterialClearCoatOwnedLab => {
+            let program = "material_clear_coat_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-material-clear-coat-lab",
+                vec![
+                    resource("owned_original_linear", f, 0),
+                    resource("native_metric_d32_depth", d, 1),
+                    resource("native_world_normal", f, 2),
+                    resource("explicit_dielectric_metal_skin_mask", f, 3),
+                    resource("known_linear_albedo", f, 4),
+                    resource("known_owned_prior_direct", f, 5),
+                    resource("known_owned_prior_ambient", f, 6),
+                    resource("explicit_thin_skin_transmission_profile", f, 7),
+                    resource(
+                        "explicit_owned_clear_coat_weight_roughness_reserved_valid",
+                        f,
+                        8,
+                    ),
+                    field("metric_projection", "FLOAT4", 0),
+                    field("unit_light_and_strength", "FLOAT4", 16),
+                    field("direct_radiance_reserved", "FLOAT4", 32),
+                    field("ambient_irradiance_reserved", "FLOAT4", 48),
+                    field("extent_reserved", "UINT4", 64),
+                ],
+                vec![
+                    uav("material_adjusted_linear_original_alpha", 0),
+                    uav("bounded_owned_direct_target", 1),
+                    uav("bounded_owned_ambient_target", 2),
+                    uav("class_light_facing_view_facing_valid", 3),
+                ],
+                vec![
+                    "explicit_dielectric_conductor_skin_material_authority",
+                    "native_metric_depth_and_native_world_normal",
+                    "bounded_single_scatter_ggx_smith_schlick_energy_partition",
+                    "explicit_clear_coat_dielectric_conductor_only_zero_mask_original_brdf",
+                    "coverage_partition_two_interface_fresnel_transmission_separate_ggx_lobe",
+                    "approximate_diffuse_ambient_transmission_no_environment_specular",
+                    "explicit_thin_skin_diffuse_transmission_proxy_no_inferred_skin",
+                    "raw_safe_owned_direct_ambient_decomposition",
+                    "no_inferred_environment_or_unclassified_relighting",
+                    "original_alpha_raw_inactive_channels_and_unknown_source_fallback",
+                    "fixed_work_no_sampling_loop_8x8_at_most_262144_lab_pixels",
+                    "compute_b0_80_bytes",
+                    "off_or_zero_strength_original_no_optional_work",
+                    "no_game_character_material_or_physical_timing_claim",
+                ],
+                "compute_no_viewport",
+                "actual_native_forward_d32_geometry_only",
+                0,
+                0,
+            )
+        }
         Layout::WaterOwnedLab => {
             let program = "water_wetness_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -2341,6 +2428,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::FogOwnedLab
                     | Layout::WaterOwnedLab
                     | Layout::MaterialOwnedLab
+                    | Layout::MaterialClearCoatOwnedLab
                     | Layout::CloudShadowLab
                     | Layout::ColorGradeOwnedLab
                     | Layout::ColorLutOwnedLab

@@ -2,6 +2,8 @@
 //! Actual owned WARP G05 checked graph: D32/normal/motion/material MRT,
 //! exact typed SSR trace/resolve/composite and paired native history backings.
 //! No game, physical GPU timings, released shader compiler or owner ACK claim.
+#[path = "ssr_checked_graph/fresnel.rs"]
+mod fresnel_fixture;
 #[path = "ssr_checked_graph/intent.rs"]
 mod intent;
 #[path = "native_profile_support/mod.rs"]
@@ -649,6 +651,22 @@ fn bindings_with_extra<'a>(
     current: usize,
     extra: &[(ResourceId, Ticket)],
 ) -> Vec<NativeBinding<'a>> {
+    bindings_with_optical(plan, epoch, submission, base, ts, current, extra, None)
+}
+#[allow(
+    clippy::too_many_arguments,
+    reason = "same actual native binding fixture with optional explicit optical source"
+)]
+fn bindings_with_optical<'a>(
+    plan: &CheckedExecutionPlan,
+    epoch: GraphEpoch,
+    submission: u64,
+    base: &'a Input,
+    ts: [Ticket; 14],
+    current: usize,
+    extra: &[(ResourceId, Ticket)],
+    optical: Option<&'a Input>,
+) -> Vec<NativeBinding<'a>> {
     let previous = 1 - current;
     plan.resources()
         .iter()
@@ -727,6 +745,18 @@ fn bindings_with_extra<'a>(
                         ticket: ts[4 + previous],
                     },
                 ),
+                16 if p.resource.shape.domain == Domain::ReflectionOpticalF0 => {
+                    let f0 = optical.expect("explicit current optical input");
+                    (
+                        Some(107),
+                        Source::Input {
+                            texture: &f0.texture,
+                            srv: &f0.srv,
+                            producer_epoch: epoch,
+                            producer_submission: submission,
+                        },
+                    )
+                }
                 _ => (
                     None,
                     Source::Arena {
@@ -1461,6 +1491,7 @@ fn run_ssr_profile(profiled: bool, intent_only: bool) {
         drop(profile);
         drop(graph);
         spatial::run(&d, &c, &base, &recipes);
+        fresnel_fixture::run(&d, &c, &base, &recipes);
     }
 }
 

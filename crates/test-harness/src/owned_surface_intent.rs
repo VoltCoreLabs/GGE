@@ -69,6 +69,24 @@ pub fn materials(
     planner.plan(enabled, frame, inputs).map_err(Refusal::Owner)
 }
 
+/// Explicit v2 lacquer source still requires the same validated material
+/// toggle plus actual current owner proof; no preset-synthesized mask.
+pub fn material_clear_coat(
+    planner: &mut material::CoatPlanner,
+    preset: &Preset,
+    frame: material::Frame,
+    inputs: Option<material::CoatInputs>,
+) -> Result<material::CoatAction, Refusal<material::Error>> {
+    let enabled = match owned_intent::materials_requested(preset) {
+        Ok(enabled) => enabled,
+        Err(_) => {
+            planner.plan(false, frame, None).map_err(Refusal::Owner)?;
+            return Err(Refusal::NotV2);
+        }
+    };
+    planner.plan(enabled, frame, inputs).map_err(Refusal::Owner)
+}
+
 /// Only request the existing directional contact-shadow trace/resolve path.
 /// The actual owner supplies current geometry/light/mask proof and only its
 /// preceding successfully submitted frame. On Original or refusal the owner

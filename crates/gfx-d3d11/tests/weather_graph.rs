@@ -5,8 +5,9 @@
 use gge_core::{execution_plan::*, frame_graph::*};
 use gge_gfx_d3d11::{
     graph_executor::{
-        ComputeRecipe, GraphError, GraphExecutor, NativeBinding, PassRecipe, Source,
-        WEATHER_CONSTANT_BYTES, WeatherConstants, WeatherControlError, WeatherRecipe,
+        AtmosphereConstants, AtmosphereRecipe, ComputeRecipe, GraphError, GraphExecutor,
+        NativeBinding, PassRecipe, ProfileError, Source, WEATHER_CONSTANT_BYTES, WeatherConstants,
+        WeatherControlError, WeatherRecipe,
     },
     resources::{
         ArenaError, Configured, NativeView, OwnedResources, ResourceDesc, ResourceSet,
@@ -35,6 +36,8 @@ const OFF: PlanId = PlanId(0);
 const ON: PlanId = PlanId(1);
 const PASS: PassId = PassId(10);
 const HLSL: &[u8] = include_bytes!("../../../shaders/weather/weather_light_cs.hlsl");
+const ATMOSPHERE_HLSL: &[u8] =
+    include_bytes!("../../../shaders/weather/weather_atmosphere_cs.hlsl");
 fn shape(domain: Domain) -> Shape {
     Shape {
         width: W,
@@ -55,6 +58,9 @@ enum Mutation {
     ExternalOutput,
 }
 fn plan(id: PlanId, mutation: Mutation) -> CheckedExecutionPlan {
+    weather_plan(id, mutation, false)
+}
+fn weather_plan(id: PlanId, mutation: Mutation, atmosphere: bool) -> CheckedExecutionPlan {
     let mut resources = [
         Domain::SceneLinearRec709,
         Domain::WeatherDirect,
@@ -80,6 +86,14 @@ fn plan(id: PlanId, mutation: Mutation) -> CheckedExecutionPlan {
         },
     })
     .collect::<Vec<_>>();
+    if atmosphere {
+        resources[3].shape.domain = Domain::WeatherBoundarySky;
+        resources.push(Resource {
+            id: ResourceId(8),
+            shape: shape(Domain::WeatherSkyRay),
+            storage: Storage::Input { backing: 19 },
+        });
+    }
     if matches!(mutation, Mutation::ExternalOutput) {
         resources[6].storage = Storage::ExternalOutput { backing: 90 };
     }
@@ -90,10 +104,16 @@ fn plan(id: PlanId, mutation: Mutation) -> CheckedExecutionPlan {
             expected: r.shape,
         })
         .collect::<Vec<_>>();
+    if atmosphere {
+        reads.push(Port {
+            id: resources[8].id,
+            expected: resources[8].shape,
+        });
+    }
     if matches!(mutation, Mutation::SwapComponentRoles) {
         reads.swap(1, 2);
     }
-    let writes = resources[6..]
+    let writes = resources[6..8]
         .iter()
         .map(|r| Port {
             id: r.id,
@@ -176,15 +196,24 @@ fn device() -> (ID3D11Device, ID3D11DeviceContext) {
     (d, c.unwrap())
 }
 fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
+    shader_for(d, false).0
+}
+fn shader_for(d: &ID3D11Device, atmosphere: bool) -> (ID3D11ComputeShader, Vec<u8>) {
+    let source = if atmosphere { ATMOSPHERE_HLSL } else { HLSL };
+    let entry = if atmosphere {
+        s!("CSWeatherAtmosphere")
+    } else {
+        s!("CSWeatherLight")
+    };
     let (mut code, mut diagnostic) = (None, None);
     let result = unsafe {
         D3DCompile(
-            HLSL.as_ptr().cast(),
-            HLSL.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("gge-exact-weather-light.hlsl"),
             None,
             None::<&ID3DInclude>,
-            s!("CSWeatherLight"),
+            entry,
             s!("cs_5_0"),
             D3DCOMPILE_ENABLE_STRICTNESS
                 | D3DCOMPILE_OPTIMIZATION_LEVEL3
@@ -227,7 +256,7 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
     }
     assert_eq!(
         (desc.Version, desc.ConstantBuffers, desc.BoundResources),
-        (0x0005_0050, 1, 9)
+        (0x0005_0050, 1, if atmosphere { 10 } else { 9 })
     );
     let (mut x, mut y, mut z) = (0, 0, 0);
     assert_eq!(
@@ -235,16 +264,24 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
         64
     );
     assert_eq!([x, y, z], [8, 8, 1]);
-    let reads = [
+    let mut reads = vec![
         "LinearBase",
         "OwnedDirect",
         "OwnedAmbient",
-        "OwnedSky",
+        if atmosphere {
+            "OwnedBoundarySky"
+        } else {
+            "OwnedSky"
+        },
         "SurfaceMask",
         "DeviceDepth",
     ];
+    if atmosphere {
+        reads.push("OwnedSkyRay");
+    }
     let writes = ["WeatherColor", "Diagnostic"];
-    let mut seen = [false; 9];
+    let count = reads.len() + writes.len();
+    let mut seen = vec![false; count + 1];
     for i in 0..desc.BoundResources {
         let mut b = D3D11_SHADER_INPUT_BIND_DESC::default();
         unsafe {
@@ -257,7 +294,7 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
         let index = match b.Type {
             D3D_SIT_CBUFFER => {
                 assert_eq!((name, b.BindPoint), ("WeatherLight", 0));
-                8
+                count
             }
             D3D_SIT_TEXTURE => {
                 let j = b.BindPoint as usize;
@@ -271,7 +308,7 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
                 assert_eq!(name, writes[j]);
                 assert_eq!(b.Dimension, D3D_SRV_DIMENSION_TEXTURE2D);
                 assert_eq!(b.ReturnType, D3D_RETURN_TYPE_FLOAT);
-                j + 6
+                j + reads.len()
             }
             other => panic!("unexpected actual G11 shader binding {other:?}"),
         };
@@ -284,16 +321,24 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
     unsafe {
         cb.GetDesc(&mut bd).unwrap();
     }
-    assert_eq!((bd.Size, bd.Variables), (64, 4));
-    for (i, name) in [
+    assert_eq!(
+        (bd.Size, bd.Variables),
+        if atmosphere { (112, 7) } else { (64, 4) }
+    );
+    let mut fields = vec![
         s!("DirectCoefficient"),
         s!("AmbientCoefficient"),
         s!("SkyCoefficient"),
         s!("ExtentReserved"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    if atmosphere {
+        fields.extend([
+            s!("SunDirectionRayleighDensity"),
+            s!("SunIrradianceMieDensity"),
+            s!("AmbientRadianceReserved"),
+        ]);
+    }
+    for (i, name) in fields.into_iter().enumerate() {
         let v = unsafe { cb.GetVariableByName(name) }.unwrap();
         let mut d = D3D11_SHADER_VARIABLE_DESC::default();
         unsafe {
@@ -306,7 +351,7 @@ fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
         d.CreateComputeShader(bytes, None::<&ID3D11ClassLinkage>, Some(&mut s))
             .unwrap();
     }
-    s.unwrap()
+    (s.unwrap(), bytes.to_vec())
 }
 
 type Gains = [[f32; 3]; 3];
@@ -641,7 +686,9 @@ struct Sources {
 }
 impl Sources {
     fn new(d: &ID3D11Device) -> Self {
-        let values = chart();
+        Self::with_values(d, chart())
+    }
+    fn with_values(d: &ID3D11Device, values: [Pixel; COUNT]) -> Self {
         let inputs = [
             color(d, &values.map(|p| p.base), 0),
             color(d, &values.map(|p| p.direct), 0),

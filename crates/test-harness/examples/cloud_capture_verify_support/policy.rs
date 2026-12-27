@@ -1,6 +1,6 @@
 //! Strict consistency verifier for the exact existing owned P06.1 capture schema.
 //! Imported reports are not authenticated GPU execution or physical acceptance.
-use crate::cloud_scene;
+use crate::cloud_scene::{self, CaptureKind};
 use gge_shader_pack::{
     cloud::{
         MAX_DISTANCE,
@@ -36,6 +36,7 @@ pub(crate) struct Info {
     pub revision: u32,
     pub feature: u32,
     pub quality: Quality,
+    pub kind: CaptureKind,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Row {
@@ -51,6 +52,7 @@ pub(crate) struct Row {
 pub(crate) struct Queries {
     pub valid: [usize; 2],
     pub unavailable: [usize; 2],
+    pub no_dispatch: [usize; 2],
 }
 #[derive(Debug)]
 pub(crate) struct Report {
@@ -170,7 +172,34 @@ pub(crate) fn parse_info(meta: &[u8], bundle: &Bundle<'_>) -> R<Info> {
     if !t.ends_with('\n') {
         return Err(err("capture metadata terminal blank line absent"));
     }
-    let v = ordered_fields(t, &KEYS, ',')?;
+    let kind = match t.lines().next() {
+        Some("scope,owned_synthetic_cloud_not_game") => CaptureKind::Original,
+        Some(line) if line.strip_prefix("scope,") == Some(cloud_scene::LIGHT_CYCLE_ID) => {
+            CaptureKind::LightCycle
+        }
+        _ => return Err(err("unknown exact cloud capture schema")),
+    };
+    let mut keys = KEYS.to_vec();
+    let (sun_key, radiance_key, ambient_key) = match kind {
+        CaptureKind::Original => ("sun_direction", "sun_radiance_linear", "ambient_linear"),
+        CaptureKind::LightCycle => {
+            keys[28..31].copy_from_slice(&[
+                "initial_sun_direction",
+                "initial_sun_radiance_linear",
+                "initial_ambient_linear",
+            ]);
+            keys.push("timeline");
+            (
+                "initial_sun_direction",
+                "initial_sun_radiance_linear",
+                "initial_ambient_linear",
+            )
+        }
+    };
+    let v = ordered_fields(t, &keys, ',')?;
+    if kind == CaptureKind::LightCycle && v["timeline"] != cloud_scene::LIGHT_CYCLE_ID {
+        return Err(err("unknown exact authored light-cycle timeline"));
+    }
     let driver = v["driver"];
     let quality = match v["quality_steps"] {
         "16" => Quality::Low,
@@ -183,12 +212,26 @@ pub(crate) fn parse_info(meta: &[u8], bundle: &Bundle<'_>) -> R<Info> {
         "0xb100" => 0xb100,
         _ => return Err(err("unsupported declared adapter feature level")),
     };
-    let c = cloud_scene::frame(1, 1, 0, cloud_scene::CAPTURE_EXTENT, quality, None)
-        .params
-        .cloud;
+    let c = match kind {
+        CaptureKind::Original => {
+            cloud_scene::frame(1, 1, 0, cloud_scene::CAPTURE_EXTENT, quality, None)
+        }
+        CaptureKind::LightCycle => {
+            cloud_scene::light_cycle_frame(1, 1, 0, cloud_scene::CAPTURE_EXTENT, quality)?.frame
+        }
+    }
+    .params
+    .cloud;
     let v3 = |a: [f32; 3]| format!("{} {} {}", a[0], a[1], a[2]);
     for (key, want) in [
-        ("scope", "owned_synthetic_cloud_not_game".into()),
+        (
+            "scope",
+            match kind {
+                CaptureKind::Original => "owned_synthetic_cloud_not_game",
+                CaptureKind::LightCycle => cloud_scene::LIGHT_CYCLE_ID,
+            }
+            .into(),
+        ),
         ("software_adapter", (driver == "warp").to_string()),
         ("frame_count", FRAMES.to_string()),
         ("timebase_hz", cloud_scene::TIMEBASE.to_string()),
@@ -207,9 +250,9 @@ pub(crate) fn parse_info(meta: &[u8], bundle: &Bundle<'_>) -> R<Info> {
         ("extinction_per_m", c.extinction_per_meter.to_string()),
         ("variation", c.variation.to_string()),
         ("noise_cells_per_m", c.noise_scale.to_string()),
-        ("sun_direction", v3(c.sun_direction)),
-        ("sun_radiance_linear", v3(c.sun_radiance)),
-        ("ambient_linear", v3(c.ambient)),
+        (sun_key, v3(c.sun_direction)),
+        (radiance_key, v3(c.sun_radiance)),
+        (ambient_key, v3(c.ambient)),
         ("anisotropy", c.anisotropy.to_string()),
     ] {
         if v[key] != want {
@@ -228,6 +271,7 @@ pub(crate) fn parse_info(meta: &[u8], bundle: &Bundle<'_>) -> R<Info> {
         revision: number(v["revision"])?,
         feature,
         quality,
+        kind,
     })
 }
 pub(crate) fn expected_prefix(
@@ -235,19 +279,59 @@ pub(crate) fn expected_prefix(
     quality: Quality,
     prior: Option<Frame>,
 ) -> R<(Frame, Vec<String>, bool)> {
-    let f = cloud_scene::frame(
-        tick + 1,
-        1,
-        tick,
-        cloud_scene::CAPTURE_EXTENT,
-        quality,
-        None,
-    );
-    let Action::Active(plan) =
-        temporal::select(true, f, prior).map_err(|_| err("fixed capture admission"))?
-    else {
-        return Err(err("capture scene unexpectedly inactive"));
+    let expected = expected_frame(tick, quality, prior, CaptureKind::Original)?;
+    Ok((expected.frame, expected.fields, expected.history))
+}
+pub(crate) struct ExpectedFrame {
+    pub(crate) frame: Frame,
+    pub(crate) fields: Vec<String>,
+    pub(crate) extra: Vec<String>,
+    pub(crate) history: bool,
+    pub(crate) active: bool,
+    pub(crate) settings_rejected: bool,
+}
+pub(crate) fn expected_frame(
+    tick: u64,
+    quality: Quality,
+    prior: Option<Frame>,
+    kind: CaptureKind,
+) -> R<ExpectedFrame> {
+    let cycle = match kind {
+        CaptureKind::Original => None,
+        CaptureKind::LightCycle => Some(cloud_scene::light_cycle_frame(
+            tick + 1,
+            1,
+            tick,
+            cloud_scene::CAPTURE_EXTENT,
+            quality,
+        )?),
     };
+    let f = cycle.map_or_else(
+        || {
+            cloud_scene::frame(
+                tick + 1,
+                1,
+                tick,
+                cloud_scene::CAPTURE_EXTENT,
+                quality,
+                None,
+            )
+        },
+        |cycle| cycle.frame,
+    );
+    let (history_name, history, active, settings_rejected) =
+        match temporal::select(true, f, prior).map_err(|_| err("fixed capture admission"))? {
+            Action::Active(plan) => (
+                format!("{:?}", plan.history),
+                plan.previous.is_some(),
+                true,
+                plan.history == temporal::History::Settings,
+            ),
+            Action::Original if kind == CaptureKind::LightCycle => {
+                ("Original".into(), false, false, false)
+            }
+            Action::Original => return Err(err("capture scene unexpectedly inactive")),
+        };
     let c = f.camera;
     let w = f.params.cloud.wind;
     let b = f.params.weather;
@@ -274,19 +358,51 @@ pub(crate) fn expected_prefix(
             .chain(c.tan_half_fov)
             .map(|v| v.to_string()),
     );
-    p.extend([
-        quality.steps().to_string(),
-        f.cut.to_string(),
-        format!("{:?}", plan.history),
-    ]);
-    Ok((f, p, plan.previous.is_some()))
+    p.extend([quality.steps().to_string(), f.cut.to_string(), history_name]);
+    let mut extra = Vec::new();
+    if let Some(cycle) = cycle {
+        extra.push(cycle.solar_ns.to_string());
+        extra.extend(
+            cycle
+                .frame
+                .params
+                .cloud
+                .sun_direction
+                .into_iter()
+                .chain(cycle.frame.params.cloud.sun_radiance)
+                .chain(cycle.frame.params.cloud.ambient)
+                .chain(cycle.sky)
+                .map(|v| v.to_string()),
+        );
+    }
+    Ok(ExpectedFrame {
+        frame: f,
+        fields: p,
+        extra,
+        history,
+        active,
+        settings_rejected,
+    })
 }
-pub(crate) fn parse_frames(bytes: &[u8], quality: Quality) -> R<Vec<Row>> {
+struct ParsedFrames {
+    rows: Vec<Row>,
+    active: Vec<bool>,
+    settings_rejected: u64,
+}
+fn parse_frames(bytes: &[u8], quality: Quality, kind: CaptureKind) -> R<ParsedFrames> {
     let mut lines = text(bytes)?.lines();
-    if lines.next() != Some(FRAME_HEADER) {
+    let header = match kind {
+        CaptureKind::Original => FRAME_HEADER.to_owned(),
+        CaptureKind::LightCycle => format!(
+            "{FRAME_HEADER},solar_ns,sun_x,sun_y,sun_z,sun_radiance_r,sun_radiance_g,sun_radiance_b,ambient_r,ambient_g,ambient_b,sky_r,sky_g,sky_b"
+        ),
+    };
+    if lines.next() != Some(header.as_str()) {
         return Err(err("invalid exact frame header"));
     }
     let mut rows = Vec::with_capacity(FRAMES);
+    let mut active = Vec::with_capacity(FRAMES);
+    let mut settings_rejected = 0;
     let mut prior = None;
     for tick in 0..FRAMES as u64 {
         let c = lines
@@ -294,9 +410,12 @@ pub(crate) fn parse_frames(bytes: &[u8], quality: Quality) -> R<Vec<Row>> {
             .ok_or_else(|| err("missing fixed frame row"))?
             .split(',')
             .collect::<Vec<_>>();
-        let (f, expected, history) = expected_prefix(tick, quality, prior)?;
-        let n = expected.len();
-        if c.len() != n + 7 || c[..n].iter().zip(&expected).any(|(a, b)| *a != b) {
+        let expected = expected_frame(tick, quality, prior, kind)?;
+        let n = expected.fields.len();
+        if c.len() != n + 7 + expected.extra.len()
+            || c[..n].iter().zip(&expected.fields).any(|(a, b)| *a != b)
+            || c[n + 7..].iter().zip(&expected.extra).any(|(a, b)| *a != b)
+        {
             return Err(format!(
                 "exact frame scene/clock/quality/history mismatch at tick {tick}"
             ));
@@ -309,8 +428,9 @@ pub(crate) fn parse_frames(bytes: &[u8], quality: Quality) -> R<Vec<Row>> {
             || changed > PIXELS as u64
             || reused > PIXELS as u64 - opaque
             || shifted > reused
-            || !history && (reused != 0 || shifted != 0)
-            || c[n + 4] != "2"
+            || !expected.history && (reused != 0 || shifted != 0)
+            || !expected.active && changed != 0
+            || c[n + 4] != if expected.active { "2" } else { "0" }
             || !ascii_hash(c[n + 5])
             || !ascii_hash(c[n + 6])
         {
@@ -319,7 +439,7 @@ pub(crate) fn parse_frames(bytes: &[u8], quality: Quality) -> R<Vec<Row>> {
             ));
         }
         rows.push(Row {
-            frame: f,
+            frame: expected.frame,
             reused,
             shifted,
             changed,
@@ -327,12 +447,18 @@ pub(crate) fn parse_frames(bytes: &[u8], quality: Quality) -> R<Vec<Row>> {
             raw_hash: c[n + 5].into(),
             png_hash: c[n + 6].into(),
         });
-        prior = Some(f);
+        prior = expected.active.then_some(expected.frame);
+        active.push(expected.active);
+        settings_rejected += u64::from(expected.settings_rejected);
     }
     if lines.next().is_some() {
         return Err(err("unexpected extra frame row"));
     }
-    Ok(rows)
+    Ok(ParsedFrames {
+        rows,
+        active,
+        settings_rejected,
+    })
 }
 fn negative_hresult(hex: &str) -> R<i32> {
     let digits = hex
@@ -408,6 +534,12 @@ impl<'a> QueryState<'a> {
     }
 }
 pub(crate) fn parse_queries(bytes: &[u8], driver: &str) -> R<Queries> {
+    parse_queries_for(bytes, driver, None)
+}
+fn parse_queries_for(bytes: &[u8], driver: &str, active: Option<&[bool]>) -> R<Queries> {
+    if active.is_some_and(|rows| rows.len() != FRAMES) {
+        return Err(err("wrong exact active-frame inventory"));
+    }
     if !matches!(driver, "warp" | "hardware") {
         return Err(err("query driver"));
     }
@@ -418,7 +550,8 @@ pub(crate) fn parse_queries(bytes: &[u8], driver: &str) -> R<Queries> {
     let mut report = Queries::default();
     for (pass, label) in ["cloud_march", "cloud_temporal_resolve"].iter().enumerate() {
         let mut state = QueryState::Live;
-        let (mut recorded, mut abandoned, mut timed_out) = (0usize, 0usize, 0usize);
+        let (mut recorded, mut abandoned, mut timed_out, mut active_ordinal) =
+            (0usize, 0usize, 0usize, 0usize);
         for frame in 1..=FRAMES {
             let row = lines
                 .next()
@@ -429,6 +562,15 @@ pub(crate) fn parse_queries(bytes: &[u8], driver: &str) -> R<Queries> {
             {
                 return Err(err("exact query inventory/order/driver"));
             }
+            let dispatches = active.is_none_or(|rows| rows[frame - 1]);
+            if !dispatches {
+                if row[3] != "no_dispatch" || row[4..].iter().any(|v| !v.is_empty()) {
+                    return Err(err("original frame contains query or dispatch metadata"));
+                }
+                report.no_dispatch[pass] += 1;
+                continue;
+            }
+            active_ordinal += 1;
             // The producer uses exactly eight slots and polls one oldest
             // pending interval. An ordered raw row cannot prove retirement
             // timing, but these are necessary admission/pending-count bounds.
@@ -466,7 +608,7 @@ pub(crate) fn parse_queries(bytes: &[u8], driver: &str) -> R<Queries> {
             ) {
                 recorded += 1;
             }
-            state.admit(frame, row[3], row[8])?;
+            state.admit(active_ordinal, row[3], row[8])?;
             if row[3] == "valid" {
                 let [a, b, hz] = [row[4], row[5], row[6]].map(number::<u64>);
                 let (a, b, hz) = (a?, b?, hz?);
@@ -525,8 +667,18 @@ pub(crate) fn parse_reports(
     bundle: &Bundle<'_>,
 ) -> R<Report> {
     let info = parse_info(meta, bundle)?;
-    let rows = parse_frames(frames, info.quality)?;
-    let q = parse_queries(queries, &info.driver)?;
+    let parsed = parse_frames(frames, info.quality, info.kind)?;
+    let q = parse_queries_for(queries, &info.driver, Some(&parsed.active))?;
+    let original_frames = parsed.active.iter().filter(|v| !**v).count();
+    let settings_rejected = parsed.settings_rejected;
+    let rows = parsed.rows;
+    if info.kind == CaptureKind::LightCycle
+        && (original_frames == 0 || original_frames >= FRAMES || settings_rejected == 0)
+    {
+        return Err(err(
+            "missing light-cycle original/active or settings-rejection evidence",
+        ));
+    }
     let total_reused = rows.iter().map(|r| r.reused).sum::<u64>();
     let total_changed = rows.iter().map(|r| r.changed).sum::<u64>();
     let total_opaque = rows.iter().map(|r| r.opaque).sum::<u64>();
@@ -537,10 +689,14 @@ pub(crate) fn parse_reports(
     {
         return Err(err("missing moving/occlusion/history evidence counters"));
     }
+    let receipt_header = match info.kind {
+        CaptureKind::Original => "owned cloud capture complete\n",
+        CaptureKind::LightCycle => "owned cloud light-cycle capture-v2 complete\n",
+    };
     let c = text(complete)?
-        .strip_prefix("owned cloud capture complete\n")
+        .strip_prefix(receipt_header)
         .ok_or_else(|| err("missing completion header"))?;
-    let keys = [
+    let mut keys = vec![
         "frames",
         "timebase",
         "sequence_duration_seconds",
@@ -552,7 +708,28 @@ pub(crate) fn parse_reports(
         "capture_csv_sha256",
         "physical_quality_and_game_acceptance",
     ];
+    if info.kind == CaptureKind::LightCycle {
+        keys.splice(
+            6..6,
+            [
+                "original_frames",
+                "active_frames",
+                "settings_rejected_frames",
+            ],
+        );
+    }
     let values = ordered_fields(c, &keys, '=')?;
+    if info.kind == CaptureKind::LightCycle {
+        for (k, value) in [
+            ("original_frames", original_frames.to_string()),
+            ("active_frames", (FRAMES - original_frames).to_string()),
+            ("settings_rejected_frames", settings_rejected.to_string()),
+        ] {
+            if values[k] != value {
+                return Err(format!("light-cycle completion receipt mismatch: {k}"));
+            }
+        }
+    }
     for (k, v) in [
         ("frames", FRAMES.to_string()),
         ("timebase", "30/1 Hz".into()),
@@ -591,6 +768,15 @@ fn display(v: f32) -> u8 {
 /// owned scene independently qualifies original alpha/opaque/changed counts.
 /// No attempt to reconstruct omitted native per-pixel history diagnostics.
 pub(crate) fn verify_pixels(row: &Row, raw: &[u8], png_bytes: &[u8], decoded: &[u8]) -> R<()> {
+    verify_pixels_for(CaptureKind::Original, row, raw, png_bytes, decoded)
+}
+pub(crate) fn verify_pixels_for(
+    kind: CaptureKind,
+    row: &Row,
+    raw: &[u8],
+    png_bytes: &[u8],
+    decoded: &[u8],
+) -> R<()> {
     if raw.len() != RAW_BYTES
         || png_bytes.is_empty()
         || png_bytes.len() > PNG_LIMIT
@@ -600,8 +786,35 @@ pub(crate) fn verify_pixels(row: &Row, raw: &[u8], png_bytes: &[u8], decoded: &[
     {
         return Err(err("actual frame length/SHA256 mismatch"));
     }
-    let scene =
-        cloud_scene::scene(row.frame).map_err(|_| err("owned original scene reconstruction"))?;
+    let scene = match kind {
+        CaptureKind::Original => {
+            cloud_scene::scene(row.frame).map_err(|_| err("owned original scene reconstruction"))?
+        }
+        CaptureKind::LightCycle => {
+            let frame = row.frame;
+            let tick = frame
+                .sequence
+                .checked_sub(1)
+                .ok_or_else(|| err("bad light-cycle sequence"))?;
+            let cycle = cloud_scene::light_cycle_frame(
+                frame.sequence,
+                frame.generation,
+                tick,
+                frame.extent,
+                frame.quality,
+            )?;
+            if cycle.frame != frame {
+                return Err(err("retagged light-cycle source frame"));
+            }
+            cycle.scene()?
+        }
+    };
+    let original = kind == CaptureKind::LightCycle
+        && matches!(
+            temporal::select(true, row.frame, None)
+                .map_err(|_| err("light-cycle pixel admission"))?,
+            Action::Original
+        );
     let mut changed = 0u64;
     let mut opaque = 0u64;
     for (i, b) in raw.as_chunks::<16>().0.iter().enumerate() {
@@ -613,6 +826,9 @@ pub(crate) fn verify_pixels(row: &Row, raw: &[u8], png_bytes: &[u8], decoded: &[
             || p[3].to_bits() != scene.source[i][3].to_bits()
         {
             return Err(err("invalid actual raw pixels/alpha"));
+        }
+        if original && p.map(f32::to_bits) != scene.source[i].map(f32::to_bits) {
+            return Err(err("light-cycle original raw pixels changed"));
         }
         if decoded[i * 4..i * 4 + 4]
             != [

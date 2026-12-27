@@ -68,6 +68,7 @@ pub enum Role {
     OldDirect,
     OldAmbient,
     Skin,
+    ClearCoat,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Proven {
@@ -248,6 +249,108 @@ impl Planner {
         Ok(())
     }
 }
+/// Separate current source proof for lacquer. The original eight material
+/// sources are still required and the coating cannot alias any of them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CoatInputs {
+    pub base: Inputs,
+    pub coat: Proven,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoatWork {
+    base: Work,
+    coat: Proven,
+}
+impl CoatWork {
+    pub const fn frame(self) -> Frame {
+        self.base.frame()
+    }
+    pub const fn strength(self) -> f32 {
+        self.base.strength()
+    }
+    pub fn constants(self) -> [u8; CONSTANT_BYTES] {
+        self.base.constants()
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "bounded owned planning state without allocation"
+)]
+pub enum CoatAction {
+    Original,
+    Apply(CoatWork),
+}
+/// A different owner timeline and pending receipt type, sharing the existing
+/// monotonic attempt rules without allowing an original Work to be retagged.
+#[derive(Default)]
+pub struct CoatPlanner {
+    base: Planner,
+    pending: Option<CoatWork>,
+    committed: Option<CoatWork>,
+}
+impl CoatPlanner {
+    pub const fn committed(&self) -> Option<CoatWork> {
+        self.committed
+    }
+    pub fn plan(
+        &mut self,
+        enabled: bool,
+        f: Frame,
+        inputs: Option<CoatInputs>,
+    ) -> Result<CoatAction, Error> {
+        let action = self.base.plan(enabled, f, inputs.map(|i| i.base));
+        if action == Err(Error::Stale) {
+            return Err(Error::Stale);
+        }
+        self.pending = None;
+        self.committed = None;
+        let Action::Apply(base) = action? else {
+            return Ok(CoatAction::Original);
+        };
+        let i = inputs.expect("base active requires current input proof");
+        let p = i.coat;
+        let g = f.geometry;
+        let error = if p.stamp != g.stamp || p.role != Role::ClearCoat {
+            Some(Error::StaleEvidence)
+        } else if !view_ok(p.view, Format::Float4, g.extent) {
+            Some(Error::InvalidViews)
+        } else if [
+            i.base.original,
+            i.base.depth,
+            i.base.normal,
+            i.base.material,
+            i.base.albedo,
+            i.base.old_direct,
+            i.base.old_ambient,
+            i.base.skin,
+        ]
+        .iter()
+        .any(|a| a.view.resource == p.view.resource)
+        {
+            Some(Error::Aliased)
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            self.base.pending = None;
+            return Err(error);
+        }
+        let work = CoatWork { base, coat: p };
+        self.pending = Some(work);
+        Ok(CoatAction::Apply(work))
+    }
+    pub fn commit(&mut self, work: CoatWork) -> Result<(), Error> {
+        if self.pending != Some(work) {
+            return Err(Error::Uncommitted);
+        }
+        self.base.commit(work.base)?;
+        self.pending = None;
+        self.committed = Some(work);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pixel {
     pub base: [f32; 4],
@@ -338,6 +441,35 @@ fn class(m: [f32; 4], skin: [f32; 4]) -> Option<u32> {
 /// Independent f64 single-scatter Cook–Torrance GGX/Smith/Schlick response
 /// with explicit dielectric/metal partition and bounded thin-skin proxy.
 pub fn evaluate(w: Work, px: [u32; 2], p: Pixel) -> Result<Sample, Error> {
+    evaluate_inner(w, px, p, None)
+}
+/// Independent f64 owned clear-coat layer. An all-raw-zero inactive coat
+/// exactly uses the original evaluator; other invalid masks fail closed.
+pub fn evaluate_coat(w: CoatWork, px: [u32; 2], p: Pixel, coat: [f32; 4]) -> Result<Sample, Error> {
+    evaluate_inner(w.base, px, p, Some(coat))
+}
+fn coat_parameters(coat: [f32; 4], class: u32) -> Option<(f64, f64)> {
+    let bits = coat.map(f32::to_bits);
+    let zero = |b: u32| b & 0x7fff_ffff == 0;
+    if bits.into_iter().all(zero) {
+        return Some((0., 0.));
+    }
+    if class == 3
+        || !(f32::MIN_POSITIVE.to_bits()..=1f32.to_bits()).contains(&bits[0])
+        || !(0.2..=1.).contains(&coat[1])
+        || !zero(bits[2])
+        || bits[3] != 1f32.to_bits()
+    {
+        return None;
+    }
+    Some((f64::from(coat[0]), f64::from(coat[1])))
+}
+fn evaluate_inner(
+    w: Work,
+    px: [u32; 2],
+    p: Pixel,
+    coat: Option<[f32; 4]>,
+) -> Result<Sample, Error> {
     let f = w.frame;
     let g = f.geometry;
     let e = g.extent;
@@ -357,6 +489,14 @@ pub fn evaluate(w: Work, px: [u32; 2], p: Pixel) -> Result<Sample, Error> {
     let mut out = unchanged(original);
     let Some(class) = class(p.material, p.skin) else {
         return Ok(out);
+    };
+    let (coat_weight, coat_roughness) = if let Some(coat) = coat {
+        let Some(params) = coat_parameters(coat, class) else {
+            return Ok(out);
+        };
+        params
+    } else {
+        (0., 0.)
     };
     if !depth(p.depth)
         || !normal(p.normal)
@@ -384,7 +524,7 @@ pub fn evaluate(w: Work, px: [u32; 2], p: Pixel) -> Result<Sample, Error> {
     let a2 = alpha * alpha;
     let pi = std::f64::consts::PI;
     let half = norm3(std::array::from_fn(|k| v[k] + l[k]));
-    let (d, g_term, vh) = if nl > 0.
+    let (d, g_term, vh, nh) = if nl > 0.
         && let Some(h) = half
     {
         let nh = dot64(n, h).clamp(0., 1.);
@@ -392,11 +532,21 @@ pub fn evaluate(w: Work, px: [u32; 2], p: Pixel) -> Result<Sample, Error> {
         let denom = nh * nh * (a2 - 1.) + 1.;
         let d = a2 / (pi * denom * denom);
         let smith = |x: f64| 2. * x / (x + (a2 + (1. - a2) * x * x).sqrt());
-        (d, smith(nv) * smith(nl), vh)
+        (d, smith(nv) * smith(nl), vh, nh)
     } else {
-        (0., 0., 1.)
+        (0., 0., 1., 0.)
     };
     let skin = if class == 3 { f64::from(p.skin[3]) } else { 0. };
+    let transmission = |cos: f64| 1. - (0.04 + 0.96 * (1. - cos).powi(5));
+    let t_view = transmission(nv);
+    let coat_direct = if coat_weight > 0. && nl > 0. && half.is_some() {
+        let a2 = coat_roughness.powi(4);
+        let smith = |x: f64| 2. * x / (x + (a2 + (1. - a2) * x * x).sqrt());
+        let d = a2 / (pi * (1. + (a2 - 1.) * nh * nh).powi(2));
+        d * smith(nv) * smith(nl) * (1. - transmission(vh)) / (4. * nv)
+    } else {
+        0.
+    };
     for (k, &base) in original.iter().enumerate().take(3) {
         let albedo = f64::from(p.albedo[k]);
         let f0 = 0.04 + (albedo - 0.04) * metallic;
@@ -416,12 +566,31 @@ pub fn evaluate(w: Work, px: [u32; 2], p: Pixel) -> Result<Sample, Error> {
         } else {
             0.
         };
-        let direct =
-            ((diffuse + spec) * f64::from(f.light.direct[k])).clamp(0., f64::from(MAX_COLOR));
-        let ambient = ((1. - metallic) * (1. - f0) * albedo / pi
-            * ((1. - skin) + 0.5 * skin * tint)
-            * f64::from(f.light.ambient[k]))
-        .clamp(0., f64::from(MAX_COLOR));
+        let direct = if coat_weight > 0. {
+            let weighted_lobe = if nl > 0. && half.is_some() {
+                (diffuse + spec) * (1. - coat_weight + coat_weight * t_view * transmission(nl))
+                    + coat_weight * coat_direct
+            } else {
+                0.
+            };
+            (weighted_lobe * f64::from(f.light.direct[k])).clamp(0., f64::from(MAX_COLOR))
+        } else {
+            ((diffuse + spec) * f64::from(f.light.direct[k])).clamp(0., f64::from(MAX_COLOR))
+        };
+        let ambient = if coat_weight > 0. {
+            // Integral 2*mu*(1-mu)^5 over [0,1] = 1/21. No extra
+            // radiance for metal or fabricated environment reflection.
+            let t_average = 1. - (0.04 + 0.96 / 21.);
+            ((1. - metallic) * (1. - f0) * albedo / pi
+                * f64::from(f.light.ambient[k])
+                * (1. - coat_weight + coat_weight * t_view * t_average))
+                .clamp(0., f64::from(MAX_COLOR))
+        } else {
+            ((1. - metallic) * (1. - f0) * albedo / pi
+                * ((1. - skin) + 0.5 * skin * tint)
+                * f64::from(f.light.ambient[k]))
+            .clamp(0., f64::from(MAX_COLOR))
+        };
         out.direct[k] = direct;
         out.ambient[k] = ambient;
         let delta = f64::from(w.strength)

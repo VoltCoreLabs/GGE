@@ -144,3 +144,44 @@ unavailable rows; fatal correlation loss produces no report. Portable
 projection tests verify typed invalid/missing mapping without invented native
 measurements. Actual Windows CI execution, hardware validation and real game
 input/owner integration remain separate evidence.
+
+
+## Optional explicit video-memory budget snapshot
+
+```powershell
+cargo run --release --locked -p gge-test-harness --example owned_diagnostics -- --hardware --video-memory
+cargo run --release --locked -p gge-test-harness --example owned_diagnostics -- --warp --video-memory
+```
+
+This mutually exclusive mode (not combined with `--common-bracket`) runs
+the same actual existing finite owned G01/disabled submission scenario
+and the existing bounded profiler collection, then samples the actual
+live owner device once while its pipeline is still alive. No additional
+render frame, query in a measured callback, memory polling, readback,
+wait or allocation estimate is introduced. If the owner itself cannot
+run its original scenario, the invocation fails normally; it does not
+fabricate a memory observation.
+
+Only this explicit option emits the separate closed
+`owned_video_memory_v1` JSON receipt (not the existing importable
+timeline report). Its scope is `owned_d3d11_process_node0` and boundary
+`after_owned_submissions_and_bounded_profile_collection`. Actual hardware observations
+contain separate LOCAL / NON_LOCAL segment statuses; a reported segment
+has exact decimal-string u64 `budget_bytes`, `current_usage_bytes`,
+`available_for_reservation_bytes` and `current_reservation_bytes`. A
+zero-budget or native query failure has an explicit nonnumeric segment
+status. Actual software/WARP, a backend mismatch, unavailable adapter
+interface or device removal has a closed unavailable observation and
+no segment byte counts. Native HRESULT fields are failure reasons, not
+memory counts. No reservation is changed.
+
+The numbers are one point-in-time actual Windows current-process
+budget/usage/reservation observation, not GGE-only VRAM, physical
+residency, a peak, an adapter-wide total, FPS or GTA evidence. LOCAL and
+NON_LOCAL remain independent (including UMA); never sum them or infer
+dedicated VRAM from the names. The ordinary `--warp`, `--hardware`,
+`--common-bracket` timeline JSON and IPC wire contracts are unchanged.
+The existing native WARP fixture exercises the same actual owner path and
+requires a software-unavailable receipt without memory byte fields.
+Actual hardware values require a separate real hardware invocation;
+WARP and cross-compilation do not provide that evidence.

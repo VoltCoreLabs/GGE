@@ -2,6 +2,8 @@
 //! Actual owned WARP G10 checked graph: private stamped CB, explicit native
 //! D32 and authored material/source components, independent f64 light oracle.
 //! No game, physical GPU timings, released shader compiler or owner ACK claim.
+#[path = "../examples/owned_material_lighting/native.rs"]
+mod material_example;
 #[path = "native_profile_support/mod.rs"]
 mod native_profile_support;
 use gge_core::{execution_plan::*, frame_graph::*};
@@ -72,6 +74,11 @@ const DIAG: Shape = Shape {
     ..HDR
 };
 const SOURCE: &str = include_str!("../../../shaders/material/material_lighting_cs.hlsl");
+const COAT_SOURCE: &str = include_str!("../../../shaders/material/material_clear_coat_cs.hlsl");
+const COAT: Shape = Shape {
+    domain: Domain::MaterialClearCoat,
+    ..HDR
+};
 const NEAR: f32 = 0.1;
 const FAR: f32 = 40.;
 const TAN: [f32; 2] = [0.9, 0.7];
@@ -103,8 +110,12 @@ const DECL: [Resource; 12] = [
     resource(11, DIAG, Storage::Retained),
 ];
 fn plan(which: PlanId) -> CheckedExecutionPlan {
+    material_plan(which, false)
+}
+fn material_plan(which: PlanId, coated: bool) -> CheckedExecutionPlan {
     let v = Variant::new(which.0).unwrap();
-    let reads = [
+    let mut decl = DECL.to_vec();
+    let mut reads = vec![
         port(0, HDR),
         port(1, DEPTH),
         port(2, NORMAL),
@@ -114,6 +125,10 @@ fn plan(which: PlanId) -> CheckedExecutionPlan {
         port(6, OLD_AMBIENT),
         port(7, SKIN),
     ];
+    if coated {
+        decl.push(resource(12, COAT, Storage::Input { backing: 112 }));
+        reads.push(port(12, COAT));
+    }
     let writes = [
         port(8, HDR),
         port(9, DIRECT_TARGET),
@@ -138,12 +153,12 @@ fn plan(which: PlanId) -> CheckedExecutionPlan {
     } else {
         (Mode::Execute, &[ResourceId(8)])
     };
-    let compiled = compile(&DECL, &passes, export, v).unwrap();
+    let compiled = compile(&decl, &passes, export, v).unwrap();
     CheckedExecutionPlan::new(
         which,
         mode,
         PlanSpec {
-            resources: &DECL,
+            resources: &decl,
             passes: &passes,
             exports: export,
             history: &[],
@@ -244,7 +259,16 @@ fn compute(
 ) -> ID3D11ComputeShader {
     assert!(!source.contains("#include"));
     let bytes = compile_native(source, entry, s!("cs_5_0"));
-    let (r, desc) = reflection(&bytes);
+    compute_bytes(device, &bytes, reads, writes, cb_size)
+}
+fn compute_bytes(
+    device: &ID3D11Device,
+    bytes: &[u8],
+    reads: &[&str],
+    writes: &[&str],
+    cb_size: Option<u32>,
+) -> ID3D11ComputeShader {
+    let (r, desc) = reflection(bytes);
     assert_eq!(
         (desc.Version, desc.ConstantBuffers, desc.BoundResources),
         (
@@ -308,7 +332,7 @@ fn compute(
     let mut cs = None;
     unsafe {
         device
-            .CreateComputeShader(&bytes, None::<&ID3D11ClassLinkage>, Some(&mut cs))
+            .CreateComputeShader(bytes, None::<&ID3D11ClassLinkage>, Some(&mut cs))
             .unwrap();
     }
     cs.unwrap()
@@ -471,6 +495,16 @@ fn bindings<'a>(
     inputs: [&'a Input; 8],
     ts: [Ticket; 4],
 ) -> Vec<NativeBinding<'a>> {
+    bindings_with_coat(plan, epoch, submission, inputs, ts, None)
+}
+fn bindings_with_coat<'a>(
+    plan: &CheckedExecutionPlan,
+    epoch: GraphEpoch,
+    submission: u64,
+    inputs: [&'a Input; 8],
+    ts: [Ticket; 4],
+    coat: Option<&'a Input>,
+) -> Vec<NativeBinding<'a>> {
     plan.resources()
         .iter()
         .map(|p| {
@@ -490,6 +524,18 @@ fn bindings<'a>(
                         ticket: ts[(x - 8) as usize],
                     },
                 ),
+                12 => {
+                    let coat = coat.expect("active coat native input");
+                    (
+                        Some(112),
+                        Source::Input {
+                            texture: &coat.texture,
+                            srv: &coat.srv,
+                            producer_epoch: epoch,
+                            producer_submission: submission,
+                        },
+                    )
+                }
                 _ => panic!(),
             };
             NativeBinding {
@@ -625,14 +671,11 @@ fn material_preset(enabled: bool) -> gge_presets::Preset {
     json["effects"]["materials"]["enabled"] = serde_json::json!(enabled);
     gge_presets::Preset::from_json(&serde_json::to_vec(&json).unwrap()).unwrap()
 }
-fn mapped_material(
-    planner: &mut gge_shader_pack::material::Planner,
-    preset: &gge_presets::Preset,
+fn material_frame(
     epoch: GraphEpoch,
     submission: u64,
     reverse: bool,
-    inputs: Option<[&Input; 8]>,
-) -> gge_shader_pack::material::Action {
+) -> gge_shader_pack::material::Frame {
     use gge_shader_pack::{ao, material};
     let n = NonZeroU64::new(submission).unwrap();
     let stamp = ao::Stamp {
@@ -659,47 +702,58 @@ fn mapped_material(
             quality: ao::Quality::Low,
         },
     };
-    let proofs = inputs.map(|inputs| {
-        let proven = |i: usize, role, format| material::Proven {
-            stamp,
-            role,
-            view: ao::View {
-                resource: NonZeroU64::new(id(&inputs[i].texture) as u64).unwrap(),
-                format,
-                extent: [W, H],
-                samples: 1,
-                mip: 0,
-                slice: 0,
-            },
-        };
-        use ao::Format::{DepthR32Float as D, Float4 as F};
-        use material::Role as R;
-        material::Inputs {
-            original: proven(0, R::Original, F),
-            depth: proven(1, R::Depth, D),
-            normal: proven(2, R::Normal, F),
-            material: proven(3, R::Material, F),
-            albedo: proven(4, R::Albedo, F),
-            old_direct: proven(5, R::OldDirect, F),
-            old_ambient: proven(6, R::OldAmbient, F),
-            skin: proven(7, R::Skin, F),
-        }
-    });
-    gge_test_harness::owned_surface_intent::materials(
-        planner,
-        preset,
-        material::Frame {
-            geometry,
-            strength: STRENGTH,
-            light: material::Light {
-                to_light: [0., 0., if reverse { 1. } else { -1. }],
-                direct: DIRECT_LIGHT,
-                ambient: AMBIENT_LIGHT,
-            },
+    material::Frame {
+        geometry,
+        strength: STRENGTH,
+        light: material::Light {
+            to_light: [0., 0., if reverse { 1. } else { -1. }],
+            direct: DIRECT_LIGHT,
+            ambient: AMBIENT_LIGHT,
         },
-        proofs,
-    )
-    .unwrap()
+    }
+}
+fn material_proofs(
+    frame: gge_shader_pack::material::Frame,
+    inputs: [&Input; 8],
+) -> gge_shader_pack::material::Inputs {
+    use gge_shader_pack::{ao, material};
+    let stamp = frame.geometry.stamp;
+    let proven = |i: usize, role, format| material::Proven {
+        stamp,
+        role,
+        view: ao::View {
+            resource: NonZeroU64::new(id(&inputs[i].texture) as u64).unwrap(),
+            format,
+            extent: [W, H],
+            samples: 1,
+            mip: 0,
+            slice: 0,
+        },
+    };
+    use ao::Format::{DepthR32Float as D, Float4 as F};
+    use material::Role as R;
+    material::Inputs {
+        original: proven(0, R::Original, F),
+        depth: proven(1, R::Depth, D),
+        normal: proven(2, R::Normal, F),
+        material: proven(3, R::Material, F),
+        albedo: proven(4, R::Albedo, F),
+        old_direct: proven(5, R::OldDirect, F),
+        old_ambient: proven(6, R::OldAmbient, F),
+        skin: proven(7, R::Skin, F),
+    }
+}
+fn mapped_material(
+    planner: &mut gge_shader_pack::material::Planner,
+    preset: &gge_presets::Preset,
+    epoch: GraphEpoch,
+    submission: u64,
+    reverse: bool,
+    inputs: Option<[&Input; 8]>,
+) -> gge_shader_pack::material::Action {
+    let frame = material_frame(epoch, submission, reverse);
+    let proofs = inputs.map(|inputs| material_proofs(frame, inputs));
+    gge_test_harness::owned_surface_intent::materials(planner, preset, frame, proofs).unwrap()
 }
 fn close(actual: [f32; 4], expected: [f64; 4], tol: f64) {
     for (k, (a, b)) in actual.into_iter().zip(expected).enumerate() {
@@ -832,13 +886,14 @@ fn check_observations(actual: &[Image; 4], chart: &Chart, reverse: bool) {
 }
 #[test]
 fn actual_owned_material_graph_stamped_controls_native_inputs_and_original_off() {
-    run_material_profile(false);
+    let old = run_material_profile(false);
+    run_clear_coat(&old);
 }
 #[test]
 fn actual_profiled_material_graph_current_native_pixels_and_markers() {
-    run_material_profile(true);
+    let _ = run_material_profile(true);
 }
-fn run_material_profile(profiled: bool) {
+fn run_material_profile(profiled: bool) -> [Image; 4] {
     let (d, c) = device();
     let (foreign_d, foreign_context) = device();
     let chart = chart();
@@ -1229,4 +1284,354 @@ fn run_material_profile(profiled: bool) {
         assert_eq!(p.pending(), 0);
         p.finish();
     }
+    forward
+}
+
+fn run_clear_coat(old: &[Image; 4]) {
+    use gge_shader_pack::{ao, material};
+    let (d, c) = device();
+    let chart = chart();
+    let base = input(&d, &chart.base);
+    let native_depth = (1. - NEAR / 4.) / (1. - NEAR / FAR);
+    let depth = depth_input(&d, &c, native_depth);
+    let normal = input(&d, &chart.normal);
+    let class = input(&d, &chart.class);
+    let albedo = input(&d, &chart.albedo);
+    let old_direct = input(&d, &chart.old_direct);
+    let old_ambient = input(&d, &chart.old_ambient);
+    let skin = input(&d, &chart.skin);
+    let inputs = [
+        &base,
+        &depth,
+        &normal,
+        &class,
+        &albedo,
+        &old_direct,
+        &old_ambient,
+        &skin,
+    ];
+    let coat_pixels: Image = (0..PIXELS)
+        .map(|i| match (i % W as usize, i / W as usize) {
+            (1, 0) => [0.5, 0.3, 0., 1.],
+            (1, 1) => [1., 0.3, 0., 1.],
+            (2, 0) => [1., 0.35, 0., 1.],
+            (2, 1) => [0.5, 0.6, 0., 1.],
+            (5, 0) => [1., 0.2, 0., 1.],
+            (5, 1) => [f32::from_bits(1), 0.5, 0., 1.],
+            (3, 0) => [1., 0.3, 0., 1.],
+            (6, 0) => [1., 0.3, 1., 1.],
+            _ => [0.; 4],
+        })
+        .collect();
+    let coat = input(&d, &coat_pixels);
+    let mut arena =
+        unsafe { OwnedResources::new(&d, NonZeroU64::new(1_000_000).unwrap()).unwrap() };
+    let storage = ResourceDesc::Texture {
+        width: W,
+        height: H,
+        format: TextureFormat::Rgba32Float,
+        role: TextureRole::Storage,
+    };
+    let Configured::Allocated(set) = arena.configure(&[storage; 4]).unwrap() else {
+        panic!()
+    };
+    let ts = std::array::from_fn(|i| arena.ticket(set, i).unwrap());
+    let epoch = GraphEpoch {
+        device_owner: 1,
+        device_generation: 1,
+        resource_generation: set.generation(),
+    };
+    let shader_bytes = compile_native(COAT_SOURCE, s!("CSMaterialClearCoat"), s!("cs_5_0"));
+    let shader = compute_bytes(
+        &d,
+        &shader_bytes,
+        &[
+            "Original",
+            "DeviceDepth",
+            "WorldNormal",
+            "OwnedMaterial",
+            "OwnedAlbedo",
+            "OwnedOldDirect",
+            "OwnedOldAmbient",
+            "OwnedSkinProfile",
+            "OwnedClearCoat",
+        ],
+        &[
+            "MaterialColor",
+            "DirectTarget",
+            "AmbientTarget",
+            "Diagnostic",
+        ],
+        Some(80),
+    );
+    let controls = unsafe { MaterialConstants::new(&c, epoch, [W, H]) }.unwrap();
+    let recipe = PassRecipe::MaterialClearCoat(MaterialClearCoatRecipe {
+        plan: ON,
+        pass: PassId(10),
+        shader: &shader,
+        constants: &controls,
+    });
+    assert!(matches!(
+        unsafe { GraphExecutor::attach_mixed(&c, epoch, plans(), &[recipe]) },
+        Err(GraphError::InvalidRecipe(ON, PassId(10)))
+    ));
+    let mut graph = unsafe {
+        GraphExecutor::attach_mixed(
+            &c,
+            epoch,
+            vec![material_plan(OFF, true), material_plan(ON, true)],
+            &[recipe],
+        )
+    }
+    .unwrap();
+    assert!(matches!(
+        unsafe { graph.create_profiler(&[ON], 2) },
+        Err(ProfileError::UnsupportedRecipe(ON, PassId(10)))
+    ));
+    let make = |submission, reverse| {
+        let f = material_frame(epoch, submission, reverse);
+        let b = material_proofs(f, inputs);
+        let proof = material::Proven {
+            stamp: f.geometry.stamp,
+            role: material::Role::ClearCoat,
+            view: ao::View {
+                resource: NonZeroU64::new(id(&coat.texture) as u64).unwrap(),
+                format: ao::Format::Float4,
+                extent: [W, H],
+                samples: 1,
+                mip: 0,
+                slice: 0,
+            },
+        };
+        (
+            f,
+            material::CoatInputs {
+                base: b,
+                coat: proof,
+            },
+        )
+    };
+    let requested = material_preset(true);
+    let mut planner = material::CoatPlanner::default();
+    let (f, mut bad) = make(1, false);
+    bad.coat.view.resource = bad.base.skin.view.resource;
+    assert_eq!(
+        planner.plan(true, f, Some(bad)),
+        Err(material::Error::Aliased)
+    );
+    let (f, proof) = make(2, false);
+    let material::CoatAction::Apply(work) =
+        gge_test_harness::owned_surface_intent::material_clear_coat(
+            &mut planner,
+            &requested,
+            f,
+            Some(proof),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let native = |graph: &GraphExecutor<'_>, submission| {
+        bindings_with_coat(
+            graph.plan(ON).unwrap(),
+            epoch,
+            submission,
+            inputs,
+            ts,
+            Some(&coat),
+        )
+    };
+    let b2 = native(&graph, 2);
+    assert!(matches!(
+        unsafe { graph.execute_frame(ON, epoch, 2, Some(&arena), &b2) },
+        Err(GraphError::StaleMaterialControls(ON))
+    ));
+    unsafe { controls.update(&c, epoch, 2, &work.constants()) }.unwrap();
+    let mut bad = native(&graph, 2);
+    bad.iter_mut()
+        .find(|r| r.id == ResourceId(12))
+        .unwrap()
+        .source = Source::Input {
+        texture: &skin.texture,
+        srv: &skin.srv,
+        producer_epoch: epoch,
+        producer_submission: 2,
+    };
+    assert!(matches!(
+        unsafe { graph.execute_frame(ON, epoch, 2, Some(&arena), &bad) },
+        Err(GraphError::Logical(ExecutionError::Aliased(_, _)))
+    ));
+    let mut stale = native(&graph, 2);
+    stale
+        .iter_mut()
+        .find(|r| r.id == ResourceId(12))
+        .unwrap()
+        .source = Source::Input {
+        texture: &coat.texture,
+        srv: &coat.srv,
+        producer_epoch: epoch,
+        producer_submission: 1,
+    };
+    assert!(matches!(
+        unsafe { graph.execute_frame(ON, epoch, 2, Some(&arena), &stale) },
+        Err(GraphError::ForeignEpoch(ResourceId(12)))
+    ));
+    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (0, 0));
+    // Preserve the newly touched native slot, independently of the old eight.
+    unsafe {
+        c.CSSetShaderResources(8, Some(&[Some(base.srv.clone())]));
+    }
+    let slot = || {
+        let mut s = [None];
+        unsafe {
+            c.CSGetShaderResources(8, Some(&mut s));
+        }
+        s[0].as_ref().map(id)
+    };
+    let before = slot();
+    let actual_coat = four(&d, &c, &coat.texture);
+    assert_eq!(
+        actual_coat
+            .iter()
+            .map(|p| p.map(f32::to_bits))
+            .collect::<Vec<_>>(),
+        coat_pixels
+            .iter()
+            .map(|p| p.map(f32::to_bits))
+            .collect::<Vec<_>>()
+    );
+    let fields = [
+        &base,
+        &normal,
+        &class,
+        &albedo,
+        &old_direct,
+        &old_ambient,
+        &skin,
+    ]
+    .map(|t| four(&d, &c, &t.texture));
+    let actual_depth = read_floats(&d, &c, &depth.texture, 1);
+    let receipt = unsafe { graph.execute_frame(ON, epoch, 2, Some(&arena), &b2) }.unwrap();
+    assert_eq!(
+        id(receipt.exports().next().unwrap().texture()),
+        id(texture(&arena, ts[0]))
+    );
+    let forward = observations(&d, &c, &arena, ts);
+    planner.commit(work).unwrap();
+    let mut changed = 0;
+    for i in 0..PIXELS {
+        let pixel = material::Pixel {
+            base: fields[0][i],
+            depth: actual_depth[i],
+            normal: fields[1][i],
+            material: fields[2][i],
+            albedo: fields[3][i],
+            old_direct: fields[4][i],
+            old_ambient: fields[5][i],
+            skin: fields[6][i],
+        };
+        let expected =
+            material::evaluate_coat(work, [i as u32 % W, i as u32 / W], pixel, actual_coat[i])
+                .unwrap();
+        for (lane, wanted) in [
+            expected.color,
+            expected.direct,
+            expected.ambient,
+            expected.diagnostic,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            close(forward[lane][i], wanted, 4e-4);
+        }
+        assert_eq!(forward[0][i][3].to_bits(), pixel.base[3].to_bits());
+        if actual_coat[i]
+            .into_iter()
+            .all(|v| v.to_bits() & 0x7fff_ffff == 0)
+        {
+            for lane in 0..4 {
+                assert_eq!(
+                    forward[lane][i].map(f32::to_bits),
+                    old[lane][i].map(f32::to_bits),
+                    "zero coat must equal old native shader"
+                );
+            }
+        } else if expected.diagnostic[3] == 0. {
+            assert_eq!(
+                forward[0][i].map(f32::to_bits),
+                pixel.base.map(f32::to_bits)
+            );
+            for lane in &forward[1..] {
+                assert_eq!(lane[i], [0.; 4]);
+            }
+        } else {
+            assert_ne!(
+                forward[1][i], old[1][i],
+                "real coat lobe must change the native direct response"
+            );
+            changed += 1;
+            if pixel.material[0] == 2. {
+                assert_eq!(forward[2][i], [0.; 4]);
+            }
+        }
+    }
+    assert_eq!(changed, 5);
+    assert_eq!(slot(), before);
+    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (1, 0));
+    let (f, _) = make(3, false);
+    assert_eq!(
+        gge_test_harness::owned_surface_intent::material_clear_coat(
+            &mut planner,
+            &material_preset(false),
+            f,
+            None
+        ),
+        Ok(material::CoatAction::Original)
+    );
+    let off = bindings_with_coat(graph.plan(OFF).unwrap(), epoch, 3, inputs, ts, None);
+    let receipt = unsafe { graph.execute_frame(OFF, epoch, 3, None, &off) }.unwrap();
+    assert!(receipt.logical().bypass());
+    assert_eq!(
+        id(receipt.exports().next().unwrap().texture()),
+        id(&inputs[0].texture)
+    );
+    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (1, 0));
+    assert!(planner.committed().is_none());
+    assert_eq!(observations(&d, &c, &arena, ts), forward);
+    assert_eq!(slot(), before);
+
+    // Reuse the same actually compiled native bytes to exercise the distinct
+    // bundle verifier, exact reflection, actual owner CLI consumer and OFF.
+    // The test bundle is temporary development evidence, not an FXC release.
+    let bundle = tempfile::tempdir().unwrap();
+    let path = bundle.path();
+    std::fs::write(path.join("material_clear_coat_cs.dxbc"), &shader_bytes).unwrap();
+    let manifest =
+        gge_shader_pack::offline_manifest(path, gge_shader_pack::Layout::MaterialClearCoatOwnedLab)
+            .unwrap();
+    std::fs::write(path.join("manifest.json"), manifest).unwrap();
+    assert!(gge_shader_pack::verify_material_owned_bundle(path).is_err());
+    let args = |enabled| {
+        vec![
+            std::ffi::OsString::from("--warp"),
+            "--preset-json".into(),
+            String::from_utf8(material_preset(enabled).to_json().unwrap())
+                .unwrap()
+                .into(),
+            "--material-clear-coat-bundle".into(),
+            path.as_os_str().to_owned(),
+            "--inspect".into(),
+        ]
+    };
+    let mut conflicting = args(true);
+    conflicting.extend([
+        std::ffi::OsString::from("--material-bundle"),
+        path.as_os_str().to_owned(),
+    ]);
+    assert!(material_example::run_cli(conflicting.into_iter()).is_err());
+    material_example::run_cli(args(true).into_iter()).unwrap();
+    // OFF must not even open an intentionally missing optional bundle.
+    let mut disabled = args(false);
+    disabled[4] = path.join("not-present").into_os_string();
+    material_example::run_cli(disabled.into_iter()).unwrap();
 }

@@ -9,6 +9,14 @@ use gge_ipc::diagnostics::{
     Backend, LabReport, RuntimeReport, RuntimeUnavailable, SkipReason, export_json,
 };
 use gge_presets::EffectId;
+use gge_profiler::{
+    owned_budget::{
+        MemoryAdapterKind, OwnedVideoMemory, SegmentRead, VideoMemoryUnavailable,
+        sample_owned_video_memory,
+    },
+    report::Backend as ProfilerBackend,
+};
+use serde_json::{Value, json};
 use std::{
     num::NonZeroU64,
     time::{Duration, Instant},
@@ -76,6 +84,88 @@ fn report_json(lab: &LabReport) -> Result<Vec<u8>> {
 }
 
 pub(super) fn run(warp: bool) -> Result<Vec<u8>> {
+    run_inner(warp, false).map(|(report, _)| report)
+}
+
+/// Separate explicit receipt, not the existing importable diagnostics JSON.
+pub(super) fn run_memory(warp: bool) -> Result<Vec<u8>> {
+    let (_, memory) = run_inner(warp, true)?;
+    memory_json(
+        if warp {
+            Backend::Warp
+        } else {
+            Backend::Hardware
+        },
+        memory.ok_or("explicit video memory observation missing")?,
+    )
+}
+
+fn segment_json(segment: SegmentRead) -> Value {
+    match segment {
+        SegmentRead::Reported(info) => json!({
+            "status": "reported",
+            "budget_bytes": info.budget_bytes.get().to_string(),
+            "current_usage_bytes": info.current_usage_bytes.to_string(),
+            "available_for_reservation_bytes": info.available_for_reservation_bytes.to_string(),
+            "current_reservation_bytes": info.current_reservation_bytes.to_string(),
+        }),
+        SegmentRead::UnavailableNative(hr) => json!({
+            "status": "unavailable", "reason": "native_query_failed", "native_hresult": hr,
+        }),
+        SegmentRead::UnavailableZeroBudget => json!({
+            "status": "unavailable", "reason": "zero_budget",
+        }),
+    }
+}
+fn memory_json(requested: Backend, memory: OwnedVideoMemory) -> Result<Vec<u8>> {
+    let observation = match memory {
+        OwnedVideoMemory::Hardware { local, non_local } => json!({
+            "status": "hardware_segments",
+            "observed_adapter": "hardware",
+            "local": segment_json(local),
+            "non_local": segment_json(non_local),
+        }),
+        OwnedVideoMemory::Unavailable {
+            observed_adapter,
+            reason,
+        } => {
+            let adapter = observed_adapter.map(|kind| match kind {
+                MemoryAdapterKind::Hardware => "hardware",
+                MemoryAdapterKind::Software => "software",
+            });
+            let reason = match reason {
+                VideoMemoryUnavailable::DeviceRemoved(hr) => json!({
+                    "kind": "device_removed", "native_hresult": hr,
+                }),
+                VideoMemoryUnavailable::AdapterIdentityNative(hr) => json!({
+                    "kind": "adapter_identity_failed", "native_hresult": hr,
+                }),
+                VideoMemoryUnavailable::BackendMismatch => json!({ "kind": "backend_mismatch" }),
+                VideoMemoryUnavailable::SoftwareAdapter => json!({ "kind": "software_adapter" }),
+                VideoMemoryUnavailable::Adapter3Unavailable(hr) => json!({
+                    "kind": "adapter3_unavailable", "native_hresult": hr,
+                }),
+            };
+            json!({
+                "status": "unavailable",
+                "observed_adapter": adapter,
+                "reason": reason,
+            })
+        }
+    };
+    // Decimal strings preserve every native u64 byte exactly in JSON readers;
+    // no total, percentage, inferred VRAM, FPS or game/physical-memory field.
+    Ok(serde_json::to_vec(&json!({
+        "schema": "owned_video_memory_v1",
+        "scope": "owned_d3d11_process_node0",
+        "producer": "owned_g01_diagnostic",
+        "sample_boundary": "after_owned_submissions_and_bounded_profile_collection",
+        "requested_driver": requested,
+        "observation": observation,
+    }))?)
+}
+
+fn run_inner(warp: bool, video_memory: bool) -> Result<(Vec<u8>, Option<OwnedVideoMemory>)> {
     let (device, context, backend) = device(warp)?;
     let pipeline = G01::new(&device)?;
     // SAFETY: sole owner of private immediate context; one sequential complete
@@ -126,7 +216,20 @@ pub(super) fn run(warp: bool) -> Result<Vec<u8>> {
     } else {
         recorder.retire_after_timeout()?
     };
-    report_json(&report)
+    // One explicit control/reporting-path observation after the existing
+    // owner submissions and collection, while the actual device and its
+    // pipeline resources still live. No new query in a measured callback,
+    // loop, wait, allocation attribution or change to the original report.
+    let memory = video_memory.then(|| {
+        let requested = match backend {
+            Backend::Hardware => ProfilerBackend::Hardware,
+            Backend::Warp => ProfilerBackend::Warp,
+        };
+        // SAFETY: this is the same actual private device used in the above
+        // canonical owned immediate-context recorder, on the same thread.
+        unsafe { sample_owned_video_memory(&device, requested) }
+    });
+    Ok((report_json(&report)?, memory))
 }
 
 #[cfg(test)]
@@ -147,7 +250,30 @@ mod tests {
     }
     #[test]
     fn actual_warp_g01_owned_example_reports_raw_queries_and_full_ring_without_fake_metrics() {
-        let bytes = run(true).unwrap();
+        let (bytes, memory) = run_inner(true, true).unwrap();
+        let memory = memory.expect("explicit actual owned WARP memory observation");
+        assert_eq!(
+            memory,
+            OwnedVideoMemory::Unavailable {
+                observed_adapter: Some(MemoryAdapterKind::Software),
+                reason: VideoMemoryUnavailable::SoftwareAdapter,
+            }
+        );
+        assert_eq!(
+            json(&memory_json(Backend::Warp, memory).unwrap()),
+            serde_json::json!({
+                "schema": "owned_video_memory_v1",
+                "scope": "owned_d3d11_process_node0",
+                "producer": "owned_g01_diagnostic",
+                "sample_boundary": "after_owned_submissions_and_bounded_profile_collection",
+                "requested_driver": "warp",
+                "observation": {
+                    "status": "unavailable",
+                    "observed_adapter": "software",
+                    "reason": { "kind": "software_adapter" },
+                },
+            })
+        );
         // Exact actual native producer output, not synthetic parser fixture.
         let imported = gge_ipc::diagnostics::ImportedLabReport::parse_stdout(&bytes).unwrap();
         assert_eq!(imported.canonical_bytes(), bytes);

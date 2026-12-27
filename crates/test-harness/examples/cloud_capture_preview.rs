@@ -93,8 +93,14 @@ fn run(
             // source tick/metadata, raw bytes and prescribed per-pixel conversion.
             let decoded = native::decode_png(packet, tick as u64)?;
             let raw = capture.read(&format!("frame-{tick:04}.rgba32f"), policy::RAW_BYTES)?;
-            policy::verify_pixels(&verified.report.frames[tick], &raw, packet, &decoded)
-                .map_err(|e| format!("AVI frame {tick}: {e}"))?;
+            policy::verify_pixels_for(
+                verified.report.info.kind,
+                &verified.report.frames[tick],
+                &raw,
+                packet,
+                &decoded,
+            )
+            .map_err(|e| format!("AVI frame {tick}: {e}"))?;
             Ok(())
         })?;
         verified.recheck()?;

@@ -87,9 +87,132 @@ fn replace(bytes: &[u8], a: &str, b: &str) -> Vec<u8> {
         .replacen(a, b, 1)
         .into_bytes()
 }
+
+fn light_cycle_format_only(bundle: &Bundle<'_>) {
+    use cloud_scene::CaptureKind;
+    let old = cloud_scene::frame(
+        1,
+        1,
+        0,
+        cloud_scene::CAPTURE_EXTENT,
+        Quality::Balanced,
+        None,
+    )
+    .params
+    .cloud;
+    let new =
+        cloud_scene::light_cycle_frame(1, 1, 0, cloud_scene::CAPTURE_EXTENT, Quality::Balanced)
+            .unwrap()
+            .frame
+            .params
+            .cloud;
+    let v3 = |a: [f32; 3]| format!("{} {} {}", a[0], a[1], a[2]);
+    let meta = String::from_utf8(metadata(bundle))
+        .unwrap()
+        .replace(
+            "scope,owned_synthetic_cloud_not_game",
+            &format!("scope,{}", cloud_scene::LIGHT_CYCLE_ID),
+        )
+        .replace(
+            &format!("sun_direction,{}", v3(old.sun_direction)),
+            &format!("initial_sun_direction,{}", v3(new.sun_direction)),
+        )
+        .replace(
+            &format!("sun_radiance_linear,{}", v3(old.sun_radiance)),
+            &format!("initial_sun_radiance_linear,{}", v3(new.sun_radiance)),
+        )
+        .replace(
+            &format!("ambient_linear,{}", v3(old.ambient)),
+            &format!("initial_ambient_linear,{}", v3(new.ambient)),
+        )
+        .replace(
+            &format!("anisotropy,{}\n\n", old.anisotropy),
+            &format!(
+                "anisotropy,{}\ntimeline,{}\n\n",
+                new.anisotropy,
+                cloud_scene::LIGHT_CYCLE_ID
+            ),
+        );
+    let mut frames = format!(
+        "{FRAME_HEADER},solar_ns,sun_x,sun_y,sun_z,sun_radiance_r,sun_radiance_g,sun_radiance_b,ambient_r,ambient_g,ambient_b,sky_r,sky_g,sky_b\n"
+    );
+    let (mut prior, mut active, mut reused, mut changed, mut rejected) =
+        (None, Vec::new(), 0_u64, 0_u64, 0_u64);
+    for tick in 0..FRAMES as u64 {
+        let f = expected_frame(tick, Quality::Balanced, prior, CaptureKind::LightCycle).unwrap();
+        prior = f.active.then_some(f.frame);
+        active.push(f.active);
+        let history = u64::from(f.history);
+        let work = u64::from(f.active);
+        reused += history;
+        changed += work;
+        rejected += u64::from(f.settings_rejected);
+        let hash = if tick == 0 {
+            "a".repeat(64)
+        } else {
+            "b".repeat(64)
+        };
+        writeln!(
+            frames,
+            "{},{history},{history},{work},1,{},{hash},{},{}",
+            f.fields.join(","),
+            2 * work,
+            "c".repeat(64),
+            f.extra.join(",")
+        )
+        .unwrap();
+    }
+    let mut queries = format!("{QUERY_HEADER}\n");
+    for pass in ["cloud_march", "cloud_temporal_resolve"] {
+        for (i, &enabled) in active.iter().enumerate() {
+            let suffix = if enabled {
+                "queries_init_MissingQuery,,,,,"
+            } else {
+                "no_dispatch,,,,,"
+            };
+            writeln!(queries, "{},warp,{pass},{suffix}", i + 1).unwrap();
+        }
+    }
+    let original = FRAMES as u64 - changed;
+    let receipt = |f: &str, q: &str| {
+        format!(
+            "owned cloud light-cycle capture-v2 complete\nframes=1800\ntimebase=30/1 Hz\nsequence_duration_seconds=60\nreused_pixels={reused}\nchanged_pixels={changed}\nopaque_pixels=1800\noriginal_frames={original}\nactive_frames={changed}\nsettings_rejected_frames={rejected}\nframes_csv_sha256={}\ngpu_queries_csv_sha256={}\ncapture_csv_sha256={}\nphysical_quality_and_game_acceptance=not_claimed\n",
+            sha256_hex(f.as_bytes()),
+            sha256_hex(q.as_bytes()),
+            sha256_hex(meta.as_bytes())
+        )
+    };
+    let parse = |f: &str, q: &str| {
+        parse_reports(
+            meta.as_bytes(),
+            f.as_bytes(),
+            q.as_bytes(),
+            receipt(f, q).as_bytes(),
+            bundle,
+        )
+    };
+    let r = parse(&frames, &queries).unwrap();
+    assert_eq!(r.info.kind, CaptureKind::LightCycle);
+    assert_eq!(original, 181);
+    assert_eq!(r.queries.no_dispatch, [181; 2]);
+    assert!(rejected > 0 && reused > 0);
+    // Format-only negative cases: no fake timing for Clear and no retagged solar fields.
+    let bad = queries.replacen(
+        "1,warp,cloud_march,no_dispatch,,,,,",
+        "1,warp,cloud_march,valid,10,20,1000000000,10,",
+        1,
+    );
+    assert!(parse(&frames, &bad).is_err());
+    let mut rows: Vec<_> = frames.lines().map(str::to_owned).collect();
+    let mut fields: Vec<_> = rows[1].split(',').map(str::to_owned).collect();
+    *fields.last_mut().unwrap() = "9".into();
+    rows[1] = fields.join(",");
+    assert!(parse(&(rows.join("\n") + "\n"), &queries).is_err());
+}
 #[test]
 fn full_exact_report_inventory_and_adversarial_schema_hash_and_timing() {
     let bundle = fixture_bundle();
+    light_cycle_format_only(&bundle);
     let metadata = metadata(&bundle);
     let (frames, n) = frames();
     let queries = queries();

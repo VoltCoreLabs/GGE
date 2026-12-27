@@ -103,3 +103,58 @@ Real GTA Legacy time/weather/source/mask/light evidence, graph integration,
 actual physical/visual QA and interaction with G01/G07/G08 remain required.
 No fabricated gameplay/visual/performance or external release-authentication
 claim. P04.3 full acceptance remains pending.
+
+## Distinct owned sky atmosphere v2
+
+The additive `gge.d3d11.weather-atmosphere-owned-lab.v2` uses its own shader,
+manifest, typed planner and closed current graph. The original component-light
+v1 shader, 64B ABI, old profile marker and OFF behavior are unchanged. V2's
+112B b0 retains the exact 64B coefficient/extent prefix then:
+- float4 unit world direction to sun, Rayleigh density;
+- float4 known directional incident irradiance RGB, Mie density;
+- float4 independent uniform ambient radiance RGB, reserved raw zero.
+
+Densities are exact zero or finite [0.01,2]; irradiance [0,8] and ambient
+radiance [0,4], raw nonnegative normal/zero. The distinct current t3
+`OwnedBoundarySky` is an explicitly known unscattered boundary contribution
+within the original base, not an already completed sky reclassified as
+unscattered. Geometry still needs zero sky and current D32/known direct and
+ambient. The additional t6 `OwnedSkyRay` is a distinct, current
+Rgba32Float world direction unit vector in the upper hemisphere, w positive
+normal coverage <=1. All-raw-zero (including signed zero) is no atmosphere;
+a malformed/nonzero geometry ray, missing sky/depth/decomposition or invalid
+source returns original and neutral receipt. Density zero with a qualified ray
+also runs the original component branch. No airlight/fog on geometry.
+
+A bounded finite-column engineering proxy uses vertical optical-depth
+coefficients Rayleigh [0.062,0.12,0.29]*density and achromatic Mie 0.08*density.
+Air mass is 1/sqrt(mu²+0.0225*(1−mu²)), zenith 1 and horizon <=1/.15.
+RGB transmittance is exp(−tau*mass). Rayleigh's normalized 3(1+c²)/16pi and
+Henyey-Greenstein Mie phase (g=.65) are mixed by optical-depth fractions.
+The known directional incident irradiance is scaled only by the existing
+direct coefficient, sun-path transmission and smooth horizon visibility
+(zero below horizon); the independent uniform ambient radiance is scaled
+only by the existing ambient coefficient. The source term is mixed with
+the actual boundary times the existing sky coefficient:
+`T*boundary_weather + (1−T)*source`. Coverage mixes this with the old
+weather-boundary term, replacing only the qualified old sky component in the
+original base. No duplicated old sky, invented environment light, disk, ozone,
+spherical atmosphere, multiple scattering, or calibrated atmospheric claim.
+Preserve existing bounded HDR, raw unchanged channels and alpha.
+
+The standalone owner has an explicit fixed-inclination authored solar orbit
+from its synthetic day clock (no actual place/timezone/game), with the same
+existing temporal weather coefficients. This is separate from the authored
+cloud capture's artistic sky and G07 geometry fog; no cloud integration or
+double relighting is inferred. V2's exact current 112B private CB and
+input-only boundary/ray roles cannot be substituted by the original 64B
+weather recipe. Old G11 profiling refuses this new route rather than
+retagging it. Existing named Windows native fixture covers actual independent
+f64 qualified rays/geometry and raw zero density/ray parity, day/sunset/night,
+incorrect/aliased/stale sources and actual original OFF. These are native
+test paths, not claimed executed here.
+
+Build/verify the distinct trusted development bundle with
+`build-weather-atmosphere-owned-lab` and
+`verify-weather-atmosphere-owned-lab`. The existing explicit owned example
+has a mutually exclusive `--atmosphere-bundle` option.

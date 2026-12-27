@@ -198,3 +198,36 @@ not measured G01/G03 on a physical GPU. Future actual owner must feed exact
 qualified `Aggregate` and pass receipts to policy/diagnostics together (with
 current owner state/epoch/settlement) instead of running overlapping legacy
 rings. No hardware/GTA/FPS/performance claim or full card acceptance.
+
+
+## Explicit owned DXGI process memory snapshot
+
+The separate `owned_budget::sample_owned_video_memory` is an explicit
+developer-owner control/reporting-path observation, not automatic capture
+or a frame metric. It uses the actual live owned D3D11 device's
+`IDXGIDevice::GetAdapter` → `IDXGIAdapter1::GetDesc1` software flag;
+the requested backend alone is not evidence. WARP/software, backend
+mismatch, unavailable adapter interface or actual device removal produces
+typed unavailable without memory numbers. No adapter enumeration, fallback,
+reservation mutation or game/foreign-device access is performed.
+
+On a qualified hardware adapter, it queries that same adapter's
+`IDXGIAdapter3::QueryVideoMemoryInfo` once for node 0 LOCAL and once for
+node 0 NON_LOCAL, with actual device-health checks before and after the
+queries. Each successful nonzero budget retains the four raw byte counts:
+Budget, CurrentUsage, AvailableForReservation and CurrentReservation.
+A zero budget or native query error is explicit unavailable for that
+segment. Usage above budget is legitimate pressure; no value is clamped,
+estimated or inferred from the arena. If device health fails, discard
+numeric observations and report the device failure. The segments may
+reflect different memory architectures (including UMA), are not summed,
+and do **not** identify GGE-only allocations, physical/dedicated VRAM,
+GPU residency or a memory peak. These are point-in-time OS process-budget
+observations, not a benchmark, adapter-wide total or game measurement.
+
+The existing adaptive `OwnedBudget::sample_memory` uses the same private
+single-segment query, with its original LOCAL usage/budget mapping and
+unchanged receipt, logical-byte separation, age, state, policy and
+unavailable semantics. No new query is introduced in its measured
+callback. The separate standalone explicit diagnostic is documented in
+`crates/test-harness/examples/owned_diagnostics/README.md`.

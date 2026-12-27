@@ -143,6 +143,232 @@ pub(crate) fn scene(f: Frame) -> Result<Scene, String> {
     })
 }
 
+/// Strict authored capture schema discriminator; v1 remains the original
+/// fixed-light timeline and v2 never pretends that a clear frame dispatched.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CaptureKind {
+    Original,
+    LightCycle,
+}
+
+pub(crate) const LIGHT_CYCLE_ID: &str = "owned_solar_weather_cycle_v2_not_game";
+
+#[derive(Clone, Copy)]
+pub(crate) struct LightCycleFrame {
+    pub(crate) frame: Frame,
+    pub(crate) solar_ns: u64,
+    pub(crate) sky: [f32; 3],
+}
+
+fn light_cycle_weather(tick: u64) -> (Blend, u64) {
+    // All endpoints are exact. Plateaus retain history eligibility; actual
+    // lighting changes later reject old settings via the existing admission.
+    // The solar clock is authored simulation time, never the system clock.
+    use gge_shader_pack::weather_light::SECOND_NS;
+    let (a, b, start, end, hour0, hour1) = match tick {
+        0..=179 => (Profile::Clear, Profile::Clear, 0, 179, 12, 12),
+        180..=359 => (Profile::Clear, Profile::Cumulus, 180, 359, 12, 12),
+        360..=539 => (Profile::Cumulus, Profile::Cumulus, 360, 539, 12, 12),
+        540..=719 => (Profile::Cumulus, Profile::Overcast, 540, 719, 12, 14),
+        720..=899 => (Profile::Overcast, Profile::Overcast, 720, 899, 14, 14),
+        900..=1079 => (Profile::Overcast, Profile::Storm, 900, 1079, 14, 16),
+        1080..=1319 => (Profile::Storm, Profile::Storm, 1080, 1319, 16, 16),
+        1320..=1559 => (Profile::Storm, Profile::Cumulus, 1320, 1559, 16, 18),
+        _ => (Profile::Cumulus, Profile::Cumulus, 1560, 1799, 18, 18),
+    };
+    let offset = (tick - start).min(end - start);
+    let span = end - start;
+    let ns = hour0 * 3600 * SECOND_NS + (hour1 - hour0) * 3600 * SECOND_NS * offset / span;
+    (
+        if a == b {
+            Blend::endpoint(a)
+        } else {
+            Blend {
+                from: a,
+                to: b,
+                fraction: offset as f32 / span as f32,
+            }
+        },
+        ns,
+    )
+}
+
+fn light_cycle_coefficients(
+    weather: Blend,
+    solar_ns: u64,
+) -> Result<gge_shader_pack::weather_light::Lighting, String> {
+    use gge_shader_pack::weather_light::{Lighting, Weather, solar_profile};
+    let solar = solar_profile(solar_ns).map_err(|e| format!("owned solar profile: {e:?}"))?;
+    let profile = |p| match p {
+        Profile::Clear | Profile::Cumulus => Weather::Clear.profile(),
+        Profile::Overcast => Weather::Overcast.profile(),
+        Profile::Storm => Weather::Storm.profile(),
+    };
+    weather
+        .controls()
+        .map_err(|e| format!("owned weather: {e:?}"))?;
+    let a = profile(weather.from);
+    let b = profile(weather.to);
+    let t = f64::from(weather.fraction);
+    let scaled = |x: [f32; 3], y: [f32; 3], z: [f32; 3]| {
+        std::array::from_fn(|i| {
+            let weather = f64::from(x[i]) + (f64::from(y[i]) - f64::from(x[i])) * t;
+            (f64::from(z[i]) * weather) as f32
+        })
+    };
+    let light = Lighting::new(
+        scaled(a.direct, b.direct, solar.direct),
+        scaled(a.ambient, b.ambient, solar.ambient),
+        scaled(a.sky, b.sky, solar.sky),
+    );
+    if !light.valid() {
+        return Err("invalid owned solar/weather coefficients".into());
+    }
+    Ok(light)
+}
+
+pub(crate) fn light_cycle_frame(
+    sequence: u64,
+    generation: u64,
+    tick: u64,
+    extent: [u32; 2],
+    quality: Quality,
+) -> Result<LightCycleFrame, String> {
+    use gge_shader_pack::weather_light::SECOND_NS;
+    if tick >= CAPTURE_FRAMES {
+        return Err("light-cycle tick outside authored content".into());
+    }
+    let (weather, solar_ns) = light_cycle_weather(tick);
+    let light = light_cycle_coefficients(weather, solar_ns)?;
+    let mut f = frame(sequence, generation, tick, extent, quality, None);
+    let t = f.params.cloud.time_seconds;
+    // Authored world-space dolly/elevation, gradual yaw/pitch and the explicit
+    // original cut. No scene/game camera extraction.
+    let origin = [
+        f.camera.origin[0],
+        8. + 4. * (t * 0.1).sin(),
+        18. * (t * 0.07).sin(),
+    ];
+    let yaw = 0.30 * (t * 0.12).sin();
+    let pitch = 0.11 + 0.12 * (t * 0.08).sin();
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    f.camera = Camera {
+        origin,
+        right: [cy, 0., -sy],
+        up: [-sp * sy, cp, -sp * cy],
+        forward: [cp * sy, sp, cp * cy],
+        tan_half_fov: f.camera.tan_half_fov,
+    };
+    let clock = (solar_ns - 12 * 3600 * SECOND_NS) as f64 / (6 * 3600 * SECOND_NS) as f64;
+    let sun = [0.8 * clock, 0.8 - 0.72 * clock, -0.6 + 1.2 * clock];
+    let norm = (sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]).sqrt();
+    f.params.cloud.origin = origin;
+    f.params.cloud.sun_direction = sun.map(|v| (v / norm) as f32);
+    let direct = [3.1, 2.7, 2.2];
+    let ambient = [0.37, 0.48, 0.66];
+    f.params.cloud.sun_radiance = std::array::from_fn(|i| direct[i] * light.direct[i]);
+    f.params.cloud.ambient = std::array::from_fn(|i| ambient[i] * light.ambient[i]);
+    f.params.weather = weather;
+    f.params
+        .cloud
+        .validate()
+        .map_err(|e| format!("owned light-cycle settings: {e:?}"))?;
+    f.camera
+        .validate()
+        .map_err(|e| format!("owned light-cycle camera: {e:?}"))?;
+    Ok(LightCycleFrame {
+        frame: f,
+        solar_ns,
+        sky: light.sky,
+    })
+}
+
+impl LightCycleFrame {
+    /// Actual current scene planes and finite metric depth for the owned
+    /// shader producer. All direct/cloud/ambient and sky coefficients derive
+    /// from the same authored clock/weather, no unrelated screen-space tint.
+    pub(crate) fn scene(self) -> Result<Scene, String> {
+        let f = self.frame;
+        let mut source = Vec::new();
+        let mut rays = Vec::new();
+        let mut ray_pixels = Vec::new();
+        let sun = f.params.cloud.sun_direction;
+        let direct = f.params.cloud.sun_radiance;
+        let ambient = f.params.cloud.ambient;
+        for y in 0..f.extent[1] {
+            for x in 0..f.extent[0] {
+                let d = f
+                    .camera
+                    .ray(f.extent, [x, y])
+                    .map_err(|e| format!("owned solar ray: {e:?}"))?;
+                let mut nearest = MAX_DISTANCE;
+                let height = (d[1].max(0.) * 1.6).min(1.);
+                let toward = ((d[0] * sun[0] + d[1] * sun[1]) + d[2] * sun[2]).clamp(0., 1.);
+                // Ray-defined analytic sky, not a second cloud image or an
+                // inferred atmosphere. The original source includes no cloud.
+                let horizon = (1. - height).powi(2);
+                let lobe = toward.powi(16);
+                let base = [
+                    0.35 - 0.18 * height,
+                    0.55 - 0.16 * height,
+                    0.9 - 0.04 * height,
+                ];
+                let rgb: [f32; 3] = std::array::from_fn(|i| {
+                    base[i] * self.sky[i] + direct[i] * (0.025 * horizon + 0.22 * lobe)
+                });
+                let mut rgba = [rgb[0], rgb[1], rgb[2], 1.];
+                if d[2] > 0. {
+                    for (plane, min_x, max_x, base_height, albedo, alpha, ridge) in [
+                        (130., -85., 0., 62., [0.18, 0.21, 0.24], 0.75, false),
+                        (650., 65., 650., 46., [0.20, 0.25, 0.22], 0.50, true),
+                    ] {
+                        let distance = (plane - f.camera.origin[2]) / d[2];
+                        let px = f.camera.origin[0] + distance * d[0];
+                        let py = f.camera.origin[1] + distance * d[1];
+                        // True analytic plane silhouette including a ridge
+                        // profile, not a mask guessed from opaque RGB.
+                        let ridge_height = if ridge {
+                            let a = (1_f32 - ((px - 195.) / 155.).abs()).max(0.);
+                            let b = (1_f32 - ((px - 440.) / 210.).abs()).max(0.);
+                            110. * a + 96. * b
+                        } else {
+                            0.
+                        };
+                        if distance > 0.
+                            && distance < nearest
+                            && px >= min_x
+                            && px <= max_x
+                            && py >= -200.
+                            && py <= base_height + ridge_height
+                        {
+                            nearest = distance;
+                            // Both planes face the camera's side of world Z;
+                            // explicit Lambert incidence from this real sun.
+                            let incidence = (-sun[2]).max(0.);
+                            let lit: [f32; 3] = std::array::from_fn(|i| {
+                                albedo[i] * (ambient[i] + direct[i] * incidence * 0.35)
+                            });
+                            rgba = [lit[0], lit[1], lit[2], alpha];
+                        }
+                    }
+                }
+                source.push(rgba);
+                rays.push(Ray {
+                    direction: d,
+                    opaque_distance: nearest,
+                });
+                ray_pixels.push([d[0], d[1], d[2], nearest]);
+            }
+        }
+        Ok(Scene {
+            source,
+            rays,
+            ray_pixels,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

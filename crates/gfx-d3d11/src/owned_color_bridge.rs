@@ -31,6 +31,8 @@ use std::{
 };
 use windows::Win32::Graphics::Direct3D11::*;
 
+pub mod presentation;
+
 const VS: &[u8] = include_bytes!("../../../shaders/post/reference-sm5/fullscreen_vs.dxbc");
 const PS: &[u8] = include_bytes!("../../../shaders/post/reference-sm5/copy_ps.dxbc");
 const OFF: PlanId = PlanId(0);

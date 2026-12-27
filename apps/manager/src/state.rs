@@ -2,13 +2,27 @@
 //! not the actual worker. Exact tickets and the shared local lease remain held until
 //! native settlement, and stale workers can never retarget a dirty editor.
 use crate::advanced_diagnostics::{Advanced, AdvancedReport, ExportBytes, ReportStatus};
+use crate::parameter_controls::{Reason, Scope};
 use crate::preset_store::{LocalError, LocalSnapshot, ProfileRow, RecoveryExport};
 use crate::runtime_live::{
     BridgeError, LocalPersist, OwnedGpuRead, OwnedGpuReading, RuntimeAck, RuntimeSnapshot,
     SaveOutcome,
 };
 use gge_ipc::protocol::ConfigDocument;
-use gge_presets::{EffectId, Preset};
+use gge_presets::{
+    EffectId, Preset, SCHEMA_VERSION,
+    parameter_edit::{Setting, Value},
+};
+
+pub(crate) struct ParameterView {
+    pub preset: Preset,
+    pub baseline: Option<Preset>,
+}
+impl ParameterView {
+    pub(crate) fn writable(&self) -> bool {
+        self.baseline.is_some()
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LocalOrigin {
@@ -382,6 +396,37 @@ impl ManagerState {
             advanced_status: self.advanced.status,
         }
     }
+    /// Only the latest successful local observation may project saved versus
+    /// original. A retained UI snapshot after a failed action remains visible
+    /// elsewhere but is not a fresh comparison receipt.
+    pub(crate) fn confirmed_saved_comparison_snapshot(&self) -> Option<&LocalSnapshot> {
+        if self.local_busy()
+            || !matches!(
+                self.local_message,
+                LocalMessage::Loaded | LocalMessage::Saved | LocalMessage::Unchanged
+            )
+        {
+            return None;
+        }
+        let snapshot = self.local_snapshot.as_ref()?;
+        (snapshot.revision > 0 && valid_local(snapshot)).then_some(snapshot)
+    }
+    /// Read-only current receipt for the explicitly offline support projection.
+    /// No recovery guess, stale worker or confirmed lab connection is used.
+    pub(crate) fn offline_support_snapshot(&self) -> Option<&LocalSnapshot> {
+        if self.local_busy()
+            || self.runtime_busy()
+            || self.runtime.current.is_some()
+            || !matches!(
+                self.local_message,
+                LocalMessage::Loaded | LocalMessage::Saved | LocalMessage::Unchanged
+            )
+        {
+            return None;
+        }
+        let snapshot = self.local_snapshot.as_ref()?;
+        valid_local(snapshot).then_some(snapshot)
+    }
     pub(crate) fn local_editor_enabled(&self) -> bool {
         !self.local_busy()
             && self
@@ -431,6 +476,120 @@ impl ManagerState {
         self.local_origin().is_some()
             && self.local_origin() == self.local_draft.origin
             && Preset::from_json(self.local_draft.text.as_bytes()).is_ok()
+    }
+    /// One authoritative view of the typed draft. The immutable built-in view
+    /// uses saved bytes, never an arbitrary raw editor import candidate.
+    pub(crate) fn parameter_view(&self, scope: Scope) -> Result<ParameterView, Reason> {
+        let v2 = |text: &str| {
+            let preset = Preset::from_json(text.as_bytes()).map_err(|_| Reason::Invalid)?;
+            if preset.schema_version() != SCHEMA_VERSION {
+                return Err(Reason::Legacy);
+            }
+            Ok(preset)
+        };
+        match scope {
+            Scope::Local => {
+                if self.local_busy() {
+                    return Err(Reason::Busy);
+                }
+                let s = self.local_snapshot.as_ref().ok_or(Reason::NoSource)?;
+                let profile = s
+                    .profiles
+                    .iter()
+                    .find(|p| Some(&p.id) == s.active_profile.as_ref())
+                    .ok_or(Reason::NoSource)?;
+                if profile.schema_version != SCHEMA_VERSION {
+                    return Err(Reason::Legacy);
+                }
+                if profile.builtin {
+                    return Ok(ParameterView {
+                        preset: v2(s.current_json.as_deref().ok_or(Reason::NoSource)?)?,
+                        baseline: None,
+                    });
+                }
+                let target = self.capture_target().ok_or(Reason::NoSource)?;
+                if self.local_draft.origin.as_ref() != Some(&target) {
+                    return Err(Reason::Stale);
+                }
+                let preset = v2(&self.local_draft.text)?;
+                let baseline = Preset::from_json(
+                    s.original_json
+                        .as_deref()
+                        .ok_or(Reason::NoSource)?
+                        .as_bytes(),
+                )
+                .map_err(|_| Reason::Invalid)?;
+                Ok(ParameterView {
+                    preset,
+                    baseline: Some(baseline),
+                })
+            }
+            Scope::Runtime => {
+                if self.runtime_busy() {
+                    return Err(Reason::Busy);
+                }
+                let target = self.runtime.target().ok_or(Reason::NoSource)?;
+                if self.runtime.draft.origin.as_ref() != Some(&target) {
+                    return Err(Reason::Stale);
+                }
+                // Same v2 codec and exact revision binding as Send intent.
+                if !self.runtime.can_apply() {
+                    return Err(Reason::Invalid);
+                }
+                let current = self.runtime.current.as_ref().ok_or(Reason::NoSource)?;
+                Ok(ParameterView {
+                    preset: v2(&self.runtime.draft.text)?,
+                    baseline: Some(v2(&current.config)?),
+                })
+            }
+        }
+    }
+
+    /// Edit only the current exact draft; no worker, save, IPC, or ACK is
+    /// started here. Reset copies one field from the validated original/current
+    /// source. A failed operation leaves raw bytes and generation untouched.
+    pub(crate) fn edit_parameter(
+        &mut self,
+        scope: Scope,
+        setting: Setting,
+        value: Option<Value>,
+    ) -> bool {
+        let Ok(view) = self.parameter_view(scope) else {
+            return false;
+        };
+        let Some(baseline) = view.baseline else {
+            return false;
+        };
+        let updated = match value {
+            Some(value) => view.preset.with_setting(setting, value),
+            None => view.preset.reset_setting(setting, &baseline),
+        };
+        let Ok(updated) = updated else {
+            return false;
+        };
+        if updated == view.preset {
+            return true;
+        }
+        let Some(text) = updated
+            .to_json()
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        else {
+            return false;
+        };
+        fn replace<T>(draft: &mut Draft<T>, text: String) -> bool {
+            let Some(generation) = draft.generation.checked_add(1) else {
+                return false;
+            };
+            draft.text = text;
+            draft.generation = generation;
+            draft.dirty = true;
+            true
+        }
+        match scope {
+            Scope::Local => replace(&mut self.local_draft, text),
+            Scope::Runtime => replace(&mut self.runtime.draft, text),
+        }
     }
     pub(crate) fn begin_local(&mut self) -> Option<Ticket> {
         if self.local_lease {
@@ -515,6 +674,25 @@ impl ManagerState {
             Ok(_) => self.fail_local(LocalError::Uncertain),
             Err(error) => self.fail_local(error),
         }
+    }
+    /// Read-only file work binds the actual catalogue and its local request
+    /// sequence. Unlike the custom-only Save origin, this may be a built-in
+    /// selected profile: external import creates a separate custom identity.
+    pub(crate) fn preset_file_binding(&self) -> Option<crate::preset_files::CatalogBinding> {
+        if self.local_busy() {
+            return None;
+        }
+        let snapshot = self.local_snapshot.as_ref()?;
+        let profile = snapshot.active_profile.as_ref()?;
+        (snapshot.mode == "catalog"
+            && snapshot.revision > 0
+            && snapshot.profiles.iter().any(|row| &row.id == profile))
+        .then(|| crate::preset_files::CatalogBinding {
+            store: snapshot.store_id.clone(),
+            revision: snapshot.revision,
+            profile: profile.clone(),
+            request_sequence: self.local_request.sequence,
+        })
     }
     pub(crate) fn capture_target(&self) -> Option<LocalOrigin> {
         let target = self.local_origin()?;

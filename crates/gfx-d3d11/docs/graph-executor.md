@@ -704,3 +704,79 @@ optional pass/query. The old ordinary and profiled cloud fixtures remain as
 separate test entries. This is authored native WARP quality-control and
 history regression, not a received native run, physical GPU sample, realized
 adaptive performance, product profile, or GTA result.
+
+### Setup-time mixed physical scratch allocator
+
+The optional `graph_scratch::GraphScratchLayout` bridges the checked compiler's
+selected transient slot table into the existing actual `OwnedResources` arena.
+The older callback-based `TransientPool` remains unchanged. For one exact
+checked plan, list each scratch-writing pass's intended native recipe kind
+(Compute or Fullscreen) in the checked order. The layout derives the single
+physical descriptor per compiler slot: SRV+UAV, SRV+RTV, or both when disjoint
+logical lifetimes need different writer kinds on that slot. Single-sample
+D32 is admitted only for fullscreen writes and R32_UINT only for compute
+storage in this allocator; ordinary RGBA8/16F/32F support either kind. An
+unsupported shape, missing/extra writer, empty/Off plan, or invalid descriptor
+refuses before native allocation. All extra explicitly owned descriptors
+are appended outside the scratch mapping in the same budgeted table; neither
+those allocations nor the writer-kind labels attest shader semantics or
+authorize a retained/history/import/export port.
+
+Allocate once on the serialized owned device, with the exact logical-byte
+budget including all extras. The existing native arena creates, verifies and
+owns every distinct allocation/view, rejecting unsupported native formats,
+foreign identity, excess budget or partial creation. The resulting dedicated
+arena exposes a shared borrow to the existing GraphExecutor and maps exact
+plan+logical scratch ID to a generation-checked native ticket. A changed plan
+(including one reusing its numeric PlanId) cannot use this mapping. Extra
+tickets use a separate explicitly indexed tail.
+
+Create a new arena for a different selected variant/extent. Retire only the
+owned generation after use or on a health failure; no automatic reuse across
+variant families and no context clearing, Flush, waiting or hot-path resource
+allocation. The original GraphExecutor still checks every native binding,
+actual registered recipe and lifetime/alias/epoch/current-content contract.
+No initialized contents, physical VRAM, FPS or game application claim
+follows from the logical allocation count.
+
+The existing actual mixed native fixture now obtains its two physical slots
+and separate D32 through this allocator, rather than hand-authoring the
+scratch table. It retains all previous actual pass/output/hazard/poison and
+state checks; the reused slot has both view types, the other only RTV/SRV,
+and the exact total accounts for two F4 textures plus one D32. No new test
+target or test case is required.
+
+### Dedicated retained allocation for an exact variant family
+
+The optional `graph_retained::GraphRetainedFamily` allocates one dedicated
+resource per active retained logical ID across an exact checked setup
+family. It requires the complete retained-write roster in each selected
+pass order and refuses missing/reordered/extra or repeated writers. Only
+the same logical ID with identical full shape/domain, pass ID and writer
+kind can share a family allocation. A selected member switching that ID to
+another storage role refuses. Distinct retained IDs are never pooled by
+shape or lifetime. The exact typed compute histogram is Buffer[256],
+not an R32 texture. Ordinary single-writer descriptors reuse the narrow
+scratch allocator policy, without that allocator's role unions.
+
+The retained descriptors are ordered by logical ID; independent explicit
+owner extras follow separately. Every descriptor and the complete logical
+byte total are validated against bounds and the owner budget before native
+allocation. The existing actual OwnedResources arena qualifies and owns
+the distinct allocations. An OFF-only/no-retained family never allocates.
+The exact-plan, active-retained ticket lookup provides no initialization,
+history authority, shader admission or frame advancement. Scratch and
+explicit previous/next history retain their separate contracts.
+
+The actual standalone no-HUD exposure Setup now derives its histogram
+and SDR allocations from the exact OFF/COLD/WARM plans and the existing
+fixed native writer program. It keeps two separate explicit meter extras
+and the prior logical ticket ordering, with the same four native arena
+allocations and 2348 logical bytes. Cold and warm obtain the same dedicated
+histogram/SDR tickets; OFF cannot obtain them from its member plan.
+Attachment reuses the admitted setup plans, and the existing frame path,
+history ping-pong, consumer, profile and owner IPC logic require no new
+frame allocation/readback. The existing native exposure witness checks
+actual arena accounting before and after the original sequence. These
+are logical bytes and owned allocations, not physical GPU residency,
+performance or GTA compatibility evidence.

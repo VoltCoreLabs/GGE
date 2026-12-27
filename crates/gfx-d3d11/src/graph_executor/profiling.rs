@@ -47,9 +47,12 @@ impl Kind {
             PassRecipe::ReflectionSpatial(_) => Self::Unattributed,
             PassRecipe::ReflectionComposite(_) => key(5, 2),
             PassRecipe::ContactTrace(_) => key(6, 0),
+            // New finite disk route is excluded from old directional profile registration.
+            PassRecipe::ContactDiskTrace(_) => Self::Unattributed,
             PassRecipe::ContactResolve(_) => key(6, 1),
             PassRecipe::ContactComposite(_) => key(6, 2),
             PassRecipe::FogVolume(_) => key(7, 0),
+            PassRecipe::FogReducedSeed(_) | PassRecipe::FogReducedResolve(_) => Self::Unattributed,
             PassRecipe::CloudTemporalMarch(_) => key(8, 0),
             PassRecipe::CloudTemporalResolve(_) => key(8, 1),
             PassRecipe::CloudShadow(_) => key(8, 2),
@@ -73,6 +76,8 @@ impl Kind {
             | PassRecipe::DepthHierarchyReduce(_)
             | PassRecipe::AmbientOcclusionReducedGather(_)
             | PassRecipe::AmbientOcclusionUpsample(_)
+            | PassRecipe::DisplaySpatialAa(_)
+            | PassRecipe::DisplaySharpen(_)
             | PassRecipe::Bloom(_)
             // Excluded from profile_keys during graph attachment, so
             // schedule registration refuses these before any queries.

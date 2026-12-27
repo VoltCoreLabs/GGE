@@ -10,8 +10,8 @@ use crate::{
     hazards,
     pass_state::{Bindings, Graphics, PassError, PassOutcome, PassScope, Range, Shader},
     resources::{
-        ArenaError, Configured, NativeView, OwnedResources, ResourceDesc, TextureFormat,
-        TextureRole, Ticket,
+        ArenaError, CheckedRetireError, Configured, NativeView, OwnedResources, ResourceDesc,
+        TextureFormat, TextureRole, Ticket,
     },
 };
 use gge_core::overlay::{FrameTicket, HostEpoch, Layout, Overlay, RenderPlan};
@@ -38,6 +38,7 @@ pub enum OverlayRenderError {
     Native(i32),
     Missing,
     Arena(ArenaError),
+    CheckedRetire(CheckedRetireError),
     Pass(PassError),
 }
 impl From<ArenaError> for OverlayRenderError {
@@ -89,7 +90,9 @@ pub struct OverlayRenderer {
 impl OverlayRenderer {
     /// # Safety
     /// Explicit local native D3D11 device, current owned host epoch, single render
-    /// thread. Never use an imported/wrapped, game or external-device acquisition.
+    /// thread. Serialize renderer operations and all native alias use, including
+    /// the device's canonical immediate context during layout qualification.
+    /// Never use an imported/wrapped, game or external-device acquisition.
     pub unsafe fn new(
         device: &ID3D11Device,
         host: HostEpoch,
@@ -159,15 +162,56 @@ impl OverlayRenderer {
         this.configure_layout(layout)?;
         Ok(this)
     }
+    fn layout_health(&mut self) -> Result<(), OverlayRenderError> {
+        match self.arena.check_health() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if matches!(error, ArenaError::DeviceRemoved(_) | ArenaError::NoDevice) {
+                    self.panel = None;
+                }
+                Err(error.into())
+            }
+        }
+    }
+
     /// Called only at an explicit owned layout/resize change, coordinated with the
-    /// overlay policy. Changed/failed layout discards the old panel generation.
-    /// An undersized/unqualified DPI layout refuses rather than drawing clipped controls.
+    /// overlay policy. A still-bound/unqualified old layout is preserved exactly;
+    /// after a successful checked retirement the previous allocation is gone.
+    /// An undersized/unqualified DPI layout then refuses rather than drawing clipped
+    /// controls, as before. No normal frame calls this allocation path.
     pub fn configure_layout(&mut self, layout: Layout) -> Result<(), OverlayRenderError> {
-        self.arena.check_health()?;
+        self.layout_health()?;
         if self.panel.as_ref().is_some_and(|p| p.layout == layout) {
             return Ok(());
         }
-        self.suspend();
+        if let Some(set) = self.arena.current() {
+            // SAFETY: lifetime-wide serialized actual native device/context
+            // contract of new; do not clear bindings to force retirement.
+            let context = match unsafe { self.device.GetImmediateContext() } {
+                Ok(context) => context,
+                Err(_) => {
+                    self.layout_health()?;
+                    return Err(OverlayRenderError::CheckedRetire(
+                        CheckedRetireError::UnqualifiedState,
+                    ));
+                }
+            };
+            // SAFETY: current owned set and actual canonical immediate context,
+            // no interleaved owner calls until checked retirement returns.
+            match unsafe { self.arena.retire_layout_unbound(set, &context) } {
+                Ok(()) => {}
+                Err(CheckedRetireError::Arena(error)) => {
+                    if matches!(error, ArenaError::DeviceRemoved(_) | ArenaError::NoDevice) {
+                        self.panel = None;
+                    }
+                    return Err(error.into());
+                }
+                Err(error) => return Err(OverlayRenderError::CheckedRetire(error)),
+            }
+        }
+        // Only now discard panel metadata/cache; last_frame remains the
+        // existing per-host serial, including through a successful resize.
+        self.panel = None;
         let spec = PanelSpec::for_layout(layout).ok_or(OverlayRenderError::LayoutUnsupported)?;
         let mut pixels = Vec::new();
         pixels

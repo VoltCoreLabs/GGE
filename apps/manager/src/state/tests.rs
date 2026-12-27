@@ -863,4 +863,32 @@ fn advanced_stale_read_or_file_choice_cannot_retarget_after_disconnect() {
     assert!(state.runtime_busy());
     state.finish_diagnostic_export(choose, ReportStatus::Canceled);
     assert!(!state.runtime_busy() && !state.can_export_diagnostics());
+
+    // Optional GPU read owns the same runtime lease. Only a correlated
+    // unavailable observation retains the previous v1 target.
+    let mut gpu = connected();
+    let target = gpu.runtime.target().unwrap();
+    let read = gpu.begin_runtime(RuntimeAction::ReadGpuMetrics).unwrap();
+    assert!(matches!(
+        gpu.gpu_observation(),
+        Some(GpuObservation::Reading)
+    ));
+    assert!(gpu.begin_runtime(RuntimeAction::Refresh).is_none());
+    gpu.finish_gpu_metrics(read, &target, Ok(OwnedGpuRead::Unavailable));
+    assert_eq!(gpu.runtime.target().as_ref(), Some(&target));
+    assert!(matches!(
+        gpu.gpu_observation(),
+        Some(GpuObservation::Unavailable)
+    ));
+    let slow = gpu.begin_runtime(RuntimeAction::ReadGpuMetrics).unwrap();
+    assert!(gpu.expire_runtime(slow) && gpu.runtime_busy());
+    gpu.finish_gpu_metrics(slow, &target, Ok(OwnedGpuRead::Unavailable));
+    assert!(gpu.runtime.target().is_none() && gpu.gpu_observation().is_none());
+    assert!(!gpu.runtime_busy());
+
+    let mut gpu = connected();
+    let target = gpu.runtime.target().unwrap();
+    let read = gpu.begin_runtime(RuntimeAction::ReadGpuMetrics).unwrap();
+    gpu.finish_gpu_metrics(read, &target, Err(BridgeError::Unavailable));
+    assert!(gpu.runtime.target().is_none() && gpu.gpu_observation().is_none());
 }

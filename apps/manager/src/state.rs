@@ -3,7 +3,10 @@
 //! native settlement, and stale workers can never retarget a dirty editor.
 use crate::advanced_diagnostics::{Advanced, AdvancedReport, ExportBytes, ReportStatus};
 use crate::preset_store::{LocalError, LocalSnapshot, ProfileRow, RecoveryExport};
-use crate::runtime_live::{BridgeError, LocalPersist, RuntimeAck, RuntimeSnapshot, SaveOutcome};
+use crate::runtime_live::{
+    BridgeError, LocalPersist, OwnedGpuRead, OwnedGpuReading, RuntimeAck, RuntimeSnapshot,
+    SaveOutcome,
+};
 use gge_ipc::protocol::ConfigDocument;
 use gge_presets::{EffectId, Preset};
 
@@ -52,12 +55,17 @@ pub(crate) enum RuntimeAction {
     Capture,
     Diagnostics,
     ExportDiagnostics,
+    ReadGpuMetrics,
 }
 impl RuntimeAction {
     fn is_mutation(self) -> bool {
         !matches!(
             self,
-            Self::Connect | Self::Refresh | Self::Diagnostics | Self::ExportDiagnostics
+            Self::Connect
+                | Self::Refresh
+                | Self::Diagnostics
+                | Self::ExportDiagnostics
+                | Self::ReadGpuMetrics
         )
     }
 }
@@ -253,6 +261,15 @@ enum RuntimeMessage {
     Error(BridgeError),
 }
 
+#[derive(Default)]
+pub(crate) enum GpuObservation {
+    #[default]
+    NotRead,
+    Reading,
+    Unavailable,
+    Ready(OwnedGpuReading),
+}
+
 /// A visible control's immutable authority at render time. A delayed input
 /// cannot be rebound to a replacement store, profile, revision or session.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -277,6 +294,7 @@ pub(crate) struct ManagerState {
     pub local_draft: Draft<LocalOrigin>,
     pub runtime: RuntimeState,
     pub(crate) advanced: Advanced,
+    gpu_observation: GpuObservation,
     local_request: Requests,
     runtime_request: Requests,
     local_lease: bool,
@@ -449,13 +467,24 @@ impl ManagerState {
             .any(|row| row.id == target.profile && row.schema_version == 2)
             .then_some(target)
     }
+    pub(crate) fn gpu_observation(&self) -> Option<&GpuObservation> {
+        let target = self.runtime.target()?;
+        match &self.gpu_observation {
+            GpuObservation::Ready(reading) if reading.target() != &target => None,
+            observation => Some(observation),
+        }
+    }
+
     pub(crate) fn begin_runtime(&mut self, action: RuntimeAction) -> Option<Ticket> {
         if self.runtime_busy()
             || action == RuntimeAction::Connect && self.runtime.current.is_some()
             || action == RuntimeAction::Refresh && self.runtime.current.is_none()
             || action.is_mutation() && self.runtime.target().is_none()
             || action == RuntimeAction::Apply && !self.runtime.can_apply()
-            || action == RuntimeAction::Diagnostics && self.runtime.target().is_none()
+            || matches!(
+                action,
+                RuntimeAction::Diagnostics | RuntimeAction::ReadGpuMetrics
+            ) && self.runtime.target().is_none()
             || action == RuntimeAction::ExportDiagnostics && !self.can_export_diagnostics()
         {
             return None;
@@ -465,6 +494,11 @@ impl ManagerState {
             return None;
         }
         let ticket = self.runtime_request.start(Some(action))?;
+        self.gpu_observation = GpuObservation::NotRead;
+        if action == RuntimeAction::ReadGpuMetrics {
+            self.gpu_observation = GpuObservation::Reading;
+            return Some(ticket);
+        }
         if action == RuntimeAction::Capture {
             self.local_lease = true;
         }
@@ -489,6 +523,7 @@ impl ManagerState {
             return false;
         };
         let action = active.runtime.expect("runtime action");
+        self.gpu_observation = GpuObservation::NotRead;
         if action == RuntimeAction::ExportDiagnostics {
             self.advanced.clear(ReportStatus::Uncertain);
             return true;
@@ -506,6 +541,7 @@ impl ManagerState {
         true
     }
     pub(crate) fn disconnect(&mut self) {
+        self.gpu_observation = GpuObservation::NotRead;
         let active = self.runtime_request.active;
         self.advanced.clear(
             if active.is_some_and(|a| a.runtime == Some(RuntimeAction::ExportDiagnostics)) {
@@ -533,6 +569,35 @@ impl ManagerState {
         }
         current.then_some(action)
     }
+    pub(crate) fn finish_gpu_metrics(
+        &mut self,
+        ticket: Ticket,
+        target: &Target,
+        result: Result<OwnedGpuRead, BridgeError>,
+    ) {
+        if self.finish_runtime(ticket) != Some(RuntimeAction::ReadGpuMetrics) {
+            return;
+        }
+        let current = self.runtime.target().as_ref() == Some(target);
+        match result {
+            Ok(OwnedGpuRead::Unavailable) if current => {
+                self.gpu_observation = GpuObservation::Unavailable;
+            }
+            Ok(OwnedGpuRead::Settled(reading)) if current && reading.target() == target => {
+                self.gpu_observation = GpuObservation::Ready(reading);
+            }
+            result => {
+                // Transport loss/old-method EOF, stale receipt or malformed
+                // reply cannot preserve an unqualified connection or GPU row.
+                self.gpu_observation = GpuObservation::NotRead;
+                self.advanced.clear(ReportStatus::Unavailable);
+                self.runtime.disconnect();
+                self.runtime_message =
+                    RuntimeMessage::Error(result.err().unwrap_or(BridgeError::Conflict));
+            }
+        }
+    }
+
     pub(crate) fn finish_diagnostics(
         &mut self,
         ticket: Ticket,

@@ -141,14 +141,13 @@ impl SsrFresnelConstants {
             if trace[..16] != resolve[..16] || trace[32..40] != resolve[48..56] {
                 return Err(SsrFresnelControlError::InvalidControls);
             }
-            if let Some(prior) = work.prior() {
-                if !self
+            if let Some(prior) = work.prior()
+                && !self
                     .committed
                     .get()
                     .is_some_and(|old| same_frame(old.frame, prior))
-                {
-                    return Err(SsrFresnelControlError::InvalidControls);
-                }
+            {
+                return Err(SsrFresnelControlError::InvalidControls);
             }
             n(unsafe { d.GetDeviceRemovedReason() })?;
             for (cb, bytes) in [

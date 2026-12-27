@@ -201,7 +201,7 @@ fn valid_local_receipt_is_exact_bound_and_never_applied() {
     assert!(manager.local_snapshot.is_some());
     assert!(crate::preset_compare::Comparison::current(&manager).is_none());
     let ticket = manager.begin_local().unwrap();
-    manager.finish_local(ticket, Ok(s), false);
+    manager.finish_local(ticket, Ok(s.clone()), false);
     assert_eq!(
         crate::preset_compare::Comparison::current(&manager),
         Some(confirmed)

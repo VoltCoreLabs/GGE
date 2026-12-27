@@ -59,8 +59,12 @@ pub(crate) fn expected(role: ArtifactRole, text: &str) -> Option<Receipt> {
     if fields.next().is_some() || hash.len() != 64 || !(1..=MAX_HASH_BYTES).contains(&bytes) {
         return None;
     }
+    let (pairs, remainder) = hash.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
     let mut digest = [0; 32];
-    for (out, pair) in digest.iter_mut().zip(hash.chunks_exact(2)) {
+    for (out, pair) in digest.iter_mut().zip(pairs) {
         *out = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
     let expected = ExpectedArtifact::new(role, version, bytes, Sha256(digest)).ok()?;

@@ -1,6 +1,9 @@
 //! Native GPUI Setup. Background blocking work owns its native handles; the UI
 //! offers only explicit typed actions and never treats request initiation as success.
-use crate::backend::{Action, Error, Session, Status, Token, UpdateReadiness};
+use crate::backend::{
+    Action, Error, RecoveryBinding, RecoveryReview, Session, StartupStage, Status, Token,
+    UpdateReadiness,
+};
 mod maintenance;
 mod update_readiness;
 use gpui::{
@@ -80,6 +83,8 @@ actions!(setup, [TabNext, TabPrevious]);
 #[derive(Clone, Copy)]
 enum Notice {
     Action(Action),
+    RecoveryFinalized,
+    RecoveryCanceled,
     Launched,
 }
 /// A confirmation binds the exact observed ownership/revision token and
@@ -97,14 +102,15 @@ impl<T: Eq> Pending<T> {
 /// All rendered mouse, key and accessibility callbacks share this binding.
 /// Generation also prevents replay after cancel/re-request of identical action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ViewBinding<T> {
+struct ViewBinding<T, R> {
     generation: u64,
     token: Option<T>,
     confirmation: Option<Pending<T>>,
+    recovery: Option<R>,
     busy: bool,
     english: bool,
 }
-impl<T: Eq> ViewBinding<T> {
+impl<T: Eq, R: Eq> ViewBinding<T, R> {
     fn matches(&self, current: &Self) -> bool {
         self == current
     }
@@ -115,6 +121,7 @@ struct Setup {
     error: Option<Failure>,
     notice: Option<Notice>,
     confirmation: Option<Pending<Token>>,
+    recovery: Option<RecoveryReview>,
     generation: u64,
     stale_action: bool,
     english: bool,
@@ -132,6 +139,7 @@ impl Setup {
             error: None,
             notice: None,
             confirmation: None,
+            recovery: None,
             generation: 0,
             stale_action: false,
             english: false,
@@ -145,11 +153,12 @@ impl Setup {
     fn text(&self, ru: &'static str, en: &'static str) -> &'static str {
         if self.english { en } else { ru }
     }
-    fn binding(&self) -> ViewBinding<Token> {
+    fn binding(&self) -> ViewBinding<Token, RecoveryBinding> {
         ViewBinding {
             generation: self.generation,
             token: self.status.as_ref().map(|status| status.token),
             confirmation: self.confirmation,
+            recovery: self.recovery.as_ref().map(RecoveryReview::binding),
             busy: self.busy,
             english: self.english,
         }
@@ -162,7 +171,7 @@ impl Setup {
     }
     fn invoke_bound(
         &mut self,
-        rendered: &ViewBinding<Token>,
+        rendered: &ViewBinding<Token, RecoveryBinding>,
         action: fn(&mut Self, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) {
@@ -241,6 +250,7 @@ impl Setup {
         self.error = None;
         self.notice = None;
         self.confirmation = None;
+        self.recovery = None;
         let work = cx.background_executor().spawn(async move {
             match Session::startup() {
                 Ok((session, status)) => {
@@ -294,6 +304,7 @@ impl Setup {
     fn request(&mut self, action: Action) {
         if !self.busy
             && self.confirmation.is_none()
+            && self.recovery.is_none()
             && let Some(status) = self.status.as_ref()
             && status.allows(action)
         {
@@ -373,6 +384,84 @@ impl Setup {
         })
         .detach();
     }
+    fn can_review_finalization(&self) -> bool {
+        !self.busy
+            && self.status.is_none()
+            && self.confirmation.is_none()
+            && self.recovery.is_none()
+            && match self.error {
+                Some(Failure::Inspection(failure)) => {
+                    failure.stage() == StartupStage::OwnedJournal
+                        && failure.error() == Error::Incomplete
+                }
+                Some(Failure::Action(Action::Update, Error::Interrupted)) => true,
+                _ => false,
+            }
+    }
+    fn review_finalization(&mut self, cx: &mut Context<Self>) {
+        if !self.can_review_finalization() {
+            return;
+        }
+        self.busy = true;
+        self.notice = None;
+        self.session = None;
+        let work = cx
+            .background_executor()
+            .spawn(async move { Session::review_finalization() });
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.busy = false;
+                this.advance_generation();
+                match result {
+                    Ok(review) => this.recovery = Some(review),
+                    Err(error) => this.error = Some(Failure::RecoveryReview(error)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn cancel_finalization(&mut self, _: &mut Context<Self>) {
+        if !self.busy && self.recovery.take().is_some() {
+            self.notice = Some(Notice::RecoveryCanceled);
+        }
+    }
+    fn confirm_finalization(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.status.is_some() || self.confirmation.is_some() {
+            return;
+        }
+        let Some(review) = self.recovery.take() else {
+            return;
+        };
+        self.busy = true;
+        self.notice = None;
+        self.error = None;
+        let work = cx
+            .background_executor()
+            .spawn(async move { Session::finalize_update(review) });
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.busy = false;
+                this.advance_generation();
+                match result {
+                    Ok((session, status)) => {
+                        this.session = Some(session);
+                        this.status = Some(status);
+                        this.notice = Some(Notice::RecoveryFinalized);
+                    }
+                    Err(error) => {
+                        this.session = None;
+                        this.status = None;
+                        this.error = Some(Failure::RecoveryFinalization(error));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn launch(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -429,6 +518,12 @@ impl Setup {
         if self.busy {
             return self.text("Проверяем или выполняем операцию…", "Checking or working…");
         }
+        if self.recovery.is_some() {
+            return self.text(
+                "Новые файлы проверены; требуется подтверждение записи квитанции.",
+                "New payload verified; receipt finalization needs confirmation.",
+            );
+        }
         if let Some(error) = self.error {
             return self.error_text(error.error());
         }
@@ -455,6 +550,8 @@ impl Setup {
             Some(Notice::Action(Action::Repair))=>self.text("Менеджер восстановлен и проверен.","Manager repaired and verified."),
             Some(Notice::Action(Action::Update))=>self.text("Менеджер обновлён и проверен.","Manager updated and verified."),
             Some(Notice::Action(Action::Uninstall))=>self.text("Менеджер и принадлежащие ему ярлык и запись удалены. Служебный Setup сохранён, если присутствовал.","Manager and its owned shortcut and registration removed. The maintenance Setup is retained if present."),
+            Some(Notice::RecoveryFinalized)=>self.text("Квитанция обновления записана и проверена. Файлы приложения не менялись при завершении.","Update receipt published and verified. Finalization did not change application files."),
+            Some(Notice::RecoveryCanceled)=>self.text("Завершение отменено. Ничего не записано.","Finalization canceled. Nothing written."),
             Some(Notice::Launched)=>self.text("Запрошен запуск проверенного менеджера.","Verified Manager launch requested."),
             None=>"",
         }
@@ -480,7 +577,7 @@ impl Setup {
 }
 impl Setup {
     fn maintenance_guidance(&self) -> Option<MaintenanceGuidance> {
-        if self.busy {
+        if self.busy || self.recovery.is_some() {
             return None;
         }
         MaintenanceGuidance::current(self.error, self.status.as_ref())
@@ -563,6 +660,19 @@ impl Render for Setup {
                         .child(line("setup-maintenance-next",advice.next(self.english)))
                         .when_some(self.error, |el, failure| el.child(line("setup-maintenance-code",format!("{}: {} / {}",self.text("Код для поддержки (без личных данных)","Support code (no personal data)"),failure.stage(),failure.error().diagnostic_code()))))
                 ))
+                .when(self.can_review_finalization(), |el| el.child(
+                    div().p_4().rounded_lg().border_1().border_color(rgb(0x355456)).bg(rgb(0x1b2b30)).flex().flex_col().gap_2()
+                    .child(line("setup-recovery-inspect-description", self.text("Проверить только полностью применённое обновление с отсутствующей квитанцией. Частичные изменения и откат не поддерживаются.", "Review only a fully applied update with a missing receipt. Partial changes and rollback are unsupported.")))
+                    .child(self.button("setup-recovery-review", self.text("Проверить завершение обновления (чтение)", "Review update finalization (read only)"), true, Self::review_finalization, cx))))
+                .when_some(self.recovery.as_ref(), |el, review| el.child(
+                    div().id("setup-recovery-confirmation").accessibility_id("setup-recovery-confirmation").role(Role::Group)
+                    .aria_label(self.text("Завершение квитанции обновления", "Update receipt finalization"))
+                    .p_4().rounded_lg().border_1().border_color(rgb(0x8c7041)).bg(rgb(0x2a2923)).flex().flex_col().gap_3()
+                    .child(line("setup-recovery-review-status", self.text("Проверены новые файлы менеджера и Setup, ярлык, регистрация и точный журнал. Подтверждение заново всё проверит и запишет только отсутствующую квитанцию; никакого перемещения, удаления или изменения файлов приложения.", "New Manager and Setup files, shortcut, registration and exact journal verified. Confirmation rechecks everything and publishes only the missing receipt; no application file move, deletion or replacement.")))
+                    .child(line("setup-recovery-review-version", format!("{}: {} → {} · {}: {}", self.text("Версия", "Version"), review.old_version(), review.new_version(), self.text("Ревизия", "Revision"), review.revision())))
+                    .child(div().flex().gap_3()
+                        .child(self.button("setup-recovery-confirm", self.text("Подтвердить запись квитанции", "Confirm receipt finalization"), !self.busy, Self::confirm_finalization, cx))
+                        .child(self.button("setup-recovery-cancel", self.text("Отмена", "Cancel"), !self.busy, Self::cancel_finalization, cx)))))
                 .child(div().flex().flex_wrap().gap_3()
                     .child(self.button("setup-install",self.text("Установить","Install"),ready&&status.is_some_and(|s|s.can_install),Self::install,cx))
                     .child(self.button("setup-repair",self.text("Восстановить","Repair"),ready&&status.is_some_and(|s|s.can_repair),Self::repair,cx))
@@ -582,7 +692,7 @@ impl Render for Setup {
                         .child(self.button("setup-confirm",self.text("Подтвердить","Confirm"),!self.busy,Self::confirm,cx))
                         .child(self.button("setup-cancel",self.text("Отмена","Cancel"),!self.busy,Self::cancel,cx)))))
                 .when(self.notice.is_some(),|el|el.child(line("setup-result",self.notice_text())))
-                .when(!self.busy && self.confirmation.is_none(), |el| el.child(
+                .when(!self.busy && self.confirmation.is_none() && self.recovery.is_none(), |el| el.child(
                     div().id("setup-update-guidance").accessibility_id("setup-update-guidance").role(Role::Group)
                         .aria_label(self.text("Локальное обновление", "Local update"))
                         .p_4().rounded_lg().border_1().border_color(rgb(0x355456)).bg(rgb(0x1b2b30)).flex().flex_col().gap_2()
@@ -690,6 +800,7 @@ mod tests {
             generation: 10,
             token: Some(7),
             confirmation: Some(install),
+            recovery: None::<u64>,
             busy: false,
             english: true,
         };
@@ -719,6 +830,24 @@ mod tests {
             ..old
         }));
         assert!(!old.matches(&ViewBinding { busy: true, ..old }));
+        let reviewed = ViewBinding {
+            recovery: Some(17),
+            confirmation: None,
+            generation: 13,
+            ..old
+        };
+        assert!(!reviewed.matches(&ViewBinding {
+            recovery: Some(18),
+            ..reviewed
+        }));
+        assert!(!reviewed.matches(&ViewBinding {
+            recovery: None,
+            ..reviewed
+        }));
+        assert!(!reviewed.matches(&ViewBinding {
+            generation: 14,
+            ..reviewed
+        }));
         assert!(!old.matches(&ViewBinding {
             english: false,
             ..old

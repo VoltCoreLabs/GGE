@@ -1,15 +1,18 @@
 //! Manager-only per-user Setup, isolated from game installation and preset storage.
 //! All mutations are explicit, exact owner/receipt CAS operations. A failed/incomplete
-//! operation is preserved and blocks further writes: no fake automatic rollback, no
-//! clearing unfamiliar artifacts, and no claim of P03.3/game/service installation.
+//! operation is preserved and blocks ordinary writes. One explicit finalization
+//! may append the missing receipt for an already fully applied Update; no fake
+//! rollback, unknown cleanup or P03.3/game/service installation claim.
 mod known;
 mod native;
+mod recovery;
 mod registration;
 mod shortcut;
 mod startup;
 use crate::bundle::{Bundle, MAX_EXE_BYTES};
 pub use native::NativeError as Error;
 use native::{Directory, DiskId, MAX_RECORD, MAX_SHORTCUT, Pin, Result, Root, Seal, SelfSource};
+pub use recovery::{RecoveryBinding, RecoveryReview};
 use registration::{Registration, Values};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -328,6 +331,17 @@ impl Roots {
             .map(Some)
     }
     fn open_owned(&self, root: Directory) -> Result<Owned> {
+        self.open_owned_with(root, |control, owner, owner_seal| {
+            let (receipt, digest) = history(control, owner, owner_seal, &BTreeMap::new())?;
+            Ok((receipt, digest, ()))
+        })
+        .map(|(owned, _)| owned)
+    }
+    fn open_owned_with<T>(
+        &self,
+        root: Directory,
+        read_history: impl FnOnce(&Directory, &Owner, Seal) -> Result<(Receipt, [u8; 32], T)>,
+    ) -> Result<(Owned, T)> {
         let control = root.open_dir(CONTROL)?.ok_or(Error::Incomplete)?;
         let manager = root.open_dir(MANAGER)?.ok_or(Error::Incomplete)?;
         let maintenance = root.open_dir(MAINTENANCE)?.ok_or(Error::Incomplete)?;
@@ -344,7 +358,7 @@ impl Roots {
         {
             return Err(Error::Conflict);
         }
-        let (receipt, digest) = history(&control, &owner, owner_seal, &BTreeMap::new())?;
+        let (receipt, digest, detail) = read_history(&control, &owner, owner_seal)?;
         let result = Owned {
             root,
             control,
@@ -357,7 +371,7 @@ impl Roots {
             digest,
         };
         result.verify(self)?;
-        Ok(result)
+        Ok((result, detail))
     }
     fn bootstrap(&self) -> Result<Owned> {
         self.absent_view()?;
@@ -693,12 +707,11 @@ fn validate_step(
     }
     valid_receipt(next)
 }
-fn history(
+fn history_prefix(
     control: &Directory,
     owner: &Owner,
     owner_seal: Seal,
-    allowed_current: &BTreeMap<String, Seal>,
-) -> Result<(Receipt, [u8; 32])> {
+) -> Result<(Receipt, [u8; 32], BTreeSet<String>)> {
     let bytes = required(control, &receipt_name(0))?;
     let mut receipt: Receipt = decode(&bytes)?;
     valid_receipt(&receipt)?;
@@ -727,6 +740,16 @@ fn history(
         receipt = next;
         digest = hash(&bytes);
     }
+    Ok((receipt, digest, expected))
+}
+
+fn history(
+    control: &Directory,
+    owner: &Owner,
+    owner_seal: Seal,
+    allowed_current: &BTreeMap<String, Seal>,
+) -> Result<(Receipt, [u8; 32])> {
+    let (receipt, digest, mut expected) = history_prefix(control, owner, owner_seal)?;
     // Only the exact phase-local files admitted by this operation may coexist
     // with the validated prior history. The caller must compare the old receipt
     // digest as well, so an inserted/replaced receipt cannot change authority.
@@ -1281,6 +1304,7 @@ impl Session {
             owned.exactly(roots, next_active.as_ref(), next_maintenance)?;
             owned.verify_history(roots, &current)?;
             let next_raw = encode(&next)?;
+            roots.cut("final-ready");
             owned.control.append_record(&receipt_name(rev), &next_raw)?;
             if required(&owned.control, &receipt_name(rev))? != next_raw {
                 return Err(Error::Interrupted);

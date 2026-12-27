@@ -452,7 +452,11 @@ pub(super) fn run(
         }
         if which == COLD {
             let mut alias = b.clone();
-            let source = alias[0].source;
+            let source = alias
+                .iter()
+                .find(|r| r.id == ResourceId(0))
+                .expect("actual original input binding")
+                .source;
             alias
                 .iter_mut()
                 .find(|r| r.id == ResourceId(16))
@@ -460,7 +464,10 @@ pub(super) fn run(
                 .source = source;
             assert!(matches!(
                 unsafe { graph.execute_frame(which, epoch, submission, Some(&arena), &alias) },
-                Err(GraphError::Logical(ExecutionError::Aliased(..)))
+                Err(GraphError::Logical(ExecutionError::Aliased(
+                    ResourceId(16),
+                    ResourceId(0)
+                )))
             ));
             assert_eq!(graph.issued_dispatches(), 0);
         } else {

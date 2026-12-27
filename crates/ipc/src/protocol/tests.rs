@@ -65,6 +65,10 @@ fn golden_seven_requests_and_explicit_bootstrap_epoch() {
             r#"{"method":"get_capabilities"}"#.into(),
         ),
         (Command::GetMetrics, r#"{"method":"get_metrics"}"#.into()),
+        (
+            Command::GetOwnedExposureGpuMetricsV1,
+            r#"{"method":"get_owned_exposure_gpu_metrics_v1"}"#.into(),
+        ),
         (Command::GetConfig, r#"{"method":"get_config"}"#.into()),
         (
             Command::ApplyConfig {
@@ -106,6 +110,7 @@ fn golden_seven_requests_and_explicit_bootstrap_epoch() {
     for command in [
         Command::GetCapabilities,
         Command::GetMetrics,
+        Command::GetOwnedExposureGpuMetricsV1,
         Command::GetConfig,
         Command::ApplyConfig {
             expected_revision: 0,
@@ -126,6 +131,43 @@ fn golden_seven_requests_and_explicit_bootstrap_epoch() {
     }
 }
 
+// Codec-only owned observation fixture, never evidence of native GPU work.
+const OWNED_GPU_REPLY: &str = r#"{"kind":"owned_exposure_gpu_metrics_v1","read_frame":9,"observation":{"status":"settled","snapshot":{"frame_id":8,"revision":9,"route":"warm","backend":"warp","capture_state":"collecting","latest_attempt":{"ordinal":0,"intended_frame":8,"accepted":{"frame_id":8,"revision":9,"route":"warm"},"outcome":"calibrated"},"latest_calibrated":{"frame_id":8,"revision":9,"route":"warm","start_tick":10,"end_tick":12,"frequency_hz":1000000000,"freshness":"exact_accepted_frame"}}}}"#;
+fn owned_gpu_reply() -> Reply {
+    let receipt = OwnedGpuReceipt {
+        frame_id: 8,
+        revision: 9,
+        route: OwnedGpuRoute::Warm,
+    };
+    Reply::OwnedExposureGpuMetricsV1 {
+        read_frame: 9,
+        observation: OwnedGpuObservation::Settled {
+            snapshot: OwnedGpuSnapshot {
+                frame_id: receipt.frame_id,
+                revision: receipt.revision,
+                route: receipt.route,
+                backend: Some(OwnedGpuBackend::Warp),
+                capture_state: OwnedGpuCaptureState::Collecting,
+                latest_attempt: Some(OwnedGpuAttempt {
+                    ordinal: 0,
+                    intended_frame: receipt.frame_id,
+                    accepted: Some(receipt),
+                    outcome: OwnedGpuAttemptOutcome::Calibrated,
+                }),
+                latest_calibrated: Some(OwnedGpuSample {
+                    frame_id: receipt.frame_id,
+                    revision: receipt.revision,
+                    route: receipt.route,
+                    start_tick: 10,
+                    end_tick: 12,
+                    frequency_hz: 1_000_000_000,
+                    freshness: OwnedGpuFreshness::ExactAcceptedFrame,
+                }),
+            },
+        },
+    }
+}
+
 fn all_capabilities_json() -> String {
     let rows=(1..=11).map(|id|format!(r#"{{"effect":"G{id:02}","requested":false,"effective":false,"availability":"unavailable","applied":false}}"#)).collect::<Vec<_>>().join(",");
     format!(r#"{{"kind":"capabilities","effects":[{rows}]}}"#)
@@ -137,6 +179,8 @@ fn golden_all_reply_kinds_are_exact_bounded_data_not_effect_claims() {
         (status(),r#"{"kind":"status","scope":"owned_harness","frame_id":9,"master_requested":true,"applied":false}"#.into()),
         (Reply::Capabilities{effects:capability_rows(document().preset())},all_capabilities_json()),
         (Reply::Metrics{frame_id:Some(9),submitted_frames:9,cpu_submit_ns:Some(2100)},r#"{"kind":"metrics","frame_id":9,"submitted_frames":9,"cpu_submit_ns":2100}"#.into()),
+        (owned_gpu_reply(), OWNED_GPU_REPLY.into()),
+        (Reply::OwnedExposureGpuMetricsV1{read_frame:9,observation:OwnedGpuObservation::Unavailable{reason:OwnedGpuUnavailableReason::NoSettledSnapshot}},r#"{"kind":"owned_exposure_gpu_metrics_v1","read_frame":9,"observation":{"status":"unavailable","reason":"no_settled_snapshot"}}"#.into()),
         (Reply::Config{config:document()},format!(r#"{{"kind":"config","config":{V2}}}"#)),
         (Reply::AppliedConfig{frame_id:9,config:document()},format!(r#"{{"kind":"applied_config","frame_id":9,"config":{V2}}}"#)),
         (Reply::EffectReset{frame_id:9,effect:EffectId::G02,config:document()},format!(r#"{{"kind":"effect_reset","frame_id":9,"effect":"G02","config":{V2}}}"#)),
@@ -254,6 +298,10 @@ fn every_request_envelope_and_operation_requires_closed_object_and_keys() {
             &["method"][..],
         ),
         (r#"{"method":"get_metrics"}"#.to_owned(), &["method"][..]),
+        (
+            r#"{"method":"get_owned_exposure_gpu_metrics_v1"}"#.to_owned(),
+            &["method"][..],
+        ),
         (r#"{"method":"get_config"}"#.to_owned(), &["method"][..]),
         (
             format!(r#"{{"method":"apply_config","expected_revision":8,"config":{V2}}}"#),
@@ -320,6 +368,7 @@ fn every_reply_envelope_kind_and_capability_row_is_closed_and_object_only() {
         (r#"{"kind":"status","scope":"owned_harness","frame_id":9,"master_requested":true,"applied":false}"#.into(),&["kind","scope","frame_id","master_requested","applied"][..]),
         (all_capabilities_json(),&["kind","effects"][..]),
         (r#"{"kind":"metrics","frame_id":9,"submitted_frames":9,"cpu_submit_ns":2100}"#.into(),&["kind","frame_id","submitted_frames","cpu_submit_ns"][..]),
+        (OWNED_GPU_REPLY.into(), &["kind","read_frame","observation"][..]),
         (format!(r#"{{"kind":"config","config":{V2}}}"#),&["kind","config"][..]),
         (format!(r#"{{"kind":"applied_config","frame_id":9,"config":{V2}}}"#),&["kind","frame_id","config"][..]),
         (format!(r#"{{"kind":"effect_reset","frame_id":9,"effect":"G02","config":{V2}}}"#),&["kind","frame_id","effect","config"][..]),
@@ -348,6 +397,49 @@ fn every_reply_envelope_kind_and_capability_row_is_closed_and_object_only() {
             rejects,
         );
         matrix(&v, "/reply", fields, rejects);
+        if v["reply"]["kind"] == "owned_exposure_gpu_metrics_v1" {
+            let path = "/reply/observation";
+            matrix(&v, path, &["status", "snapshot"], rejects);
+            // The calibrated fixture requires these objects semantically:
+            // reject exact positional arrays (as well as other bad shapes),
+            // missing/duplicate keys and unknown keys at every nested level.
+            for (suffix, keys) in [
+                (
+                    "/snapshot",
+                    &[
+                        "frame_id",
+                        "revision",
+                        "route",
+                        "backend",
+                        "capture_state",
+                        "latest_attempt",
+                        "latest_calibrated",
+                    ][..],
+                ),
+                (
+                    "/snapshot/latest_attempt",
+                    &["ordinal", "intended_frame", "accepted", "outcome"][..],
+                ),
+                (
+                    "/snapshot/latest_attempt/accepted",
+                    &["frame_id", "revision", "route"][..],
+                ),
+                (
+                    "/snapshot/latest_calibrated",
+                    &[
+                        "frame_id",
+                        "revision",
+                        "route",
+                        "start_tick",
+                        "end_tick",
+                        "frequency_hz",
+                        "freshness",
+                    ][..],
+                ),
+            ] {
+                matrix(&v, &format!("{path}{suffix}"), keys, rejects);
+            }
+        }
         if v["reply"]["kind"] == "capabilities" {
             for i in 0..11 {
                 matrix(
@@ -616,6 +708,64 @@ fn typed_replies_refuse_fabricated_capabilities_metrics_and_invalid_frame_ids() 
         v["reply"][field] = bad;
         assert!(encode_resp_json(&v).is_err());
     }
+    let gpu: Value = serde_json::from_str(&resp_body(9, OWNED_GPU_REPLY)).unwrap();
+    let snap = "/reply/observation/snapshot";
+    for (field, bad) in [
+        ("/reply/read_frame", json!(10)),
+        ("/reply/observation/snapshot/revision", json!(8)),
+        ("/reply/observation/snapshot/backend", json!({"warp":null})),
+        (
+            "/reply/observation/snapshot/capture_state",
+            json!("disabled"),
+        ),
+        (
+            "/reply/observation/snapshot/latest_attempt/ordinal",
+            json!(64),
+        ),
+        ("/reply/observation/snapshot/latest_calibrated", json!(null)),
+        (
+            "/reply/observation/snapshot/latest_calibrated/route",
+            json!("original"),
+        ),
+        (
+            "/reply/observation/snapshot/latest_calibrated/start_tick",
+            json!(13),
+        ),
+        (
+            "/reply/observation/snapshot/latest_calibrated/frequency_hz",
+            json!(0),
+        ),
+        (
+            "/reply/observation/snapshot/latest_calibrated/freshness",
+            json!("historical"),
+        ),
+    ] {
+        let mut bad_gpu = gpu.clone();
+        *bad_gpu.pointer_mut(field).unwrap() = bad;
+        assert!(encode_resp_json(&bad_gpu).is_err(), "{field}");
+    }
+    let mut pending = gpu.clone();
+    *pending
+        .pointer_mut(&format!("{snap}/latest_attempt/outcome"))
+        .unwrap() = json!("pending");
+    *pending
+        .pointer_mut(&format!("{snap}/latest_calibrated"))
+        .unwrap() = json!(null);
+    assert!(encode_resp_json(&pending).is_ok());
+    // Required nullable objects still accept explicit null when the
+    // observed native state actually has no such receipt/sample.
+    let mut unaccepted = pending.clone();
+    unaccepted["reply"]["observation"]["snapshot"]["latest_attempt"]["outcome"] =
+        json!("unavailable");
+    unaccepted["reply"]["observation"]["snapshot"]["latest_attempt"]["accepted"] = json!(null);
+    assert!(encode_resp_json(&unaccepted).is_ok());
+    let mut disabled = gpu.clone();
+    let disabled_snapshot = disabled.pointer_mut(snap).unwrap();
+    disabled_snapshot["capture_state"] = json!("disabled");
+    disabled_snapshot["backend"] = json!(null);
+    disabled_snapshot["latest_attempt"] = json!(null);
+    disabled_snapshot["latest_calibrated"] = json!(null);
+    assert!(encode_resp_json(&disabled).is_ok());
     let mut fps = metrics.clone();
     fps["reply"]["fps"] = json!(60);
     assert!(encode_resp_json(&fps).is_err());
@@ -676,6 +826,13 @@ fn typed_replies_refuse_fabricated_capabilities_metrics_and_invalid_frame_ids() 
 
 #[test]
 fn correlations_bind_request_epoch_method_config_revision_and_capture_receipt() {
+    let gpu = request(Command::GetOwnedExposureGpuMetricsV1);
+    let valid_gpu = response(9, owned_gpu_reply());
+    assert!(validate_response(&gpu, &valid_gpu).is_ok());
+    assert_eq!(
+        validate_response(&request(Command::GetMetrics), &valid_gpu),
+        Err(ProtocolError::CorrelationMismatch)
+    );
     let apply = request(Command::ApplyConfig {
         expected_revision: 8,
         config: document(),

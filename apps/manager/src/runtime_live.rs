@@ -3,8 +3,8 @@
 //! transport, correlated typed receipts and the existing independent local preset CAS.
 use crate::preset_store::{self, LocalError, LocalSnapshot, RuntimeSaveTarget};
 use gge_ipc::protocol::{
-    self, Availability, Command, ConfigDocument, ErrorCode, ProtocolError, Reply, Request,
-    Response, RuntimeScope, SessionId,
+    self, Availability, Command, ConfigDocument, ErrorCode, OwnedGpuObservation, OwnedGpuSnapshot,
+    ProtocolError, Reply, Request, Response, RuntimeScope, SessionId,
 };
 use gge_ipc::transport::{self, TransportError};
 use gge_presets::EffectId;
@@ -247,6 +247,85 @@ pub(crate) fn collect_diagnostics(
     let metrics = observed(Command::GetMetrics)?;
     crate::advanced_diagnostics::AdvancedReport::from_exchanges(target, &status, &caps, &metrics)
 }
+/// New optional route only: distinguish an authenticated, correlated
+/// Unavailable reply from transport/protocol loss. The old v1 decoder may
+/// close on an unknown method without any correlated error receipt.
+#[derive(Clone, Debug)]
+pub(crate) enum OwnedGpuRead {
+    Unavailable { read_frame: Option<u64> },
+    Settled(OwnedGpuReading),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OwnedGpuReading {
+    target: crate::state::Target,
+    read_frame: u64,
+    snapshot: OwnedGpuSnapshot,
+}
+
+impl OwnedGpuReading {
+    pub(crate) fn target(&self) -> &crate::state::Target {
+        &self.target
+    }
+
+    pub(crate) fn read_frame(&self) -> u64 {
+        self.read_frame
+    }
+
+    pub(crate) fn snapshot(&self) -> &OwnedGpuSnapshot {
+        &self.snapshot
+    }
+}
+
+pub(crate) fn read_owned_gpu(
+    target: crate::state::Target,
+    known_frame_floor: Option<u64>,
+) -> Result<OwnedGpuRead, BridgeError> {
+    let epoch = session(&target.session)?;
+    let revision = decimal(&target.revision)?;
+    let request = Request::new(
+        request_id()?,
+        Some(epoch),
+        Command::GetOwnedExposureGpuMetricsV1,
+    )
+    .map_err(|e| protocol_error(e, false))?;
+    let response = transport::request(&request).map_err(|e| transport_error(e, false))?;
+    protocol::validate_response(&request, &response).map_err(|e| protocol_error(e, false))?;
+    same_snapshot(&response, epoch, revision)?;
+    // Every successful read consumes a new actual owner frame. Old
+    // calibrated samples may legitimately be earlier than this floor.
+    if let Reply::OwnedExposureGpuMetricsV1 { read_frame, .. } = response.reply()
+        && known_frame_floor.is_some_and(|floor| *read_frame <= floor)
+    {
+        return Err(BridgeError::Conflict);
+    }
+    match response.reply() {
+        Reply::Error {
+            code: ErrorCode::Unavailable,
+        } => Ok(OwnedGpuRead::Unavailable { read_frame: None }),
+        Reply::OwnedExposureGpuMetricsV1 {
+            read_frame,
+            observation: OwnedGpuObservation::Unavailable { .. },
+        } => Ok(OwnedGpuRead::Unavailable {
+            read_frame: Some(*read_frame),
+        }),
+        Reply::Error { code } => Err(remote_error(*code)),
+        Reply::OwnedExposureGpuMetricsV1 {
+            read_frame,
+            observation: OwnedGpuObservation::Settled { snapshot },
+        } if snapshot.frame_id.checked_add(1) == Some(*read_frame)
+            && snapshot.revision == revision =>
+        {
+            Ok(OwnedGpuRead::Settled(OwnedGpuReading {
+                target,
+                read_frame: *read_frame,
+                snapshot: *snapshot,
+            }))
+        }
+        _ => Err(BridgeError::Unavailable),
+    }
+}
+
 fn same_snapshot(
     response: &Response,
     expected: SessionId,

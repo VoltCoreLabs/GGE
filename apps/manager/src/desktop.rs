@@ -5,7 +5,10 @@ use crate::editor::{self, Editor};
 use crate::lab_diagnostics::{self, LabDiagnostics, Status as LabStatus};
 use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveTarget};
 use crate::runtime_live;
-use crate::state::{self, ManagerState, RuntimeAction};
+use crate::state::{self, GpuObservation, ManagerState, RuntimeAction};
+use gge_ipc::protocol::{
+    OwnedGpuAttemptOutcome, OwnedGpuBackend, OwnedGpuCaptureState, OwnedGpuFreshness, OwnedGpuRoute,
+};
 use gpui::{
     AccessibleAction, App, Bounds, Context, Entity, FocusHandle, KeyBinding, Role, SharedString,
     Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
@@ -732,6 +735,29 @@ impl Desktop {
         })
         .detach();
     }
+    fn read_owned_gpu_metrics(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.state.runtime.target() else {
+            return;
+        };
+        let frame_floor = self.state.runtime.known_gpu_frame_floor(&target);
+        let Some(ticket) = self.state.begin_runtime(RuntimeAction::ReadGpuMetrics) else {
+            return;
+        };
+        let expected = target.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { runtime_live::read_owned_gpu(target, frame_floor) });
+        self.runtime_deadline(ticket, 8, cx);
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.state.finish_gpu_metrics(ticket, &expected, result);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn read_advanced_diagnostics(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.state.runtime.target() else {
             return;
@@ -1393,6 +1419,155 @@ impl Desktop {
                 .child(self.imported_lab_panel(cx))
             )
     }
+    fn owned_gpu_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let title = self.label(
+            "Тайминг собственного графа автоэкспозиции",
+            "Owned exposure graph timing",
+        );
+        let el = div()
+            .id("owned-gpu-timing")
+            .accessibility_id("owned-gpu-timing")
+            .role(Role::Group)
+            .aria_label(title)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(field_label(title))
+            .child(self.label(
+                "Только собственный стенд, без Present. Не весь кадр, не FPS, не VRAM и не измерение игры.",
+                "Owned lab only, without Present. Not the whole frame, FPS, VRAM or game performance.",
+            ))
+            .child(self.button(
+                "lab-read-gpu-timing",
+                self.label("Прочитать GPU-тайминг", "Read GPU timing"),
+                !self.state.runtime_busy() && self.state.runtime.target().is_some(),
+                Self::read_owned_gpu_metrics,
+                cx,
+            ));
+        match self.state.gpu_observation() {
+            Some(GpuObservation::Reading) => el.child(status(
+                "lab-gpu-timing-status",
+                self.label("Чтение наблюдения…", "Reading observation…"),
+            )),
+            Some(GpuObservation::Unavailable) => el.child(status(
+                "lab-gpu-timing-status",
+                self.label("Тайминг недоступен.", "Timing unavailable."),
+            )),
+            Some(GpuObservation::Ready(reading)) => {
+                let snapshot = reading.snapshot();
+                let capture = match snapshot.capture_state {
+                    OwnedGpuCaptureState::Disabled => self.label("Отключено", "Disabled"),
+                    OwnedGpuCaptureState::WaitingForAuto => {
+                        self.label("Ожидание Auto", "Waiting for Auto")
+                    }
+                    OwnedGpuCaptureState::Collecting => self.label("Сбор", "Collecting"),
+                    OwnedGpuCaptureState::ActiveTarget => {
+                        self.label("Цель сбора достигнута", "Capture target reached")
+                    }
+                    OwnedGpuCaptureState::AttemptCap => {
+                        self.label("Лимит попыток достигнут", "Attempt limit reached")
+                    }
+                    OwnedGpuCaptureState::OwnerStopped => {
+                        self.label("Сбор остановлен", "Capture stopped")
+                    }
+                    OwnedGpuCaptureState::Retired => {
+                        self.label("Запросы недоступны", "Queries unavailable")
+                    }
+                };
+                let backend = match snapshot.backend {
+                    Some(OwnedGpuBackend::Warp) => {
+                        self.label("WARP (программный)", "WARP (software)")
+                    }
+                    Some(OwnedGpuBackend::Hardware) => {
+                        self.label("Аппаратный D3D11", "D3D11 hardware")
+                    }
+                    None => self.label("Недоступен", "Unavailable"),
+                };
+                let attempt = match snapshot.latest_attempt.map(|a| a.outcome) {
+                    Some(OwnedGpuAttemptOutcome::Calibrated) => {
+                        self.label("Калибрована", "Calibrated")
+                    }
+                    Some(OwnedGpuAttemptOutcome::Pending) => self.label("Ожидание", "Pending"),
+                    Some(OwnedGpuAttemptOutcome::Skipped) => self.label("Пропущена", "Skipped"),
+                    Some(OwnedGpuAttemptOutcome::Discarded) => self.label("Отклонена", "Discarded"),
+                    Some(OwnedGpuAttemptOutcome::Unavailable) => {
+                        self.label("Недоступна", "Unavailable")
+                    }
+                    None => self.label("Нет", "None"),
+                };
+                let el = el
+                    .child(status("lab-gpu-timing-status", capture))
+                    .child(format!(
+                        "{}: {backend} · {}: {attempt}",
+                        self.label("Драйвер", "Backend"),
+                        self.label("Последняя попытка", "Latest attempt"),
+                    ))
+                    .child(format!(
+                        "{}: {} · {}: {} · {}: {}",
+                        self.label("Завершённое наблюдение", "Settled observation"),
+                        snapshot.frame_id,
+                        self.label("Ревизия", "Revision"),
+                        snapshot.revision,
+                        self.label("Кадр чтения", "Read frame"),
+                        reading.read_frame(),
+                    ));
+                if let Some(sample) = snapshot.latest_calibrated
+                    && snapshot.backend.is_some()
+                    && let Some(ns) = sample.elapsed_ns()
+                {
+                    let route = match sample.route {
+                        OwnedGpuRoute::Cold => "Cold",
+                        OwnedGpuRoute::Warm => "Warm",
+                        OwnedGpuRoute::Original => {
+                            return el.child(self.label(
+                                "Калиброванный интервал недоступен.",
+                                "No calibrated interval available.",
+                            ));
+                        }
+                    };
+                    let freshness = match sample.freshness {
+                        OwnedGpuFreshness::ExactAcceptedFrame => self.label(
+                            "Для завершённого наблюдения, не кадра чтения",
+                            "Settled observation, not the read frame",
+                        ),
+                        OwnedGpuFreshness::EarlierSameRevisionAndRoute => self.label(
+                            "Ранее в той же ревизии и режиме",
+                            "Earlier in the same revision and route",
+                        ),
+                        OwnedGpuFreshness::Historical => {
+                            self.label("Историческое измерение", "Historical observation")
+                        }
+                    };
+                    el.child(status(
+                        "lab-gpu-calibrated",
+                        format!(
+                            "{}: {}.{:06} ms ({ns} ns) · {route} · {}: {} · {}: {}",
+                            self.label(
+                                "Последний калиброванный интервал",
+                                "Last calibrated interval"
+                            ),
+                            ns / 1_000_000,
+                            ns % 1_000_000,
+                            self.label("Кадр стенда", "Lab frame"),
+                            sample.frame_id,
+                            self.label("Ревизия", "Revision"),
+                            sample.revision,
+                        ),
+                    ))
+                    .child(freshness)
+                } else {
+                    el.child(self.label(
+                        "Калиброванный интервал недоступен.",
+                        "No calibrated interval available.",
+                    ))
+                }
+            }
+            _ => el.child(status(
+                "lab-gpu-timing-status",
+                self.label("Не запрошено.", "Not read."),
+            )),
+        }
+    }
     fn runtime_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let runtime = &self.state.runtime;
         let current = runtime.current.as_ref();
@@ -1424,7 +1599,8 @@ impl Desktop {
                       .child(format!("CPU submit, ns: {}",s.cpu_submit_ns.as_deref().unwrap_or(self.label("Недоступно","Unavailable"))))
                       .child(self.label("GPU-эффекты / FPS / VRAM: недоступно","GPU effects / FPS / VRAM: unavailable"))
                       .children(s.effects.iter().map(|g|div().child(format!("{} · {}: {} · {}: {} · {} · {}: {}",g.id,self.label("Запрошено","Requested"),self.yes_no(g.requested),self.label("После master","After master"),self.yes_no(g.effective),self.label("Недоступно: нет подтверждённого эффекта","Unavailable: no confirmed effect"),self.label("Игровые эффекты применены","Game effects applied"),self.yes_no(g.applied))))))
-                      .when(runtime.snapshot.is_none(),|el|el.child(self.label("Новые метрики и доступность требуют повторной явной проверки стенда.","New metrics and availability require another explicit lab check."))))
+                      .when(runtime.snapshot.is_none(),|el|el.child(self.label("Новые метрики и доступность требуют повторной явной проверки стенда.","New metrics and availability require another explicit lab check.")))
+                      .child(self.owned_gpu_panel(cx)))
                  .child(field_label(if runtime.draft.dirty{self.label("JSON намерения runtime (v2) · Черновик","Runtime intent JSON (v2) · Draft")}else{self.label("JSON намерения runtime (v2)","Runtime intent JSON (v2)")}))
                  .child(self.runtime_editor.clone())
                  .when(runtime.draft.dirty&&!runtime.can_apply(),|el|el.child(status("runtime-stale",self.label("Черновик относится к другой сессии или ревизии, либо JSON некорректен. Явно загрузите актуальный JSON.","Draft is stale or invalid. Explicitly load current JSON for a new request."))))

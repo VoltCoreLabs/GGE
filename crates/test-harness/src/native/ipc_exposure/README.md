@@ -11,7 +11,8 @@ The actual adapter's software flag must match the request. Stop with Ctrl+C.
 This mode is mutually exclusive with baseline `--ipc-owned`, cloud, export,
 window/offscreen-only and debug options. It uses the same fixed local
 same-user/session named-pipe endpoint and rejects another live instance;
-it does not modify the existing Manager UIA/baseline peer or wire protocol.
+it does not modify the existing Manager UIA/baseline peer or the original
+wire-v1 method/reply contracts.
 
 The runtime first submits the original private synthetic HDR consumer before
 starting the server. Existing checked v2 master/post gates select original or
@@ -86,3 +87,42 @@ requires coherent actual protocol reads; the export does not assert game or
 physical benchmark authority. No arbitrary file, endpoint, IPC command, FPS,
 VRAM or GPU-completion claim. Existing test sequence verifies each numeric raw
 lane belongs to an actual accepted consumer and validates raw order/calibration.
+
+### Live local aggregate snapshot
+
+The same explicit `--profile-active N` may emit a closed
+`OWNED_EXPOSURE_LIVE_GPU` line when the bounded capture's observable state
+or most recent calibrated result changes. It is projected from the existing
+settled native attempt ledger only, *after* the actual owner submission and
+its existing nonblocking query poll. It neither creates/opens a query,
+polls again, waits for completion, reads a texture nor allocates in the
+measured owner callback. The ordinary no-profile mode is unchanged.
+
+A latest attempt's pending/skipped/discarded/unavailable outcome is not zero
+GPU time. The separately labelled last calibrated aggregate has its exact
+accepted local frame/revision, Cold/Warm route, raw bracket ticks/frequency
+and integer nanoseconds from the native profiler arithmetic. Freshness
+distinguishes the exact latest accepted frame, an earlier same-revision and
+same-route frame, and a historical observation. Disabled or poisoned owner
+state supplies no fake observation. A retired capture cannot label its old
+samples current. Unchanged snapshots (including idle frames beyond the
+finite cap) do not repeat. These are graph-only timings, not GPU utilization,
+per-effect composition cost, Present/frametime, FPS, physical GPU or GTA
+authority. The final bounded raw report and its existing wire-independent
+diagnostic JSON remain unchanged. Protocol v1 `get_metrics` remains the
+separate actual CPU-submission observation; this console projection is not
+a new pipe endpoint or a Manager runtime capability.
+
+The optional explicit known-session `get_owned_exposure_gpu_metrics_v1`
+pipe read uses the same local owned runtime boundary, without opening a
+capture. Exposure publishes only its validated latest accepted settled
+snapshot, after the existing poll. A single-use owner stamp matches the
+actual frame/revision/route; the next successful read frame may return only
+that adjacent prior snapshot with the same revision. Missing/invalid/stale
+observations are unavailable; disabled capture reports no measurement. The
+sample and attempt remain separate and any preceding calibrated sample
+retains its own accepted frame/revision/route and freshness relative to the
+snapshot, not the read frame. The actual native fixture's optional read
+correlates the prior and read frames with the existing owner witness, and
+any calibrated sample with the unchanged raw native report. Ordinary
+`get_metrics` CPU fields and final diagnostic JSON are unchanged.

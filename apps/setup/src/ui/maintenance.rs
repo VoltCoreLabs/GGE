@@ -8,6 +8,8 @@ pub(super) enum Failure {
     Inspection(StartupFailure),
     Confirmation,
     Action(Action, Error),
+    RecoveryReview(Error),
+    RecoveryFinalization(Error),
     Launch(Error),
 }
 impl Failure {
@@ -15,7 +17,10 @@ impl Failure {
         match self {
             Self::Inspection(failure) => failure.error(),
             Self::Confirmation => Error::Conflict,
-            Self::Action(_, error) | Self::Launch(error) => error,
+            Self::Action(_, error)
+            | Self::RecoveryReview(error)
+            | Self::RecoveryFinalization(error)
+            | Self::Launch(error) => error,
         }
     }
     pub(super) const fn stage(self) -> &'static str {
@@ -26,6 +31,8 @@ impl Failure {
             Self::Action(Action::Repair, _) => "apply_repair",
             Self::Action(Action::Update, _) => "apply_update",
             Self::Action(Action::Uninstall, _) => "apply_uninstall",
+            Self::RecoveryReview(_) => "review_update_finalization",
+            Self::RecoveryFinalization(_) => "finalize_update_receipt",
             Self::Launch(_) => "launch_manager",
         }
     }

@@ -18,9 +18,18 @@ const OWNED_SYNTHETIC: u32 = 1;
 const FINAL_SRGB_WITHOUT_HUD: u32 = 1;
 const PRE_HUD_OFFER_BYTES: u32 = 48;
 const PRE_UI_WORLD_SRGB: u32 = 2;
+const POST_UI_DISPLAY_SRGB: u32 = 3;
 const OWNED_HUD_DISPLAY_STRAIGHT_ALPHA: u32 = 1;
 const RTV: u32 = D3D11_BIND_RENDER_TARGET.0 as u32;
 const SRV: u32 = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+
+pub mod events;
+
+#[derive(Clone, Copy)]
+enum OfferStage {
+    FinalNoHud,
+    PostUi,
+}
 
 /// Closed, fixed-width own-host offer, not an external ABI or permission.
 /// Format and contents alone never establish currentness, transfer or stage.
@@ -40,15 +49,38 @@ const _: [(); OFFER_BYTES as usize] = [(); size_of::<HostOfferV1>()];
 
 impl HostOfferV1 {
     pub fn owned_final_srgb_no_hud(
+        extent: [u32; 2],
+        generation: ColorGenerationToken,
+        submission: NonZeroU64,
+    ) -> Self {
+        Self::owned_stage(extent, generation, submission, OfferStage::FinalNoHud)
+    }
+
+    /// The cooperating owner already composed its complete UI. This
+    /// separate meaning is admitted only by the explicit post-UI events
+    /// route; it is not the earlier pre-HUD or HUD-preserving contract.
+    pub fn owned_post_ui_srgb(
+        extent: [u32; 2],
+        generation: ColorGenerationToken,
+        submission: NonZeroU64,
+    ) -> Self {
+        Self::owned_stage(extent, generation, submission, OfferStage::PostUi)
+    }
+
+    fn owned_stage(
         [width, height]: [u32; 2],
         generation: ColorGenerationToken,
         submission: NonZeroU64,
+        stage: OfferStage,
     ) -> Self {
         Self {
             version: OFFER_VERSION,
             byte_len: OFFER_BYTES,
             source_tag: OWNED_SYNTHETIC,
-            stage_tag: FINAL_SRGB_WITHOUT_HUD,
+            stage_tag: match stage {
+                OfferStage::FinalNoHud => FINAL_SRGB_WITHOUT_HUD,
+                OfferStage::PostUi => POST_UI_DISPLAY_SRGB,
+            },
             width,
             height,
             generation: generation.generation(),
@@ -492,6 +524,22 @@ impl OwnedColorBridge {
         setup: PresentationSetup<'_>,
         work: impl for<'scope, 'native> FnOnce(&mut PresentationGeneration<'scope, 'native>) -> T,
     ) -> Result<GenerationEnd<T>, PresentationError> {
+        // SAFETY: this public route explicitly attests the pre-HUD original
+        // and admits only its no-HUD frame tag.
+        unsafe { self.with_presentation_generation(subject, device, context, setup, work) }
+    }
+
+    // Shared actual resource lifetime only. The public owning route must
+    // explicitly establish its own distinct display stage on every frame.
+    // Do not invoke the public no-HUD contract for the post-UI events route.
+    unsafe fn with_presentation_generation<T>(
+        &mut self,
+        subject: Subject,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        setup: PresentationSetup<'_>,
+        work: impl for<'scope, 'native> FnOnce(&mut PresentationGeneration<'scope, 'native>) -> T,
+    ) -> Result<GenerationEnd<T>, PresentationError> {
         if self.shutdown {
             return Err(BridgeError::ShutDown.into());
         }
@@ -625,6 +673,7 @@ impl PreHudGeneration<'_, '_, '_> {
             inner.submit_checked(
                 world,
                 choice,
+                OfferStage::FinalNoHud,
                 || {
                     if frame_hud.subject != Subject::OwnedSyntheticHost
                         || frame_hud.generation != token
@@ -705,13 +754,14 @@ impl PresentationGeneration<'_, '_> {
     ) -> Result<T, PresentationFrameError<E>> {
         // SAFETY: unchanged owned final-color loan; no additional HUD
         // qualification is requested on this original public route.
-        unsafe { self.submit_checked(frame, choice, || Ok(None), consume) }
+        unsafe { self.submit_checked(frame, choice, OfferStage::FinalNoHud, || Ok(None), consume) }
     }
 
     unsafe fn submit_checked<T, E>(
         &mut self,
         frame: PresentationFrame<'_>,
         choice: PresentationChoice,
+        stage: OfferStage,
         qualify_extra: impl FnOnce() -> Result<Option<usize>, PresentationError>,
         consume: impl for<'frame> FnOnce(PresentationReceipt<'frame>) -> Result<T, E>,
     ) -> Result<T, PresentationFrameError<E>> {
@@ -753,7 +803,7 @@ impl PresentationGeneration<'_, '_> {
         };
         let result = (|| {
             if frame.subject != Subject::OwnedSyntheticHost
-                || frame.offer != HostOfferV1::owned_final_srgb_no_hud(*extent, token, submission)
+                || frame.offer != HostOfferV1::owned_stage(*extent, token, submission, stage)
             {
                 return Err(reject(PresentationError::InvalidOffer));
             }
@@ -768,10 +818,11 @@ impl PresentationGeneration<'_, '_> {
                 .as_ref()
                 .filter(|_| choice == PresentationChoice::Gain)
             else {
-                if let Some(hud) = extra {
-                    // The owner will compose the actual joint pair even on
-                    // OFF. Query-only admission, no optional GGE work.
-                    let unbound = validate_unbound(context, *slots, &[id, hud]);
+                if let Some(additional) = extra {
+                    // Paired owner paths require the actual additional
+                    // native resource even on OFF. Getter-only admission,
+                    // no optional GGE work.
+                    let unbound = validate_unbound(context, *slots, &[id, additional]);
                     health(device).map_err(reject)?;
                     unbound.map_err(reject)?;
                 }
@@ -796,7 +847,9 @@ impl PresentationGeneration<'_, '_> {
             };
 
             let unbound = match extra {
-                Some(hud) => validate_unbound(context, *slots, &[id, normalized.id, *output, hud]),
+                Some(additional) => {
+                    validate_unbound(context, *slots, &[id, normalized.id, *output, additional])
+                }
                 None => validate_unbound(context, *slots, &[id, normalized.id, *output]),
             };
             health(device).map_err(reject)?;

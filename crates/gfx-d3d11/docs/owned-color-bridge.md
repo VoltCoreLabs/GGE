@@ -234,3 +234,67 @@ generation, and keeps mandatory host copies/draws distinct from optional
 gain counts. This remains developer-owned H0 evidence only; it is not H1
 adapter/source authority, an actual GTA PreUI identification, physical
 display or game effect evidence.
+
+## Explicit owned post-UI preparation and post-Present notification
+
+The separate `presentation::events` route simulates an event-driven **own
+developer renderer**, not an external adapter/provider, DLL, hook, proxy,
+window discovery or game integration. Its distinct `POST_UI_DISPLAY_SRGB`
+closed `HostOfferV1` meaning is explicitly attested by that owner only:
+the current ordinary final encoded RGBA8 world **already includes its UI**.
+It does not accept or relabel the no-HUD or paired PreHUD offers. The
+existing gain therefore changes the whole post-UI image (including UI
+color); this is not the previous HUD-preserving route or a G01/HDR proof.
+
+An explicit scope binds the exact actual owned ordinary two-buffer
+flip-discard chain, same-device canonical immediate context, extent, and
+its separate fixed RTV-only source. Native chain identity, actual
+device and descriptor, and a short current backbuffer getter verify the
+exact ordinary same-device destination. All references obtained by the
+getter end before returning its scalar identity for the same synchronous
+getter-only unbound/alias scan. The source and destination must be
+distinct; the source is never written by the bridge. No backbuffer
+reference is retained across the actual owner operation or resize.
+Neither a chain's format nor its HWND supplies source meaning.
+
+The `before_present` callback consumes the exact selected image into the
+separate actual owner destination, never calls native Present itself, and
+returns one opaque prepared stamp after actual consumer success and
+device health. OFF (including identity gain) does no optional GGE
+normalization copy/draw; selected nonidentity gain uses the existing
+one-copy/one-draw private route. These counts are separate from the
+original host's own composition/copy/Present work.
+
+Preparation is not native submission. Only one prepared stamp may be
+pending in the generation, and it is not presentation evidence. The
+cooperating owner explicitly invokes its actual native Present outside the
+color callback and passes that call's actual raw HRESULT to
+`after_present`. The latter matches exact generation/submission/chain
+and consumes the pending stamp once. Duplicate, stale or foreign
+notifications cannot replace a valid pending stamp. The post receipt
+labels the HRESULT as **owner-reported**; the actual device removal
+reason is separately queried, not inferred from that reported value.
+S_OK and OCCLUDED do not prove display, GPU completion or frame timing;
+other positive statuses, failure or native health failure retire the
+scope. Cancellation of an uncalled Present, or leaving a scope with an
+outstanding preparation, retires without inventing a notification.
+No automatic retry, implicit fallback, native Present by GGE or frame
+submission authority is derived from these notifications. The older
+metadata-only HostObserver and independent native Present trace remain
+unchanged.
+
+The existing owned WARP fixture now additionally uses two real separate
+same-device swapchains, and an actual separate opaque UI source copied
+into the host's final RTV before the post-UI offer. It verifies active
+gain changes the actual final post-UI pixels (including that UI code),
+OFF exact original, actual backbuffer copies, actual owner Present
+outside the color callback followed by the distinct matching notification,
+no optional work on duplicate preparation, duplicate/stale/foreign
+notifications and wrong chain/source meaning/format/context refusal.
+It ends the exact scope before actual ResizeBuffers, admits the new
+identity generation, and cancels a real prepared owner copy without a
+native call/post receipt. Actual owner composition and backbuffer-copy
+counts and actual owner Present statuses are separate from the optional
+GGE counts. This native host simulation is still owned H0 only: no H1
+adapter/source-stage authorization, external provider compatibility,
+physical display, GTA Legacy or game-effect claim.

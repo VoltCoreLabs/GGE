@@ -12,6 +12,10 @@ use gge_gfx_d3d11::{
             HostOfferV1, HostPreHudOfferV1, HudFrame, PreHudFrame, PreHudReceipt, PreHudSetup,
             PresentationChoice, PresentationError, PresentationFrame, PresentationFrameError,
             PresentationRoute, PresentationSetup,
+            events::{
+                BeforePresentError, EventError, EventFrame, EventSetup, OwnerReportedStatus,
+                PreparedStamp,
+            },
         },
     },
     pass_state::{Bindings, Graphics, PassOutcome, PassScope, Range, Shader},
@@ -127,7 +131,7 @@ fn actual_owned_borrowed_final_color_identity_bridge_and_generation_retirement()
     let color = [43, 127, 201, 87];
     let mut present_statuses = Vec::new();
     foreign
-        .with_current(foreign_epoch, |_, foreign_device, _| {
+        .with_current(foreign_epoch, |_, foreign_device, foreign_context| {
             let foreign_color = source(foreign_device, extent);
             host.with_current(host_epoch, |_, device, context| {
                 let window = Window::new();
@@ -476,6 +480,7 @@ fn actual_owned_borrowed_final_color_identity_bridge_and_generation_retirement()
                     context,
                     &chain,
                     &foreign_color,
+                    foreign_context,
                     &before,
                 );
                 bridge.shutdown();
@@ -588,6 +593,20 @@ fn chart_pixels(
     });
     result
 }
+fn prepare_chart(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    chain: &IDXGISwapChain1,
+    selected: &ID3D11Texture2D,
+    expected_actual: &[[u8; 4]],
+) {
+    let back: ID3D11Texture2D = unsafe { chain.GetBuffer(0) }.unwrap();
+    assert_ne!(identity(&back), identity(selected));
+    unsafe {
+        context.CopyResource(&back, selected);
+    }
+    assert_eq!(chart_pixels(device, context, &back), expected_actual);
+}
 fn present_chart(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
@@ -595,13 +614,7 @@ fn present_chart(
     selected: &ID3D11Texture2D,
     expected_actual: &[[u8; 4]],
 ) -> HRESULT {
-    let back: ID3D11Texture2D = unsafe { chain.GetBuffer(0) }.unwrap();
-    assert_ne!(identity(&back), identity(selected));
-    unsafe {
-        context.CopyResource(&back, selected);
-    }
-    assert_eq!(chart_pixels(device, context, &back), expected_actual);
-    drop(back);
+    prepare_chart(device, context, chain, selected, expected_actual);
     owner_present(context, chain)
 }
 fn expected_gain(code: u8, gain: f32) -> u8 {
@@ -625,6 +638,7 @@ fn gain_witness(
     context: &ID3D11DeviceContext,
     chain: &IDXGISwapChain1,
     foreign: &HostColor,
+    foreign_context: &ID3D11DeviceContext,
     before: &NativeState,
 ) {
     let program = compiled_gain();
@@ -746,6 +760,15 @@ fn gain_witness(
     }
     rtv_presentation_witness(bridge, device, context, chain, &program, &chart, before);
     pre_hud_witness(bridge, device, context, chain, &program, &chart, before);
+    post_ui_event_witness(
+        bridge,
+        device,
+        (context, foreign_context),
+        chain,
+        &program,
+        &chart,
+        before,
+    );
     assert_eq!(statuses.len(), 5);
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout,"OWNED_FINAL_LDR_GAIN_OK actual_owner_present_statuses={:?} active_gain_draws=2 identity_off=1 off_after_gain=2 applied_effects=0 game=0", statuses.iter().map(|hr|hr.0).collect::<Vec<_>>()).unwrap();
@@ -1712,5 +1735,533 @@ fn pre_hud_witness(
     assert_eq!((host_work, statuses.len()), (4, 4));
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout,"OWNED_PREHUD_PRESENTATION_OK owner_present_statuses={statuses:?} native_copies={} native_draws={} host_world_copies={host_work} host_hud_draws={host_work} applied_effects=0 game=0",first.value.0,first.value.1).unwrap();
+    stdout.flush().unwrap();
+}
+
+// Actual owner-created final color AFTER its independent opaque UI patch;
+// this is intentionally not the preceding separate straight-alpha PreHUD
+// path. The whole-image gain is expected to change even the authored UI.
+const POST_UI_PATCH: [u8; 4] = [43, 127, 201, 255];
+fn post_ui_pixels(
+    context: &ID3D11DeviceContext,
+    original: &RtvColor,
+    patch: &HostColor,
+    chart: &[[u8; 4]; 12],
+) -> [[u8; 4]; 12] {
+    unsafe {
+        context.UpdateSubresource(
+            &original.texture,
+            0,
+            None,
+            chart.as_ptr().cast(),
+            original.extent[0] * 4,
+            0,
+        );
+        context.CopySubresourceRegion(&original.texture, 0, 1, 1, 0, &patch.texture, 0, None);
+    }
+    let mut expected = *chart;
+    expected[(original.extent[0] + 1) as usize] = POST_UI_PATCH;
+    expected
+}
+fn post_ui_setup<'a>(
+    chain: &'a IDXGISwapChain1,
+    original: &'a RtvColor,
+    gain: LdrGainSetup<'a>,
+) -> EventSetup<'a> {
+    EventSetup {
+        chain,
+        presentation: original.setup(gain),
+    }
+}
+fn post_ui_offer<'a>(
+    chain: &'a IDXGISwapChain1,
+    original: &'a RtvColor,
+    generation: gge_gfx_d3d11::owned_color_bridge::ColorGenerationToken,
+    serial: u64,
+) -> EventFrame<'a> {
+    EventFrame {
+        chain,
+        frame: PresentationFrame {
+            subject: Subject::OwnedSyntheticHost,
+            generation,
+            // A distinct explicit stage from the actual composed producer;
+            // do not relabel an old no-HUD or PreHUD receipt.
+            offer: HostOfferV1::owned_post_ui_srgb(
+                original.extent,
+                generation,
+                NonZeroU64::new(serial).unwrap(),
+            ),
+            original: &original.texture,
+            rtv: &original.rtv,
+        },
+    }
+}
+
+fn post_ui_event_witness(
+    bridge: &mut OwnedColorBridge,
+    device: &ID3D11Device,
+    contexts: (&ID3D11DeviceContext, &ID3D11DeviceContext),
+    chain: &IDXGISwapChain1,
+    program: &gge_shader_pack::VerifiedLdrGainProgram,
+    chart: &[[u8; 4]; 12],
+    before: &NativeState,
+) {
+    let (context, foreign_context) = contexts;
+    let subject = Subject::OwnedSyntheticHost;
+    let extent = [4, 3]; // preceding genuine PreHUD owner resize
+    let other_window = Window::new();
+    let other_chain = swapchain(device, other_window.0, layout(extent[0], extent[1]));
+    assert_ne!(identity(chain), identity(&other_chain));
+    let patch = source(device, [1, 1]);
+    unsafe {
+        context.ClearRenderTargetView(
+            &patch.rtv,
+            &POST_UI_PATCH.map(|code| f32::from(code) / 255.0),
+        );
+    }
+    let mut host_compositions = 0u32;
+    let mut host_copies = 0u32;
+    let mut actual_present_statuses = Vec::new();
+    // A real independent second chain, same format/extent/device. Its
+    // ordinary owner-only baseline is not a notification for chain A.
+    {
+        let other_original = RtvColor::new(device, extent, chart);
+        let expected = post_ui_pixels(context, &other_original, &patch, chart);
+        host_compositions += 1;
+        prepare_chart(
+            device,
+            context,
+            &other_chain,
+            &other_original.texture,
+            &expected,
+        );
+        host_copies += 1;
+        actual_present_statuses.push(owner_present(context, &other_chain).0);
+    }
+    let first = {
+        let original = RtvColor::new(device, extent, chart);
+        let identity_gain = LdrGainSetup {
+            gain: LdrGain::new(1.0).unwrap(),
+            program: None,
+        };
+        // Same actual selected device, but a separate actual foreign
+        // immediate context cannot qualify the native owning route.
+        assert!(matches!(
+            unsafe {
+                bridge.with_post_ui_event_generation::<()>(
+                    subject,
+                    device,
+                    foreign_context,
+                    post_ui_setup(chain, &original, identity_gain),
+                    |_| panic!("foreign event context"),
+                )
+            },
+            Err(EventError::Presentation(PresentationError::Bridge(
+                BridgeError::ForeignDevice
+            )))
+        ));
+        // An actual native other-format RTV is not an ordinary final
+        // encoded RGBA8 offer, even on the rightful device/chain.
+        let (mut wrong_texture, mut wrong_rtv) = (None, None);
+        unsafe {
+            device
+                .CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: extent[0],
+                        Height: extent[1],
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut wrong_texture),
+                )
+                .unwrap();
+            device
+                .CreateRenderTargetView(wrong_texture.as_ref().unwrap(), None, Some(&mut wrong_rtv))
+                .unwrap();
+        }
+        let wrong_texture = wrong_texture.unwrap();
+        let wrong_rtv = wrong_rtv.unwrap();
+        assert!(matches!(
+            unsafe {
+                bridge.with_post_ui_event_generation::<()>(
+                    subject,
+                    device,
+                    context,
+                    EventSetup {
+                        chain,
+                        presentation: PresentationSetup {
+                            original: &wrong_texture,
+                            rtv: &wrong_rtv,
+                            extent,
+                            gain: LdrGainSetup {
+                                gain: LdrGain::new(1.0).unwrap(),
+                                program: None,
+                            },
+                        },
+                    },
+                    |_| panic!("wrong-format event callback"),
+                )
+            },
+            Err(EventError::Presentation(PresentationError::InvalidTexture))
+        ));
+        let unverified = unsafe {
+            bridge.with_post_ui_event_generation(
+                subject,
+                device,
+                context,
+                post_ui_setup(
+                    chain,
+                    &original,
+                    LdrGainSetup {
+                        gain: LdrGain::new(1.0).unwrap(),
+                        program: None,
+                    },
+                ),
+                |g| {
+                    let old_meaning = EventFrame {
+                        chain,
+                        frame: original.offer(g.token(), 1),
+                    };
+                    assert!(matches!(
+                        g.before_present(old_meaning, PresentationChoice::Off, |_| panic!(
+                            "old no-HUD stage"
+                        )),
+                        Err::<(PreparedStamp, ()), _>(BeforePresentError::<()>::Color(
+                            PresentationFrameError::<()>::Rejected(PresentationError::InvalidOffer)
+                        ))
+                    ));
+                    assert!(g.pending().is_none() && g.last_prepared().is_none());
+                    assert_eq!((g.issued_copies(), g.issued_draws()), (0, 0));
+                },
+            )
+        }
+        .unwrap();
+        assert!(unverified.rejected_or_faulted && unverified.retired_arena.is_none());
+        // The actual owner destination is already bound. A freshly
+        // produced post-UI pair in this identity-only scope must refuse
+        // before any callback, optional work or accepted preparation.
+        let bound_end = unsafe {
+            bridge.with_post_ui_event_generation(
+                subject,
+                device,
+                context,
+                post_ui_setup(
+                    chain,
+                    &original,
+                    LdrGainSetup {
+                        gain: LdrGain::new(1.0).unwrap(),
+                        program: None,
+                    },
+                ),
+                |g| {
+                    let expected = post_ui_pixels(context, &original, &patch, chart);
+                    host_compositions += 1;
+                    assert_eq!(chart_pixels(device, context, &original.texture), expected);
+                    let back: ID3D11Texture2D = chain.GetBuffer(0).unwrap();
+                    let mut back_rtv = None;
+                    device
+                        .CreateRenderTargetView(&back, None, Some(&mut back_rtv))
+                        .unwrap();
+                    let back_rtv = back_rtv.unwrap();
+                    let mut prior: [Option<ID3D11RenderTargetView>; 8] =
+                        std::array::from_fn(|_| None);
+                    let mut depth = None;
+                    context.OMGetRenderTargets(Some(&mut prior), Some(&mut depth));
+                    context.OMSetRenderTargets(
+                        Some(&[Some(back_rtv.clone())]),
+                        None::<&ID3D11DepthStencilView>,
+                    );
+                    let bound = snapshot(context);
+                    assert_ne!(&bound, before);
+                    assert_eq!(bound.rtvs[0], identity(&back_rtv).as_raw() as usize);
+                    assert!(matches!(
+                        g.before_present(
+                            post_ui_offer(chain, &original, g.token(), 1),
+                            PresentationChoice::Off,
+                            |_| panic!("bound owner destination callback")
+                        ),
+                        Err::<(PreparedStamp, ()), _>(BeforePresentError::<()>::Color(
+                            PresentationFrameError::<()>::Rejected(PresentationError::StillBound)
+                        ))
+                    ));
+                    assert_eq!(snapshot(context), bound);
+                    assert!(
+                        g.pending().is_none()
+                            && g.last_prepared().is_none()
+                            && g.last_notified().is_none()
+                    );
+                    assert_eq!((g.issued_copies(), g.issued_draws()), (0, 0));
+                    context.OMSetRenderTargets(Some(&prior), depth.as_ref());
+                    assert_eq!(&snapshot(context), before);
+                    // The fixture owns these deliberate temporary refs;
+                    // both are dropped before any subsequent owner call.
+                    drop(back_rtv);
+                    drop(back);
+                },
+            )
+        }
+        .unwrap();
+        assert!(bound_end.rejected_or_faulted && bound_end.retired_arena.is_none());
+        let end = unsafe {
+            bridge.with_post_ui_event_generation(
+                subject,
+                device,
+                context,
+                post_ui_setup(
+                    chain,
+                    &original,
+                    LdrGainSetup {
+                        gain: LdrGain::new(1.5).unwrap(),
+                        program: Some(program),
+                    },
+                ),
+                |g| {
+                    let token = g.token();
+                    let mut earlier: Option<PreparedStamp> = None;
+                    for (serial, choice) in (1..=3).zip([
+                        PresentationChoice::Off,
+                        PresentationChoice::Gain,
+                        PresentationChoice::Off,
+                    ]) {
+                        let expected = post_ui_pixels(context, &original, &patch, chart);
+                        host_compositions += 1;
+                        assert_eq!(chart_pixels(device, context, &original.texture), expected);
+                        let active = choice == PresentationChoice::Gain;
+                        let offer = post_ui_offer(chain, &original, token, serial);
+                        if serial == 1 {
+                            let foreign = EventFrame {
+                                chain: &other_chain,
+                                ..offer
+                            };
+                            assert!(matches!(
+                                g.before_present(foreign, choice, |_| panic!(
+                                    "foreign chain color callback"
+                                )),
+                                Err::<(PreparedStamp, ()), _>(BeforePresentError::<()>::Refused(
+                                    EventError::WrongChain
+                                ))
+                            ));
+                            assert!(g.pending().is_none() && g.last_prepared().is_none());
+                            assert_eq!((g.issued_copies(), g.issued_draws()), (0, 0));
+                        }
+                        let (stamp, ()) = g
+                            .before_present(offer, choice, |receipt| {
+                                assert_eq!(
+                                    (receipt.generation(), receipt.submission().get()),
+                                    (token, serial)
+                                );
+                                assert_eq!(
+                                    receipt.route(),
+                                    if active {
+                                        PresentationRoute::Gain
+                                    } else {
+                                        PresentationRoute::Original
+                                    }
+                                );
+                                assert_eq!(
+                                    identity(receipt.texture()) == identity(&original.texture),
+                                    !active
+                                );
+                                let actual = chart_pixels(device, context, receipt.texture());
+                                for (src, dst) in expected.iter().zip(&actual) {
+                                    assert_eq!(src[3], dst[3]);
+                                    for c in 0..3 {
+                                        if active {
+                                            assert!(
+                                                dst[c].abs_diff(expected_gain(src[c], 1.5)) <= 1
+                                            );
+                                        } else {
+                                            assert_eq!(dst[c], src[c]);
+                                        }
+                                    }
+                                }
+                                if active {
+                                    // The actual post-composed UI code changes:
+                                    // no claim of the separate PreHUD protection.
+                                    assert_ne!(actual[(extent[0] + 1) as usize], POST_UI_PATCH);
+                                }
+                                assert_eq!(
+                                    chart_pixels(device, context, &original.texture),
+                                    expected
+                                );
+                                assert_eq!(&snapshot(context), before);
+                                prepare_chart(device, context, chain, receipt.texture(), &actual);
+                                host_copies += 1;
+                                Ok::<_, ()>(())
+                            })
+                            .unwrap();
+                        let count = u64::from(serial >= 2);
+                        assert_eq!((g.issued_copies(), g.issued_draws()), (count, count));
+                        assert_eq!(g.last_prepared(), Some(stamp.submission()));
+                        assert_eq!(g.pending(), Some(stamp));
+                        assert_eq!(g.last_notified(), earlier.map(PreparedStamp::submission));
+                        // No second color preparation while the actual
+                        // owner call is outstanding.
+                        assert!(matches!(
+                            g.before_present(offer, choice, |_| panic!(
+                                "duplicate pending prepare"
+                            )),
+                            Err::<(PreparedStamp, ()), _>(BeforePresentError::<()>::Refused(
+                                EventError::PendingPresent
+                            ))
+                        ));
+                        // This actual native call is deliberately outside
+                        // the color callback, before the separate notification.
+                        let hr = owner_present(context, chain);
+                        actual_present_statuses.push(hr.0);
+                        if serial == 1 {
+                            assert_eq!(
+                                g.after_present(&other_chain, stamp, hr),
+                                Err(EventError::WrongChain)
+                            );
+                        }
+                        if let Some(old) = earlier {
+                            assert_eq!(
+                                g.after_present(chain, old, hr),
+                                Err(EventError::WrongStamp)
+                            );
+                        }
+                        assert_eq!(g.pending(), Some(stamp));
+                        let post = g.after_present(chain, stamp, hr).unwrap();
+                        assert_eq!(post.stamp, stamp);
+                        assert_eq!(post.owner_reported_hresult, hr.0);
+                        assert_eq!(
+                            post.owner_reported_status,
+                            if hr == S_OK {
+                                OwnerReportedStatus::Ok
+                            } else {
+                                OwnerReportedStatus::Occluded
+                            }
+                        );
+                        assert!(post.device_error.is_none());
+                        assert_eq!(g.last_notified(), Some(stamp.submission()));
+                        assert!(g.pending().is_none());
+                        assert_eq!(
+                            g.after_present(chain, stamp, hr),
+                            Err(EventError::NoPendingPresent)
+                        );
+                        earlier = Some(stamp);
+                        assert_eq!(&snapshot(context), before);
+                    }
+                    (g.issued_copies(), g.issued_draws())
+                },
+            )
+        }
+        .unwrap();
+        assert!(!end.rejected_or_faulted);
+        assert_eq!(end.retired_arena.unwrap().native_refs, 0);
+        end
+    };
+    // Exact generation resources ended, no retained chain buffer reference.
+    let extent = [3, 4];
+    unsafe {
+        chain
+            .ResizeBuffers(
+                0,
+                extent[0],
+                extent[1],
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+            .unwrap()
+    };
+    let original = RtvColor::new(device, extent, chart);
+    let resized = unsafe {
+        bridge.with_post_ui_event_generation(
+            subject,
+            device,
+            context,
+            post_ui_setup(
+                chain,
+                &original,
+                LdrGainSetup {
+                    gain: LdrGain::new(1.0).unwrap(),
+                    program: None,
+                },
+            ),
+            |g| {
+                let token = g.token();
+                assert_ne!(token, first.token);
+                assert!(matches!(
+                    g.before_present(
+                        post_ui_offer(chain, &original, first.token, 1),
+                        PresentationChoice::Gain,
+                        |_| panic!("old event generation")
+                    ),
+                    Err::<(PreparedStamp, ()), _>(BeforePresentError::<()>::Color(
+                        PresentationFrameError::<()>::Rejected(PresentationError::Bridge(
+                            BridgeError::StaleGeneration
+                        ))
+                    ))
+                ));
+                let expected = post_ui_pixels(context, &original, &patch, chart);
+                host_compositions += 1;
+                let (stamp, ()) = g
+                    .before_present(
+                        post_ui_offer(chain, &original, token, 1),
+                        PresentationChoice::Gain,
+                        |receipt| {
+                            assert_eq!(receipt.route(), PresentationRoute::Original);
+                            assert_eq!(identity(receipt.texture()), identity(&original.texture));
+                            prepare_chart(device, context, chain, receipt.texture(), &expected);
+                            host_copies += 1;
+                            Ok::<_, ()>(())
+                        },
+                    )
+                    .unwrap();
+                let hr = owner_present(context, chain);
+                actual_present_statuses.push(hr.0);
+                assert_eq!(
+                    g.after_present(chain, stamp, hr)
+                        .unwrap()
+                        .owner_reported_hresult,
+                    hr.0
+                );
+                assert_eq!((g.issued_copies(), g.issued_draws()), (0, 0));
+                // Explicit abandonment after preparing an actual owner-only
+                // copy, without fabricating a native post-call receipt.
+                let expected = post_ui_pixels(context, &original, &patch, chart);
+                host_compositions += 1;
+                let (cancel, ()) = g
+                    .before_present(
+                        post_ui_offer(chain, &original, token, 2),
+                        PresentationChoice::Off,
+                        |receipt| {
+                            prepare_chart(device, context, chain, receipt.texture(), &expected);
+                            host_copies += 1;
+                            Ok::<_, ()>(())
+                        },
+                    )
+                    .unwrap();
+                g.cancel_before_present(chain, cancel).unwrap();
+                assert_eq!(g.last_prepared(), Some(cancel.submission()));
+                assert_eq!(g.last_notified(), Some(stamp.submission()));
+                assert!(g.pending().is_none());
+                assert_eq!((g.issued_copies(), g.issued_draws()), (0, 0));
+                assert_eq!(&snapshot(context), before);
+            },
+        )
+    }
+    .unwrap();
+    assert!(resized.rejected_or_faulted && resized.retired_arena.is_none());
+    assert_eq!(
+        (
+            host_compositions,
+            host_copies,
+            actual_present_statuses.len()
+        ),
+        (7, 6, 5)
+    );
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout,"OWNED_POST_UI_EVENTS_OK actual_owner_present_statuses={actual_present_statuses:?} native_copies={} native_draws={} host_post_ui_compositions={host_compositions} host_backbuffer_copies={host_copies} bound_destination_refusal=1 cancelled_without_present=1 applied_effects=0 game=0",first.value.0,first.value.1).unwrap();
     stdout.flush().unwrap();
 }

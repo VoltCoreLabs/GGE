@@ -1124,14 +1124,14 @@ fn render_owned_material_frame(options: Options) -> Result<()> {
             .enumerate()
             .map(|(i, v)| v.binding(i, epoch))
             .collect::<Vec<_>>();
-        if let Some(coat) = &coat_input {
-            bindings.push(coat.binding(12, epoch));
-        }
         bindings.extend(tickets.iter().enumerate().map(|(i, &t)| NativeBinding {
             id: ResourceId((8 + i) as u16),
             declared_backing: None,
             source: Source::Arena { ticket: t },
         }));
+        if let Some(coat) = &coat_input {
+            bindings.push(coat.binding(12, epoch));
+        }
         {
             let receipt = checked(unsafe {
                 graph.execute_frame(ON, epoch, SUBMISSION, Some(&arena), &bindings)

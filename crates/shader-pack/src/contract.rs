@@ -804,6 +804,77 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::DofOwnedLab => {
+            let program = "owned_dof_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs: Vec<_> = [
+                (
+                    "explicit_current_owned_post_tone_display_linear_pretransfer_prehud",
+                    f,
+                ),
+                ("exact_current_native_forward_d32_depth", "R32_FLOAT"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (name, format))| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("actual_current_projection_near_far_tan_xy", "FLOAT4", 0),
+                (
+                    "focus_metres_aperture_proxy_px_metres_max_radius_zero",
+                    "FLOAT4",
+                    16,
+                ),
+                ("extent_reserved_zero", "UINT4", 32),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = vec![port(
+                "current_display_linear_defocus_original_alpha",
+                f,
+                Binding::ProgramUav {
+                    program: program.into(),
+                    slot: 0,
+                },
+            )];
+            (
+                "gge.reference.dof-owned-lab",
+                inputs,
+                outputs,
+                vec![
+                    "explicit_current_owned_display_depth_pair_native_identity",
+                    "actual_forward_metric_depth_bounded_signed_inverse_depth_defocus",
+                    "at_most_16_unique_in_range_axial_diagonal_disk_taps",
+                    "same_side_metric_coc_and_discrete_supercover_depth_continuity",
+                    "receiver_and_neighbor_coc_support_same_raw_alpha",
+                    "convex_current_color_original_focus_sky_nohit_alpha_off",
+                    "no_history_old_marker_hdr_bokeh_game_or_measured_timing",
+                ],
+                "compute_no_viewport",
+                "current_owned_metric_depth_display_linear_defocus",
+                0,
+                0,
+            )
+        }
         Layout::SharpenOwnedLab => {
             let program = "owned_sharpen_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -2888,6 +2959,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::ColorLutOwnedLab
                     | Layout::SpatialAaOwnedLab
                     | Layout::SharpenOwnedLab
+                    | Layout::DofOwnedLab
                     | Layout::BloomOwnedLab
             ) {
                 "compute_only"

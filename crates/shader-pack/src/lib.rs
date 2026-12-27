@@ -19,6 +19,7 @@ pub mod contact;
 pub mod contact_disk;
 mod contract;
 pub mod diffuse;
+pub mod dof;
 mod dxbc;
 pub mod exposure;
 pub mod fog;
@@ -141,6 +142,7 @@ pub enum Layout {
     ColorLutOwnedLab,
     SpatialAaOwnedLab,
     SharpenOwnedLab,
+    DofOwnedLab,
     BloomOwnedLab,
     LinearG01OwnedLab,
     LdrGainOwnedLab,
@@ -183,6 +185,7 @@ impl Layout {
             Self::ColorLutOwnedLab => "gge.d3d11.color-lut-owned-lab.v1",
             Self::SpatialAaOwnedLab => "gge.d3d11.spatial-aa-owned-lab.v1",
             Self::SharpenOwnedLab => "gge.d3d11.sharpen-owned-lab.v1",
+            Self::DofOwnedLab => "gge.d3d11.dof-owned-lab.v1",
             Self::BloomOwnedLab => "gge.d3d11.bloom-owned-lab.v1",
             Self::LinearG01OwnedLab => "gge.d3d11.linear-g01-owned-lab.v1",
             Self::LdrGainOwnedLab => "gge.d3d11.ldr-gain-owned-lab.v1",
@@ -255,6 +258,14 @@ impl Layout {
                 entry: "CSOwnedSpatialAa",
                 profile: "cs_5_0",
                 file: "owned_spatial_aa_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::DofOwnedLab => &[ShaderSpec {
+                id: "owned_dof_cs",
+                source: "owned_dof_cs.hlsl",
+                entry: "CSDepthOfField",
+                profile: "cs_5_0",
+                file: "owned_dof_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::SharpenOwnedLab => &[ShaderSpec {
@@ -1151,6 +1162,12 @@ pub fn verify_linear_g01_owned_bundle(dir: &Path) -> Result<LinearG01OwnedPack, 
 pub fn verify_spatial_aa_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
     let [aa] = read_fixed(dir, Layout::SpatialAaOwnedLab)?;
     Ok(aa)
+}
+
+/// Separate current owned pre-HUD defocus proxy; no old G01 bundle alias.
+pub fn verify_dof_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [dof] = read_fixed(dir, Layout::DofOwnedLab)?;
+    Ok(dof)
 }
 
 /// Exact first-party owned display-linear sharpen program, not publisher authentication.

@@ -1058,9 +1058,17 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         None | Some("balanced") => Quality::Balanced,
         _ => return Err("unknown cloud quality".into()),
     };
-    let destination = options
-        .export_cloud
-        .as_deref()
+    let (capture_path, capture_kind) = match (
+        options.export_cloud.as_deref(),
+        options.export_cloud_light_cycle.as_deref(),
+    ) {
+        (a, None) => (a, cloud_scene::CaptureKind::Original),
+        (None, Some(b)) if coverage.is_none() && options.cloud_adaptive.is_none() => {
+            (Some(b), cloud_scene::CaptureKind::LightCycle)
+        }
+        _ => return Err("conflicting light-cycle export modes".into()),
+    };
+    let destination = capture_path
         .map(crate::export_scene::Destination::new)
         .transpose()?;
     let (device, ctx, level) = create_device(&options)?;
@@ -1097,7 +1105,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         );
         return Ok(());
     }
-    let mut timing = if coverage.is_some() {
+    let mut timing = if coverage.is_some() || capture_kind == cloud_scene::CaptureKind::LightCycle {
         Timings::deferred(&ctx)
     } else {
         Timings::new(&ctx)
@@ -1122,6 +1130,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
                 info: &info,
                 feature_level: level.0,
             },
+            capture_kind,
         )?)
     } else {
         fixture(&mut lab, &mut timing, quality)?;
@@ -1129,6 +1138,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         let raw = timing.finish(driver, [1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13].into_iter())?;
         println!("{raw}");
         if software && quality == Quality::Balanced {
+            capture::exercise_light_cycle(&device, &ctx, &pack, quality, driver)?;
             profile_receipt = Some(profile_matrix::run(&device, &ctx, &pack, &info, level.0)?);
         }
         None

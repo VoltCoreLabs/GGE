@@ -175,7 +175,7 @@ pub(crate) fn verify_pinned<'a>(
         let png = cap.read(&format!("frame-{tick:04}.png"), PNG_LIMIT)?;
         let decoded =
             decode_png(&png, tick as u64).map_err(|e| format!("frame {tick} PNG: {e}"))?;
-        policy::verify_pixels(row, &raw, &png, &decoded)
+        policy::verify_pixels_for(report.info.kind, row, &raw, &png, &decoded)
             .map_err(|e| format!("frame {tick} pixels: {e}"))?;
         observe(tick, &png)?;
     }

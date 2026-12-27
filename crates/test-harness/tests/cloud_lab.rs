@@ -533,6 +533,12 @@ fn actual_fxc_reflection_warp_temporal_and_native_cli_refusal() {
         verify_raw(&stdout, &[1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13], &[1, 8, 9]);
         if quality == "balanced" {
             verify_profile_rows(&stdout, &pack.manifest);
+            let cycle = stdout
+                .lines()
+                .find(|line| line.starts_with("PASS GGE_CLOUD_LIGHT_CYCLE "))
+                .expect("actual owned light-cycle fixture receipt");
+            assert!(cycle.contains("clear_original=1 active_frames=5 actual_dispatches=10"));
+            assert!(cycle.contains("lighting_change=Settings cut=Cut sunset=Clock"));
         } else {
             assert!(!stdout.contains("GGE_CLOUD_PROFILE"));
         }
@@ -745,6 +751,15 @@ fn actual_fxc_reflection_warp_temporal_and_native_cli_refusal() {
         (
             vec!["--cloud-coverage", "0.5", "--cloud-coverage", "0.5"],
             "unknown or duplicate argument",
+        ),
+        (
+            vec![
+                "--cloud-coverage",
+                "1",
+                "--export-cloud-light-cycle",
+                "unused",
+            ],
+            "--export-cloud-light-cycle is separate",
         ),
     ] {
         let r = bounded(

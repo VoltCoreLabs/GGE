@@ -213,6 +213,10 @@ pub enum Domain {
     CloudMarchColor,
     /// Temporal weight, prior pixel XY and rejection reason.
     CloudTemporalDiagnostic,
+    /// Actual current literal old-march outputs, internal to the self-shadow pair.
+    CloudSelfShadowBaselineColor,
+    CloudSelfShadowBaselineScatterT,
+    CloudSelfShadowBaselineGeometry,
     /// Distinct current-only self-shadow premultiplied scatter/transmittance, never history.
     CloudSelfShadowScatterT,
     /// Actual current primary/secondary samples and bounded direct optical loss.
@@ -386,6 +390,9 @@ impl Shape {
                 | Domain::CloudGeometry
                 | Domain::CloudMarchColor
                 | Domain::CloudTemporalDiagnostic
+                | Domain::CloudSelfShadowBaselineColor
+                | Domain::CloudSelfShadowBaselineScatterT
+                | Domain::CloudSelfShadowBaselineGeometry
                 | Domain::CloudSelfShadowScatterT
                 | Domain::CloudSelfShadowDiagnostic
         )
@@ -991,6 +998,9 @@ pub fn compile(
                 ),
                 Domain::CloudMarchColor
                 | Domain::CloudTemporalDiagnostic
+                | Domain::CloudSelfShadowBaselineColor
+                | Domain::CloudSelfShadowBaselineScatterT
+                | Domain::CloudSelfShadowBaselineGeometry
                 | Domain::CloudSelfShadowScatterT
                 | Domain::CloudSelfShadowDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)

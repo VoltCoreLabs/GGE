@@ -16,6 +16,9 @@ cbuffer CloudReference : register(b0)
 };
 Texture2D<float4> Background : register(t0); // same-frame owned, linear Rec.709 + alpha
 Texture2D<float4> RayDepth : register(t1);   // unit world-space ray xyz + first opaque distance in metres
+Texture2D<float4> OldComposite : register(t2); // actual same-current literal old march u0
+Texture2D<float4> OldScatterT : register(t3); // actual same-current literal old march u1
+Texture2D<float4> OldGeometry : register(t4); // actual same-current literal old march u2
 RWTexture2D<float4> Composite : register(u0);
 RWTexture2D<float4> ScatterT : register(u1); // RGB premultiplied cloud radiance, A transmittance
 RWTexture2D<float4> SelfShadowDiagnostic : register(u2); // actual primary/secondary samples, direct loss, total opacity
@@ -217,6 +220,12 @@ void CSCloudSelfShadow(uint3 id : SV_DispatchThreadID)
     if (any(uint2(w,h) != ExtentStepsSeed.xy)) return;
     RayDepth.GetDimensions(w,h);
     if (any(uint2(w,h) != ExtentStepsSeed.xy)) return;
+    OldComposite.GetDimensions(w,h);
+    if (any(uint2(w,h) != ExtentStepsSeed.xy)) return;
+    OldScatterT.GetDimensions(w,h);
+    if (any(uint2(w,h) != ExtentStepsSeed.xy)) return;
+    OldGeometry.GetDimensions(w,h);
+    if (any(uint2(w,h) != ExtentStepsSeed.xy)) return;
     Composite.GetDimensions(w,h);
     if (any(uint2(w,h) != ExtentStepsSeed.xy)) return;
     ScatterT.GetDimensions(w,h);
@@ -226,21 +235,25 @@ void CSCloudSelfShadow(uint3 id : SV_DispatchThreadID)
     SelfShadowDiagnostic[id.xy] = 0.f;
     float4 source = Background.Load(int3(id.xy,0));
     float4 ray = RayDepth.Load(int3(id.xy,0));
+    float4 oldColor = OldComposite.Load(int3(id.xy,0));
+    float4 oldScatter = OldScatterT.Load(int3(id.xy,0));
+    float4 geo = OldGeometry.Load(int3(id.xy,0));
+    // The closed graph binds these exact current outputs of the unchanged
+    // old compiled native march. Preserve every raw lane unless direct loss
+    // is positive; even then inherit actual old transmittance and alpha.
+    Composite[id.xy] = oldColor;
+    ScatterT[id.xy] = oldScatter;
     if (!all(isfinite(source)) || any(source.rgb < 0.0) ||
-        any(source.rgb > 10000.0) || source.a < 0.0 || source.a > 1.0)
-    {
-        Composite[id.xy] = float4(0,0,0,0);
-        ScatterT[id.xy] = float4(0,0,0,1);
-        return;
-    }
-    Composite[id.xy] = source;
-    ScatterT[id.xy] = float4(0,0,0,1);
+        any(source.rgb > 10000.0) || source.a < 0.0 || source.a > 1.0) return;
     if (!validSettings() || !unitVector(ray.xyz) || !isfinite(ray.w) ||
         ray.w < 0.0 || ray.w > MaxDistance || BoxMinExtinction.w == 0.0) return;
     if (!validWeather() || weatherThreshold() == 1.0f || weatherPeak() < MinNormal ||
         (LightSteps.x != 2u && LightSteps.x != 4u) || any(LightSteps.yzw != 0u)) return;
-    float entry, exit;
-    if (!clipRay(ray.xyz, ray.w, entry, exit)) return;
+    // The old shader says whether it actually marched, and provides its exact
+    // current entry/exit. This is not a history loan or an inferred opacity.
+    if (!all(isfinite(geo)) || asuint(geo.w) != asuint(ray.w) ||
+        geo.y < 0.f || geo.z <= geo.y || geo.z > ray.w) return;
+    float entry = geo.y, exit = geo.z;
     float interval = exit - entry;
     float tau = 0.0;
     float loss = 0.f;
@@ -266,29 +279,28 @@ void CSCloudSelfShadow(uint3 id : SV_DispatchThreadID)
             tau += optical;
         }
     }
-    // Literal original total optical depth, stable opacity, phase and scatter.
-    float transmittance = exp(-tau);
-    float opacity = tau < 0.001 ? tau * (1.0 - 0.5 * tau) : 1.0 - transmittance;
+    // Independent active-loss opacity, not a reconstruction of the old
+    // stable-opacity branch from its returned transmittance.
+    float opacity = stableOpacity(tau);
     float g = SunDirectionG.w;
     float mu = clamp(dot(ray.xyz, SunDirectionG.xyz), -1.0, 1.0);
     float denominator = 1.0 + g * g - 2.0 * g * mu;
     float phase = (1.0 - g * g) / (12.566370614359172 * denominator * sqrt(denominator));
-    float3 scatter = opacity * (Ambient.rgb + phase * SunRadiance.rgb);
     loss = clamp(loss,0.f,opacity);
-    // Exact literal old result on zero loss (including zero direct illumination).
-    // Only the direct-source integral is attenuated; ambient is untouched.
     [branch] if (loss > 0.f)
     {
-        // Keep the ambient term separate from the attenuated direct term.
-        // Subtracting from an already rounded, much brighter combined result
-        // can erase a tiny positive ambient when all direct light is blocked.
+        // Separate ambient and attenuated direct so very bright incident
+        // sunlight cannot cancel a tiny positive ambient term. Component
+        // caps reference the actual first native pass, not a recomputed old
+        // result that can differ by an ulp under independent FXC optimization.
         precise float3 ambientPart = opacity * Ambient.rgb;
         precise float remaining = opacity - loss;
         precise float3 attenuated = remaining * (phase * SunRadiance.rgb);
         precise float3 separated = ambientPart + attenuated;
-        scatter = min(scatter,separated);
+        float3 scatter = min(oldScatter.rgb,separated);
+        float3 composited = min(oldColor.rgb,oldScatter.a * source.rgb + scatter);
+        Composite[id.xy] = float4(composited,oldColor.a);
+        ScatterT[id.xy] = float4(scatter,oldScatter.a);
     }
-    Composite[id.xy] = float4(transmittance * source.rgb + scatter, source.a);
-    ScatterT[id.xy] = float4(scatter, transmittance);
     SelfShadowDiagnostic[id.xy] = float4(float(primary),float(secondary),loss,opacity);
 }

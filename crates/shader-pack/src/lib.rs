@@ -227,14 +227,24 @@ impl Layout {
                 file: "cloud_weather_cs.dxbc",
                 version: 0x0005_0050,
             }],
-            Self::CloudSelfShadowOwnedLab => &[ShaderSpec {
-                id: "cloud_self_shadow_cs",
-                source: "cloud_self_shadow_cs.hlsl",
-                entry: "CSCloudSelfShadow",
-                profile: "cs_5_0",
-                file: "cloud_self_shadow_cs.dxbc",
-                version: 0x0005_0050,
-            }],
+            Self::CloudSelfShadowOwnedLab => &[
+                ShaderSpec {
+                    id: "cloud_temporal_march_cs",
+                    source: "cloud_temporal_march_cs.hlsl",
+                    entry: "CSCloudTemporalMarch",
+                    profile: "cs_5_0",
+                    file: "cloud_temporal_march_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "cloud_self_shadow_cs",
+                    source: "cloud_self_shadow_cs.hlsl",
+                    entry: "CSCloudSelfShadow",
+                    profile: "cs_5_0",
+                    file: "cloud_self_shadow_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::CloudShadowLab => &[ShaderSpec {
                 id: "cloud_shadow_cs",
                 source: "cloud_shadow_cs.hlsl",
@@ -1222,10 +1232,16 @@ pub fn verify_material_clear_coat_owned_bundle(
 pub struct CloudShadowPack {
     pub shadow: Box<[u8]>,
 }
-/// Separate current-only cloud self-shadow bundle; no old G08 marker alias.
-pub fn verify_cloud_self_shadow_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
-    let [shader] = read_fixed(dir, Layout::CloudSelfShadowOwnedLab)?;
-    Ok(shader)
+/// Separate current-only pair: exact unchanged old native march and new
+/// self-shadow composition. No old temporal marker or history alias.
+#[derive(Debug)]
+pub struct CloudSelfShadowPack {
+    pub baseline: Box<[u8]>,
+    pub shadow: Box<[u8]>,
+}
+pub fn verify_cloud_self_shadow_owned_bundle(dir: &Path) -> Result<CloudSelfShadowPack, PackError> {
+    let [baseline, shadow] = read_fixed(dir, Layout::CloudSelfShadowOwnedLab)?;
+    Ok(CloudSelfShadowPack { baseline, shadow })
 }
 pub fn verify_cloud_shadow_bundle(dir: &Path) -> Result<CloudShadowPack, PackError> {
     let [shadow] = read_fixed(dir, Layout::CloudShadowLab)?;

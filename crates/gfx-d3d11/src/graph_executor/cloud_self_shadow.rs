@@ -48,9 +48,10 @@ struct Uploaded {
     rays: IUnknown,
     rays_srv: IUnknown,
 }
-/// One private 160-byte native b0 and canonical pins for the actual current
+/// One paired private native 144- and 160-byte b0 and canonical pins for the current
 /// owner scene-linear source and metric ray/depth SRV. No retagged loan.
 pub struct CloudSelfShadowConstants {
+    baseline: [Option<ID3D11Buffer>; 1],
     buffer: [Option<ID3D11Buffer>; 1],
     context: IUnknown,
     device: IUnknown,
@@ -80,21 +81,27 @@ impl CloudSelfShadowConstants {
         }
         let d = n(unsafe { context.GetDevice() })?;
         n(unsafe { d.GetDeviceRemovedReason() })?;
-        let mut b = None;
-        n(unsafe {
-            d.CreateBuffer(
-                &D3D11_BUFFER_DESC {
-                    ByteWidth: CONSTANT_BYTES as u32,
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                    ..Default::default()
-                },
-                None,
-                Some(&mut b),
-            )
-        })?;
+        let make_buffer = |size| {
+            let mut b = None;
+            n(unsafe {
+                d.CreateBuffer(
+                    &D3D11_BUFFER_DESC {
+                        ByteWidth: size,
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut b),
+                )
+            })?;
+            b.ok_or(CloudSelfShadowControlError::MissingBuffer)
+        };
         Ok(Self {
-            buffer: [Some(b.ok_or(CloudSelfShadowControlError::MissingBuffer)?)],
+            baseline: [Some(make_buffer(
+                cloud_temporal::CLOUD_VOLUME_BYTES as u32,
+            )?)],
+            buffer: [Some(make_buffer(CONSTANT_BYTES as u32)?)],
             context: n(context.cast())?,
             device: n(d.cast())?,
             epoch,
@@ -192,6 +199,16 @@ impl CloudSelfShadowConstants {
         n(unsafe { d.GetDeviceRemovedReason() })?;
         unsafe {
             context.UpdateSubresource(
+                self.baseline[0]
+                    .as_ref()
+                    .expect("private exact weather baseline CB"),
+                0,
+                None,
+                prefix.as_ptr().cast(),
+                0,
+                0,
+            );
+            context.UpdateSubresource(
                 self.buffer[0]
                     .as_ref()
                     .expect("private exact self-shadow CB"),
@@ -213,6 +230,9 @@ impl CloudSelfShadowConstants {
         Ok(())
     }
 }
+/// Trusted native owner recipe. Baseline uses the actual unchanged compiled
+/// CSCloudTemporalMarch and final uses CSCloudSelfShadow from the verified
+/// pair. COM identity qualifies lineage/device, not arbitrary shader bytecode.
 #[derive(Clone, Copy)]
 pub struct CloudSelfShadowRecipe<'a> {
     pub plan: PlanId,
@@ -294,55 +314,177 @@ fn storage(plan: &CheckedExecutionPlan, id: ResourceId) -> Option<Storage> {
         .find(|r| r.resource.id == id)
         .map(|r| r.resource.storage)
 }
+fn scratch(
+    plan: &CheckedExecutionPlan,
+    p: &PlannedPort,
+    domain: Domain,
+    e: [u32; 2],
+    role: PortRole,
+) -> bool {
+    p.role == role
+        && p.shape == shape(e, domain)
+        && matches!(
+            storage(plan, p.id),
+            Some(Storage::Transient | Storage::Retained)
+        )
+}
+fn input(plan: &CheckedExecutionPlan, p: &PlannedPort, domain: Domain, e: [u32; 2]) -> bool {
+    p.role == PortRole::Read
+        && p.shape == shape(e, domain)
+        && matches!(storage(plan, p.id), Some(Storage::Input { .. }))
+}
+fn writer(plan: &CheckedExecutionPlan, id: ResourceId) -> Option<&PlannedPass> {
+    plan.passes().iter().find(|p| {
+        p.ports()
+            .iter()
+            .any(|q| q.id == id && q.role == PortRole::Write)
+    })
+}
+#[allow(
+    clippy::too_many_arguments,
+    reason = "exact paired same-owner native baseline and self-shadow admission"
+)]
 pub(super) fn check_recipe<'a>(
     context: &ID3D11DeviceContext,
     device: &ID3D11Device,
     epoch: GraphEpoch,
     plan: &CheckedExecutionPlan,
     pass: &PlannedPass,
+    selected: PassRecipe<'a>,
     r: CloudSelfShadowRecipe<'a>,
-) -> Result<(ComputeRecipe<'a>, [u32; 3], Registration<'a>), GraphError> {
+    registered: &[PassRecipe<'a>],
+) -> Result<(ComputeRecipe<'a>, [u32; 3], Option<Registration<'a>>), GraphError> {
     let error = GraphError::InvalidRecipe(plan.id(), pass.id());
-    let [base, rays, out, scatter, diagnostic] = pass.ports() else {
-        return Err(error);
-    };
     let e = r.constants.extent;
     if !extent_valid(e)
         || epoch != r.constants.epoch
         || identity(context)? != r.constants.context
         || identity(device)? != r.constants.device
         || !same(device, &native(unsafe { r.shader.GetDevice() })?)?
-        || base.role != PortRole::Read
-        || rays.role != PortRole::Read
-        || [out, scatter, diagnostic]
-            .into_iter()
-            .any(|p| p.role != PortRole::Write)
-        || base.shape != shape(e, Domain::SceneLinearRec709)
-        || rays.shape != shape(e, Domain::CloudRayDepth)
-        || out.shape != shape(e, Domain::SceneLinearRec709)
-        || scatter.shape != shape(e, Domain::CloudSelfShadowScatterT)
-        || diagnostic.shape != shape(e, Domain::CloudSelfShadowDiagnostic)
-        || [base, rays]
-            .into_iter()
-            .any(|p| !matches!(storage(plan, p.id), Some(Storage::Input { .. })))
-        || [out, scatter, diagnostic].into_iter().any(|p| {
-            !matches!(
-                storage(plan, p.id),
-                Some(Storage::Transient | Storage::Retained)
-            )
-        })
-        || !plan.exports().eq([out.id])
-        || plan.passes().len() != 1
+        || plan.passes().len() != 2
         || !plan.history().is_empty()
     {
         return Err(error);
     }
-    let cb = r.constants.buffer[0].as_ref().ok_or(error)?;
+    let scratch_port = |p: &PlannedPort, domain, role| scratch(plan, p, domain, e, role);
+    let read = |p, domain| input(plan, p, domain, e);
+    let (buffer, size, registration) = match selected {
+        PassRecipe::CloudSelfShadowBaseline(_) => {
+            let [base, ray, old_color, old_scatter, old_geo] = pass.ports() else {
+                return Err(error);
+            };
+            if !read(base, Domain::SceneLinearRec709)
+                || !read(ray, Domain::CloudRayDepth)
+                || !scratch_port(
+                    old_color,
+                    Domain::CloudSelfShadowBaselineColor,
+                    PortRole::Write,
+                )
+                || !scratch_port(
+                    old_scatter,
+                    Domain::CloudSelfShadowBaselineScatterT,
+                    PortRole::Write,
+                )
+                || !scratch_port(
+                    old_geo,
+                    Domain::CloudSelfShadowBaselineGeometry,
+                    PortRole::Write,
+                )
+            {
+                return Err(error);
+            }
+            (
+                &r.constants.baseline,
+                cloud_temporal::CLOUD_VOLUME_BYTES,
+                None,
+            )
+        }
+        PassRecipe::CloudSelfShadow(_) => {
+            let [
+                base,
+                ray,
+                old_color,
+                old_scatter,
+                old_geo,
+                out,
+                scatter,
+                diagnostic,
+            ] = pass.ports()
+            else {
+                return Err(error);
+            };
+            if !read(base, Domain::SceneLinearRec709)
+                || !read(ray, Domain::CloudRayDepth)
+                || !scratch_port(
+                    old_color,
+                    Domain::CloudSelfShadowBaselineColor,
+                    PortRole::Read,
+                )
+                || !scratch_port(
+                    old_scatter,
+                    Domain::CloudSelfShadowBaselineScatterT,
+                    PortRole::Read,
+                )
+                || !scratch_port(
+                    old_geo,
+                    Domain::CloudSelfShadowBaselineGeometry,
+                    PortRole::Read,
+                )
+                || !scratch_port(out, Domain::SceneLinearRec709, PortRole::Write)
+                || !scratch_port(scatter, Domain::CloudSelfShadowScatterT, PortRole::Write)
+                || !scratch_port(
+                    diagnostic,
+                    Domain::CloudSelfShadowDiagnostic,
+                    PortRole::Write,
+                )
+                || !plan.exports().eq([out.id])
+            {
+                return Err(error);
+            }
+            let baseline = writer(plan, old_color.id).ok_or(error)?;
+            let [bbase, bray, bcolor, bscatter, bgeo] = baseline.ports() else {
+                return Err(error);
+            };
+            // Every old lane is the actual single registered same-current
+            // writer's output, and both passes read exactly the same owner pair.
+            if [bbase.id, bray.id, bcolor.id, bscatter.id, bgeo.id]
+                != [base.id, ray.id, old_color.id, old_scatter.id, old_geo.id]
+                || writer(plan, old_scatter.id).map(PlannedPass::id) != Some(baseline.id())
+                || writer(plan, old_geo.id).map(PlannedPass::id) != Some(baseline.id())
+            {
+                return Err(error);
+            }
+            let Some(PassRecipe::CloudSelfShadowBaseline(b)) = registered
+                .iter()
+                .find(|v| v.key() == (plan.id(), baseline.id()))
+                .copied()
+            else {
+                return Err(error);
+            };
+            if !std::ptr::eq(b.constants, r.constants) || identity(b.shader)? == identity(r.shader)?
+            {
+                return Err(error);
+            }
+            (
+                &r.constants.buffer,
+                CONSTANT_BYTES,
+                Some(Registration {
+                    plan: plan.id(),
+                    pass: pass.id(),
+                    source: base.id,
+                    rays: ray.id,
+                    constants: r.constants,
+                }),
+            )
+        }
+        _ => return Err(error),
+    };
+    let cb = buffer[0].as_ref().ok_or(error)?;
     let mut desc = D3D11_BUFFER_DESC::default();
     unsafe {
         cb.GetDesc(&mut desc);
     }
-    if desc.ByteWidth != CONSTANT_BYTES as u32
+    if desc.ByteWidth != size as u32
         || desc.Usage != D3D11_USAGE_DEFAULT
         || desc.BindFlags != D3D11_BIND_CONSTANT_BUFFER.0 as u32
         || desc.CPUAccessFlags != 0
@@ -358,26 +500,29 @@ pub(super) fn check_recipe<'a>(
             pass: r.pass,
             shader: r.shader,
             classes: &[],
-            constants: &r.constants.buffer,
+            constants: buffer,
             samplers: &[],
             threads: [8, 8],
         },
         [e[0].div_ceil(8), e[1].div_ceil(8), 1],
-        Registration {
-            plan: plan.id(),
-            pass: pass.id(),
-            source: base.id,
-            rays: rays.id,
-            constants: r.constants,
-        },
+        registration,
     ))
 }
 pub(super) fn check_family(registered: &[PassRecipe<'_>]) -> Result<(), GraphError> {
-    let count = registered
+    let baseline = registered
+        .iter()
+        .filter(|r| matches!(r, PassRecipe::CloudSelfShadowBaseline(_)))
+        .count();
+    let compose = registered
         .iter()
         .filter(|r| matches!(r, PassRecipe::CloudSelfShadow(_)))
         .count();
-    if count != 0 && (count != 1 || registered.len() != 1) {
+    if baseline + compose != 0
+        && (baseline != 1
+            || compose != 1
+            || registered.len() != 2
+            || registered[0].key().0 != registered[1].key().0)
+    {
         return Err(GraphError::RecipeCount);
     }
     Ok(())

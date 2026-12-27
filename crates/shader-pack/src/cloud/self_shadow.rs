@@ -112,11 +112,14 @@ fn light_segment(p: Settings, point: [f64; 3]) -> Option<(f64, f64)> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Output {
     pub sample: Sample,
-    /// Primary midpoint count, secondary midpoint count, direct loss, total opacity.
+    /// Second-pass primary midpoint count, secondary midpoint count, direct loss,
+    /// independently integrated opacity (not inferred from old native T).
     pub diagnostic: [f64; 4],
 }
 /// Independent f64 optical path integration; secondary rays sample the same
-/// actual advected weather field. This is not a GPU time or game oracle.
+/// actual advected weather field. The native route inherits raw T/alpha/no-loss
+/// from the actual original first pass; this f64 result is its mathematical
+/// comparison, not reconstructed old binary32 opacity or GPU time.
 pub fn pixel(work: Work, ray: Ray, source: [f32; 4]) -> Result<Output, Refusal> {
     let f = work.current.frame;
     let p = f.params.cloud;

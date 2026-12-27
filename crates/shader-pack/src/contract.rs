@@ -2459,6 +2459,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
             )
         }
         Layout::CloudSelfShadowOwnedLab => {
+            let baseline = "cloud_temporal_march_cs";
             let march = "cloud_self_shadow_cs";
             let resource = |name, program: &str, slot| {
                 port(
@@ -2494,8 +2495,13 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 )
             };
             let mut inputs = vec![
+                resource("owned_scene_linear_rec709", baseline, 0),
+                resource("unit_world_ray_and_opaque_distance_m", baseline, 1),
                 resource("owned_scene_linear_rec709", march, 0),
                 resource("unit_world_ray_and_opaque_distance_m", march, 1),
+                resource("actual_current_old_march_composite", march, 2),
+                resource("actual_current_old_march_scatter_transmittance", march, 3),
+                resource("actual_current_old_march_geometry", march, 4),
             ];
             for (name, format, offset) in [
                 ("origin_time", "FLOAT4", 0),
@@ -2511,11 +2517,19 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     "FLOAT4",
                     128,
                 ),
-                ("light_steps_reserved_zero", "UINT4", 144),
             ] {
+                inputs.push(field(name, format, baseline, offset));
                 inputs.push(field(name, format, march, offset));
             }
+            inputs.push(field("light_steps_reserved_zero", "UINT4", march, 144));
             let outputs = vec![
+                uav("actual_current_old_march_composite", baseline, 0),
+                uav(
+                    "actual_current_old_march_scatter_transmittance",
+                    baseline,
+                    1,
+                ),
+                uav("actual_current_old_march_geometry", baseline, 2),
                 uav(
                     "self_shadow_cloud_composite_linear_rec709_current_alpha",
                     march,
@@ -2527,7 +2541,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     1,
                 ),
                 uav(
-                    "actual_primary_secondary_midpoints_direct_loss_total_opacity",
+                    "actual_second_pass_primary_secondary_midpoints_direct_loss_independent_opacity",
                     march,
                     2,
                 ),
@@ -2539,11 +2553,13 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 vec![
                     "explicit_current_owned_camera_weather_metric_ray_scene_linear_pair",
                     "strictly_distinct_native_current_single_mip_equal_extent_views",
-                    "compute_b0_160_bytes_8x8_at_most_262144_lab_pixels",
-                    "literal_original_primary_midpoint_density_tau",
+                    "paired_private_old_144_new_160_b0_8x8_at_most_262144_lab_pixels",
+                    "actual_exact_unchanged_native_old_march_current_baseline_three_internal_outputs",
                     "two_or_four_forward_sun_box_midpoint_samples_per_positive_primary_optical",
-                    "bounded_direct_loss_ambient_and_total_transmittance_preserved",
-                    "actual_separate_primary_secondary_density_sample_counts_not_timing",
+                    "bounded_direct_loss_separate_ambient_and_actual_raw_old_transmittance_alpha_preserved",
+                    "actual_raw_old_composite_scatter_on_no_loss_malformed_or_miss",
+                    "independent_active_opacity_not_one_minus_old_transmittance",
+                    "actual_second_pass_primary_secondary_counts_max_384_total_density_evaluations_not_timing",
                     "off_or_empty_returns_original_without_dispatch_no_history",
                     "no_scene_occluder_game_inputs_or_measured_fps",
                 ],

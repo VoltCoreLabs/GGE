@@ -58,7 +58,13 @@ fn compile_self_shadow(d: &ID3D11Device) -> ID3D11ComputeShader {
     unsafe {
         reflection.GetDesc(&mut desc).unwrap();
     }
-    let reads = ["Background", "RayDepth"];
+    let reads = [
+        "Background",
+        "RayDepth",
+        "OldComposite",
+        "OldScatterT",
+        "OldGeometry",
+    ];
     let writes = ["Composite", "ScatterT", "SelfShadowDiagnostic"];
     let cb_count = 1u32;
     assert_eq!(
@@ -129,10 +135,15 @@ fn compile_self_shadow(d: &ID3D11Device) -> ID3D11ComputeShader {
     shader.unwrap()
 }
 
+const BASELINE: PassId = PassId(10);
+const SHADOW_PASS: PassId = PassId(20);
 fn route(id: PlanId) -> CheckedExecutionPlan {
     let resources = [
         Domain::SceneLinearRec709,
         Domain::CloudRayDepth,
+        Domain::CloudSelfShadowBaselineColor,
+        Domain::CloudSelfShadowBaselineScatterT,
+        Domain::CloudSelfShadowBaselineGeometry,
         Domain::SceneLinearRec709,
         Domain::CloudSelfShadowScatterT,
         Domain::CloudSelfShadowDiagnostic,
@@ -152,14 +163,7 @@ fn route(id: PlanId) -> CheckedExecutionPlan {
         },
     })
     .collect::<Vec<_>>();
-    let reads = resources[..2]
-        .iter()
-        .map(|r| Port {
-            id: r.id,
-            expected: r.shape,
-        })
-        .collect::<Vec<_>>();
-    let writes = resources[2..]
+    let ports = resources
         .iter()
         .map(|r| Port {
             id: r.id,
@@ -172,14 +176,24 @@ fn route(id: PlanId) -> CheckedExecutionPlan {
     } else {
         on
     };
-    let passes = [Pass {
-        id: PASS,
-        name: "owned G08 cloud volumetric self-shadow",
-        reads: &reads,
-        writes: &writes,
-        after: &[],
-        variants: Variants::only(on),
-    }];
+    let passes = [
+        Pass {
+            id: BASELINE,
+            name: "actual unchanged current native cloud baseline",
+            reads: &ports[..2],
+            writes: &ports[2..5],
+            after: &[],
+            variants: Variants::only(on),
+        },
+        Pass {
+            id: SHADOW_PASS,
+            name: "owned G08 cloud volumetric self-shadow",
+            reads: &ports[..5],
+            writes: &ports[5..],
+            after: &[],
+            variants: Variants::only(on),
+        },
+    ];
     let (exports, mode) = if id == OFF {
         (
             [ResourceId(0)],
@@ -188,7 +202,7 @@ fn route(id: PlanId) -> CheckedExecutionPlan {
             },
         )
     } else {
-        ([ResourceId(2)], Mode::Execute)
+        ([ResourceId(5)], Mode::Execute)
     };
     let compiled = compile(&resources, &passes, &exports, variant).unwrap();
     CheckedExecutionPlan::new(
@@ -305,6 +319,23 @@ fn old_march(
     }
     out.each_ref().map(|v| read_color(d, c, &v.texture))
 }
+fn output_texture(arena: &OwnedResources, set: ResourceSet, slot: usize) -> &ID3D11Texture2D {
+    let NativeView::Texture { texture, .. } =
+        arena.view(arena.ticket(set, slot).unwrap()).unwrap().native
+    else {
+        panic!("actual self-shadow texture")
+    };
+    texture
+}
+fn observed_at(
+    d: &ID3D11Device,
+    c: &ID3D11DeviceContext,
+    arena: &OwnedResources,
+    set: ResourceSet,
+    start: usize,
+) -> [Vec<[f32; 4]>; 3] {
+    std::array::from_fn(|i| read_color(d, c, output_texture(arena, set, start + i)))
+}
 pub(super) fn run(
     d: &ID3D11Device,
     c: &ID3D11DeviceContext,
@@ -312,21 +343,39 @@ pub(super) fn run(
     sentinel: &Sentinel,
 ) {
     let mut arena = unsafe { OwnedResources::new(d, NonZeroU64::new(65536).unwrap()).unwrap() };
-    let Configured::Allocated(set) = arena.configure(&[desc(); 3]).unwrap() else {
+    let Configured::Allocated(set) = arena.configure(&[desc(); 6]).unwrap() else {
         panic!("self-shadow output arena")
     };
     let ep = epoch(set.generation());
     let shader = compile_self_shadow(d);
     let controls = unsafe { CloudSelfShadowConstants::new(c, ep, EXTENT).unwrap() };
-    let recipe = PassRecipe::CloudSelfShadow(CloudSelfShadowRecipe {
-        plan: ON,
-        pass: PASS,
-        shader: &shader,
-        constants: &controls,
-    });
-    let mut graph = unsafe { GraphExecutor::attach_mixed(c, ep, plans(), &[recipe]).unwrap() };
+    let recipes = |baseline_holder| {
+        [
+            PassRecipe::CloudSelfShadowBaseline(CloudSelfShadowRecipe {
+                plan: ON,
+                pass: BASELINE,
+                shader: march,
+                constants: baseline_holder,
+            }),
+            PassRecipe::CloudSelfShadow(CloudSelfShadowRecipe {
+                plan: ON,
+                pass: SHADOW_PASS,
+                shader: &shader,
+                constants: &controls,
+            }),
+        ]
+    };
+    let other = unsafe { CloudSelfShadowConstants::new(c, ep, EXTENT).unwrap() };
+    assert!(matches!(
+        unsafe { GraphExecutor::attach_mixed(c, ep, plans(), &recipes(&other)) },
+        Err(GraphError::InvalidRecipe(ON, SHADOW_PASS))
+    ));
+    let mut graph =
+        unsafe { GraphExecutor::attach_mixed(c, ep, plans(), &recipes(&controls)).unwrap() };
     assert!(unsafe { graph.create_profiler(&[ON], 1) }.is_err());
-    let mut rival = unsafe { GraphExecutor::attach_mixed(c, ep, plans(), &[recipe]).unwrap() };
+    let mut rival =
+        unsafe { GraphExecutor::attach_mixed(c, ep, plans(), &recipes(&controls)).unwrap() };
+
     let camera = temporal::Camera {
         origin: ORIGIN,
         right: [1., 0., 0.],
@@ -435,7 +484,7 @@ pub(super) fn run(
         let rows = bindings(graph.plan(ON).unwrap(), inputs, &arena, set, ep, submission);
         assert!(matches!(
             unsafe { graph.execute_frame(ON, ep, submission, Some(&arena), &rows) },
-            Err(GraphError::InvalidCloudSelfShadowControls(ON, PASS))
+            Err(GraphError::InvalidCloudSelfShadowControls(ON, SHADOW_PASS))
         ));
         unsafe {
             controls.update(c, ep, submission, work, native).unwrap();
@@ -450,7 +499,7 @@ pub(super) fn run(
         );
         assert!(matches!(
             unsafe { graph.execute_frame(ON, ep, submission, Some(&arena), &foreign) },
-            Err(GraphError::InvalidCloudSelfShadowControls(ON, PASS))
+            Err(GraphError::InvalidCloudSelfShadowControls(ON, SHADOW_PASS))
         ));
         let receipt = unsafe {
             graph
@@ -459,14 +508,16 @@ pub(super) fn run(
         };
         assert_eq!(
             identity(receipt.exports().next().unwrap().texture()),
-            identity(outputs(&arena, set)[0].0)
+            identity(output_texture(&arena, set, 3))
         );
         let rb = bindings(rival.plan(ON).unwrap(), inputs, &arena, set, ep, submission);
         assert!(matches!(
             unsafe { rival.execute_frame(ON, ep, submission, Some(&arena), &rb) },
-            Err(GraphError::InvalidCloudSelfShadowControls(ON, PASS))
+            Err(GraphError::InvalidCloudSelfShadowControls(ON, SHADOW_PASS))
         ));
-        let actual = observed(d, c, &arena, set);
+        let baseline = observed_at(d, c, &arena, set, 0);
+        exact_outputs(&baseline, &old);
+        let actual = observed_at(d, c, &arena, set, 3);
         let mut positive = 0u32;
         for i in 0..COUNT {
             let r = Ray {
@@ -480,7 +531,11 @@ pub(super) fn run(
                 if k < 3 {
                     close(actual[1][i][k], want.sample.scatter[k], 3e-5);
                     assert!(actual[1][i][k] <= old[1][i][k]);
-                    assert!(actual[1][i][k] >= actual[2][i][3] * params.cloud.ambient[k]);
+                    assert!(
+                        actual[1][i][k]
+                            >= (actual[2][i][3] * params.cloud.ambient[k]).min(old[1][i][k])
+                    );
+                    assert!(actual[0][i][k] <= old[0][i][k]);
                 }
             }
             close(actual[1][i][3], want.sample.transmittance, 3e-5);
@@ -518,15 +573,17 @@ pub(super) fn run(
         sentinel.verify(d, c);
     }
     let off_rows = [binding(&base, 0, ep, 5)];
-    let before = observed(d, c, &arena, set);
+    let before_baseline = observed_at(d, c, &arena, set, 0);
+    let before = observed_at(d, c, &arena, set, 3);
     let receipt = unsafe { graph.execute_frame(OFF, ep, 5, None, &off_rows).unwrap() };
     assert!(receipt.logical().bypass());
     assert_eq!(
         identity(receipt.exports().next().unwrap().texture()),
         identity(&base.texture)
     );
-    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (4, 0));
-    exact_outputs(&observed(d, c, &arena, set), &before);
+    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (8, 0));
+    exact_outputs(&observed_at(d, c, &arena, set, 0), &before_baseline);
+    exact_outputs(&observed_at(d, c, &arena, set, 3), &before);
     exact(&read_color(d, c, &base.texture), &source);
     exact(&read_color(d, c, &ray.texture), &rays);
     sentinel.verify(d, c);

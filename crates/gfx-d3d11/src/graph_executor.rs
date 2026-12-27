@@ -322,6 +322,7 @@ pub enum PassRecipe<'a> {
     /// Conservative qualified owned display-linear spatial edge smoothing.
     DisplaySpatialAa(SpatialAaRecipe<'a>),
     /// Explicit current owned weather self-shadow proxy, no history.
+    CloudSelfShadowBaseline(CloudSelfShadowRecipe<'a>),
     CloudSelfShadow(CloudSelfShadowRecipe<'a>),
     /// Conservative bounded owned display-linear local luma sharpening.
     DisplaySharpen(SharpenRecipe<'a>),
@@ -358,7 +359,7 @@ impl PassRecipe<'_> {
                 (r.plan, r.pass)
             }
             Self::DisplaySpatialAa(r) => (r.plan, r.pass),
-            Self::CloudSelfShadow(r) => (r.plan, r.pass),
+            Self::CloudSelfShadowBaseline(r) | Self::CloudSelfShadow(r) => (r.plan, r.pass),
             Self::DisplaySharpen(r) => (r.plan, r.pass),
             Self::Bloom(r) => (r.plan, r.pass),
             Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
@@ -1580,6 +1581,9 @@ impl<'a> GraphExecutor<'a> {
     /// separate direct/known-sky sources and that the new indirect terms are
     /// not already included in that original. Shapes/COM identity alone
     /// cannot authorize those semantics; unknown sources are not admitted.
+    /// CloudSelfShadowBaseline/CloudSelfShadow require actual trusted native
+    /// programs from the paired pack: the unchanged CSCloudTemporalMarch and
+    /// distinct CSCloudSelfShadow. Native identity checks cannot attest DXBC.
     pub unsafe fn attach_mixed(
         context: &'a ID3D11DeviceContext,
         epoch: GraphEpoch,
@@ -1694,6 +1698,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::DisplayColorGrade(_)
                         | PassRecipe::DisplayColorLut(_)
                         | PassRecipe::DisplaySpatialAa(_)
+                        | PassRecipe::CloudSelfShadowBaseline(_)
                         | PassRecipe::CloudSelfShadow(_)
                         | PassRecipe::DisplaySharpen(_)
                         | PassRecipe::Bloom(_)
@@ -2134,11 +2139,13 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
-                    PassRecipe::CloudSelfShadow(r) => {
+                    PassRecipe::CloudSelfShadowBaseline(r) | PassRecipe::CloudSelfShadow(r) => {
                         let (recipe, groups, registration) = cloud_self_shadow::check_recipe(
-                            context, &device, epoch, plan, pass, r,
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
                         )?;
-                        cloud_self_shadow_controls.push(registration);
+                        if let Some(registration) = registration {
+                            cloud_self_shadow_controls.push(registration);
+                        }
                         checked.push(Recipe::Compute {
                             recipe,
                             groups,
@@ -2497,7 +2504,12 @@ impl<'a> GraphExecutor<'a> {
                 // before queries rather than labelling only hist/meter.
                 .filter(|r| !r.is_split_g01())
                 // The separate self-shadow proxy has no old G08 marker.
-                .filter(|r| !matches!(r, PassRecipe::CloudSelfShadow(_)))
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::CloudSelfShadowBaseline(_) | PassRecipe::CloudSelfShadow(_)
+                    )
+                })
                 // The detail/foam route is not the old per-effect G09 marker.
                 .filter(|r| !matches!(r, PassRecipe::WaterDetailFoam(_)))
                 // The new coat route is not the old material profile marker.

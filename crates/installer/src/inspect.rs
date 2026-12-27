@@ -19,20 +19,13 @@ const LEGACY_EXE: &str = "GTA5.exe";
 const ENHANCED_EXE: &str = "GTA5_Enhanced.exe";
 // Fixed known file-presence checks, not a complete commercial build file allowlist.
 const EXPECTED: &[&str] = &["update/update.rpf", "x64a.rpf"];
-// Existing foreign graphics/loader markers are never opened as executable code,
-// automatically removed or accepted as compatible; check their ordinary file handles.
-const MOD_MARKERS: &[&str] = &[
-    "d3d11.dll",
-    "dxgi.dll",
-    "dinput8.dll",
-    "d3d9.dll",
-    "ReShade.ini",
-    "ReShadePreset.ini",
-    "enblocal.ini",
-    "enbseries.ini",
-    "ScriptHookV.dll",
-];
-const MOD_DIRS: &[&str] = &["reshade-shaders", "enbseries"];
+// Closed typed marker catalog shared by the existing preflight/transaction
+// admission and the read-only user-facing conflict projection.
+mod conflicts;
+use conflicts::MARKERS;
+pub use conflicts::{
+    ConflictCategory, ConflictCounts, ConflictGroup, ConflictRow, ConflictState, GraphicsConflicts,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObservedState {
@@ -135,6 +128,11 @@ impl Inspection {
     }
     pub fn refused(&self) -> bool {
         !self.blockers.is_empty() || self.plan.is_none()
+    }
+    /// Reuse the exact already observed fixed-name and namespace evidence.
+    /// The projection is never transaction authority and performs no I/O.
+    pub fn graphics_conflicts(&self) -> GraphicsConflicts {
+        GraphicsConflicts::project(self)
     }
 }
 fn state(error: NativeError) -> ObservedState {
@@ -239,23 +237,19 @@ fn observe_game(
         });
         state_block(report, observed, Blocker::ExpectedFileMissing);
     }
-    for &name in MOD_MARKERS {
-        let observed = check_file(root, name);
+    for marker in MARKERS {
+        let name = marker.name;
+        let observed = if marker.directory {
+            check_dir(root, name)
+        } else {
+            check_file(root, name)
+        };
         report.mod_markers.push(FileCheck {
             fixed_name: name,
             state: observed,
         });
-        if observed != ObservedState::Missing {
-            report.block(Blocker::ForeignGraphicsMarker);
-            state_block(report, observed, Blocker::ForeignGraphicsMarker);
-        }
-    }
-    for &name in MOD_DIRS {
-        let observed = check_dir(root, name);
-        report.mod_markers.push(FileCheck {
-            fixed_name: name,
-            state: observed,
-        });
+        // Any previously blocked nonmissing state remains a blocker, even
+        // when the user-facing summary cannot classify it as a valid marker.
         if observed != ObservedState::Missing {
             report.block(Blocker::ForeignGraphicsMarker);
             state_block(report, observed, Blocker::ForeignGraphicsMarker);

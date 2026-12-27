@@ -545,6 +545,187 @@ fn reset_one_effect_is_a_local_copy_without_touching_other_intent() {
         assert_eq!(encoded(&p), raw, "source immutable");
         assert_eq!(baseline.to_json().unwrap(), V1);
     }
+
+    // One typed edit affects exactly its existing JSON field, and reset restores
+    // just that field, even when the baseline is v1. Reuse this codec fixture.
+    use gge_presets::{
+        BudgetMode, DayPhase, EffectQuality, QualityTier, ToneMapping, WeatherKind,
+        parameter_edit::{Setting, Value as FieldValue},
+    };
+    let edits = [
+        (
+            Setting::Master,
+            FieldValue::Bool(false),
+            "/master_enabled",
+            json!(false),
+        ),
+        (
+            Setting::Tier,
+            FieldValue::Tier(QualityTier::Ultra),
+            "/quality/tier",
+            json!("ultra"),
+        ),
+        (
+            Setting::Look,
+            FieldValue::Look(Look::Cinematic),
+            "/look",
+            json!("cinematic"),
+        ),
+        (
+            Setting::BudgetMode,
+            FieldValue::BudgetMode(BudgetMode::Manual),
+            "/quality/mode",
+            json!("manual"),
+        ),
+        (
+            Setting::TargetExtraGpuMs,
+            FieldValue::GpuMs(1.25),
+            "/quality/target_extra_gpu_ms",
+            json!(1.25),
+        ),
+        (
+            Setting::MaxVramMib,
+            FieldValue::VramMib(2048),
+            "/quality/max_vram_mib",
+            json!(2048),
+        ),
+        (
+            Setting::ToneMapping,
+            FieldValue::ToneMapping(ToneMapping::Auto),
+            "/effects/post/tone_mapping",
+            json!("auto"),
+        ),
+        (
+            Setting::AoIntensity,
+            FieldValue::Fraction(0.25),
+            "/effects/ao/intensity",
+            json!(0.25),
+        ),
+        (
+            Setting::SsgiQuality,
+            FieldValue::Quality(EffectQuality::Medium),
+            "/effects/ssgi/quality",
+            json!("medium"),
+        ),
+        (
+            Setting::ReflectionQuality,
+            FieldValue::Quality(EffectQuality::High),
+            "/effects/reflections/quality",
+            json!("high"),
+        ),
+        (
+            Setting::CloudCoverage,
+            FieldValue::Fraction(0.75),
+            "/effects/clouds/coverage",
+            json!(0.75),
+        ),
+        (
+            Setting::DayPhase,
+            FieldValue::DayPhase(DayPhase::Dawn),
+            "/effects/weather/phase",
+            json!("dawn"),
+        ),
+        (
+            Setting::Weather,
+            FieldValue::Weather(WeatherKind::Snow),
+            "/effects/weather/weather",
+            json!("snow"),
+        ),
+    ];
+    for (setting, value, pointer, wire) in edits {
+        let changed = p.with_setting(setting, value).unwrap();
+        let mut expected = raw.clone();
+        *expected.pointer_mut(pointer).unwrap() = wire;
+        assert_eq!(encoded(&changed), expected);
+        assert_eq!(changed.setting(setting), Some(value));
+        *expected.pointer_mut(pointer).unwrap() = baseline_v2.pointer(pointer).unwrap().clone();
+        assert_eq!(
+            encoded(&changed.reset_setting(setting, &baseline).unwrap()),
+            expected
+        );
+        assert_eq!(encoded(&p), raw);
+    }
+    for (id, key) in EffectId::ALL.into_iter().zip(EFFECT_KEYS) {
+        let setting = Setting::Enabled(id);
+        let mut expected = raw.clone();
+        expected["effects"][key]["enabled"] = json!(false);
+        let changed = p.with_setting(setting, FieldValue::Bool(false)).unwrap();
+        assert_eq!(encoded(&changed), expected);
+        assert_eq!(changed.setting(setting), Some(FieldValue::Bool(false)));
+        assert_eq!(encoded(&changed.reset_setting(setting, &p).unwrap()), raw);
+    }
+    for invalid in [f64::NAN, f64::INFINITY, -0.01, 1.01] {
+        for setting in [Setting::AoIntensity, Setting::CloudCoverage] {
+            assert_eq!(
+                p.with_setting(setting, FieldValue::Fraction(invalid)).err(),
+                Some(Error::InvalidEffectParameter)
+            );
+        }
+    }
+    assert_eq!(
+        p.with_setting(Setting::Master, FieldValue::Fraction(0.5))
+            .err(),
+        Some(Error::InvalidEffectParameter)
+    );
+    let gpu = Setting::TargetExtraGpuMs;
+    let vram = Setting::MaxVramMib;
+    for (setting, text, value) in [
+        (gpu, "1.25", FieldValue::GpuMs(1.25)),
+        (gpu, "5e-324", FieldValue::GpuMs(f64::from_bits(1))),
+        (gpu, "1000", FieldValue::GpuMs(1000.0)),
+        (vram, "1", FieldValue::VramMib(1)),
+        (vram, "4294967295", FieldValue::VramMib(u32::MAX)),
+    ] {
+        assert_eq!(setting.parse_numeric_text(text), Some(value));
+        let changed = p.with_setting(setting, value).unwrap();
+        let reread = Preset::from_json(&changed.to_json().unwrap()).unwrap();
+        assert_eq!(reread.setting(setting), Some(value));
+    }
+    for text in [
+        "", "0", "-1", "1000.01", "1e-9999", "1e9999", "NaN", "inf", "1,25", " 1", "1 ms",
+    ] {
+        assert_eq!(gpu.parse_numeric_text(text), None, "{text}");
+    }
+    for text in [
+        "",
+        "0",
+        "-1",
+        "1.5",
+        "+1",
+        "4294967296",
+        "1e2",
+        " 1",
+        "1 MiB",
+    ] {
+        assert_eq!(vram.parse_numeric_text(text), None, "{text}");
+    }
+    assert_eq!(gpu.parse_numeric_text(&"1".repeat(65)), None);
+    assert_eq!(Setting::Tier.parse_numeric_text("1"), None);
+    for value in [0.0, -1.0, 1000.01, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            p.with_setting(gpu, FieldValue::GpuMs(value)).err(),
+            Some(Error::InvalidBudget)
+        );
+    }
+    assert_eq!(
+        p.with_setting(vram, FieldValue::VramMib(0)).err(),
+        Some(Error::InvalidMemoryLimit)
+    );
+    assert_eq!(
+        p.with_setting(gpu, FieldValue::VramMib(1)).err(),
+        Some(Error::InvalidEffectParameter)
+    );
+    assert!(baseline.setting(Setting::Master).is_none());
+    assert_eq!(
+        baseline
+            .with_setting(Setting::Master, FieldValue::Bool(false))
+            .err(),
+        Some(Error::UnsupportedVersion)
+    );
+    assert_eq!(
+        baseline.reset_setting(Setting::Master, &p).err(),
+        Some(Error::UnsupportedVersion)
+    );
 }
 
 #[test]

@@ -82,6 +82,12 @@ It verifies native PE product identity, same launched PID and HWND, a single
 GPUI workspace, exact version/disconnected/empty local store status and disabled
 game installation, then actual native language Invoke RU→EN→RU. It does not
 read, initialize or write local presets, and closes only its own launched child.
+The same hosted gate also exercises the explicit `-ExerciseConflicts` option:
+a fresh inert fixture folder, same owned native folder dialog, exact grouped
+Unknown report and every fixed marker row, changed Recheck observation and
+actual canceled chooser retirement. It never searches for a game or changes
+a selected source; the script alone creates and removes its private marker
+files, after verifying inventory and hashes. Failure preserves the fixture.
 
 The separate required hosted-Windows native live smoke starts the exact built
 WARP harness, observes readiness, invokes native Connect, proves initial epoch
@@ -118,3 +124,99 @@ regression remain unverified.
 ссылки, псевдонимы, ADS и коллизии отклоняются. Не создаёт каталоги. После сбоя
 записи возможен неполный новый файл, который не удаляется автоматически.
 Отдельный подлинный GPU-отчёт ещё не подключён к интерфейсу. Не доказательство GTA.
+
+**Saved-vs-original comparison.** Open the existing “Saved JSON / original JSON”
+view to see a typed read-only comparison for the current confirmed local
+revision. The immutable original is on the left, the saved value on the right;
+only differences are listed. All existing schema/common fields, eleven effect
+requests and seven v2 effect parameters are covered. Fields missing from v1
+are explicitly unavailable (not “off”); schema-presence changes are separately
+counted. Budget/VRAM numbers are requested values, not measurements. An
+unconfirmed, busy, invalid or failed latest local receipt hides the comparison.
+Unsaved editor text, runtime intent and applied/game state are never substituted.
+The existing JSON view, reset, restore, Save and other actions are unchanged.
+
+### Read-only graphics conflict hints
+
+Select a folder/candidate with the existing native discovery controls. The
+separate accessible **Graphics mod conflicts (read only)** panel reuses those
+exact current P03.1 observations: 11 fixed-name rows, grouped proxy, ENB,
+ReShade and other loader naming hints, explicit absent/unknown counts, and the
+unproven `gge` namespace. Recheck conflicts is enabled only on the selected
+candidate and reopens its previously pinned identity through the same bounded
+inspection worker. While another selection/query is outstanding, old rows are
+retired, and only the exact current operation ticket and candidate may publish
+the replacement. No compatibility/active-mod/vendor attribution, installation
+or remediation is authorized; the game Install action remains disabled.
+RU/EN labels are native accessible controls. Actual hosted UIA execution of
+this new panel is still pending; existing native installer fixtures exercise
+the real selected-root markers, aliases, locks, unknown namespace and absence
+without modifying observed inputs. No GTA installation is needed for these
+owned fixtures, nor do they establish actual game behavior.
+
+### Typed requested settings (v2)
+
+The local and owned-runtime draft editors also expose Master, the four existing
+quality tiers, each G01–G11 request, and the actual per-effect schema fields
+(tone mapping, AO intensity, SSGI/reflection quality, cloud coverage, day phase and
+weather). Fractions are unitless 0–1 with quick values, bounded fine adjustments
+and the existing JSON editor for arbitrary valid precision. These controls do not
+infer cost, availability, game application or quality-profile realization.
+Changing the tier does not rewrite other fields. The existing Natural /
+Cinematic / Performance look, Adaptive / Manual budget mode, requested extra GPU
+target (>0 through 1000 ms, finite), and integral VRAM limit (1–4294967295 MiB)
+are separate typed fields. Adaptive/Manual are stored requests, not evidence that
+an adaptive quality controller is active. Numeric inputs accept bounded exact
+text (decimal point/exponent for milliseconds, digits for MiB); only **Set
+draft value** changes the JSON draft. Uncommitted numeric input is not part of
+the JSON, reloads on a changed/invalid/stale bound draft or worker lock, and
+cannot be written or sent to a different profile or lab revision. The field
+reset restores its validated baseline value, not measured performance.
+
+Only a valid current custom v2 local draft can be edited; built-in values are
+read-only and old schema, stale/invalid input and unsettled workers are refused.
+Reset a typed field from the validated original profile (the existing safe v1
+baseline rules apply) or the current exact owned lab revision. Existing JSON
+Save/Send, revision CAS and acknowledged runtime receipts remain the only
+persistence/application paths. Typed edits alone neither write nor send.
+
+### Explicit preset JSON files
+
+Choose one ordinary local lowercase `.json` file (at most 16 KiB). The native
+read-only pin rejects aliases/reparse points, named streams and unsafe names.
+The existing v1/v2 parser validates it and presents a canonical preview without
+changing the editor or the selected profile. **Import file as new profile**
+explicitly consumes that preview through the existing catalogue store/revision
+CAS, preserving schema and original/current intent in a separate custom ID.
+A changed catalogue, failed/canceled replacement or unsettled operation cannot
+retarget a previous preview.
+
+For a saved selected profile, choose **Save current JSON to new file** or
+**Save original JSON to new file** independently of an unsaved draft. The
+filename must be directly in the actual current-user Documents Known Folder;
+the retained native parent and create-new writer refuse an existing name,
+alias, reparse point or unsafe path. A redirected Documents folder at or below
+an explicitly selected game root, or an ancestor with a fixed GTA executable
+or archive marker (including ambiguous/inaccessible checks), is refused before
+creation. No game content is read by this conservative path check. The file is the exact validated saved
+preset schema including its display name, not a store ID, path or runtime
+receipt. Unconfirmed publication leaves any possible file in place, never
+overwrites or retries automatically. A catalogue change before write admission
+refuses the export; a write already admitted retains its exact selected bytes
+and reports an earlier selected copy if the current selection has changed.
+No network, game file changes, runtime requests or automatic Save/Send.
+
+### Offline redacted support summary
+
+The **Copy redacted support JSON** action uses only the completed selected-root
+Legacy-shaped observation and a currently confirmed local store receipt, with
+no confirmed lab connection. It refuses an unavailable, ambiguous, stale or
+busy observation, unknown marker states, or an unproven namespace. The JSON
+contains only the existing fixed marker names/categories/counts and unverified
+edition/build/compatibility status, plus the store mode/revision/persistence
+and observed durability. No path, profile label, store/session/host identifier,
+raw build, user setting, game/driver metric or imported report is included.
+The exact rendered action binding guards rechecks, selection, receipt changes
+and connection changes; the report is reconstructed on click rather than
+cached. Copy affects only the local clipboard on that explicit action; no file,
+network, runtime, installation or support submission is initiated.

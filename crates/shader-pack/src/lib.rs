@@ -16,6 +16,7 @@ pub mod cloud_shadow;
 pub mod color_grade;
 pub mod color_lut;
 pub mod contact;
+pub mod contact_disk;
 mod contract;
 pub mod diffuse;
 mod dxbc;
@@ -23,6 +24,8 @@ pub mod exposure;
 pub mod fog;
 pub mod material;
 pub mod preview;
+pub mod sharpen;
+pub mod spatial_aa;
 pub mod ssr;
 pub mod water;
 pub mod weather_light;
@@ -124,14 +127,18 @@ pub enum Layout {
     DiffuseOwnedLab,
     DiffuseHierarchyOwnedLab,
     ContactOwnedLab,
+    ContactDiskOwnedLab,
     WeatherLightLab,
     FogOwnedLab,
+    FogReducedOwnedLab,
     WaterOwnedLab,
     WaterDetailFoamOwnedLab,
     MaterialOwnedLab,
     CloudShadowLab,
     ColorGradeOwnedLab,
     ColorLutOwnedLab,
+    SpatialAaOwnedLab,
+    SharpenOwnedLab,
     BloomOwnedLab,
     LinearG01OwnedLab,
     LdrGainOwnedLab,
@@ -160,14 +167,18 @@ impl Layout {
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
             Self::DiffuseHierarchyOwnedLab => "gge.d3d11.diffuse-hierarchy-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
+            Self::ContactDiskOwnedLab => "gge.d3d11.contact-disk-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
+            Self::FogReducedOwnedLab => "gge.d3d11.fog-reduced-owned-lab.v1",
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::WaterDetailFoamOwnedLab => "gge.d3d11.water-detail-foam-owned-lab.v2",
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
             Self::ColorLutOwnedLab => "gge.d3d11.color-lut-owned-lab.v1",
+            Self::SpatialAaOwnedLab => "gge.d3d11.spatial-aa-owned-lab.v1",
+            Self::SharpenOwnedLab => "gge.d3d11.sharpen-owned-lab.v1",
             Self::BloomOwnedLab => "gge.d3d11.bloom-owned-lab.v1",
             Self::LinearG01OwnedLab => "gge.d3d11.linear-g01-owned-lab.v1",
             Self::LdrGainOwnedLab => "gge.d3d11.ldr-gain-owned-lab.v1",
@@ -232,6 +243,22 @@ impl Layout {
                 entry: "CSOwnedColorLut",
                 profile: "cs_5_0",
                 file: "owned_color_lut_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::SpatialAaOwnedLab => &[ShaderSpec {
+                id: "owned_spatial_aa_cs",
+                source: "owned_spatial_aa_cs.hlsl",
+                entry: "CSOwnedSpatialAa",
+                profile: "cs_5_0",
+                file: "owned_spatial_aa_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::SharpenOwnedLab => &[ShaderSpec {
+                id: "owned_sharpen_cs",
+                source: "owned_sharpen_cs.hlsl",
+                entry: "CSOwnedSharpen",
+                profile: "cs_5_0",
+                file: "owned_sharpen_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::LinearG01OwnedLab => &[
@@ -334,6 +361,24 @@ impl Layout {
                 file: "water_detail_foam_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::FogReducedOwnedLab => &[
+                ShaderSpec {
+                    id: "fog_reduced_seed_cs",
+                    source: "fog_reduced_cs.hlsl",
+                    entry: "CSFogReducedSeed",
+                    profile: "cs_5_0",
+                    file: "fog_reduced_seed_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "fog_reduced_resolve_cs",
+                    source: "fog_reduced_cs.hlsl",
+                    entry: "CSFogReducedResolve",
+                    profile: "cs_5_0",
+                    file: "fog_reduced_resolve_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::FogOwnedLab => &[ShaderSpec {
                 id: "fog_volume_cs",
                 source: "fog_volume_cs.hlsl",
@@ -348,6 +393,14 @@ impl Layout {
                 entry: "CSWeatherLight",
                 profile: "cs_5_0",
                 file: "weather_light_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::ContactDiskOwnedLab => &[ShaderSpec {
+                id: "contact_disk_cs",
+                source: "contact_disk_cs.hlsl",
+                entry: "CSContactDisk",
+                profile: "cs_5_0",
+                file: "contact_disk_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::ContactOwnedLab => &[
@@ -960,6 +1013,12 @@ pub fn verify_contact_owned_bundle(dir: &Path) -> Result<ContactOwnedPack, PackE
     })
 }
 
+/// Exact optional finite angular owned contact disk program, separate from the hard route.
+pub fn verify_contact_disk_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [disk] = read_fixed(dir, Layout::ContactDiskOwnedLab)?;
+    Ok(disk)
+}
+
 /// Exact checked development program for explicit owned weather lighting.
 #[derive(Debug)]
 pub struct WeatherLightPack {
@@ -978,6 +1037,19 @@ pub struct FogOwnedPack {
 pub fn verify_fog_owned_bundle(dir: &Path) -> Result<FogOwnedPack, PackError> {
     let [volume] = read_fixed(dir, Layout::FogOwnedLab)?;
     Ok(FogOwnedPack { volume })
+}
+
+#[derive(Debug)]
+pub struct FogReducedOwnedPack {
+    pub seed: Box<[u8]>,
+    pub resolve: Box<[u8]>,
+}
+
+/// Verifies exact pack layout and byte integrity, not the native shader's
+/// issuing owner or permissions to get frame/depth data.
+pub fn verify_fog_reduced_owned_bundle(dir: &Path) -> Result<FogReducedOwnedPack, PackError> {
+    let [seed, resolve] = read_fixed(dir, Layout::FogReducedOwnedLab)?;
+    Ok(FogReducedOwnedPack { seed, resolve })
 }
 
 /// Exact checked owned water/wetness development program.
@@ -1041,6 +1113,18 @@ pub fn verify_linear_g01_owned_bundle(dir: &Path) -> Result<LinearG01OwnedPack, 
         encode,
         hud_encode,
     })
+}
+
+/// Exact first-party owned display-linear spatial AA program, not publisher authentication.
+pub fn verify_spatial_aa_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [aa] = read_fixed(dir, Layout::SpatialAaOwnedLab)?;
+    Ok(aa)
+}
+
+/// Exact first-party owned display-linear sharpen program, not publisher authentication.
+pub fn verify_sharpen_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [sharpen] = read_fixed(dir, Layout::SharpenOwnedLab)?;
+    Ok(sharpen)
 }
 
 /// Exact first-party owned display-linear grade bundle. Integrity is not publisher

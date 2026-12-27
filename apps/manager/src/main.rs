@@ -13,9 +13,21 @@ mod editor;
 #[cfg(windows)]
 mod lab_diagnostics;
 #[cfg(windows)]
+mod offline_support;
+#[cfg(windows)]
+mod parameter_controls;
+#[cfg(windows)]
+mod preset_compare;
+#[cfg(windows)]
+mod preset_files;
+#[cfg(windows)]
 mod preset_store;
 #[cfg(windows)]
+mod release_preflight;
+#[cfg(windows)]
 mod runtime_live;
+#[cfg(windows)]
+mod selected_json;
 #[cfg(windows)]
 mod semantics;
 #[cfg(windows)]

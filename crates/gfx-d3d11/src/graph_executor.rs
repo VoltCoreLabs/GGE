@@ -79,6 +79,8 @@ pub use diffuse_spatial::{
     DiffuseSpatialConstants, DiffuseSpatialControlError, DiffuseSpatialRecipe,
 };
 pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe, FogReducedRecipe};
+mod fog_local;
+pub use fog_local::{FogLocalConstants, FogLocalControlError, FogLocalNativeInput, FogLocalRecipe};
 mod weather;
 pub use weather::{
     ATMOSPHERE_CONSTANT_BYTES, AtmosphereConstants, AtmosphereRecipe, WEATHER_CONSTANT_BYTES,
@@ -148,6 +150,7 @@ pub enum GraphError {
     UnexpectedBypass,
     /// The exact owned G07 controls were not uploaded for this submission.
     InvalidFogControls(PlanId, PassId),
+    InvalidFogLocalControls(PlanId, PassId),
     /// Exact owned G11 controls were not uploaded for this submission.
     InvalidWeatherControls(PlanId, PassId),
     StaleMaterialControls(PlanId),
@@ -308,6 +311,9 @@ pub enum PassRecipe<'a> {
     /// Conservative two-stage current fog, no history or profile attribution.
     FogReducedSeed(FogReducedRecipe<'a>),
     FogReducedResolve(FogReducedRecipe<'a>),
+    /// Actual unchanged native current baseline + separate explicit local medium.
+    FogLocalBaseline(FogLocalRecipe<'a>),
+    FogLocalEmission(FogLocalRecipe<'a>),
     /// Exact owned receiver/caster D32/normal/motion/mask MRT geometry.
     ContactGeometry(GraphicsRecipe<'a>),
     /// Exact directional contact shadow trace using known direct component.
@@ -423,6 +429,7 @@ impl PassRecipe<'_> {
             Self::FogVolume(r) => (r.plan, r.pass),
             Self::ContactDiskTrace(r) => (r.plan, r.pass),
             Self::FogReducedSeed(r) | Self::FogReducedResolve(r) => (r.plan, r.pass),
+            Self::FogLocalBaseline(r) | Self::FogLocalEmission(r) => (r.plan, r.pass),
             Self::WeatherLight(r) => (r.plan, r.pass),
             Self::WeatherAtmosphere(r) => (r.plan, r.pass),
             Self::CloudShadow(r) => (r.plan, r.pass),
@@ -876,6 +883,7 @@ pub struct GraphExecutor<'a> {
     profile_keys: Vec<(PlanId, PassId, profiling::Kind)>,
     // G07 exact current controls are checked before any active-frame admission.
     fog_controls: Vec<(PlanId, PassId, &'a FogConstants)>,
+    fog_local_controls: Vec<fog_local::Registration<'a>>,
     contact_disk_controls: Vec<(PlanId, PassId, &'a ContactDiskConstants)>,
     depth_hierarchy_controls: Vec<depth_hierarchy::Registration<'a>>,
     reduced_ao_controls: Vec<reduced_ao::Registration<'a>>,
@@ -1609,6 +1617,8 @@ impl<'a> GraphExecutor<'a> {
     /// CloudSelfShadowBaseline/CloudSelfShadow require actual trusted native
     /// programs from the paired pack: the unchanged CSCloudTemporalMarch and
     /// distinct CSCloudSelfShadow. Native identity checks cannot attest DXBC.
+    /// FogLocalBaseline/FogLocalEmission similarly require the actual verified
+    /// unchanged CSFogVolume and distinct CSFogLocalEmission pair.
     pub unsafe fn attach_mixed(
         context: &'a ID3D11DeviceContext,
         epoch: GraphEpoch,
@@ -1632,6 +1642,7 @@ impl<'a> GraphExecutor<'a> {
         let mut reflection_lineages = Vec::new();
         let mut diffuse_lineages = Vec::new();
         let mut fog_controls = Vec::new();
+        let mut fog_local_controls = Vec::new();
         let mut contact_disk_controls = Vec::new();
         let mut fog_reduced_registrations = Vec::new();
         let mut depth_hierarchy_controls = Vec::new();
@@ -1720,6 +1731,8 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::ContactDiskTrace(_)
                         | PassRecipe::FogReducedSeed(_)
                         | PassRecipe::FogReducedResolve(_)
+                        | PassRecipe::FogLocalBaseline(_)
+                        | PassRecipe::FogLocalEmission(_)
                         | PassRecipe::WeatherLight(_)
                         | PassRecipe::WeatherAtmosphere(_)
                         | PassRecipe::WaterWetness(_)
@@ -2130,6 +2143,20 @@ impl<'a> GraphExecutor<'a> {
                             context, &device, epoch, plan, pass, r, recipes,
                         )?;
                         contact_disk_controls.push((plan.id(), pass.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::FogLocalBaseline(r) | PassRecipe::FogLocalEmission(r) => {
+                        let (recipe, groups, registration) = fog_local::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            fog_local_controls.push(registration);
+                        }
                         checked.push(Recipe::Compute {
                             recipe,
                             groups,
@@ -2587,6 +2614,7 @@ impl<'a> GraphExecutor<'a> {
         diffuse_spatial::check_family(recipes)?;
         cloud_reduced::check_family(recipes)?;
         cloud_self_shadow::check_family(recipes)?;
+        fog_local::check_family(recipes)?;
         layered_color::check_family(&plans, recipes)?;
         if checked.len() != recipes.len() {
             return Err(GraphError::RecipeCount);
@@ -2647,7 +2675,10 @@ impl<'a> GraphExecutor<'a> {
                 .filter(|r| {
                     !matches!(
                         r,
-                        PassRecipe::FogReducedSeed(_) | PassRecipe::FogReducedResolve(_)
+                        PassRecipe::FogReducedSeed(_)
+                            | PassRecipe::FogReducedResolve(_)
+                            | PassRecipe::FogLocalBaseline(_)
+                            | PassRecipe::FogLocalEmission(_)
                     )
                 })
                 // The old closed directional G06 schedule cannot label the new disk route.
@@ -2658,6 +2689,7 @@ impl<'a> GraphExecutor<'a> {
                 })
                 .collect(),
             fog_controls,
+            fog_local_controls,
             contact_disk_controls,
             depth_hierarchy_controls,
             reduced_ao_controls,
@@ -3027,6 +3059,9 @@ impl<'a> GraphExecutor<'a> {
                 return Err(GraphError::InvalidContactDiskControls(plan_id, pass_id));
             }
         }
+        for registration in &self.fog_local_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         for &(plan_id, pass_id, controls) in &self.fog_controls {
             if plan_id == id && !controls.is_current(epoch, submission) {
                 return Err(GraphError::InvalidFogControls(plan_id, pass_id));
@@ -3324,6 +3359,9 @@ impl<'a> GraphExecutor<'a> {
             registration.admit(id, epoch, submission)?;
         }
         for registration in &self.cloud_self_shadow_controls {
+            registration.admit(id, submission);
+        }
+        for registration in &self.fog_local_controls {
             registration.admit(id, submission);
         }
         if self.arena_set.is_none() {

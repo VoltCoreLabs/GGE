@@ -140,6 +140,7 @@ pub enum Layout {
     WeatherAtmosphereOwnedLab,
     FogOwnedLab,
     FogReducedOwnedLab,
+    FogLocalOwnedLab,
     WaterOwnedLab,
     WaterDetailFoamOwnedLab,
     MaterialOwnedLab,
@@ -185,6 +186,7 @@ impl Layout {
             Self::WeatherAtmosphereOwnedLab => "gge.d3d11.weather-atmosphere-owned-lab.v2",
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
             Self::FogReducedOwnedLab => "gge.d3d11.fog-reduced-owned-lab.v1",
+            Self::FogLocalOwnedLab => "gge.d3d11.fog-local-owned-lab.v1",
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::WaterDetailFoamOwnedLab => "gge.d3d11.water-detail-foam-owned-lab.v2",
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
@@ -418,6 +420,24 @@ impl Layout {
                     entry: "CSFogReducedResolve",
                     profile: "cs_5_0",
                     file: "fog_reduced_resolve_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
+            Self::FogLocalOwnedLab => &[
+                ShaderSpec {
+                    id: "fog_volume_cs",
+                    source: "fog_volume_cs.hlsl",
+                    entry: "CSFogVolume",
+                    profile: "cs_5_0",
+                    file: "fog_volume_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "fog_local_emission_cs",
+                    source: "fog_local_emission_cs.hlsl",
+                    entry: "CSFogLocalEmission",
+                    profile: "cs_5_0",
+                    file: "fog_local_emission_cs.dxbc",
                     version: 0x0005_0050,
                 },
             ],
@@ -1136,6 +1156,17 @@ pub struct FogOwnedPack {
 pub fn verify_fog_owned_bundle(dir: &Path) -> Result<FogOwnedPack, PackError> {
     let [volume] = read_fixed(dir, Layout::FogOwnedLab)?;
     Ok(FogOwnedPack { volume })
+}
+
+/// Separate exact old global fog + explicit local medium native pair.
+#[derive(Debug)]
+pub struct FogLocalOwnedPack {
+    pub baseline: Box<[u8]>,
+    pub local: Box<[u8]>,
+}
+pub fn verify_fog_local_owned_bundle(dir: &Path) -> Result<FogLocalOwnedPack, PackError> {
+    let [baseline, local] = read_fixed(dir, Layout::FogLocalOwnedLab)?;
+    Ok(FogLocalOwnedPack { baseline, local })
 }
 
 #[derive(Debug)]

@@ -4,6 +4,8 @@ use crate::{
     ao::{Format, Projection, Stamp, View},
     weather_light::{self as wl, Weather},
 };
+pub mod local;
+
 pub const CONSTANT_BYTES: usize = 128;
 pub const MAX_COLOR: f32 = 64.;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

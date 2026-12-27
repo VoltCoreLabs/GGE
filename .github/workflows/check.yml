@@ -295,3 +295,19 @@ jobs:
         shell: pwsh
         timeout-minutes: 5
         run: ./apps/setup/tests/native-setup-smoke.ps1 -SetupExe ./target/x86_64-pc-windows-msvc/release/Setup.exe -ManagerExe ./target/x86_64-pc-windows-msvc/release/gge-manager.exe -UninstallOnly
+      - name: Prepare verified owned cloud preview artifact on main
+        id: owned_cloud_preview
+        if: ${{ success() && runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        shell: pwsh
+        run: ./scripts/prepare-owned-cloud-preview.ps1
+      - name: Upload verified owned cloud preview ZIP on main
+        if: ${{ success() && runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gge-owned-cloud-preview-win-x64-${{ github.sha }}
+          path: ${{ steps.owned_cloud_preview.outputs.stage }}
+          archive: true
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: false
+          include-hidden-files: false

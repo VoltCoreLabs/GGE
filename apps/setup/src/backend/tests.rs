@@ -829,10 +829,7 @@ fn actual_process_interruption_after_native_old_payload_move_preserves_backup_an
             .unwrap(),
         Some(shortcut_seal)
     );
-    assert_eq!(
-        ready.roots.registration.observe().unwrap().as_ref(),
-        Some(&registry)
-    );
+    assert!(ready.roots.registration.observe().unwrap().as_ref() == Some(&registry));
     assert_eq!(
         newer.inspect_with(&ready.roots).unwrap().token,
         final_status.token

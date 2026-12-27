@@ -1,8 +1,8 @@
 //! Manager-only per-user Setup, isolated from game installation and preset storage.
 //! All mutations are explicit, exact owner/receipt CAS operations. A failed/incomplete
-//! operation is preserved and blocks ordinary writes. One explicit finalization
-//! may append the missing receipt for an already fully applied Update; no fake
-//! rollback, unknown cleanup or P03.3/game/service installation claim.
+//! operation is preserved and blocks ordinary writes. Explicit recovery may
+//! finalize an already applied Update or resume its exact Manager backup cut.
+//! No fake rollback, unknown cleanup or P03.3/game/service installation claim.
 mod known;
 mod native;
 mod recovery;
@@ -12,7 +12,7 @@ mod startup;
 use crate::bundle::{Bundle, MAX_EXE_BYTES};
 pub use native::NativeError as Error;
 use native::{Directory, DiskId, MAX_RECORD, MAX_SHORTCUT, Pin, Result, Root, Seal, SelfSource};
-pub use recovery::{RecoveryBinding, RecoveryReview};
+pub use recovery::{RecoveryBinding, RecoveryKind, RecoveryReview};
 use registration::{Registration, Values};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};

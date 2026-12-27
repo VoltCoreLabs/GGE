@@ -396,6 +396,10 @@ pub(super) fn exercise_light_cycle(
     use windows::Win32::Graphics::Direct3D11::*;
     let extent = cloud_scene::FIXTURE_EXTENT;
     let surface = crate::native::swapchain::CloudPreviewSurface::new(device, extent, false)?;
+    let setup_rtv_creations = surface.rtv_creations();
+    if setup_rtv_creations != 1 {
+        return Err("hidden cloud preview must create exactly one setup RTV".into());
+    }
     let mut display = super::visible::Display::new(&lab, extent, 1)?;
     let staging = crate::native::texture(
         device,
@@ -514,7 +518,12 @@ pub(super) fn exercise_light_cycle(
         return Err("light-cycle actual clear/active/occlusion fixture counters".into());
     }
     let display_stats = display.stats();
-    if display_stats.copies != 2
+    let submit_rtv_creations = surface
+        .rtv_creations()
+        .checked_sub(setup_rtv_creations)
+        .ok_or("hidden cloud preview RTV creation counter regressed")?;
+    if submit_rtv_creations != 0
+        || display_stats.copies != 2
         || display_stats.draws != 2
         || display_stats.accepted + display_stats.occluded != 2
         || preview_changed == 0
@@ -532,6 +541,9 @@ pub(super) fn exercise_light_cycle(
         display_stats.draws,
         display_stats.accepted,
         display_stats.occluded
+    );
+    println!(
+        "PASS GGE_CLOUD_PREVIEW_RTV_CACHE setup_creations={setup_rtv_creations} submit_creations={submit_rtv_creations} current_buffer_identity=qualified scope=owned_fixed_D3D11"
     );
     Ok(())
 }

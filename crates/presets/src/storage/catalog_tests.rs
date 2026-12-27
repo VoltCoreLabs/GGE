@@ -236,6 +236,86 @@ fn explicit_migration_cas_catalog_operations_rollback_retain_exact_history() {
     for (seq, bytes) in [one, two, three, four, five].into_iter().enumerate() {
         assert_eq!(stored(root, seq as u16 + 1), bytes);
     }
+    // Preserve all six prior exact receipts. Restore the earlier catalogue
+    // and separately review one inactive custom against its actual native root.
+    let v7 = s.rollback(v6, 5).unwrap().version;
+    let before = stored(root, 7);
+    let catalog_before = catalog(s.catalog_snapshot().unwrap());
+    assert_eq!(catalog_before.active(), other);
+    let expected = catalog_before.without_inactive_custom(duplicate).unwrap();
+    assert!(matches!(
+        s.save_catalog(v7, &expected),
+        Err(Error::WrongRecord)
+    ));
+    assert!(matches!(
+        s.preview_inactive_custom_removal(v7, other, "Updated"),
+        Err(Error::WrongRecord)
+    ));
+    assert!(matches!(
+        s.preview_inactive_custom_removal(
+            v7,
+            ProfileId::Builtin(BuiltinProfile::Natural),
+            "Natural"
+        ),
+        Err(Error::WrongRecord)
+    ));
+    assert!(matches!(
+        s.preview_inactive_custom_removal(v7, duplicate, "Wrong name"),
+        Err(Error::Conflict)
+    ));
+    // Reuse the earlier physically different copied root, now with every
+    // identical logical record through this exact current revision.
+    for seq in 5..=7 {
+        fs::copy(
+            directory(root).join(leaf(seq)),
+            copied_child.join(leaf(seq)),
+        )
+        .unwrap();
+    }
+    let (_, review) = s
+        .preview_inactive_custom_removal(v7, duplicate, "Same name")
+        .unwrap();
+    assert_eq!(Arc::strong_count(&s.directory), 2);
+    assert!(matches!(
+        copied_store.remove_inactive_custom_confirmed(review),
+        Err(Error::WrongStore)
+    ));
+    assert_eq!(Arc::strong_count(&s.directory), 1);
+    assert!(!copied_child.join("stage-008.gge").exists());
+    // A changed but valid same-revision record also refuses the retained proof.
+    let (_, review) = s
+        .preview_inactive_custom_removal(v7, duplicate, "Same name")
+        .unwrap();
+    let mut different = header(id, 7).into_bytes();
+    different.extend_from_slice(without_header(&stored(root, 4), id, 4));
+    fs::write(directory(root).join(leaf(7)), different).unwrap();
+    assert!(matches!(
+        s.remove_inactive_custom_confirmed(review),
+        Err(Error::Conflict)
+    ));
+    fs::write(directory(root).join(leaf(7)), &before).unwrap();
+    assert!(!directory(root).join("stage-008.gge").exists());
+    let (_, stale) = s
+        .preview_inactive_custom_removal(v7, duplicate, "Same name")
+        .unwrap();
+    let (_, review) = s
+        .preview_inactive_custom_removal(v7, duplicate, "Same name")
+        .unwrap();
+    let v8 = s.remove_inactive_custom_confirmed(review).unwrap().version;
+    assert_eq!(v8.revision(), 8);
+    assert!(catalog(s.catalog_snapshot().unwrap()) == expected);
+    assert_eq!(stored(root, 7), before);
+    assert_eq!(stored(root, 6), six);
+    assert!(matches!(
+        s.remove_inactive_custom_confirmed(stale),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(Arc::strong_count(&s.directory), 1);
+    assert!(matches!(
+        s.preview_inactive_custom_removal(v8, duplicate, "Same name"),
+        Err(Error::WrongRecord)
+    ));
+    assert!(!directory(root).join("stage-009.gge").exists());
 }
 
 fn wait_for(path: &Path) {

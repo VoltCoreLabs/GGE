@@ -31,7 +31,7 @@ fn epoch_valid(epoch: GraphEpoch) -> bool {
 /// Exact byte agreement with the approved fog SM5 128-byte ABI. In particular
 /// extent mismatch can return *before* any shader output is initialized, and
 /// zero/subnormal effective density belongs to the original bypass, not ON.
-fn controls_valid(bytes: &[u8; FOG_CONSTANT_BYTES], extent: [u32; 2]) -> bool {
+pub(super) fn controls_valid(bytes: &[u8; FOG_CONSTANT_BYTES], extent: [u32; 2]) -> bool {
     let words: [u32; 32] = std::array::from_fn(|i| {
         u32::from_le_bytes(bytes[i * 4..(i + 1) * 4].try_into().expect("fixed fog ABI"))
     });

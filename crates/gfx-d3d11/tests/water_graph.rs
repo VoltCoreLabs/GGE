@@ -1423,6 +1423,15 @@ fn sentinel(d: &ID3D11Device, c: &ID3D11DeviceContext, shader: &ID3D11ComputeSha
 }
 #[test]
 fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard() {
+    // Debug native receipt values carry two bounded 128-entry arrays.
+    // Finish each large fixture frame before entering the next one.
+    let old = run_water_baseline();
+    let case = run_water_detail(&old);
+    case.run_medium();
+}
+
+#[inline(never)]
+fn run_water_baseline() -> [Vec<[f32; 4]>; 4] {
     let (d, c) = device();
     // Cold OFF-only registration needs no optional shader, private constant
     // buffer or output arena. Returned identity and bytes are actual original.
@@ -1855,10 +1864,65 @@ fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard
     // The existing named native fixture also checks the distinct detail
     // route against this actual original WARP output for inactive texels.
     drop(graph);
-    run_water_detail(&out32);
+    out32
 }
 
-fn run_water_detail(old: &[Vec<[f32; 4]>; 4]) {
+// Only actual owned native resources and heap-backed readbacks survive these
+// sequential fixture scopes, never a large by-value graph receipt.
+struct MediumCase {
+    arena: OwnedResources,
+    set: ResourceSet,
+    src: Sources,
+    native_detail: Input,
+    shader: ID3D11ComputeShader,
+    detail_pixels: Vec<[f32; 4]>,
+    active: [Vec<[f32; 4]>; 4],
+    state: State,
+    slot8: Option<usize>,
+    counts: [usize; 5],
+    c: ID3D11DeviceContext,
+    d: ID3D11Device,
+}
+const _: () = assert!(size_of::<MediumCase>() <= 1024);
+impl MediumCase {
+    #[inline(never)]
+    fn run_medium(&self) {
+        medium::run(
+            &self.d,
+            &self.c,
+            &self.src,
+            &self.native_detail,
+            &self.detail_pixels,
+            &self.active,
+            &self.shader,
+        );
+        // Retain the original cross-medium readback and native state/t8
+        // witness after both actual fixture routes, not before.
+        assert_eq!(
+            observed(&self.d, &self.c, &self.arena, self.set),
+            self.active
+        );
+        assert_eq!(snapshot(&self.c), self.state);
+        let mut slot = [None];
+        unsafe {
+            self.c.CSGetShaderResources(8, Some(&mut slot));
+        }
+        assert_eq!(slot[0].as_ref().map(identity), self.slot8);
+        let [
+            positive_wave,
+            positive_foam,
+            changed_wave,
+            inactive,
+            refused,
+        ] = self.counts;
+        use std::io::Write;
+        writeln!(std::io::stdout().lock(), "PASS owned G09 detail-foam WARP actual_wave={positive_wave} foam_changed={positive_foam} wave_only_changed={changed_wave} raw_zero={inactive} refused={refused} dispatches=1 off_dispatch=0 old_profile=refused physical_GPU_timing=not_measured GTA=unverified").unwrap();
+        std::io::stdout().lock().flush().unwrap();
+    }
+}
+
+#[inline(never)]
+fn run_water_detail(old: &[Vec<[f32; 4]>; 4]) -> MediumCase {
     use gge_shader_pack::{ao, water, weather_light::Weather};
     let (d, c) = device();
     let mut arena = unsafe { OwnedResources::new(&d, NonZeroU64::new(65536).unwrap()).unwrap() };
@@ -2143,15 +2207,6 @@ fn run_water_detail(old: &[Vec<[f32; 4]>; 4]) {
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (1, 0));
     exact(&read_color(&d, &c, &native_detail.texture), &detail[..]);
     src.verify(&d, &c);
-    medium::run(
-        &d,
-        &c,
-        &src,
-        &native_detail,
-        &detail_pixels,
-        &active,
-        &shader,
-    );
     // Fresh original-only owner submission; unlike the registered active
     // graph, this requires no new optional source texture or control upload.
     let mut off_frame = frame;
@@ -2186,12 +2241,32 @@ fn run_water_detail(old: &[Vec<[f32; 4]>; 4]) {
     );
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (1, 0));
     assert!(planner.committed().is_none());
-    assert_eq!(observed(&d, &c, &arena, set), active);
-    assert_eq!(snapshot(&c), state);
-    assert_eq!(slot(), before);
-    use std::io::Write;
-    writeln!(std::io::stdout().lock(), "PASS owned G09 detail-foam WARP actual_wave={positive_wave} foam_changed={positive_foam} wave_only_changed={changed_wave} raw_zero={inactive} refused={refused} dispatches=1 off_dispatch=0 old_profile=refused physical_GPU_timing=not_measured GTA=unverified").unwrap();
-    std::io::stdout().lock().flush().unwrap();
+    // Drop the detail graph before its holder, retain its actual output
+    // arena and immutable source for the post-medium cross-route witness.
+    drop(graph);
+    drop(rows);
+    drop(alias);
+    drop(stale);
+    MediumCase {
+        arena,
+        set,
+        src,
+        native_detail,
+        shader,
+        detail_pixels,
+        active,
+        state,
+        slot8: before,
+        counts: [
+            positive_wave,
+            positive_foam,
+            changed_wave,
+            inactive,
+            refused,
+        ],
+        c,
+        d,
+    }
 }
 /// Exact native G09 lane only, not a frame/FPS estimate. Successful rendering
 /// and an independent actual consumer copy are required before attributing

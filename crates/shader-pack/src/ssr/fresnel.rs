@@ -1,6 +1,6 @@
 //! Current explicit optical F0 and angle-dependent convex SSR presentation.
 //! Never reflected-light history, an inferred material or a game/PBR claim.
-use super::{Frame, Refusal, dot, idx, len, material, normal, scale, sub, v3};
+use super::{Frame, Refusal, dot, idx, len, normal, scale, sub, v3};
 
 #[derive(Clone, Copy)]
 pub struct Image<'a> {
@@ -39,9 +39,10 @@ fn f0(v: [f32; 4]) -> bool {
         && v[..3].iter().any(|x| x.to_bits() & 0x7fff_ffff != 0)
 }
 fn mat(v: [f32; 4]) -> bool {
-    material(v)
-        && raw_bound(v[0], 1.)
+    raw_bound(v[0], 1.)
         && normal_or_zero(v[1], 1.)
+        && v[2].to_bits() == 1f32.to_bits()
+        && v[3].to_bits() & 0x7fff_ffff == 0
         && v[1] >= f32::MIN_POSITIVE
         && v[0] < 0.9
 }

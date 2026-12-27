@@ -196,6 +196,64 @@ fn make_work(
     };
     work
 }
+// Diagnostic oracle-only mutation of a genuinely qualified current native
+// receiver. No native resource or graph is retagged. The exact raw rejection
+// must survive the x64 caller's supported DAZ/FTZ mode as well.
+fn reserved_witness(frame: ssr::Frame, image: ssr::fresnel::Image<'_>, i: usize) {
+    let pixel = [(i % W as usize) as u32, (i / W as usize) as u32];
+    let expected = ssr::fresnel::composite(frame, pixel, image).unwrap();
+    assert!(expected.no_v.is_some());
+    let check = || {
+        let mut material = image.material.to_vec();
+        for bits in [1u32, 0x8000_0001, 0x8000_0000] {
+            material[i][3] = std::hint::black_box(f32::from_bits(bits));
+            let got = ssr::fresnel::composite(
+                frame,
+                pixel,
+                ssr::fresnel::Image {
+                    material: &material,
+                    ..image
+                },
+            )
+            .unwrap();
+            if bits & 0x7fff_ffff != 0 {
+                assert!(got.no_v.is_none());
+                assert_eq!(
+                    got.color.map(|v| (v as f32).to_bits()),
+                    image.base[i].map(f32::to_bits)
+                );
+            } else {
+                assert_eq!(got, expected);
+            }
+        }
+    };
+    check();
+    #[repr(align(16))]
+    struct FxState([u8; 512]);
+    let mut fx = FxState([0; 512]);
+    unsafe {
+        std::arch::asm!("fxsave [{}]",in(reg) fx.0.as_mut_ptr(),options(nostack,preserves_flags));
+    }
+    let saved = u32::from_le_bytes(fx.0[24..28].try_into().unwrap());
+    let writable = u32::from_le_bytes(fx.0[28..32].try_into().unwrap());
+    if writable & 0x8040 == 0x8040 {
+        struct Restore(u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    std::arch::asm!("ldmxcsr [{}]",in(reg) &self.0,options(nostack,preserves_flags));
+                }
+            }
+        }
+        let restore = Restore(saved);
+        let mode = saved | 0x8040;
+        unsafe {
+            std::arch::asm!("ldmxcsr [{}]",in(reg) &mode,options(nostack,preserves_flags));
+        }
+        check();
+        drop(restore);
+    }
+}
 pub(super) fn run(
     d: &ID3D11Device,
     c: &ID3D11DeviceContext,
@@ -455,6 +513,7 @@ pub(super) fn run(
         let (mut dielectric, mut conductor, mut zero, mut malformed, mut misses, mut matte) =
             (0, 0, 0, 0, 0, 0);
         let (mut min_angle, mut max_angle) = (1f64, 0f64);
+        let mut qualified = None;
         for i in 0..PIXELS {
             close(signal[i], fresh[i].map(f64::from), 3e-5);
             assert_eq!(signal[i][3].to_bits(), fresh[i][3].to_bits());
@@ -463,6 +522,7 @@ pub(super) fn run(
             close(output[i], oracle.color, 3e-5);
             assert_eq!(output[i][3].to_bits(), source[i][3].to_bits());
             if let Some(no_v) = oracle.no_v {
+                qualified.get_or_insert(i);
                 min_angle = min_angle.min(no_v);
                 max_angle = max_angle.max(no_v);
                 assert!(output[i].map(f32::to_bits) != source[i].map(f32::to_bits));
@@ -496,6 +556,13 @@ pub(super) fn run(
                 && matte > 0
                 && max_angle - min_angle > 0.02
         );
+        if which == COLD {
+            reserved_witness(
+                work.current(),
+                image,
+                qualified.expect("actual positive current receiver"),
+            );
+        }
         let actual_f0 = four(d, c, &f0_input.texture);
         assert!(
             actual_f0

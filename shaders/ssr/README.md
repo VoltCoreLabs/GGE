@@ -94,3 +94,43 @@ Fixed coarse/refinement bounds are algorithmic limits, not GPU timing. Physical
 GPU profiling, render-graph/state integration, quality/visual comparisons and
 actual GTA Legacy stage/material inputs remain prerequisites, not fabricated
 PSNR/FPS or future claims. P05.1 is not closed by this provisional lab.
+
+## Distinct current optical Fresnel presentation
+The optional owned Fresnel route uses explicit independent current RGB F0
+in a separate native float4 input (raw W=1, normal-or-zero RGB in [0,1]).
+The legacy material's existing scalar remains a separately authored blend
+cap, not a physical F0 estimate. All-zero F0 is an intentional no-layer
+sentinel; malformed, unknown, nonreflective and matte receivers return the
+original valid source. No material is inferred from arbitrary scene color.
+
+The distinct composition reads the same actual current D32 receiver and hit,
+normal, old material, unweighted current resolved reflection, exact current
+nonself trace hit and original unreflected base. The sealed native holder
+uploads the original trace48 and resolve64 wires together; the new composite
+uses the actual same private trace b0 and exact fixed-axis perspective.
+Warm use additionally requires the actual previous committed unweighted
+frame of this same native execution session. F0/composite never enter history.
+No old spatial/Hi-Z/layered routes or G05 profiling markers are aliases here.
+
+For a qualified current receiver, NoV is the negative ordered dot of the
+actual normalized reconstructed view ray and current world normal. Backfaces,
+invalid geometry or near-grazing outside the original trace's facing gate
+are refused. A bounded current nonself hit must agree with the exact native
+D32 metric depth and hit normal. Schlick RGB F0+(1−F0)(1−NoV)^5 is then
+multiplied by the current reflection confidence and the separately authored
+legacy blend cap. The resulting per-channel convex mix of original and
+reflected linear color preserves alpha and untouched raw zero-weight channels.
+This is a bounded owned SSR optical approximation, not complete surface PBR,
+world-probe fallback or game material/vehicle/skin authority.
+
+Offline distinct development bundle (the original trace/resolve bundle remains
+required independently):
+```powershell
+cargo run --locked -p gge-shader-pack -- build-ssr-fresnel-owned-lab --fxc 'C:\absolute\SDK\fxc.exe' --shaders shaders/ssr --out target/ssr-fresnel-new
+cargo run --locked -p gge-shader-pack -- verify-ssr-fresnel-owned-lab --bundle target/ssr-fresnel-new
+```
+The existing checked-graph WARP fixture additionally uses actual native
+floor/wall rays, separately authored dielectric/conductor optical colors,
+independent f64 per-pixel angle/convex blend, real cold/warm unweighted history
+and malformed/zero/matte/miss/alias/current/OFF admission. This specifies
+authored native checks, not a claimed physical performance or GTA result.

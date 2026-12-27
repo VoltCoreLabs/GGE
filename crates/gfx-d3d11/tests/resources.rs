@@ -4,8 +4,9 @@
 use gge_gfx_d3d11::{
     pass_state::{Bindings, Graphics, PassOutcome, PassScope, Range, Shader},
     resources::{
-        ArenaError, Configured, DepthFormat, MAX_LOGICAL_BYTES, MAX_RESOURCES, NativeView,
-        OwnedResources, ResourceDesc, ResourceSet, StructuredRole, TextureFormat, TextureRole,
+        ArenaError, CheckedRetireError, Configured, DepthFormat, MAX_LOGICAL_BYTES, MAX_RESOURCES,
+        NativeView, OwnedResources, ResourceDesc, ResourceSet, StructuredRole, TextureFormat,
+        TextureRole,
     },
 };
 use std::num::NonZeroU64;
@@ -100,7 +101,7 @@ fn all() -> [ResourceDesc; 12] {
 }
 #[test]
 fn actual_heterogeneous_views_and_immutable_generation_budget_retirement() {
-    let (d, _) = device();
+    let (d, c) = device();
     let mut arena = unsafe { OwnedResources::new(&d, budget(64 * 1024)).unwrap() };
     let descriptors = all();
     let set = allocated(arena.configure(&descriptors).unwrap());
@@ -295,6 +296,138 @@ fn actual_heterogeneous_views_and_immutable_generation_budget_retirement() {
     ));
     assert!(matches!(other.view(first), Err(ArenaError::ForeignTicket)));
     assert_eq!(arena.ticket(set, descriptors.len()), Err(ArenaError::Slot));
+    let (new_device, foreign_context) = device();
+    let mut deferred = None;
+    unsafe { d.CreateDeferredContext(0, Some(&mut deferred)) }.unwrap();
+    assert_eq!(
+        unsafe { arena.retire_layout_unbound(second, &c) },
+        Err(CheckedRetireError::Arena(ArenaError::ForeignTicket))
+    );
+    assert_eq!(
+        unsafe { arena.retire_layout_unbound(set, &foreign_context) },
+        Err(CheckedRetireError::ForeignDevice)
+    );
+    assert_eq!(
+        unsafe { arena.retire_layout_unbound(set, &deferred.unwrap()) },
+        Err(CheckedRetireError::NotImmediate)
+    );
+    assert_eq!(arena.current(), Some(set));
+    assert_eq!(arena.stats(), stats);
+    // Actual live getter-only refusals for each meaningful view class.
+    // Arena resources do not carry IA/SO bind roles. The owning fixture,
+    // never the arena, explicitly unbinds its controlled test slots.
+    {
+        let NativeView::Texture {
+            srv,
+            rtv: Some(rtv),
+            ..
+        } = arena.view(first).unwrap().native
+        else {
+            panic!()
+        };
+        let (srv, rtv) = (srv.clone(), rtv.clone());
+        let NativeView::Depth { dsv, .. } =
+            arena.view(arena.ticket(set, 6).unwrap()).unwrap().native
+        else {
+            panic!()
+        };
+        let dsv = dsv.clone();
+        let NativeView::Constants { buffer } =
+            arena.view(arena.ticket(set, 8).unwrap()).unwrap().native
+        else {
+            panic!()
+        };
+        let cb = buffer.clone();
+        let NativeView::Texture { uav: Some(uav), .. } =
+            arena.view(arena.ticket(set, 4).unwrap()).unwrap().native
+        else {
+            panic!()
+        };
+        let uav = uav.clone();
+
+        let refuse = |arena: &mut OwnedResources| {
+            assert_eq!(
+                unsafe { arena.retire_layout_unbound(set, &c) },
+                Err(CheckedRetireError::StillBound)
+            );
+            assert_eq!(arena.stats(), stats);
+            assert_eq!(arena.current(), Some(set));
+            let NativeView::Texture { texture, .. } = arena.view(first).unwrap().native else {
+                panic!()
+            };
+            assert_eq!(identity(texture), id);
+        };
+        unsafe {
+            c.HSSetShaderResources(127, Some(&[Some(srv.clone())]));
+            refuse(&mut arena);
+            // The unrelated arena can retire without unbinding the live SRV.
+            let other_ticket = other.ticket(second, 0).unwrap();
+            other.retire_layout_unbound(second, &c).unwrap();
+            assert!(other.current().is_none());
+            assert!(matches!(
+                other.view(other_ticket),
+                Err(ArenaError::StaleTicket)
+            ));
+            let mut slot = [None];
+            c.HSGetShaderResources(127, Some(&mut slot));
+            assert_eq!(identity(slot[0].as_ref().unwrap()), identity(&srv));
+            c.HSSetShaderResources(127, Some(&[None]));
+
+            c.DSSetConstantBuffers(13, Some(&[Some(cb.clone())]));
+            refuse(&mut arena);
+            let mut slot = [None];
+            c.DSGetConstantBuffers(13, Some(&mut slot));
+            assert_eq!(identity(slot[0].as_ref().unwrap()), identity(&cb));
+            c.DSSetConstantBuffers(13, Some(&[None]));
+
+            c.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>);
+            refuse(&mut arena);
+            let mut slot = [None];
+            c.OMGetRenderTargets(Some(&mut slot), None);
+            assert_eq!(identity(slot[0].as_ref().unwrap()), identity(&rtv));
+            c.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+
+            c.OMSetRenderTargets(None, &dsv);
+            refuse(&mut arena);
+            let mut depth = None;
+            c.OMGetRenderTargets(None, Some(&mut depth));
+            assert_eq!(identity(depth.as_ref().unwrap()), identity(&dsv));
+            c.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+
+            c.CSSetUnorderedAccessViews(
+                7,
+                1,
+                Some([Some(uav.clone())].as_ptr()),
+                Some([u32::MAX].as_ptr()),
+            );
+            refuse(&mut arena);
+            let mut slot = [None];
+            c.CSGetUnorderedAccessViews(7, Some(&mut slot));
+            assert_eq!(identity(slot[0].as_ref().unwrap()), identity(&uav));
+            c.CSSetUnorderedAccessViews(7, 1, Some([None].as_ptr()), Some([u32::MAX].as_ptr()));
+
+            c.OMSetRenderTargetsAndUnorderedAccessViews(
+                None,
+                None::<&ID3D11DepthStencilView>,
+                7,
+                1,
+                Some([Some(uav.clone())].as_ptr()),
+                Some([u32::MAX].as_ptr()),
+            );
+            refuse(&mut arena);
+            let mut slot = [None];
+            c.OMGetRenderTargetsAndUnorderedAccessViews(None, None, 7, Some(&mut slot));
+            assert_eq!(identity(slot[0].as_ref().unwrap()), identity(&uav));
+            c.OMSetRenderTargetsAndUnorderedAccessViews(
+                None,
+                None::<&ID3D11DepthStencilView>,
+                7,
+                1,
+                Some([None].as_ptr()),
+                Some([u32::MAX].as_ptr()),
+            );
+        }
+    }
     // Changed invalid config revokes old tickets and releases the arena's own table; an
     // expressly held external COM clone remains valid and is not mistaken for a new ID.
     assert_eq!(
@@ -317,6 +450,11 @@ fn actual_heterogeneous_views_and_immutable_generation_budget_retirement() {
             .unwrap(),
     );
     assert_eq!(resized.generation(), set.generation() + 1);
+    assert_eq!(
+        unsafe { arena.retire_layout_unbound(set, &c) },
+        Err(CheckedRetireError::Arena(ArenaError::StaleTicket))
+    );
+    assert_eq!(arena.current(), Some(resized));
     let a = arena.ticket(resized, 0).unwrap();
     let b = arena.ticket(resized, 1).unwrap();
     let NativeView::Texture { texture: x, .. } = arena.view(a).unwrap().native else {
@@ -360,7 +498,6 @@ fn actual_heterogeneous_views_and_immutable_generation_budget_retirement() {
         arena.configure(&[ResourceDesc::Constants { bytes: 32 }]),
         Err(ArenaError::NoDevice)
     );
-    let (new_device, _) = device();
     assert_ne!(identity(&d), identity(&new_device));
     unsafe {
         arena.rebind_device(&new_device).unwrap();

@@ -776,6 +776,9 @@ fn actual_owned_hwnd_input_capture_warp_present_resize_and_restore() {
     assert_ne!(new_layout, layout);
     assert!(policy.layout_changed(epoch, new_layout));
     renderer.configure_layout(new_layout).unwrap();
+    // Checked retirement/reallocation itself must leave the owned native
+    // state intact, before the host's independent swapchain resize.
+    assert_eq!(state(&context), sentinel);
     unsafe {
         chain
             .ResizeBuffers(

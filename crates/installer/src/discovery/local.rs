@@ -49,6 +49,11 @@ impl Candidate {
     pub fn sources(&self) -> &[CandidateSource] {
         &self.sources
     }
+    /// Compare the actual retained candidate against an independently pinned
+    /// read-only root without exposing its native identity or granting authority.
+    pub fn matches_observed_root(&self, root: &NativeRoot) -> bool {
+        self.path == root.path() && self.identity == root.identity()
+    }
     pub(crate) fn reopen(&self) -> Result<NativeRoot, NativeError> {
         let root = NativeRoot::open(&self.path)?;
         if root.identity() != self.identity {

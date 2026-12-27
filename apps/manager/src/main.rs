@@ -13,6 +13,8 @@ mod editor;
 #[cfg(windows)]
 mod preset_store;
 #[cfg(windows)]
+mod release_preflight;
+#[cfg(windows)]
 mod runtime_live;
 #[cfg(windows)]
 mod semantics;

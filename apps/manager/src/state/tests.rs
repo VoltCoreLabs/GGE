@@ -146,6 +146,7 @@ fn initial_manager_never_connects_or_opens_storage() {
 }
 #[test]
 fn native_closed_scope_and_unavailable_game_claim() {
+    crate::release_preflight::assert_policy_fixture();
     let mut s = snapshot("0", SESSION);
     assert!(valid_runtime(&s));
     s.scope = "enhanced";

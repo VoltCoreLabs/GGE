@@ -3,8 +3,10 @@ use crate::advanced_diagnostics::ReportStatus;
 use crate::diagnostics::{self, Diagnostics};
 use crate::editor::{self, Editor};
 use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveTarget};
+use crate::release_preflight::{self, Outcome as ReleaseOutcome};
 use crate::runtime_live;
 use crate::state::{self, ManagerState, RuntimeAction};
+use gge_installer::native::authenticode::ArtifactRole;
 use gpui::{
     AccessibleAction, App, Bounds, Context, Entity, FocusHandle, KeyBinding, Role, SharedString,
     Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
@@ -64,6 +66,9 @@ struct Desktop {
     show_advanced_diagnostics: bool,
     show_details: bool,
     diagnostics: Diagnostics,
+    release: release_preflight::Panel,
+    release_receipt: Entity<Editor>,
+    show_release_preflight: bool,
     stale_action: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,6 +79,7 @@ struct ButtonBinding {
     editors: [u64; 4],
     diagnostics: (u64, bool, Option<usize>),
     advanced_open: bool,
+    release: (bool, release_preflight::Binding),
 }
 impl Desktop {
     fn label(&self, ru: &'static str, en: &'static str) -> &'static str {
@@ -111,6 +117,20 @@ impl Desktop {
                 cx,
             )
         });
+        let release_receipt = cx.new(|cx| {
+            Editor::new(
+                "release-expected-receipt",
+                "Версия, размер в байтах, SHA-256",
+                false,
+                release_preflight::MAX_RECEIPT_BYTES,
+                cx,
+            )
+        });
+        cx.observe(&release_receipt, |this, editor, cx| {
+            this.release.retire_edit(editor.read(cx).edit_generation());
+            cx.notify();
+        })
+        .detach();
         cx.observe(&name, |_, _, cx| cx.notify()).detach();
         cx.observe(&rollback, |_, _, cx| cx.notify()).detach();
         cx.observe(&local_editor, |this, editor, cx| {
@@ -147,6 +167,9 @@ impl Desktop {
             show_advanced_diagnostics: false,
             show_details: false,
             diagnostics: Diagnostics::default(),
+            release: release_preflight::Panel::default(),
+            release_receipt,
+            show_release_preflight: false,
             stale_action: false,
         }
     }
@@ -201,6 +224,16 @@ impl Desktop {
                 cx,
             )
         });
+        self.release_receipt.update(cx, |field, cx| {
+            field.configure(
+                self.label(
+                    "Версия, размер в байтах, SHA-256",
+                    "Version, size in bytes, SHA-256",
+                ),
+                self.show_release_preflight,
+                cx,
+            )
+        });
         self.runtime_editor.update(cx, |field, cx| {
             field.configure(
                 self.label("JSON намерения runtime (v2)", "Runtime intent JSON (v2)"),
@@ -222,6 +255,10 @@ impl Desktop {
             ],
             diagnostics: self.diagnostics.binding(),
             advanced_open: self.show_advanced_diagnostics,
+            release: (
+                self.show_release_preflight,
+                self.release.binding(self.release_receipt.read(cx).edit_generation()),
+            ),
         }
     }
     fn run_bound<F>(&mut self, binding: &ButtonBinding, action: &F, cx: &mut Context<Self>)
@@ -622,6 +659,80 @@ impl Desktop {
         })
         .detach();
     }
+    fn toggle_release_preflight(&mut self, _: &mut Context<Self>) {
+        self.show_release_preflight = !self.show_release_preflight;
+        if !self.show_release_preflight {
+            self.release.invalidate();
+        }
+    }
+    fn choose_release_artifact(&mut self, cx: &mut Context<Self>) {
+        if !self.show_release_preflight || self.diagnostics.busy() {
+            return;
+        }
+        let role = self.release.role();
+        let editor = self.release_receipt.read(cx);
+        let Some(expected) = release_preflight::expected(role, &editor.text) else {
+            return;
+        };
+        let Some(ticket) = self.release.begin(editor.edit_generation()) else {
+            return;
+        };
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                self.label("Выбрать файл выпуска", "Select release artifact")
+                    .into(),
+            ),
+        });
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            let selected = prompt
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .and_then(|paths| {
+                    if paths.len() == 1 {
+                        paths.into_iter().next()
+                    } else {
+                        None
+                    }
+                });
+            let admitted = entity
+                .update(cx, |this, cx| {
+                    let edit = this.release_receipt.read(cx).edit_generation();
+                    if selected.is_some()
+                        && this.show_release_preflight
+                        && this.release.may_read(ticket, edit)
+                    {
+                        true
+                    } else {
+                        this.release.finish(ticket, edit, ReleaseOutcome::Cancelled);
+                        cx.notify();
+                        false
+                    }
+                })
+                .ok()
+                == Some(true);
+            if !admitted {
+                return;
+            }
+            let Some(path) = selected else {
+                return;
+            };
+            let outcome = executor
+                .spawn(async move { release_preflight::inspect(&path, expected) })
+                .await;
+            let _ = entity.update(cx, |this, cx| {
+                let edit = this.release_receipt.read(cx).edit_generation();
+                this.release.finish(ticket, edit, outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn inspect_game(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(candidate) = self.diagnostics.candidate(index) else {
             return;
@@ -947,6 +1058,70 @@ impl Desktop {
             .child(row().child(self.button("game-install",self.label("Установить","Install"),false,|_,_|{},cx))
               .child(self.button("status-refresh",self.label("Обновить статус","Refresh status"),!d.busy(),Self::refresh_status,cx)))
     }
+    fn release_preflight_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let role = self.release.role();
+        let editor = self.release_receipt.read(cx);
+        let valid = release_preflight::expected(role, &editor.text).is_some();
+        let ready = valid && self.release.can_start() && !self.diagnostics.busy();
+        panel()
+            .id("release-preflight")
+            .role(Role::Group)
+            .aria_label(self.label("Проверка файла выпуска", "Release artifact preflight"))
+            .child(heading(
+                "release-preflight-title",
+                self.label("Проверка файла выпуска", "Release artifact preflight"),
+            ))
+            .child(self.label(
+                "Введите данные из отдельной квитанции выпуска, не из самого файла.",
+                "Enter the expected values from a separate receipt, not from the artifact.",
+            ))
+            .child(row().children([ArtifactRole::Manager, ArtifactRole::Setup].map(|choice| {
+                let id = match choice {
+                    ArtifactRole::Manager => "release-role-manager",
+                    ArtifactRole::Setup => "release-role-setup",
+                };
+                self.button(
+                    id,
+                    release_preflight::filename(choice),
+                    role != choice,
+                    move |this, _| this.release.select_role(choice),
+                    cx,
+                )
+            })))
+            .child(format!(
+                "{}: {}",
+                self.label("Ожидаемое имя", "Expected filename"),
+                release_preflight::filename(role),
+            ))
+            .child(field_label(self.label(
+                "Формат: А.Б.В.Г байты SHA-256 (64 строчных hex-символа), через пробел",
+                "Format: A.B.C.D bytes SHA-256 (64 lowercase hex characters), space-separated",
+            )))
+            .child(self.release_receipt.clone())
+            .child(self.button(
+                "release-artifact-choose",
+                self.label("Выбрать и проверить файл", "Select and check artifact"),
+                ready,
+                Self::choose_release_artifact,
+                cx,
+            ))
+            .when(self.release.busy(), |el| {
+                el.child(status(
+                    "release-artifact-busy",
+                    self.label(
+                        "Дождитесь завершения выбора или проверки.",
+                        "Waiting for selection or verification to finish.",
+                    ),
+                ))
+            })
+            .when_some(self.release.outcome(editor.edit_generation()), |el, outcome| {
+                el.child(status("release-artifact-status", outcome.status(self.english)))
+            })
+            .child(self.label(
+                "Только чтение, подпись проверяется по кешу Windows. Это не разрешение на запуск, установку или выпуск.",
+                "Read-only, using Windows cached trust. This does not authorize launch, installation or release.",
+            ))
+    }
     fn preset_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.state.local_busy();
         let snapshot = self.state.local_snapshot.as_ref();
@@ -1170,6 +1345,8 @@ impl Render for Desktop {
                 .when(self.stale_action,|el|el.child(status("stale-action",self.label("Состояние изменилось. Действие отклонено, сначала проверьте текущий выбор.","State changed. Action refused; review the current selection first."))))
                 .child(self.game_panel(cx))
                 .child(self.runtime_panel(cx)).child(self.preset_panel(cx)).child(self.advanced_panel(cx))
+                .child(self.button("release-preflight-toggle",self.label("Проверить файл выпуска","Check release artifact"),true,Self::toggle_release_preflight,cx))
+                .when(self.show_release_preflight,|el|el.child(self.release_preflight_panel(cx)))
                 .child(self.button("check-details",self.label("Что проверяет менеджер?","What does the manager check?"),true,|this,_|this.show_details = !this.show_details,cx))
                 .when(self.show_details,|el|el.child(self.label("Локальный статус менеджера не означает подключение к игре. Менеджер не меняет файлы игры. Отдельно можно явно подключиться к собственному стенду; это не подтверждает FPS или активные игровые эффекты.","Local Manager status does not mean a game connection. The Manager does not change game files. A separate owned lab connection can be requested explicitly; this does not establish game FPS or active game effects."))))
     }

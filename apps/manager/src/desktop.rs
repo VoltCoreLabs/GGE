@@ -2,7 +2,10 @@
 use crate::advanced_diagnostics::ReportStatus;
 use crate::diagnostics::{self, Diagnostics};
 use crate::editor::{self, Editor};
+use crate::history_preview::{self, Preview as HistoryPreview};
 use crate::lab_diagnostics::{self, LabDiagnostics, Status as LabStatus};
+use crate::language_preference::{self, Language, Snapshot as LanguageSnapshot};
+use crate::offline_support::{self, FileStatus as SupportFileStatus, SupportBytes, SupportFile};
 use crate::parameter_controls::{self, Reason, Scope};
 use crate::preset_files::{self, PresetFile, PresetFiles, SavedSource, Status as PresetFileStatus};
 use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveTarget};
@@ -27,7 +30,7 @@ use windows_sys::Win32::UI::Shell::{
     FOLDERID_Documents, FOLDERID_LocalAppData, SHGetKnownFolderPath,
 };
 
-fn local_data_root() -> Result<PathBuf, LocalError> {
+pub(crate) fn local_data_root() -> Result<PathBuf, LocalError> {
     known_folder(&FOLDERID_LocalAppData)
 }
 pub(crate) fn current_documents_path() -> Option<PathBuf> {
@@ -99,7 +102,13 @@ impl NumericEditors {
             cx.new(|cx| Editor::new(ids[1], "VRAM limit, MiB", false, 10, cx)),
         ];
         for field in &fields {
-            cx.observe(field, |_, _, cx| cx.notify()).detach();
+            cx.observe(field, move |this, _, cx| {
+                if scope == Scope::Local {
+                    this.retire_history_preview(cx);
+                }
+                cx.notify();
+            })
+            .detach();
         }
         Self {
             fields,
@@ -146,10 +155,21 @@ impl NumericEditors {
         }
     }
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SafetyConfirmation {
+    sequence: u64,
+    catalog: crate::preset_files::CatalogBinding,
+}
+
 struct Desktop {
     state: ManagerState,
     focus: FocusHandle,
     english: bool,
+    language_generation: u64,
+    language_snapshot: Option<LanguageSnapshot>,
+    language_error: Option<language_preference::Error>,
+    language_loading: bool,
+    language_saving: bool,
     name: Entity<Editor>,
     rollback: Entity<Editor>,
     local_editor: Entity<Editor>,
@@ -170,6 +190,10 @@ struct Desktop {
     release: release_preflight::Panel,
     release_receipt: Entity<Editor>,
     show_release_preflight: bool,
+    safety_sequence: u64,
+    safety_confirmation: Option<SafetyConfirmation>,
+    history_preview: HistoryPreview,
+    support_file: SupportFile,
     stale_action: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -184,6 +208,24 @@ struct ButtonBinding {
     imported_lab_name_generation: u64,
     preset_files: (u64, PresetFileStatus, bool),
     release: (bool, release_preflight::Binding),
+    safety_sequence: u64,
+    safety_confirmation: Option<SafetyConfirmation>,
+    history_preview: (u64, history_preview::Status),
+    support_file: (u64, SupportFileStatus),
+}
+/// Exact completed observation and local authority captured at file selection.
+/// Internal only: no IDs, paths or Candidate enter the report bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SupportBinding {
+    authority: state::ActionBinding,
+    diagnostics: (u64, bool, Option<usize>),
+    imported_lab: (u64, LabStatus),
+    preset_files: (u64, PresetFileStatus, bool),
+}
+struct SupportLease {
+    binding: SupportBinding,
+    game: std::sync::Arc<gge_installer::discovery::Candidate>,
+    report: SupportBytes,
 }
 impl Desktop {
     fn label(&self, ru: &'static str, en: &'static str) -> &'static str {
@@ -248,13 +290,25 @@ impl Desktop {
             cx.notify();
         })
         .detach();
-        cx.observe(&name, |_, _, cx| cx.notify()).detach();
-        cx.observe(&rollback, |_, _, cx| cx.notify()).detach();
+        cx.observe(&name, |this, _, cx| {
+            this.retire_history_preview(cx);
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&rollback, |this, _, cx| {
+            this.retire_history_preview(cx);
+            cx.notify();
+        })
+        .detach();
         cx.observe(&local_editor, |this, editor, cx| {
             let text = &editor.read(cx).text;
-            if this.state.local_draft.text != *text {
+            let changed = this.state.local_draft.text != *text;
+            if changed {
                 this.state.local_draft.text = text.clone();
                 this.state.local_draft.dirty = true;
+            }
+            let retired = this.retire_history_preview(cx);
+            if changed || retired {
                 cx.notify();
             }
         })
@@ -268,10 +322,40 @@ impl Desktop {
             }
         })
         .detach();
+        // A read-only startup observation never creates the settings or preset
+        // namespace. A transient user toggle wins over a late startup read.
+        let language_read = cx
+            .background_executor()
+            .spawn(async move { language_preference::load_current() });
+        cx.spawn(async move |entity, cx| {
+            let result = language_read.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.language_loading = false;
+                match result {
+                    Ok(snapshot) => {
+                        if this.language_generation == 0
+                            && snapshot.language().is_some_and(Language::english)
+                        {
+                            this.english = true;
+                            this.configure_editors(cx);
+                        }
+                        this.language_snapshot = Some(snapshot);
+                    }
+                    Err(error) => this.language_error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         Self {
             state: ManagerState::default(),
             focus,
             english: false,
+            language_generation: 0,
+            language_snapshot: None,
+            language_error: None,
+            language_loading: true,
+            language_saving: false,
             name,
             rollback,
             local_editor,
@@ -292,6 +376,10 @@ impl Desktop {
             release: release_preflight::Panel::default(),
             release_receipt,
             show_release_preflight: false,
+            safety_sequence: 0,
+            safety_confirmation: None,
+            history_preview: HistoryPreview::default(),
+            support_file: SupportFile::default(),
             stale_action: false,
         }
     }
@@ -379,6 +467,13 @@ impl Desktop {
         self.runtime_numeric.sync(runtime, self.english, cx);
         self.preset_files
             .retire_if_stale(self.state.preset_file_binding().as_ref());
+        self.retire_history_preview(cx);
+        if self.safety_confirmation.as_ref().is_some_and(|pending| {
+            self.state.preset_file_binding().as_ref() != Some(&pending.catalog)
+                || !self.can_create_safety_profile()
+        }) {
+            self.safety_confirmation = None;
+        }
     }
     fn can_edit_imported_lab_name(&self) -> bool {
         self.show_advanced_diagnostics
@@ -451,6 +546,10 @@ impl Desktop {
                 self.release
                     .binding(self.release_receipt.read(cx).edit_generation()),
             ),
+            safety_sequence: self.safety_sequence,
+            safety_confirmation: self.safety_confirmation.clone(),
+            history_preview: self.history_preview.binding(),
+            support_file: self.support_file.binding(),
         }
     }
     fn run_bound<F>(&mut self, binding: &ButtonBinding, action: &F, cx: &mut Context<Self>)
@@ -540,6 +639,107 @@ impl Desktop {
     }
     fn toggle_language(&mut self, _: &mut Context<Self>) {
         self.english = !self.english;
+        self.language_generation = self
+            .language_generation
+            .checked_add(1)
+            .expect("language choice generation exhausted");
+    }
+    fn can_remember_language(&self) -> bool {
+        !self.language_loading
+            && !self.language_saving
+            && self.language_error.is_none()
+            && self.preset_export_game_root().is_ok()
+            && self.language_snapshot.as_ref().is_some_and(|snapshot| {
+                !snapshot.capacity()
+                    && snapshot.language() != Some(Language::from_english(self.english))
+            })
+    }
+    fn remember_language(
+        &mut self,
+        generation: u64,
+        expected: Option<&LanguageSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_remember_language()
+            || self.language_generation != generation
+            || self.language_snapshot.as_ref() != expected
+        {
+            self.stale_action = true;
+            return;
+        }
+        let Some(expected) = expected.cloned() else {
+            return;
+        };
+        let Ok(game) = self.preset_export_game_root() else {
+            return;
+        };
+        let language = Language::from_english(self.english);
+        self.language_saving = true;
+        let work = cx.background_executor().spawn(async move {
+            language_preference::remember_current(&expected, language, game.as_deref())
+        });
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.language_saving = false;
+                // The worker saved the explicitly captured language only. A
+                // later transient toggle is never overwritten by its receipt.
+                match result {
+                    Ok(snapshot) => this.language_snapshot = Some(snapshot),
+                    Err(error) => {
+                        this.language_snapshot = None;
+                        this.language_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn language_status(&self) -> String {
+        if self.language_loading {
+            return self
+                .label(
+                    "Читаем сохранённый язык (без записи).",
+                    "Reading remembered language (read only).",
+                )
+                .into();
+        }
+        if self.language_saving {
+            return self
+                .label(
+                    "Запоминаем выбранный язык локально…",
+                    "Remembering the selected language locally…",
+                )
+                .into();
+        }
+        if let Some(error) = self.language_error {
+            return error.label(self.english).into();
+        }
+        match self.language_snapshot.as_ref() {
+            Some(snapshot) if snapshot.capacity() => language_preference::Error::Capacity
+                .label(self.english)
+                .into(),
+            Some(snapshot) => match snapshot.language() {
+                Some(language) => format!(
+                    "{}: {}",
+                    self.label("Запомненный язык", "Remembered language"),
+                    language.name(self.english)
+                ),
+                None => self
+                    .label(
+                        "Язык не сохранён. При запуске — русский.",
+                        "Language not remembered. Startup default is Russian.",
+                    )
+                    .into(),
+            },
+            None => self
+                .label(
+                    "Настройки языка недоступны.",
+                    "Language settings unavailable.",
+                )
+                .into(),
+        }
     }
     fn open_local(&mut self, cx: &mut Context<Self>) {
         let Some(ticket) = self.state.begin_local() else {
@@ -643,6 +843,50 @@ impl Desktop {
     fn active_profile(&self) -> Option<String> {
         self.state.local_snapshot.as_ref()?.active_profile.clone()
     }
+    fn can_create_safety_profile(&self) -> bool {
+        !self.preset_files.busy()
+            && self.state.preset_file_binding().is_some()
+            && self.state.local_snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.revision < gge_presets::storage::MAX_REVISIONS
+                    && snapshot.profiles.iter().filter(|row| !row.builtin).count()
+                        < gge_presets::catalog::MAX_CUSTOM_PROFILES
+            })
+    }
+    fn request_safety_profile(&mut self, _: &mut Context<Self>) {
+        if self.safety_confirmation.is_some() || !self.can_create_safety_profile() {
+            return;
+        }
+        let Some(catalog) = self.state.preset_file_binding() else {
+            return;
+        };
+        let Some(sequence) = self.safety_sequence.checked_add(1) else {
+            return;
+        };
+        self.safety_sequence = sequence;
+        self.safety_confirmation = Some(SafetyConfirmation { sequence, catalog });
+    }
+    fn cancel_safety_profile(&mut self, _: &mut Context<Self>) {
+        self.safety_confirmation = None;
+    }
+    fn confirm_safety_profile(&mut self, cx: &mut Context<Self>) {
+        // Old confirmation buttons cannot reauthorize a new request after a
+        // cancel/reopen or a changed catalogue. The old ButtonBinding also
+        // rechecks the exact rendered authority and editor generations.
+        let Some(pending) = self.safety_confirmation.take() else {
+            self.stale_action = true;
+            return;
+        };
+        if !self.can_create_safety_profile()
+            || pending.sequence != self.safety_sequence
+            || self.state.preset_file_binding().as_ref() != Some(&pending.catalog)
+        {
+            self.stale_action = true;
+            return;
+        }
+        // In-process Rust operation via the existing worker and one native
+        // CAS. No raw command serialization, runtime call or editor overwrite.
+        self.change_local(Operation::CreateSafetyProfileAndSelect, cx);
+    }
     fn create_local(&mut self, cx: &mut Context<Self>) {
         let name = self.name.read(cx).text.clone();
         self.change_local(Operation::Create { name }, cx);
@@ -680,10 +924,87 @@ impl Desktop {
             );
         }
     }
-    fn rollback_local(&mut self, cx: &mut Context<Self>) {
-        if let Ok(revision) = self.rollback.read(cx).text.parse() {
-            self.change_local(Operation::Rollback { revision }, cx);
+    fn history_binding(&self, cx: &Context<Self>) -> Option<history_preview::Binding> {
+        let input = self.rollback.read(cx);
+        self.state.history_preview_binding(
+            input.text.parse::<u16>().ok()?,
+            [
+                input.edit_generation(),
+                self.name.read(cx).edit_generation(),
+                self.local_editor.read(cx).edit_generation(),
+                self.local_numeric.fields[0].read(cx).edit_generation(),
+                self.local_numeric.fields[1].read(cx).edit_generation(),
+            ],
+        )
+    }
+    fn retire_history_preview(&mut self, cx: &Context<Self>) -> bool {
+        let bound = self.history_binding(cx);
+        self.history_preview.retire_if_stale(bound.as_ref())
+    }
+    fn preview_history(&mut self, cx: &mut Context<Self>) {
+        let Some(binding) = self.history_binding(cx) else {
+            self.stale_action = true;
+            return;
+        };
+        let Some(snapshot) = self.state.local_snapshot.clone() else {
+            return;
+        };
+        let revision = binding.revision;
+        let Some(ticket) = self.history_preview.begin(binding) else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            local_data_root()
+                .and_then(|root| preset_store::preview_local(&root, &snapshot, revision))
+        });
+        cx.spawn(async move |entity, cx| {
+            let outcome = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                let binding = this.history_binding(cx);
+                this.history_preview
+                    .finish(ticket, binding.as_ref(), outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn cancel_rollback(&mut self, cx: &mut Context<Self>) {
+        let bound = self.history_binding(cx);
+        if !self.history_preview.cancel(bound.as_ref()) {
+            self.stale_action = true;
         }
+    }
+    fn confirm_rollback(&mut self, cx: &mut Context<Self>) {
+        let bound = self.history_binding(cx);
+        let Some(snapshot) = self.state.local_snapshot.clone() else {
+            return;
+        };
+        if snapshot.revision >= gge_presets::storage::MAX_REVISIONS || self.preset_files.busy() {
+            self.stale_action = true;
+            return;
+        }
+        let Some(preview) = self.history_preview.confirm(bound.as_ref()) else {
+            self.stale_action = true;
+            return;
+        };
+        let Some(ticket) = self.state.begin_local() else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            local_data_root()
+                .and_then(|root| preset_store::restore_local(&root, &snapshot, &preview))
+        });
+        self.local_deadline(ticket, cx);
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.state.finish_local(ticket, result, false);
+                this.sync_editors(cx);
+                this.configure_editors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn save_local(&mut self, cx: &mut Context<Self>) {
         if let Some(profile) = self.active_profile() {
@@ -1339,6 +1660,11 @@ impl Desktop {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(report.text().to_owned()));
         }
     }
+    fn copy_imported_timing_csv(&mut self, cx: &mut Context<Self>) {
+        if let Some(csv) = self.lab_diagnostics.copy_timing_csv() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(csv));
+        }
+    }
     fn save_imported_lab(&mut self, cx: &mut Context<Self>) {
         let Ok(directory) = known_folder(&FOLDERID_Documents) else {
             if self.lab_diagnostics.can_export() {
@@ -1566,6 +1892,28 @@ fn readonly_json(
             move |_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.clone())),
             cx,
         ))
+}
+fn history_json_view(id: &'static str, title: &str, text: &str) -> impl IntoElement {
+    div()
+        .id(id)
+        .accessibility_id(id)
+        .role(Role::Group)
+        .aria_label(title.to_owned())
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(field_label(title))
+        .child(
+            div()
+                .id(SharedString::from(format!("{id}-value")))
+                .overflow_scroll()
+                .max_h(px(150.))
+                .p_2()
+                .bg(rgb(0x10191d))
+                .font_family("Consolas")
+                .text_size(px(12.))
+                .child(text.to_owned()),
+        )
 }
 impl Desktop {
     fn effects(
@@ -1828,13 +2176,121 @@ impl Desktop {
                     .child(status("game-conflict-namespace",diagnostics::conflict_namespace(&r,self.english)))
             })
     }
+    fn support_report_candidate(
+        &self,
+    ) -> Result<offline_support::LocalSupportReport, offline_support::Refusal> {
+        if self.preset_files.busy() || self.lab_diagnostics.busy() {
+            return Err(offline_support::Refusal::Busy);
+        }
+        offline_support::LocalSupportReport::current(&self.diagnostics, &self.state)
+    }
     fn offline_support_report(
         &self,
-    ) -> Result<crate::offline_support::LocalSupportReport, crate::offline_support::Refusal> {
-        if self.preset_files.busy() || self.lab_diagnostics.busy() {
-            return Err(crate::offline_support::Refusal::Busy);
+    ) -> Result<offline_support::LocalSupportReport, offline_support::Refusal> {
+        if self.support_file.busy() {
+            return Err(offline_support::Refusal::Busy);
         }
-        crate::offline_support::LocalSupportReport::current(&self.diagnostics, &self.state)
+        self.support_report_candidate()
+    }
+    fn support_binding(&self) -> SupportBinding {
+        SupportBinding {
+            authority: self.state.action_binding(),
+            diagnostics: self.diagnostics.binding(),
+            imported_lab: self.lab_diagnostics.binding(),
+            preset_files: self.preset_files.binding(),
+        }
+    }
+    fn support_lease_is_current(&self, lease: &SupportLease) -> bool {
+        self.support_binding() == lease.binding
+            && matches!(self.preset_export_game_root(), Ok(Some(game)) if std::sync::Arc::ptr_eq(&game,&lease.game))
+            && self
+                .support_report_candidate()
+                .ok()
+                .and_then(|report| report.export())
+                .is_some_and(|report| report == lease.report)
+    }
+    fn save_offline_support(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = self
+            .offline_support_report()
+            .ok()
+            .and_then(|report| report.export())
+        else {
+            self.stale_action = true;
+            return;
+        };
+        // Unlike the preset writer, support export always requires the exact
+        // selected candidate that produced the completed offline observation.
+        let Ok(Some(game)) = self.preset_export_game_root() else {
+            self.stale_action = true;
+            return;
+        };
+        let lease = SupportLease {
+            binding: self.support_binding(),
+            game,
+            report,
+        };
+        let Some(ticket) = self.support_file.begin() else {
+            return;
+        };
+        let Ok(directory) = known_folder(&FOLDERID_Documents) else {
+            self.support_file
+                .finish(ticket, true, ReportStatus::Refused);
+            return;
+        };
+        let Ok(documents) = gge_installer::native::NativeRoot::open(&directory) else {
+            self.support_file
+                .finish(ticket, true, ReportStatus::Refused);
+            return;
+        };
+        // Retain the exact ordinary Documents directory and its ancestors
+        // across the chooser, not merely the KnownFolder path spelling.
+        let prompt = cx.prompt_for_new_path(documents.path(), Some("gge-offline-support.json"));
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            let outcome = match prompt.await {
+                Ok(Ok(Some(path))) => {
+                    let allowed = entity
+                        .update(cx, |this, cx| {
+                            let current = this.support_lease_is_current(&lease);
+                            let allowed = this.support_file.admit_write(ticket, current);
+                            cx.notify();
+                            allowed
+                        })
+                        .unwrap_or(false);
+                    if allowed {
+                        let report = lease.report.clone();
+                        let game = lease.game.clone();
+                        executor
+                            .spawn(async move {
+                                // Re-observe the actual Known Folder immediately
+                                // before the writer pins its ordinary parent.
+                                if known_folder(&FOLDERID_Documents).ok().as_ref()
+                                    != Some(&directory)
+                                {
+                                    return ReportStatus::Refused;
+                                }
+                                crate::diagnostic_export::write_support_new(
+                                    &path, &documents, &game, &report,
+                                )
+                            })
+                            .await
+                    } else {
+                        ReportStatus::Refused
+                    }
+                }
+                Ok(Ok(None)) => ReportStatus::Canceled,
+                _ => ReportStatus::Refused,
+            };
+            let _ = entity.update(cx, |this, cx| {
+                let current = this.support_lease_is_current(&lease);
+                // The native write was admitted against exact current scope.
+                // A later change cannot make that already-written snapshot
+                // current, and never authorizes a second write or retry.
+                this.support_file.finish(ticket, current, outcome);
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn copy_offline_support(&mut self, cx: &mut Context<Self>) {
         // The existing rendered ButtonBinding has already rechecked the exact
@@ -1850,14 +2306,20 @@ impl Desktop {
         let report = self.offline_support_report();
         let title = self.label("Автономный отчёт поддержки", "Offline support summary");
         let text = match &report {
-            Ok(_) => self.label("Снимок готов к копированию.", "Observation ready to copy."),
+            Ok(_) => self.label(
+                "Снимок готов к копированию или отдельному сохранению.",
+                "Observation ready to copy or separately save.",
+            ),
             Err(reason) => reason.label(self.english),
         };
         div().id("offline-support-panel").accessibility_id("offline-support-panel").role(Role::Group).aria_label(title)
             .flex().flex_col().gap_1().child(title)
             .child(self.label("Только завершённая проверка выбранной папки, известные имена и локальная квитанция. Без путей, имён профилей, идентификаторов, замеров или подтверждения совместимости. Не отправляется автоматически.", "Completed selected-root observation, known marker names and local receipt only. No paths, profile names, identifiers, measurements or compatibility clearance. Never sent automatically."))
             .child(status("offline-support-status",text))
-            .child(self.button("offline-support-copy",self.label("Копировать очищенный JSON поддержки","Copy redacted support JSON"),report.is_ok(),Self::copy_offline_support,cx))
+            .child(row().child(self.button("offline-support-copy",self.label("Копировать очищенный JSON поддержки","Copy redacted support JSON"),report.is_ok(),Self::copy_offline_support,cx))
+                .child(self.button("offline-support-save",self.label("Сохранить новый JSON поддержки","Save new support JSON"),report.as_ref().is_ok_and(|report|report.export().is_some()),Self::save_offline_support,cx)))
+            .child(self.label("Сохранение — только новое имя JSON непосредственно в папке Документы текущего пользователя, без перезаписи или отправки.", "Save only as a new JSON filename directly in the current user's Documents folder, without overwrite or sharing."))
+            .child(status("offline-support-file-status",self.support_file.status().label(self.english)))
     }
     fn game_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let d = &self.diagnostics;
@@ -1878,6 +2340,49 @@ impl Desktop {
             .child(row().child(field_label(self.label("Версия менеджера","Manager version"))).child(status("manager-version",env!("CARGO_PKG_VERSION"))))
             .child(row().child(self.button("game-install",self.label("Установить","Install"),false,|_,_|{},cx))
               .child(self.button("status-refresh",self.label("Обновить статус","Refresh status"),!d.busy(),Self::refresh_status,cx)))
+    }
+    fn safety_profile_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let title = self.label("Локальный профиль безопасности", "Local safety profile");
+        let all_off = self
+            .state
+            .local_snapshot
+            .as_ref()
+            .and_then(|s| s.current_json.as_deref())
+            .and_then(|text| gge_presets::Preset::from_json(text.as_bytes()).ok())
+            .filter(|preset| preset.schema_version() == gge_presets::SCHEMA_VERSION)
+            .map(|preset| {
+                !preset.master_requested()
+                    && gge_presets::EffectId::ALL
+                        .into_iter()
+                        .all(|effect| !preset.effect_intent(effect))
+            });
+        let text = if self.state.local_busy() {
+            self.label(
+                "Ожидаем локальную квитанцию.",
+                "Waiting for the local receipt.",
+            )
+        } else {
+            match all_off {
+                Some(true) => self.label("Последний подтверждённый выбранный профиль запрашивает Master и все 11 эффектов ВЫКЛ. Только локальные настройки.", "The last confirmed saved selection requests Master and all 11 effects OFF. Local settings only."),
+                Some(false) => self.label("Последний подтверждённый выбранный профиль не запрашивает полное выключение.", "The last confirmed saved selection does not request all OFF."),
+                None => self.label("Не подтверждён сохранённый профиль v2.", "No confirmed saved v2 profile."),
+            }
+        };
+        let can_create = self.can_create_safety_profile();
+        div().id("preset-safety-panel").accessibility_id("preset-safety-panel").role(Role::Group).aria_label(title)
+            .flex().flex_col().gap_1().child(title)
+            .child(status("preset-safety-status",text))
+            .when(!can_create && !self.state.local_busy(),|el|el.child(if self.preset_files.busy(){
+                self.label("Дождитесь завершения операции с файлом.","Wait for the file operation to settle.")
+            }else{
+                self.label("Недоступен новый слот профиля или ревизии в подтверждённом каталоге.","No new profile or revision slot is available in the confirmed catalogue.")
+            }))
+            .child(self.label("Новый пользовательский v2 профиль выключает только локальные запросы. Игра и текущий runtime не меняются, автоматической отправки нет. Для возврата явно выберите прежний профиль или восстановите ревизию.", "A new custom v2 profile turns off local requests only. The game and current runtime are not changed; nothing is sent automatically. To restore, explicitly select the previous profile or restore a revision."))
+            .when(self.safety_confirmation.is_none(),|el|el.child(self.button("preset-safety-request",self.label("Создать и выбрать локальный профиль безопасности","Create and select local safety profile"),can_create,Self::request_safety_profile,cx)))
+            .when_some(self.safety_confirmation.as_ref(),|el,pending|el
+                .child(status("preset-safety-confirmation",format!("{} · {}: {}",self.label("Создать новый отдельный профиль GGE Local Safe Mode и выбрать его? Существующие сохранённые профили не меняются. Несохранённый черновик останется привязан к прежней ревизии.","Create and select a new separate GGE Local Safe Mode profile? Existing saved profiles are unchanged. Any unsaved draft remains bound to its previous revision."),self.label("Ревизия","Revision"),pending.catalog.revision)))
+                .child(row().child(self.button("preset-safety-confirm",self.label("Подтвердить локальное создание и выбор","Confirm local create and select"),can_create,Self::confirm_safety_profile,cx))
+                .child(self.button("preset-safety-cancel",self.label("Отмена","Cancel"),true,Self::cancel_safety_profile,cx))))
     }
     fn preset_file_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let binding = self.state.preset_file_binding();
@@ -1975,6 +2480,39 @@ impl Desktop {
                 "Read-only, using Windows cached trust. This does not authorize launch, installation or release.",
             ))
     }
+    fn history_preview_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let binding = self.history_binding(cx);
+        let view_status = self.history_preview.status(binding.as_ref());
+        let receipt = self.history_preview.receipt(binding.as_ref());
+        let title = self.label(
+            "Предпросмотр исторической версии",
+            "Historical revision preview",
+        );
+        div().id("history-preview-panel").accessibility_id("history-preview-panel").role(Role::Group).aria_label(title)
+            .flex().flex_col().gap_1().child(title)
+            .child(self.label("Только чтение. Восстановление — отдельная команда: она публикует новую ревизию со всем содержимым старой записи, включая каталог и выбор. Поздние профили могут исчезнуть из активного каталога, но прежние ревизии сохраняются.","Read only. Restore is a separate action: it publishes a new revision with the entire earlier record, including catalogue and selection. Later profiles may no longer be in the active catalogue; previous revisions are preserved."))
+            .child(self.label("Нужна текущая подтверждённая локальная квитанция и более ранняя версия.","A current confirmed local receipt and an earlier revision are required."))
+            .child(self.button("preset-preview-revision",self.label("Предпросмотр версии (только чтение)","Preview revision (read only)"),binding.is_some()&&!self.history_preview.busy(),Self::preview_history,cx))
+            .child(status("history-preview-status",view_status.label(self.english)))
+            .when_some(receipt,|el,preview|{
+                let historical=&preview.historical;
+                let old_mode=if historical.profiles.is_empty(){self.label("Одиночный пресет","Legacy single preset")}else{self.label("Каталог","Catalogue")};
+                let current_mode=if preview.current_mode=="legacy"{self.label("Одиночный пресет","Legacy single preset")}else{self.label("Каталог","Catalogue")};
+                let selected=historical.current_json.as_deref().and_then(|text|gge_presets::Preset::from_json(text.as_bytes()).ok());
+                el.child(status("history-preview-revisions",format!("{}: {} · {}: {}",self.label("Текущая ревизия","Current revision"),preview.current_revision,self.label("Историческая ревизия","Historical revision"),historical.revision)))
+                    .child(status("history-preview-catalogue",format!("{}: {} → {} · {}: {} → {}",self.label("Тип записи при отдельном восстановлении","Record type if separately restored"),current_mode,old_mode,self.label("Профилей в каталоге","Catalogue profile count"),preview.current_profile_count,historical.profiles.len())))
+                    .when_some(selected,|el,preset|el.child(status("history-preview-selected",format!("{}: {} · v{}",self.label("Исторический выбранный пресет","Historical selected preset"),preset.name(),preset.schema_version()))))
+                    .children(historical.profiles.iter().map(|profile|div().child(format!("{} · v{}{}",profile.name,profile.schema_version,if Some(&profile.id)==historical.selected_profile.as_ref(){" ✓"}else{""}))))
+                    .child(status("history-preview-absent",format!("{}: {}",self.label("Текущие профили, отсутствующие в старой записи","Current profiles absent from the earlier record"),preview.absent_profiles.len())))
+                    .children(preview.absent_profiles.iter().cloned().map(|name|div().child(name)))
+                    .child(history_json_view("history-preview-current",self.label("Исторический сохранённый JSON (только чтение)","Historical saved JSON (read only)"),historical.current_json.as_deref().unwrap_or("")))
+                    .child(history_json_view("history-preview-original",self.label("Исторический исходный JSON (только чтение)","Historical original JSON (read only)"),historical.original_json.as_deref().unwrap_or("")))
+                    .child(self.label("Ничего не восстановлено и не отправлено в движок. Подтверждение публикует отдельную локальную версию всего каталога.","Nothing restored or sent to the engine. Confirmation publishes a separate local revision of the entire catalogue."))
+                    .child(row()
+                        .child(self.button("preset-rollback",self.label("Подтвердить восстановление отдельной версией","Confirm restore as a new separate revision"),!self.preset_files.busy() && preview.current_revision < gge_presets::storage::MAX_REVISIONS,Self::confirm_rollback,cx))
+                        .child(self.button("preset-rollback-cancel",self.label("Отменить восстановление","Cancel restore"),true,Self::cancel_rollback,cx)))
+            })
+    }
     fn preset_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.state.local_busy();
         let snapshot = self.state.local_snapshot.as_ref();
@@ -1991,7 +2529,6 @@ impl Desktop {
         let valid_name = !name.is_empty() && name.len() <= gge_presets::MAX_NAME_BYTES;
         let valid_json =
             gge_presets::Preset::from_json(self.state.local_draft.text.as_bytes()).is_ok();
-        let rollback_rev = self.rollback.read(cx).text.parse::<u16>().ok();
         panel().id("preset-panel").role(Role::Group).aria_label(self.label("Локальные пресеты","Local presets"))
             .child(heading("preset-title",self.label("Локальные пресеты","Local presets")))
             .child(self.label("Сохранение меняет только локальные настройки. Без подтверждённого движка ничего не применяется.","Saving changes local intent only. Nothing is applied without a confirmed engine."))
@@ -2008,6 +2545,7 @@ impl Desktop {
                         let label=format!("{} · v{}{} · {}",profile.name,profile.schema_version,if selected{" ✓"}else{""},if profile.builtin{self.label("встроенный","built-in").to_owned()}else{id[id.len().saturating_sub(8)..].to_owned()});
                         self.button(format!("profile-{id}"),label,!busy&&!selected,move|this,cx|this.change_local(Operation::Select{profile:id.clone()},cx),cx)
                     })))
+                    .child(self.safety_profile_panel(cx))
                     .child(field_label(self.label("Имя нового / выбранного пресета","Name for a new / selected preset"))).child(self.name.clone())
                     .child(row()
                         .child(self.button("preset-create",self.label("Создать","Create"),!busy&&valid_name,Self::create_local,cx))
@@ -2021,7 +2559,7 @@ impl Desktop {
                     .child(self.preset_file_panel(cx));
                 }
                 el.child(field_label(self.label("Версия для восстановления","Revision to restore"))).child(self.rollback.clone())
-                    .child(self.button("preset-rollback",self.label("Восстановить отдельной новой версией","Restore as a new separate revision"),!busy&&rollback_rev.is_some_and(|r|r>0&&r<s.revision),Self::rollback_local,cx))
+                    .child(self.history_preview_panel(cx))
                     .child(self.button("preset-exports",self.label("Сохранённый JSON / исходный JSON","Saved JSON / original JSON"),true,|this,_|this.show_local_exports = !this.show_local_exports,cx))
                     .when(self.show_local_exports,|el|el.child(readonly_json("local-current",self.label("Сохранённый JSON (экспорт)","Saved JSON (export)"),s.current_json.as_deref().unwrap_or(""),self.english,cx,self))
                        .child(readonly_json("local-original",self.label("Исходный JSON (сравнение)","Original JSON (compare)"),s.original_json.as_deref().unwrap_or(""),self.english,cx,self))
@@ -2071,6 +2609,10 @@ impl Desktop {
             LabStatus::CopyRequested => self.label(
                 "Запрошено копирование импортированного JSON.",
                 "Imported JSON copy requested.",
+            ),
+            LabStatus::CsvCopyRequested => self.label(
+                "Запрошено копирование заявленных таймингов CSV.",
+                "Reported timing CSV copy requested.",
             ),
             LabStatus::ChoosingExport => {
                 self.label("Выберите новый JSON.", "Choose a new JSON destination.")
@@ -2132,6 +2674,7 @@ impl Desktop {
             })
             .child(row()
                 .child(self.button("imported-lab-copy", self.label("Копировать импортированный JSON", "Copy imported JSON"), lab.can_export(), Self::copy_imported_lab, cx))
+                .child(self.button("imported-lab-copy-csv", self.label("Копировать заявленные тайминги CSV", "Copy reported timing CSV"), lab.can_export(), Self::copy_imported_timing_csv, cx))
                 .child(self.button("imported-lab-save", self.label("Сохранить новый импортированный JSON", "Save new imported JSON"), lab.can_export(), Self::save_imported_lab, cx)))
             .child(self.label("Или явно сохраните новый файл только в папке Документы текущего пользователя. Имя: 1–64 латинских букв, цифр, - или _, окончание .json. Без пути или замены файла.", "Or explicitly save a new file only in the current user's Documents folder. Filename: 1–64 ASCII letters, digits, - or _, ending .json. No path or overwrite."))
             .child(self.imported_lab_name.clone())
@@ -2443,6 +2986,13 @@ impl Render for Desktop {
             .child(div().id("main").accessibility_id("manager-main").role(Role::Document).aria_label(self.label("Рабочая область GGE","GGE workspace")).flex_1().overflow_y_scroll().flex().flex_col().p_5().gap_4()
                 .child(row().justify_between().child(heading("home-heading",self.label("Локальная копия игры","Local game installation")))
                     .child(self.button("language",self.label("Switch to English","Переключить на русский"),true,Self::toggle_language,cx)))
+                .child(div().flex().flex_col().gap_1()
+                    .child(status("language-preference-status",self.language_status()))
+                    .child(self.button("language-remember",self.label("Запомнить язык локально","Remember language locally"),self.can_remember_language(),{
+                        let generation=self.language_generation;
+                        let expected=self.language_snapshot.clone();
+                        move|this,cx|this.remember_language(generation,expected.as_ref(),cx)
+                    },cx)))
                 .child(status("engine-status",self.label("Движок не подключён","Engine disconnected")))
                 .when(self.stale_action,|el|el.child(status("stale-action",self.label("Состояние изменилось. Действие отклонено, сначала проверьте текущий выбор.","State changed. Action refused; review the current selection first."))))
                 .child(self.game_panel(cx))

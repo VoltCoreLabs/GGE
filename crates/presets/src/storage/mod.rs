@@ -6,10 +6,11 @@ mod managed;
 
 use super::catalog::{Catalog, MAX_CATALOG_BYTES};
 use super::{MAX_DOCUMENT_BYTES, Preset};
-use anchor::Dir;
+use anchor::{Dir, DirectoryIdentity};
 pub use managed::MANAGER_APP_ID;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use uuid::Uuid;
 
 const CHILD: &str = "gge-preset-history-v1";
@@ -86,12 +87,31 @@ pub enum Error {
 }
 
 pub struct Store {
-    directory: Dir,
+    directory: Arc<Dir>,
     id: Identity,
 }
 struct Payload {
     bytes: Vec<u8>,
     state: CatalogState,
+}
+
+/// Opaque, bounded read-only authority for a single earlier record. Exact
+/// validated bytes (including owner and revision headers) are retained only
+/// in memory; no serializable command or external identifier can mint it.
+#[derive(Clone)]
+pub struct HistoricalRestoreReceipt {
+    expected: Version,
+    revision: u16,
+    directory: Arc<Dir>,
+    directory_identity: DirectoryIdentity,
+    current: Arc<[u8]>,
+    chosen: Arc<[u8]>,
+}
+impl std::fmt::Debug for HistoricalRestoreReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoricalRestoreReceipt")
+            .finish_non_exhaustive()
+    }
 }
 
 fn leaf(rev: u16) -> String {
@@ -161,7 +181,10 @@ impl Store {
         write_stage(file, marker(id).as_bytes())?;
         point(CreatePhase::MarkerFlushed);
         directory.sync().map_err(|_| Error::Io)?;
-        Ok(Self { directory, id })
+        Ok(Self {
+            directory: Arc::new(directory),
+            id,
+        })
     }
     /// Reopen only an application-owned directory with the expected previously retained identity.
     pub fn open(app_parent: &Path, id: Identity) -> Result<Self, Error> {
@@ -174,7 +197,10 @@ impl Store {
         if bounded_at(&mut f, MAX_DOCUMENT_BYTES + 128)? != marker(id).as_bytes() {
             return Err(Error::WrongStore);
         }
-        Ok(Self { directory, id })
+        Ok(Self {
+            directory: Arc::new(directory),
+            id,
+        })
     }
     pub fn identity(&self) -> Identity {
         self.id
@@ -302,6 +328,93 @@ impl Store {
         }
         let raw = catalog.encode_record().map_err(|_| Error::Corrupt)?;
         self.append(expected, &raw, point)
+    }
+    /// Read-only preview of an earlier actual record in the same healthy
+    /// bounded history, bound to the exact current CAS version. Both complete
+    /// current observations and the raw current/historical payloads must agree.
+    /// No recovery prefix, revision publication or adoption of another store.
+    pub fn preview_revision(&self, expected: Version, seq: u16) -> Result<CatalogState, Error> {
+        self.read_revision(expected, seq)
+            .map(|(_, chosen)| chosen.state)
+    }
+    /// Preview and retain the complete native record for a later explicit confirmation.
+    pub fn preview_revision_for_restore(
+        &self,
+        expected: Version,
+        seq: u16,
+    ) -> Result<(CatalogState, HistoricalRestoreReceipt), Error> {
+        let directory_identity = self.directory.identity().ok_or(Error::WrongStore)?;
+        let (current, chosen) = self.read_revision(expected, seq)?;
+        if self.directory.identity() != Some(directory_identity) {
+            return Err(Error::WrongStore);
+        }
+        Ok((
+            chosen.state,
+            HistoricalRestoreReceipt {
+                expected,
+                revision: seq,
+                directory: Arc::clone(&self.directory),
+                directory_identity,
+                current: current.bytes.into(),
+                chosen: chosen.bytes.into(),
+            },
+        ))
+    }
+    fn read_revision(&self, expected: Version, seq: u16) -> Result<(Payload, Payload), Error> {
+        let check_owner = || {
+            let mut file = self.directory.read(ID).map_err(|_| Error::WrongStore)?;
+            if bounded_at(&mut file, MAX_DOCUMENT_BYTES + 128)? != marker(self.id).as_bytes() {
+                return Err(Error::WrongStore);
+            }
+            Ok(())
+        };
+        check_owner()?;
+        let before = self.checked_snapshot(expected)?;
+        if seq == 0 || seq >= expected.seq {
+            return Err(Error::InvalidRevision);
+        }
+        let current_before = self.payload(expected.seq)?.ok_or(Error::Corrupt)?;
+        let chosen = self.payload(seq)?.ok_or(Error::Corrupt)?;
+        let after = self.checked_snapshot(expected)?;
+        let current_after = self.payload(expected.seq)?.ok_or(Error::Corrupt)?;
+        let chosen_after = self.payload(seq)?.ok_or(Error::Corrupt)?;
+        check_owner()?;
+        if before.state != current_before.state
+            || before.state != after.state
+            || after.state != current_after.state
+            || current_before.bytes != current_after.bytes
+            || chosen.bytes != chosen_after.bytes
+        {
+            return Err(Error::Conflict);
+        }
+        Ok((current_before, chosen))
+    }
+    /// Confirm only the exact admitted current and historical bytes, then
+    /// publish that exact historical payload through the existing no-clobber CAS.
+    pub fn rollback_confirmed(&self, receipt: &HistoricalRestoreReceipt) -> Result<Receipt, Error> {
+        if !self
+            .directory
+            .same_identity(&receipt.directory, receipt.directory_identity)
+        {
+            return Err(Error::WrongStore);
+        }
+        let (current, chosen) = self.read_revision(receipt.expected, receipt.revision)?;
+        if current.bytes.as_slice() != receipt.current.as_ref()
+            || chosen.bytes.as_slice() != receipt.chosen.as_ref()
+        {
+            return Err(Error::Conflict);
+        }
+        let raw = chosen
+            .bytes
+            .strip_prefix(header(self.id, receipt.revision).as_bytes())
+            .ok_or(Error::Corrupt)?;
+        if !self
+            .directory
+            .same_identity(&receipt.directory, receipt.directory_identity)
+        {
+            return Err(Error::WrongStore);
+        }
+        self.append(receipt.expected, raw, |_| {})
     }
     /// Explicit rollback on a healthy contiguous history is a new revision, not a destructive
     /// pointer change. The earlier record payload (including schema) is copied byte-for-byte.

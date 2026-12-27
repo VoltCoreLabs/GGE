@@ -155,10 +155,69 @@ fn explicit_migration_cas_catalog_operations_rollback_retain_exact_history() {
     c.select(duplicate).unwrap();
     let v4 = s.save_catalog(v3, &c).unwrap().version;
     let four = stored(root, 4);
+    // Exact read-only earlier record, current CAS/owner bound, no new stage.
+    assert!(
+        matches!(s.preview_revision(v4,1).unwrap(),CatalogState::Legacy(preset) if preset==legacy("Legacy one"))
+    );
+    let CatalogState::Catalog(preview) = s.preview_revision(v4, 3).unwrap() else {
+        panic!("actual historical catalogue required")
+    };
+    assert_eq!(preview.active(), other);
+    assert_eq!(preview.active_preset().look(), changed.look());
+    for (expected, seq, error) in [
+        (v3, 2, Error::Conflict),
+        (other_token, 2, Error::WrongStore),
+        (v4, 0, Error::InvalidRevision),
+        (v4, 4, Error::InvalidRevision),
+    ] {
+        assert!(matches!(s.preview_revision(expected,seq),Err(actual) if actual==error));
+    }
+    assert_eq!(s.catalog_snapshot().unwrap().version, v4);
+    assert_eq!(stored(root, 3), three);
+    assert_eq!(stored(root, 4), four);
+    assert!(!directory(root).join("stage-005.gge").exists());
     assert!(matches!(s.rollback(v4, 0), Err(Error::InvalidRevision)));
     assert!(matches!(s.rollback(v4, 4), Err(Error::InvalidRevision)));
     assert!(matches!(s.rollback(v3, 2), Err(Error::Conflict)));
-    let v5 = s.rollback(v4, 3).unwrap().version;
+    let (_, review) = s.preview_revision_for_restore(v4, 3).unwrap();
+    assert_eq!(Arc::strong_count(&s.directory), 2);
+    // Identical logical owner and complete record bytes in another physical
+    // directory cannot consume authority issued against the original anchor.
+    let copied = tempdir().unwrap();
+    let copied_child = copied.path().join(CHILD);
+    fs::create_dir(&copied_child).unwrap();
+    fs::copy(directory(root).join(ID), copied_child.join(ID)).unwrap();
+    for seq in 1..=4 {
+        fs::copy(
+            directory(root).join(leaf(seq)),
+            copied_child.join(leaf(seq)),
+        )
+        .unwrap();
+    }
+    let copied_store = Store::open(copied.path(), id).unwrap();
+    assert!(matches!(
+        copied_store.rollback_confirmed(&review),
+        Err(Error::WrongStore)
+    ));
+    assert!(!copied_child.join("stage-005.gge").exists());
+    // A valid but changed source payload after the review must neither
+    // authorize a different restore nor consume a revision.
+    let mut different = header(id, 3).into_bytes();
+    different.extend_from_slice(without_header(&four, id, 4));
+    fs::write(directory(root).join(leaf(3)), different).unwrap();
+    assert!(matches!(
+        s.rollback_confirmed(&review),
+        Err(Error::Conflict)
+    ));
+    assert!(!directory(root).join("stage-005.gge").exists());
+    fs::write(directory(root).join(leaf(3)), &three).unwrap();
+    let v5 = s.rollback_confirmed(&review).unwrap().version;
+    assert!(matches!(
+        s.rollback_confirmed(&review),
+        Err(Error::Conflict)
+    ));
+    drop(review);
+    assert_eq!(Arc::strong_count(&s.directory), 1);
     let five = stored(root, 5);
     assert_eq!(without_header(&five, id, 5), without_header(&three, id, 3));
     let restored = catalog(s.catalog_snapshot().unwrap());

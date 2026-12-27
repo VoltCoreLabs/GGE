@@ -113,3 +113,35 @@ Physical GPU timing, true visual/temporal evaluation, accepted render graph/stat
 integration and verified GTA Legacy stage/real material/radiance/sky inputs are
 still mandatory. P05.2 is not closed; no fabricated visuals, FPS, quality scores,
 release signatures or game effect claims.
+
+## Distinct current spatial reconstruction
+The optional owned spatial family uses the original 48-byte gather and 64-byte
+resolve shader layouts plus the separate 32-byte spatial shader. Its single
+context-bound private controls holder uploads all three together for one current
+epoch/submission; projection/extent/lane masks and cold/warm choice are exact.
+New typed recipes close the actual gather, resolve, filter and composite writer
+chain. The resolved bounce/sky and same actual current D32/normal/albedo are
+read together. The filtered scratch has independent native resource roles and
+can never become the next temporal history. The old joint route and marker
+identity are not aliases of this distinct family.
+
+A bounded 3×3 current neighborhood accepts only real front receivers with exact
+raw albedo, coherent normals, tight symmetric metric depth and plane continuity.
+Each lane requires the original center and neighboring positive support, bounded
+illumination differences and similar support counts. Positive geometric/support
+weights form a convex RGB reconstruction without replacing center support or
+creating inactive RGB from neighboring light. Invalid/missing/disabled lanes
+remain zero, no qualifying neighbor preserves the exact center, and the original
+composite preserves alpha and untouched color channels. This is spatial
+reconstruction of authored current screen-space signals, not material inference
+or additional unseen illumination.
+
+The distinct shader bundle is built and verified offline:
+```powershell
+cargo run --locked -p gge-shader-pack -- build-diffuse-spatial-owned-lab --fxc 'C:\absolute\SDK\fxc.exe' --shaders shaders/gi --out target/diffuse-spatial-new
+cargo run --locked -p gge-shader-pack -- verify-diffuse-spatial-owned-lab --bundle target/diffuse-spatial-new
+```
+The existing checked-graph native fixture additionally exercises this separate
+actual WARP route and independent f64 spatial oracle, including current support,
+separate unfiltered history and original OFF. It does not claim measured FPS,
+physical GPU timing, gameplay source authority or GTA visual acceptance.

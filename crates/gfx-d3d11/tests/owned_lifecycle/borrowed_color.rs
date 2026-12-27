@@ -1848,7 +1848,7 @@ fn post_ui_event_witness(
         // immediate context cannot qualify the native owning route.
         assert!(matches!(
             unsafe {
-                bridge.with_post_ui_event_generation(
+                bridge.with_post_ui_event_generation::<()>(
                     subject,
                     device,
                     foreign_context,
@@ -1892,7 +1892,7 @@ fn post_ui_event_witness(
         let wrong_rtv = wrong_rtv.unwrap();
         assert!(matches!(
             unsafe {
-                bridge.with_post_ui_event_generation(
+                bridge.with_post_ui_event_generation::<()>(
                     subject,
                     device,
                     context,

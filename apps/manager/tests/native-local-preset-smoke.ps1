@@ -226,16 +226,53 @@ function Assert-Active($view,[string]$id,[int]$Count){
         Assert-Profile $now $old.original_json $old.current_json
     }
 }
+function Read-CopyRequest($doc){
+    $node=Find-Id $doc 'readonly-json-copy-receipt'
+    if($null -eq $node){return [pscustomobject]@{Generation=[UInt64]0; Source=''}}
+    if($node.Current.ProcessId -ne $script:process.Id){throw 'Copy request receipt belongs to a different process.'}
+    $name=$node.Current.Name
+    $match=[regex]::Match($name,'^Last read-only JSON copy requested: (preset-file-source|local-current|local-original|recovery-current|recovery-original) · Request: ([1-9][0-9]{0,19})$',[Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    $generation=[UInt64]0
+    if(!$match.Success -or ![UInt64]::TryParse($match.Groups[2].Value,[Globalization.NumberStyles]::None,[Globalization.CultureInfo]::InvariantCulture,[ref]$generation) -or $generation -eq 0){throw 'Malformed closed copy request receipt.'}
+    return [pscustomobject]@{Generation=$generation; Source=$match.Groups[1].Value}
+}
 function Copy-Json([string]$id,[string]$expected){
+    if($id -cnotin @('preset-file-source-copy','local-current-copy','local-original-copy','recovery-current-copy','recovery-original-copy') -or [string]::IsNullOrEmpty($expected)){throw 'Invalid exact copy fixture scope.'}
+    $source=$id.Substring(0,$id.Length-5)
+    $prior=Wait-Ui {param($doc) Read-CopyRequest $doc} 'prior closed copy request receipt'
+    if($prior.Generation -eq [UInt64]::MaxValue){throw 'Copy request generation exhausted.'}
+    $next=[UInt64]($prior.Generation+[UInt64]1)
     $sentinel="gge-ui-preset-clipboard-$([Guid]::NewGuid().ToString('N'))"
     Set-Clipboard -Value $sentinel
+    if((Get-Clipboard -Raw) -cne $sentinel){throw "Exact clipboard sentinel not observed before Copy JSON: $id"}
+    # One fresh bound native action only. Wait for its own rendered request
+    # receipt before reading the clipboard again; requesting is not success.
     Invoke-Control $id 'Copy JSON'
-    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $script:copyRequestStale=$false
+    try{
+        [void](Wait-Ui {
+            param($doc)
+            $receipt=Read-CopyRequest $doc
+            if($receipt.Generation -gt $next -or ($receipt.Generation -eq $next -and $receipt.Source -cne $source)){throw 'Unexpected copy request generation or closed source.'}
+            if($null -ne (Find-Id $doc 'stale-action')){$script:copyRequestStale=$true;return $null}
+            if($receipt.Generation -eq $next -and $receipt.Source -ceq $source){return $true}
+        } "fresh exact bound Copy JSON request: $id" 8)
+    }catch{
+        Write-Output "COPY_JSON_REQUEST_UNCONFIRMED source=$source staleActionObserved=$script:copyRequestStale"
+        throw
+    }
+    # The receipt is deliberately not clipboard success. Exact raw bytes are
+    # still required, with only bounded independent reads and no re-invoke.
+    $timer=[Diagnostics.Stopwatch]::StartNew();$observation='not_read'
     do{
-        if((Get-Clipboard -Raw) -ceq $expected){return}
+        try{
+            $actual=Get-Clipboard -Raw
+            if($actual -ceq $expected){return}
+            $observation=if($actual -ceq $sentinel){'sentinel_unchanged'}elseif([string]::IsNullOrEmpty($actual)){'empty'}else{'different'}
+        }catch{$observation='read_unavailable'}
         Start-Sleep -Milliseconds 100
     }while($timer.Elapsed.TotalSeconds -lt 8)
-    throw "Actual native Copy JSON returned different bytes: $id"
+    throw "Actual native Copy JSON returned different bytes: $id (request settled; observation=$observation)"
 }
 function RawPayload([int]$revision){
     $file=Join-Path $history ('rev-{0:d3}.gge' -f $revision)

@@ -200,6 +200,7 @@ struct Desktop {
     removal: RemovalPanel,
     support_file: SupportFile,
     support_preview: SupportPreview<SupportLease>,
+    readonly_copy_request: Option<(u64, ReadonlyJsonSource)>,
     stale_action: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,6 +226,7 @@ struct ButtonBinding {
     ),
     support_file: (u64, SupportFileStatus),
     support_preview: (u64, bool),
+    readonly_copy_request: Option<(u64, ReadonlyJsonSource)>,
 }
 /// Exact completed observation and local authority captured at file selection.
 /// Internal only: no IDs, paths or Candidate enter the report bytes.
@@ -398,6 +400,7 @@ impl Desktop {
             removal: RemovalPanel::default(),
             support_file: SupportFile::default(),
             support_preview: SupportPreview::default(),
+            readonly_copy_request: None,
             stale_action: false,
         }
     }
@@ -573,7 +576,31 @@ impl Desktop {
             removal: self.removal.binding(),
             support_file: self.support_file.binding(),
             support_preview: self.support_preview.binding(),
+            readonly_copy_request: self.readonly_copy_request,
         }
+    }
+    fn copy_readonly_json(
+        &mut self,
+        source: ReadonlyJsonSource,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(generation) = self
+            .readonly_copy_request
+            .map_or(0, |(generation, _)| generation)
+            .checked_add(1)
+        else {
+            self.stale_action = true;
+            return;
+        };
+        if value.is_empty() {
+            self.stale_action = true;
+            return;
+        }
+        // Exactly the previous bound clipboard write, once. This receipt
+        // records only that the request returned, not verified OS bytes.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.to_owned()));
+        self.readonly_copy_request = Some((generation, source));
     }
     fn run_bound<F>(&mut self, binding: &ButtonBinding, action: &F, cx: &mut Context<Self>)
     where
@@ -2032,14 +2059,34 @@ fn field_label(label: &str) -> impl IntoElement {
         .text_color(rgb(0xa6c0bf))
         .child(label.to_owned())
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadonlyJsonSource {
+    PresetFile,
+    LocalCurrent,
+    LocalOriginal,
+    RecoveryCurrent,
+    RecoveryOriginal,
+}
+impl ReadonlyJsonSource {
+    fn id(self) -> &'static str {
+        match self {
+            Self::PresetFile => "preset-file-source",
+            Self::LocalCurrent => "local-current",
+            Self::LocalOriginal => "local-original",
+            Self::RecoveryCurrent => "recovery-current",
+            Self::RecoveryOriginal => "recovery-original",
+        }
+    }
+}
 fn readonly_json(
-    id: &str,
+    source: ReadonlyJsonSource,
     title: &str,
     text: &str,
     english: bool,
     cx: &Context<Desktop>,
     desktop: &Desktop,
 ) -> impl IntoElement {
+    let id = source.id();
     let value = text.to_owned();
     div()
         .id(SharedString::from(id.to_owned()))
@@ -2066,7 +2113,7 @@ fn readonly_json(
                 "Копировать JSON"
             },
             !value.is_empty(),
-            move |_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.clone())),
+            move |this, cx| this.copy_readonly_json(source, &value, cx),
             cx,
         ))
 }
@@ -2655,7 +2702,7 @@ impl Desktop {
             .when_some(self.preset_files.candidate(binding.as_ref()),|el,file|{
                 let preset = file.preset();
                 el.child(status("preset-file-preview",format!("{} · v{} · {}",preset.name(),preset.schema_version(),self.label("Только локальный запрос","Local intent only"))))
-                .child(readonly_json("preset-file-source",self.label("Проверенный JSON файла (предпросмотр)","Validated file JSON (preview)"),file.text(),self.english,cx,self))
+                .child(readonly_json(ReadonlyJsonSource::PresetFile,self.label("Проверенный JSON файла (предпросмотр)","Validated file JSON (preview)"),file.text(),self.english,cx,self))
                 .child(self.button("preset-file-import",self.label("Импортировать файл как новый профиль","Import file as new profile"),!file_busy,Self::import_preset_file,cx))
             })
     }
@@ -2792,6 +2839,7 @@ impl Desktop {
             .child(row().child(self.button("preset-open",self.label("Открыть / инициализировать","Open / initialize"),!busy,Self::open_local,cx))
                 .child(self.button("preset-recovery",self.label("Читать последнюю валидную копию","Read last valid copy"),!busy,|this,cx|this.recover_local(None,cx),cx)))
             .child(status("preset-status",self.state.local_status(self.english)))
+            .when_some(self.readonly_copy_request, |el, (generation, source)| el.child(status("readonly-json-copy-receipt", format!("{}: {} · {}: {generation}", self.label("Последний запрос копирования JSON", "Last read-only JSON copy requested"), source.id(), self.label("Запрос", "Request")))))
             .when_some(snapshot,|el,s|{
                 let mut el=el.child(status("preset-local-receipt",format!("{}: {} · {}: {}",self.label("Ревизия","Revision"),s.revision,self.label("Локальная квитанция","Local receipt"),match s.durability{Some("file_synced_and_visible")=>self.label("Файл синхронизирован, публикация видима","File synced and publication visible"),Some("file_and_directory_synced")=>self.label("Файл и каталог синхронизированы","File and directory synced"),_=>"—"})));
                 if s.mode=="legacy"{el=el.child(self.label("Старый одиночный пресет. Миграция только по вашему запросу.","Legacy single preset. Migration only on your request."))
@@ -2819,8 +2867,8 @@ impl Desktop {
                 el.child(field_label(self.label("Версия для восстановления","Revision to restore"))).child(self.rollback.clone())
                     .child(self.history_preview_panel(cx))
                     .child(self.button("preset-exports",self.label("Сохранённый JSON / исходный JSON","Saved JSON / original JSON"),true,|this,_|this.show_local_exports = !this.show_local_exports,cx))
-                    .when(self.show_local_exports,|el|el.child(readonly_json("local-current",self.label("Сохранённый JSON (экспорт)","Saved JSON (export)"),s.current_json.as_deref().unwrap_or(""),self.english,cx,self))
-                       .child(readonly_json("local-original",self.label("Исходный JSON (сравнение)","Original JSON (compare)"),s.original_json.as_deref().unwrap_or(""),self.english,cx,self))
+                    .when(self.show_local_exports,|el|el.child(readonly_json(ReadonlyJsonSource::LocalCurrent,self.label("Сохранённый JSON (экспорт)","Saved JSON (export)"),s.current_json.as_deref().unwrap_or(""),self.english,cx,self))
+                       .child(readonly_json(ReadonlyJsonSource::LocalOriginal,self.label("Исходный JSON (сравнение)","Original JSON (compare)"),s.original_json.as_deref().unwrap_or(""),self.english,cx,self))
                        .child(self.saved_comparison_panel())
                        .child(self.button("preset-use-saved",self.label("Заменить черновик сохранённым JSON","Replace draft with saved JSON"),!busy&&s.current_json.is_some(),Self::use_saved,cx)))
                     .child(field_label(if self.state.local_draft.dirty{self.label("JSON · Несохранённый черновик","JSON · Unsaved draft")}else{self.label("JSON для локального сохранения или импорта","JSON for local save or import")}))
@@ -2835,8 +2883,8 @@ impl Desktop {
             .when(snapshot.is_none()&&self.state.local_draft.dirty,|el|el.child(field_label(self.label("Несохранённый черновик (только чтение)","Unsaved draft (read only)"))).child(self.local_editor.clone()))
             .when_some(self.state.recovery.as_ref(),|el,r|el.child(format!("{} · {}",self.label("Последняя валидная локальная копия (только чтение)","Last valid local copy (read only)"),r.revision))
                 .child(row().children(r.profiles.iter().map(|profile|{let target=profile.id.clone();let selected=Some(&target)==r.selected_profile.as_ref();self.button(format!("recovery-{target}"),format!("{} · v{}{}",profile.name,profile.schema_version,if selected{" ✓"}else{""}),!busy&&!selected,move|this,cx|this.recover_local(Some(target.clone()),cx),cx)})))
-                .child(readonly_json("recovery-current",self.label("Сохранённый JSON","Saved JSON"),r.current_json.as_deref().unwrap_or(""),self.english,cx,self))
-                .child(readonly_json("recovery-original",self.label("Исходный JSON","Original JSON"),r.original_json.as_deref().unwrap_or(""),self.english,cx,self)))
+                .child(readonly_json(ReadonlyJsonSource::RecoveryCurrent,self.label("Сохранённый JSON","Saved JSON"),r.current_json.as_deref().unwrap_or(""),self.english,cx,self))
+                .child(readonly_json(ReadonlyJsonSource::RecoveryOriginal,self.label("Исходный JSON","Original JSON"),r.original_json.as_deref().unwrap_or(""),self.english,cx,self)))
     }
     fn yes_no(&self, value: bool) -> &'static str {
         if value {

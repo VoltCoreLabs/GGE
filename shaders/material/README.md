@@ -88,3 +88,31 @@ lighting and strength. OFF or an effective zero owner strength is Original;
 there is no inferred character classification or game capability. The
 existing sealed active 80B wire, current native graph evidence and exact
 successful owner receipt remain required. The toggle alone is never an ACK.
+
+## Distinct owned clear-coat v2
+
+`gge.d3d11.material-clear-coat-owned-lab.v2` adds a ninth exact current owner
+SRV t8 `OwnedClearCoat` (Rgba32Float) and its own shader/manifest/recipe.
+The v1 shader, layout, 80-byte constant wire, four output roles and original
+receipt behavior remain unchanged. V2 uses the same validated private b0;
+the input-only coat role cannot alias any original or target, and its route is
+not the old per-effect profiler marker.
+
+A raw-zero float4 denotes no coating; the existing material BRDF path is then
+used. Otherwise x is finite positive normal coverage <=1, y finite roughness
+.2–1, z reserved raw zero and w exact 1. Only qualified dielectric or conductor
+sources accept a nonzero coat. Invalid mask, skin coating or other unqualified
+source preserves the exact original/zero target receipts. No mask inference.
+
+The coat is fixed-IOR dielectric lacquer (F0=.04), a distinct single-scatter
+GGX/Smith/Schlick lobe with independent roughness. Coverage mixes the uncoated
+base with a coated base attenuated through both incoming/outgoing interfaces
+plus the coat specular lobe from the actual known light. For existing known
+diffuse ambient irradiance only, use the outgoing transmission and the
+cosine-hemisphere average approximation of incoming Schlick transmission
+(`1 - (.04 + .96/21)`). Conductor ambient remains zero; there is no invented
+environment reflection, thickness, multiple scattering or calibrated vehicle
+paint claim. Existing finite component bounds and raw alpha/unowned residual
+preservation still apply. Fixed optional work: one 8×8 compute dispatch with
+one additional SRV and no history or sample loop. Physical visual/timing and
+GTA Legacy known-material authority remain separate acceptance.

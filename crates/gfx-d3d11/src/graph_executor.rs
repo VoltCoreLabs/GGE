@@ -82,7 +82,8 @@ mod bloom;
 pub use bloom::{BLOOM_CONSTANT_BYTES, BloomConstants, BloomControlError, BloomRecipe, BloomStage};
 mod material;
 pub use material::{
-    MATERIAL_CONSTANT_BYTES, MaterialConstants, MaterialControlError, MaterialRecipe,
+    MATERIAL_CONSTANT_BYTES, MaterialClearCoatRecipe, MaterialConstants, MaterialControlError,
+    MaterialRecipe,
 };
 mod cloud_shadow;
 pub use cloud_shadow::{
@@ -279,6 +280,8 @@ pub enum PassRecipe<'a> {
     WaterWetness(WaterRecipe<'a>),
     /// Exact material lighting with private validated native b0 per submission.
     MaterialLighting(MaterialRecipe<'a>),
+    /// Distinct current owner coat source, no old G10 marker retagging.
+    MaterialClearCoat(MaterialClearCoatRecipe<'a>),
     /// Exact owned post-tone-map display-linear grade before any transfer.
     DisplayColorGrade(ColorGradeRecipe<'a>),
     /// Explicit immutable, owner-qualified display-linear 3D LUT atlas.
@@ -308,6 +311,7 @@ impl PassRecipe<'_> {
             Self::ReflectionHierarchyTrace(r) => (r.plan, r.pass),
             Self::DiffuseHierarchyGather(r) => (r.plan, r.pass),
             Self::MaterialLighting(r) => (r.plan, r.pass),
+            Self::MaterialClearCoat(r) => (r.plan, r.pass),
             Self::DisplayColorGrade(r) => (r.plan, r.pass),
             Self::DisplayColorLut(r) => (r.plan, r.pass),
             Self::DepthHierarchySeed(r) | Self::DepthHierarchyReduce(r) => (r.plan, r.pass),
@@ -1624,6 +1628,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::WeatherLight(_)
                         | PassRecipe::WaterWetness(_)
                         | PassRecipe::MaterialLighting(_)
+                        | PassRecipe::MaterialClearCoat(_)
                         | PassRecipe::DisplayColorGrade(_)
                         | PassRecipe::DisplayColorLut(_)
                         | PassRecipe::Bloom(_)
@@ -2042,6 +2047,35 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::MaterialClearCoat(r) => {
+                        // This replaces the original material stage, never
+                        // runs it a second time on the same execution plan.
+                        if recipes
+                            .iter()
+                            .filter(|other| {
+                                other.key().0 == plan.id()
+                                    && matches!(
+                                        other,
+                                        PassRecipe::MaterialLighting(_)
+                                            | PassRecipe::MaterialClearCoat(_)
+                                    )
+                            })
+                            .count()
+                            != 1
+                        {
+                            return Err(err);
+                        }
+                        let (recipe, groups) = material::check_clear_coat_recipe(
+                            context, &device, epoch, plan, pass, r,
+                        )?;
+                        material_controls.push((plan.id(), r.constants));
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::CloudShadow(r) => {
                         let (recipe, groups) = cloud_shadow::check_cloud_shadow_recipe(
                             context, &device, epoch, plan, pass, r,
@@ -2275,6 +2309,8 @@ impl<'a> GraphExecutor<'a> {
                 // Any profiling registration of it fails UnsupportedRecipe
                 // before queries rather than labelling only hist/meter.
                 .filter(|r| !r.is_split_g01())
+                // The new coat route is not the old material profile marker.
+                .filter(|r| !matches!(r, PassRecipe::MaterialClearCoat(_)))
                 // The old closed G02 marker schedule does not include the new filter.
                 .filter(|r| !matches!(r, PassRecipe::AmbientOcclusionSpatial(_)))
                 // The old closed SSR marker schedule does not include this filter.

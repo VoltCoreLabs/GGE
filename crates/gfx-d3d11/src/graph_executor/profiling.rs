@@ -55,6 +55,7 @@ impl Kind {
             PassRecipe::CloudShadow(_) => key(8, 2),
             PassRecipe::WaterWetness(_) => key(9, 0),
             PassRecipe::MaterialLighting(_) => key(10, 0),
+            PassRecipe::MaterialClearCoat(_) => Self::Unattributed,
             PassRecipe::WeatherLight(_) => key(11, 0),
             // The new explicit owned display-linear grade has no existing G01
             // marker identity. Selected per-effect profiling must not attribute it

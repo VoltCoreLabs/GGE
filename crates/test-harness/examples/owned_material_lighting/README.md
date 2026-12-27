@@ -44,3 +44,26 @@ The final receipt reports actual adapter class, route, dispatch count and
 verified shader digest, not FPS, physical performance, game capability or
 production authority. The ordinary submission without `--inspect` does not
 perform diagnostic staging/Map/readback.
+
+## Explicit clear-coat v2
+
+The separate owned lacquer route accepts only an explicit
+`--material-clear-coat-bundle <TRUSTED_ABSOLUTE_DEVELOPMENT_DIRECTORY>` in
+place of `--material-bundle`. The two options are mutually exclusive. Build
+and verify the distinct one-program bundle:
+
+```powershell
+cargo run --locked -p gge-shader-pack -- build-material-clear-coat-owned-lab --fxc C:\SDK\x64\fxc.exe --shaders shaders/material --out C:\owned\coat-bundle
+cargo run --locked -p gge-shader-pack -- verify-material-clear-coat-owned-lab --bundle C:\owned\coat-bundle
+cargo run --locked -p gge-test-harness --example owned_material_lighting -- --warp --preset-json "$preset" --material-clear-coat-bundle C:\owned\coat-bundle --inspect
+```
+
+The actual additional current native t8 texture is authored separately: partial,
+full and inactive lacquer, distinct roughness, malformed/skin refusal. No
+roughness, coat, material class or geometry is inferred from the preset. The
+existing validated material/master flags still gate the route. OFF neither opens
+the optional bundle nor allocates the coat texture or effect resources. The v2
+receipt identifies material_clear_coat rather than the old v1 marker, and
+inspection confirms exact t8 source pixels plus the independent f64 layered
+lighting target, raw alpha/unknown preservation and positive actual coat
+witnesses. No physical GPU timing, game or real material-source authority.

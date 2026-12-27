@@ -510,7 +510,7 @@ public static class GgeOwnedDocumentsExport {
     static bool ExactName(string documents,string leaf) {
         return !String.IsNullOrEmpty(documents)&&System.IO.Path.IsPathFullyQualified(documents)&&
             String.Equals(System.IO.Path.GetFullPath(documents),documents,StringComparison.Ordinal)&&
-            System.Text.RegularExpressions.Regex.IsMatch(leaf??"",@"\Agge-owned-import-[0-9a-f]{32}\.json\z");
+            System.Text.RegularExpressions.Regex.IsMatch(leaf??"",@"\A(?:gge-owned-import-[0-9a-f]{32}\.json|gge-owned-timing-[0-9a-f]{32}\.csv)\z");
     }
     static bool ExactFinal(Microsoft.Win32.SafeHandles.SafeFileHandle file,string path) {
         var name=new StringBuilder(32768);uint count=GetFinalPathNameByHandleW(file,name,(uint)name.Capacity,0);
@@ -593,10 +593,12 @@ $source=Join-Path $work 'standalone.json';$bad=Join-Path $work 'malformed.json'
 # current-user Documents Known Folder. No fixture-specific destination hook.
 $documents=[Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
 $exportLeaf='gge-owned-import-'+[Guid]::NewGuid().ToString('N')+'.json'
+$csvLeaf='gge-owned-timing-'+[Guid]::NewGuid().ToString('N')+'.csv'
 if([string]::IsNullOrWhiteSpace($documents) -or [IO.Path]::GetFullPath($documents) -cne $documents){throw 'Expected actual ordinary current-user Documents directory.'}
 $saved=Join-Path $documents $exportLeaf
+$csvSaved=Join-Path $documents $csvLeaf
 function Assert-DocumentsFixture {
-    if([Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments) -cne $documents -or [IO.Path]::GetDirectoryName($saved) -cne $documents){throw 'Known Folder mapping changed; preserve any output.'}
+    if([Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments) -cne $documents -or [IO.Path]::GetDirectoryName($saved) -cne $documents -or [IO.Path]::GetDirectoryName($csvSaved) -cne $documents){throw 'Known Folder mapping changed; preserve any output.'}
     $ancestor=Get-Item -LiteralPath $documents
     while($null -ne $ancestor){
         if($ancestor -isnot [System.IO.DirectoryInfo] -or ($ancestor.Attributes -band [IO.FileAttributes]::Directory) -eq 0 -or ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Documents ancestor is not ordinary; refuse fixture.'}
@@ -605,9 +607,9 @@ function Assert-DocumentsFixture {
     if([GgeOwnedDocumentsExport]::DirectoryIdentity($documents) -cne $documentsId){throw 'Documents native directory identity changed; preserve any output.'}
 }
 $documentsId=[GgeOwnedDocumentsExport]::DirectoryIdentity($documents)
-if($null -eq $documentsId -or (Test-Path -LiteralPath $saved)){throw 'Expected exact ordinary Documents and absent unique export leaf.'}
+if($null -eq $documentsId -or (Test-Path -LiteralPath $saved) -or (Test-Path -LiteralPath $csvSaved)){throw 'Expected exact ordinary Documents and absent unique export leaves.'}
 Assert-DocumentsFixture
-$exportReceipt=$null
+$exportReceipt=$null;$csvReceipt=$null
 $lines=@(& $recorder.FullName --warp)
 if($LASTEXITCODE -ne 0 -or $lines.Count -ne 1 -or [Text.Encoding]::UTF8.GetByteCount([string]$lines[0]) -gt 262144){throw 'Expected one bounded actual WARP diagnostic JSON line.'}
 $text=[string]$lines[0]
@@ -638,6 +640,9 @@ foreach($row in $rows){
     $csvLines+=(($columns+$tail) -join ',')
 }
 $expectedCsv=($csvLines -join "`r`n")+"`r`n"
+$csvBytes=[Text.Encoding]::UTF8.GetBytes($expectedCsv)
+$csvLength=$csvBytes.Length
+$csvHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($csvBytes))
 function Write-NewFixture([string]$path,[string]$value){
     $data=[Text.Encoding]::UTF8.GetBytes($value)
     $stream=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
@@ -912,29 +917,35 @@ function Read-CopyReadySave {
        $saveNode.Current.Name -cne 'Save new imported JSON' -or !$saveNode.Current.IsEnabled){return $null}
     return $saveNode
 }
-function Read-DocumentsSave([string]$expectedStatus,[string]$expectedName){
+function Read-DocumentsSave([string]$expectedStatus,[string]$expectedName,[bool]$csv=$false){
     $doc=Read-Document;if($null -eq $doc){return $null}
     $statusNode=Find-Id $doc 'imported-lab-status'
     $sourceNode=Find-Id $doc 'imported-lab-source'
     $nameNode=Find-Id $doc 'imported-lab-export-name'
     $nameStatus=Find-Id $doc 'imported-lab-export-name-status'
-    $saveNode=Find-Id $doc 'imported-lab-save-documents'
-    foreach($node in @($statusNode,$sourceNode,$nameNode,$nameStatus,$saveNode)){
+    $saveId=if($csv){'imported-lab-save-csv-documents'}else{'imported-lab-save-documents'}
+    $otherId=if($csv){'imported-lab-save-documents'}else{'imported-lab-save-csv-documents'}
+    $saveLabel=if($csv){'Save new timing CSV in Documents'}else{'Save new JSON in Documents'}
+    $saveNode=Find-Id $doc $saveId
+    $otherNode=Find-Id $doc $otherId
+    foreach($node in @($statusNode,$sourceNode,$nameNode,$nameStatus,$saveNode,$otherNode)){
         if($null -eq $node -or $node.Current.ProcessId -ne $script:process.Id){return $null}
     }
     if($statusNode.Current.Name -cne $expectedStatus -or $sourceNode.Current.Name -cne 'Unauthenticated source: WARP (software adapter) · D3D11 FL 11_0' -or
        $null -ne (Find-Id $doc 'stale-action') -or $nameStatus.Current.Name -cne 'Filename accepted; new file only.' -or
-       $nameNode.Current.ControlType -ne [Windows.Automation.ControlType]::Edit -or $nameNode.Current.Name -cne 'New JSON filename in Documents' -or !$nameNode.Current.IsEnabled -or
-       $saveNode.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or $saveNode.Current.Name -cne 'Save new JSON in Documents' -or !$saveNode.Current.IsEnabled){return $null}
+       $nameNode.Current.ControlType -ne [Windows.Automation.ControlType]::Edit -or $nameNode.Current.Name -cne 'New JSON or CSV filename in Documents' -or !$nameNode.Current.IsEnabled -or
+       $saveNode.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or $saveNode.Current.Name -cne $saveLabel -or !$saveNode.Current.IsEnabled -or $otherNode.Current.IsEnabled){return $null}
     $value=$nameNode.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
     if($value.Current.IsReadOnly -or $value.Current.Value -cne $expectedName){return $null}
     return $saveNode
 }
-function Invoke-DocumentsSave([string]$expectedStatus){
-    $fresh=Wait-Receipt {Read-DocumentsSave $expectedStatus $exportLeaf} 'exact current Documents filename and fresh bound Save action'
-    $current=Read-DocumentsSave $expectedStatus $exportLeaf
+function Invoke-DocumentsSave([string]$expectedStatus,[bool]$csv=$false){
+    $leaf=if($csv){$csvLeaf}else{$exportLeaf}
+    $saveLabel=if($csv){'Save new timing CSV in Documents'}else{'Save new JSON in Documents'}
+    $fresh=Wait-Receipt {Read-DocumentsSave $expectedStatus $leaf $csv} 'exact current Documents filename and fresh bound Save action'
+    $current=Read-DocumentsSave $expectedStatus $leaf $csv
     if($null -eq $current -or ![Windows.Automation.Automation]::Compare($fresh,$current) -or
-       $fresh.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or $fresh.Current.Name -cne 'Save new JSON in Documents'){throw 'Exact current rendered Documents Save changed; no retry.'}
+       $fresh.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or $fresh.Current.Name -cne $saveLabel){throw 'Exact current rendered Documents Save changed; no retry.'}
     Assert-DocumentsFixture
     Assert-Current $fresh $script:hwnd
     $fresh.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
@@ -1001,7 +1012,7 @@ function Dialog-Path([string]$okName,[string]$path){
                 $currentStatus=Find-Id $currentDoc 'imported-lab-status'
                 if($null -eq $currentStatus -or $currentStatus.Current.ProcessId -ne $script:process.Id -or $currentStatus.Current.Name -cne 'Choose standalone JSON report.' -or
                    $null -ne (Find-Id $currentDoc 'imported-lab-source') -or $null -ne (Find-Id $currentDoc 'stale-action')){return}
-                foreach($controlId in @('imported-lab-copy','imported-lab-copy-csv','imported-lab-save','imported-lab-save-documents')){
+                foreach($controlId in @('imported-lab-copy','imported-lab-copy-csv','imported-lab-save','imported-lab-save-documents','imported-lab-save-csv-documents')){
                     $controlNode=Find-Id $currentDoc $controlId
                     if($null -eq $controlNode -or $controlNode.Current.ProcessId -ne $script:process.Id -or $controlNode.Current.IsEnabled){return}
                 }
@@ -1045,7 +1056,7 @@ try{
     Invoke-Button 'language' 'Switch to English';$script:english=$true
     [void](Control 'engine-status' 'Engine disconnected')
     Invoke-Button 'advanced-toggle' 'Advanced diagnostics'
-    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-copy-csv').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or (Control 'imported-lab-save-documents').Current.IsEnabled){throw 'No export before explicit import.'}
+    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-copy-csv').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or (Control 'imported-lab-save-documents').Current.IsEnabled -or (Control 'imported-lab-save-csv-documents').Current.IsEnabled){throw 'No export before explicit import.'}
     $script:importStage='choose-source'
     Invoke-Button 'imported-lab-open' 'Open standalone lab report'
     Dialog-Path 'Select standalone lab JSON' $source
@@ -1079,6 +1090,41 @@ try{
            $null -ne (Find-Id $doc 'stale-action') -or (Get-Clipboard -Raw) -cne $expectedCsv){return $null}
         return $true
     } 'exact standalone reported timing CSV clipboard and fresh JSON copy control')
+    $script:importStage='csv-documents-filename'
+    if((Control 'imported-lab-save-documents').Current.IsEnabled -or (Control 'imported-lab-save-csv-documents').Current.IsEnabled){throw 'Empty filename must refuse both writes.'}
+    $csvEditor=Control 'imported-lab-export-name' 'New JSON or CSV filename in Documents'
+    if($csvEditor.Current.ControlType -ne [Windows.Automation.ControlType]::Edit){throw 'Expected actual accessible CSV filename editor.'}
+    $csvValue=$csvEditor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    if($csvValue.Current.IsReadOnly -or $csvValue.Current.Value -cne ''){throw 'Expected fresh empty CSV filename.'}
+    Assert-Current $csvEditor $script:hwnd
+    $csvValue.SetValue($csvLeaf)
+    Assert-DocumentsFixture
+    if(Test-Path -LiteralPath $csvSaved){throw 'Expected absent unique CSV leaf.'}
+    Invoke-DocumentsSave 'Reported timing CSV copy requested.' $true
+    $script:importStage='csv-export-receipt'
+    [void](Control 'imported-lab-status' 'New CSV file saved and verified.')
+    if([IO.File]::ReadAllText($csvSaved) -cne $expectedCsv){throw 'Explicit new CSV differs from exact checked reported rows.'}
+    Assert-DocumentsFixture
+    $csvReceipt=[GgeOwnedDocumentsExport]::Observe($documents,$documentsId,$csvLeaf,[uint64]$csvLength,$csvHash)
+    if($null -eq $csvReceipt -or $csvReceipt.Hash -cne $csvHash){throw 'Actual new exact CSV native identity/links/streams/hash proof unavailable.'}
+    # Restore the empty bound editor for the existing JSON route, not a second write.
+    $csvEditor=Wait-Receipt {
+        $doc=Read-Document;if($null -eq $doc){return $null}
+        $statusNode=Find-Id $doc 'imported-lab-status';$editor=Find-Id $doc 'imported-lab-export-name'
+        if($null -eq $statusNode -or $null -eq $editor -or $statusNode.Current.ProcessId -ne $script:process.Id -or $editor.Current.ProcessId -ne $script:process.Id -or $statusNode.Current.Name -cne 'New CSV file saved and verified.' -or !$editor.Current.IsEnabled -or $editor.Current.ControlType -ne [Windows.Automation.ControlType]::Edit){return $null}
+        $value=$editor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+        if($value.Current.IsReadOnly -or $value.Current.Value -cne $csvLeaf){return $null}
+        return $editor
+    } 'settled exact CSV filename editor'
+    Assert-Current $csvEditor $script:hwnd
+    $csvEditor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('')
+    [void](Wait-Receipt {
+        $doc=Read-Document;if($null -eq $doc){return $null}
+        $editor=Find-Id $doc 'imported-lab-export-name';$nameStatus=Find-Id $doc 'imported-lab-export-name-status';$copyNode=Find-Id $doc 'imported-lab-copy'
+        if($null -eq $editor -or $null -eq $nameStatus -or $null -eq $copyNode -or $editor.Current.ProcessId -ne $script:process.Id -or $nameStatus.Current.ProcessId -ne $script:process.Id -or $copyNode.Current.ProcessId -ne $script:process.Id -or !$copyNode.Current.IsEnabled -or $nameStatus.Current.Name -cne 'Enter a valid new JSON or CSV filename.' -or $null -ne (Find-Id $doc 'stale-action')){return $null}
+        if($editor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -cne ''){return $null}
+        return $true
+    } 'fresh empty filename and JSON copy after CSV publication')
     Invoke-Button 'imported-lab-copy' 'Copy imported JSON'
     $freshSave=Wait-Receipt {
         if((Get-Clipboard -Raw) -cne $text){return $null}
@@ -1094,8 +1140,8 @@ try{
     # export acceptance now exercises the separate application-owned
     # accessible Documents route, not unidentified shell Save controls.
     $script:importStage='documents-filename'
-    if((Control 'imported-lab-save-documents').Current.IsEnabled){throw 'Empty filename must not admit a write.'}
-    $nameEditor=Control 'imported-lab-export-name' 'New JSON filename in Documents'
+    if((Control 'imported-lab-save-documents').Current.IsEnabled -or (Control 'imported-lab-save-csv-documents').Current.IsEnabled){throw 'Empty filename must not admit a write.'}
+    $nameEditor=Control 'imported-lab-export-name' 'New JSON or CSV filename in Documents'
     if($nameEditor.Current.ControlType -ne [Windows.Automation.ControlType]::Edit){throw 'Expected actual accessible filename editor.'}
     $nameValue=$nameEditor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
     if($nameValue.Current.IsReadOnly -or $nameValue.Current.Value -cne ''){throw 'Expected fresh empty editable filename.'}
@@ -1128,18 +1174,20 @@ try{
     Dialog-Path 'Select standalone lab JSON' $bad
     $script:importStage='malformed-receipt'
     [void](Control 'imported-lab-status' 'Operation refused; source and existing files unchanged.')
-    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-copy-csv').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or (Control 'imported-lab-save-documents').Current.IsEnabled -or $null -ne (Find-Id (Read-Document) 'imported-lab-source')){throw 'Rejected replacement retained an actionable prior report.'}
+    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-copy-csv').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or (Control 'imported-lab-save-documents').Current.IsEnabled -or (Control 'imported-lab-save-csv-documents').Current.IsEnabled -or $null -ne (Find-Id (Read-Document) 'imported-lab-source')){throw 'Rejected replacement retained an actionable prior report.'}
     if((Get-Clipboard -Raw) -cne $text){throw 'Invalid import wrote clipboard.'}
-    $retiredEditor=Control 'imported-lab-export-name' 'New JSON filename in Documents'
+    $retiredEditor=Control 'imported-lab-export-name' 'New JSON or CSV filename in Documents'
     if($retiredEditor.Current.ControlType -ne [Windows.Automation.ControlType]::Edit){throw 'Retired filename editor role changed.'}
     $retiredValue=$retiredEditor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
     if($retiredValue.Current.Value -cne '' -or !$retiredValue.Current.IsReadOnly){throw 'Failed replacement retained an actionable filename.'}
     Assert-DocumentsFixture
     $afterMalformed=[GgeOwnedDocumentsExport]::Observe($documents,$documentsId,$exportLeaf,[uint64]$canonicalLength,$canonicalHash)
     if($null -eq $afterMalformed -or $afterMalformed.Id -cne $exportReceipt.Id){throw 'Malformed replacement changed exact native output identity.'}
+    $afterCsv=[GgeOwnedDocumentsExport]::Observe($documents,$documentsId,$csvLeaf,[uint64]$csvLength,$csvHash)
+    if($null -eq $afterCsv -or $afterCsv.Id -cne $csvReceipt.Id){throw 'Later operations changed exact CSV output identity or bytes.'}
     if(Test-Path -LiteralPath $profile){throw 'Read-only lab fixture created a profile store.'}
     if((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -cne $sourceHash -or (Get-FileHash -LiteralPath $bad -Algorithm SHA256).Hash -cne $badHash -or
-       (Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash -cne $savedHash -or (Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash -cne $managerHash -or
+       (Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash -cne $savedHash -or (Get-FileHash -LiteralPath $csvSaved -Algorithm SHA256).Hash -cne $csvHash -or (Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash -cne $managerHash -or
        (Get-FileHash -LiteralPath $recorder.FullName -Algorithm SHA256).Hash -cne $recorderHash){throw 'Fixture inputs/export or actual build artifacts changed.'}
     $ok=$true
     Write-Output 'PASS actual standalone WARP source, exact owned native Open import, all 11 summary+4 raw UIA row controls, explicit copy and accessible Documents new-file Save, no-overwrite collision/malformed refusal, no runtime/game authority.'
@@ -1165,6 +1213,9 @@ try{
         Assert-DocumentsFixture
         if($null -eq $exportReceipt -or ![GgeOwnedDocumentsExport]::DeleteExact($documents,$documentsId,$exportLeaf,[uint64]$canonicalLength,$canonicalHash,$exportReceipt.Id) -or (Test-Path -LiteralPath $saved)){
             throw 'Exact own Documents output cleanup failed; no broad deletion.'
+        }
+        if($null -eq $csvReceipt -or ![GgeOwnedDocumentsExport]::DeleteExact($documents,$documentsId,$csvLeaf,[uint64]$csvLength,$csvHash,$csvReceipt.Id) -or (Test-Path -LiteralPath $csvSaved)){
+            throw 'Exact own CSV Documents output cleanup failed; no broad deletion.'
         }
         if(Test-Path -LiteralPath $profile){throw 'Profile unexpectedly created after close.'}
         Write-Host 'PASS exact own Documents output native identity/hash cleanup and profile absence.'

@@ -41,6 +41,26 @@ fn exact_standalone_import_and_export_lease_never_retargets() {
     ] {
         assert!(DocumentName::parse(name).is_none(), "{name}");
     }
+    for name in [
+        "a.csv",
+        "Lab-01_fixture.csv",
+        &format!("{}.csv", "x".repeat(64)),
+    ] {
+        assert_eq!(CsvDocumentName::parse(name).unwrap().as_str(), name);
+        assert!(DocumentName::parse(name).is_none());
+    }
+    for name in [
+        ".csv",
+        "../a.csv",
+        "a.csv:stream",
+        "a.CSV",
+        "CON.csv",
+        "LPT9.csv",
+        "a.json",
+        &format!("{}.csv", "x".repeat(65)),
+    ] {
+        assert!(CsvDocumentName::parse(name).is_none(), "{name}");
+    }
     let mut s = LabDiagnostics::default();
     assert!(!s.can_export());
     let a = s.begin_import().unwrap();
@@ -65,6 +85,16 @@ fn exact_standalone_import_and_export_lease_never_retargets() {
     assert_eq!(bytes.bytes(), source());
     s.finish_export(save, ReportStatus::Saved);
     assert_eq!(s.status, Status::Saved);
+    let csv_ticket = s.begin_csv_export().unwrap();
+    assert!(s.begin_import().is_none());
+    assert!(s.admit_write(csv_ticket).is_none());
+    assert!(s.admit_csv_write(save).is_none());
+    let saved_csv = s.admit_csv_write(csv_ticket).unwrap();
+    assert_eq!(saved_csv.bytes(), csv.as_bytes());
+    s.finish_export(csv_ticket, ReportStatus::Saved);
+    assert_eq!(s.status, Status::WritingCsv);
+    s.finish_csv_export(csv_ticket, ReportStatus::Saved);
+    assert_eq!(s.status, Status::CsvSaved);
     let b = s.begin_import().unwrap();
     assert!(s.report().is_none());
     s.finish_import(a, Some(Ok(report())));
@@ -79,6 +109,7 @@ fn exact_standalone_import_and_export_lease_never_retargets() {
     assert_eq!(s.status, Status::Canceled);
     assert!(!s.admit_read(c));
     assert!(s.begin_export().is_none());
+    assert!(s.begin_csv_export().is_none());
 }
 #[test]
 fn actual_native_read_preserves_bytes_and_refuses_unsafe_or_oversized_input() {

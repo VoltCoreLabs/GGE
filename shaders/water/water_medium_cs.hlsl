@@ -67,6 +67,23 @@ float stableOpacity(float tau)
     if(tau<.001f)return tau*(1.f-tau*(.5f-tau/6.f));
     return 1.f-exp(-tau);
 }
+uint mediumLane(uint raw,float scattering,float absorption,float mediumSource,float reflected,float transmitted,
+                float base,float fresnel,float cov,float foam,float sun,float distance)
+{
+    if(rawZero(scattering))return raw;
+    float sigma=absorption+scattering;
+    float tau=sigma*distance;
+    float lit=transmitted*exp(-tau)+mediumSource*(scattering/sigma)*stableOpacity(tau);
+    float oldLit=transmitted*exp(-absorption*distance);
+    if(lit==oldLit)return raw;
+    float target=reflected*fresnel+lit*(1.f-fresnel);
+    if(!rawZero(cov))target=target*(1.f-cov)+cov*foam*sun;
+    float color=clamp(base+(target-base)*Optics.z,0.f,64.f);
+    // No effective source: independently rounded active arithmetic must
+    // never brighten the actual old native result.
+    if(rawZero(mediumSource))color=min(color,asfloat(raw));
+    return isfinite(color)?asuint(color):raw;
+}
 [numthreads(8,8,1)]
 void CSWaterMedium(uint3 id:SV_DispatchThreadID)
 {
@@ -109,22 +126,10 @@ void CSWaterMedium(uint3 id:SV_DispatchThreadID)
     float cov=authored?detail.w:0.f;
     float foam=0.f;
     if(!rawZero(cov))foam=.78f/3.14159265358979323846f*max(orderedDot(detail.xyz,SunDirection.xyz),0.f);
-    uint4 result=raw;
-    [unroll] for(uint k=0u;k<3u;++k)
-    {
-        if(rawZero(Scattering[k]))continue;
-        float sigma=Absorption[k]+Scattering[k];
-        float tau=sigma*tr.w;
-        float lit=tc[k]*exp(-tau)+MediumSource[k]*(Scattering[k]/sigma)*stableOpacity(tau);
-        float oldLit=tc[k]*exp(-Absorption[k]*tr.w);
-        if(lit==oldLit)continue;
-        float target=rc[k]*fresnel+lit*(1.f-fresnel);
-        if(!rawZero(cov))target=target*(1.f-cov)+cov*foam*SunRadiance[k];
-        float color=clamp(base[k]+(target-base[k])*Optics.z,0.f,64.f);
-        // No effective source: independently rounded active arithmetic must
-        // never brighten the actual old native result.
-        if(rawZero(MediumSource[k]))color=min(color,old[k]);
-        if(isfinite(color))result[k]=asuint(color);
-    }
+    uint4 result=uint4(
+        mediumLane(raw.x,Scattering.x,Absorption.x,MediumSource.x,rc.x,tc.x,base.x,fresnel,cov,foam,SunRadiance.x,tr.w),
+        mediumLane(raw.y,Scattering.y,Absorption.y,MediumSource.y,rc.y,tc.y,base.y,fresnel,cov,foam,SunRadiance.y,tr.w),
+        mediumLane(raw.z,Scattering.z,Absorption.z,MediumSource.z,rc.z,tc.z,base.z,fresnel,cov,foam,SunRadiance.z,tr.w),
+        raw.w);
     WaterColor[id.xy]=asfloat(result);
 }

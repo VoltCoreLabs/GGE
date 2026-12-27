@@ -450,11 +450,8 @@ pub(super) fn exercise(d: &ID3D11Device, c: &ID3D11DeviceContext, volume: &ID3D1
         local::Action::Original
     );
     let old_local_output = read_at(d, c, &arena, set, 3);
-    let receipt = unsafe {
-        graph
-            .execute_frame(OFF, ep, 4, None, &[off_source.input(0)])
-            .unwrap()
-    };
+    let off_rows = [off_source.input(0)];
+    let receipt = unsafe { graph.execute_frame(OFF, ep, 4, None, &off_rows).unwrap() };
     assert!(receipt.logical().bypass());
     assert_eq!(
         identity(receipt.exports().next().unwrap().texture()),

@@ -66,7 +66,63 @@ pub struct Status {
     pub can_uninstall: bool,
     pub can_launch: bool,
 }
+/// Read-only explanation of the existing Update eligibility. No mutation
+/// token, trust decision, release discovery or additional authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpdateReadiness {
+    NoBundle,
+    NoActive,
+    RepairRequired,
+    HistoryReserve,
+    SamePayload,
+    OlderPackage,
+    EligibleNewer,
+    EligibleSameVersion,
+    Unavailable,
+}
 impl Status {
+    pub fn update_readiness(&self) -> UpdateReadiness {
+        use UpdateReadiness as R;
+        let (package, proposed_hash) = match (&self.package_version, &self.package_sha256) {
+            (Some(version), Some(hash)) => (version, hash),
+            (None, None) => return R::NoBundle,
+            _ => return R::Unavailable,
+        };
+        let (installed, installed_hash, revision) = match (
+            &self.installed_version,
+            &self.installed_sha256,
+            self.revision,
+        ) {
+            (Some(version), Some(hash), Some(revision)) => (version, hash, revision),
+            (None, None, _) => return R::NoActive,
+            _ => return R::Unavailable,
+        };
+        if revision >= MAX_REVISION - 1 {
+            return R::HistoryReserve;
+        }
+        if self.repair_needed {
+            return R::RepairRequired;
+        }
+        if proposed_hash == installed_hash {
+            return R::SamePayload;
+        }
+        let (Ok(proposed), Ok(current)) = (version(package), version(installed)) else {
+            return R::Unavailable;
+        };
+        if proposed < current {
+            return R::OlderPackage;
+        }
+        // Never reconstruct permission in a display helper. The exact
+        // current validated backend decision remains the sole authority.
+        if !self.can_update {
+            return R::Unavailable;
+        }
+        if proposed > current {
+            R::EligibleNewer
+        } else {
+            R::EligibleSameVersion
+        }
+    }
     /// A successful inspection is distinct from permission to install/repair.
     /// This closed diagnostic token contains no personal or filesystem data.
     pub fn startup_code(&self) -> &'static str {

@@ -144,6 +144,28 @@ impl RuntimeState {
             revision: c.revision.clone(),
         })
     }
+    /// Only actual same-epoch, same-resulting-revision receipts may bound a
+    /// later read. The separate historical sample frame is not this floor.
+    pub(crate) fn known_gpu_frame_floor(&self, target: &Target) -> Option<u64> {
+        if self.target().as_ref() != Some(target) {
+            return None;
+        }
+        let frames = self
+            .snapshot
+            .as_ref()
+            .filter(|s| s.session_id == target.session && s.runtime_revision == target.revision)
+            .into_iter()
+            .flat_map(|s| [s.status_frame_id.as_deref(), s.metrics_frame_id.as_deref()])
+            .flatten()
+            .filter_map(number);
+        let ack = self
+            .last_ack
+            .as_ref()
+            .filter(|a| a.session_id == target.session && a.runtime_revision == target.revision)
+            .and_then(|a| number(&a.frame_id));
+        frames.chain(ack).filter(|frame| *frame > 0).max()
+    }
+
     fn disconnect(&mut self) {
         self.current = None;
         self.snapshot = None;

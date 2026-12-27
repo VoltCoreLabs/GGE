@@ -277,7 +277,10 @@ impl OwnedGpuReading {
     }
 }
 
-pub(crate) fn read_owned_gpu(target: crate::state::Target) -> Result<OwnedGpuRead, BridgeError> {
+pub(crate) fn read_owned_gpu(
+    target: crate::state::Target,
+    known_frame_floor: Option<u64>,
+) -> Result<OwnedGpuRead, BridgeError> {
     let epoch = session(&target.session)?;
     let revision = decimal(&target.revision)?;
     let request = Request::new(
@@ -289,6 +292,13 @@ pub(crate) fn read_owned_gpu(target: crate::state::Target) -> Result<OwnedGpuRea
     let response = transport::request(&request).map_err(|e| transport_error(e, false))?;
     protocol::validate_response(&request, &response).map_err(|e| protocol_error(e, false))?;
     same_snapshot(&response, epoch, revision)?;
+    // Every successful read consumes a new actual owner frame. Old
+    // calibrated samples may legitimately be earlier than this floor.
+    if let Reply::OwnedExposureGpuMetricsV1 { read_frame, .. } = response.reply()
+        && known_frame_floor.is_some_and(|floor| *read_frame <= floor)
+    {
+        return Err(BridgeError::Conflict);
+    }
     match response.reply() {
         Reply::Error {
             code: ErrorCode::Unavailable,

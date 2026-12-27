@@ -868,6 +868,19 @@ fn advanced_stale_read_or_file_choice_cannot_retarget_after_disconnect() {
     // unavailable observation retains the previous v1 target.
     let mut gpu = connected();
     let target = gpu.runtime.target().unwrap();
+    assert_eq!(gpu.runtime.known_gpu_frame_floor(&target), Some(2));
+    gpu.runtime.last_ack = Some(ack(RuntimeAction::Capture));
+    assert_eq!(gpu.runtime.known_gpu_frame_floor(&target), Some(5));
+    gpu.runtime.last_ack = Some(ack(RuntimeAction::Apply));
+    assert_eq!(gpu.runtime.known_gpu_frame_floor(&target), Some(2));
+    let mut before_submission = snapshot("0", SESSION);
+    before_submission.status_frame_id = None;
+    before_submission.metrics_frame_id = None;
+    before_submission.submitted_frames = "0".into();
+    before_submission.cpu_submit_ns = None;
+    assert!(valid_runtime(&before_submission));
+    gpu.runtime.accept_snapshot(before_submission);
+    assert_eq!(gpu.runtime.known_gpu_frame_floor(&target), None);
     let read = gpu.begin_runtime(RuntimeAction::ReadGpuMetrics).unwrap();
     assert!(matches!(
         gpu.gpu_observation(),

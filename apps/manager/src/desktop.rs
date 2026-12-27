@@ -701,13 +701,14 @@ impl Desktop {
         let Some(target) = self.state.runtime.target() else {
             return;
         };
+        let frame_floor = self.state.runtime.known_gpu_frame_floor(&target);
         let Some(ticket) = self.state.begin_runtime(RuntimeAction::ReadGpuMetrics) else {
             return;
         };
         let expected = target.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { runtime_live::read_owned_gpu(target) });
+            .spawn(async move { runtime_live::read_owned_gpu(target, frame_floor) });
         self.runtime_deadline(ticket, 8, cx);
         cx.spawn(async move |entity, cx| {
             let result = work.await;

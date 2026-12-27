@@ -27,19 +27,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("--hardware") => false,
         _ => return Err("usage: owned_diagnostics --warp | --hardware".into()),
     };
-    let common_bracket = match args.next() {
-        None => false,
-        Some(v) if v == "--common-bracket" => true,
-        _ => return Err("only optional --common-bracket accepted; no output path".into()),
-    };
+    let mode = args.next();
     if args.next().is_some() {
         return Err("no additional arguments or output paths accepted".into());
     }
     use std::io::Write;
-    let bytes = if common_bracket {
-        common::run(warp)?
-    } else {
-        native::run(warp)?
+    let bytes = match mode {
+        None => native::run(warp)?,
+        Some(v) if v == "--common-bracket" => common::run(warp)?,
+        Some(v) if v == "--video-memory" => native::run_memory(warp)?,
+        _ => {
+            return Err(
+                "only one optional --common-bracket or --video-memory accepted; no output path"
+                    .into(),
+            );
+        }
     };
     std::io::stdout().lock().write_all(&bytes)?;
     std::io::stdout().lock().write_all(b"\n")?;

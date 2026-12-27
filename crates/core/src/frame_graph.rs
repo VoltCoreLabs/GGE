@@ -195,6 +195,10 @@ pub enum Domain {
     CloudMarchColor,
     /// Temporal weight, prior pixel XY and rejection reason.
     CloudTemporalDiagnostic,
+    /// Quarter-area current cloud optical depth, segment and actual samples.
+    CloudReducedTau,
+    /// Full current tau/transmittance/route/actual fallback sample diagnostic.
+    CloudReducedDiagnostic,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Shape {
@@ -355,6 +359,8 @@ impl Shape {
                 | Domain::CloudGeometry
                 | Domain::CloudMarchColor
                 | Domain::CloudTemporalDiagnostic
+                | Domain::CloudReducedTau
+                | Domain::CloudReducedDiagnostic
         )
     }
     pub const fn is_depth_hierarchy(self) -> bool {
@@ -945,7 +951,10 @@ pub fn compile(
                     r.storage,
                     Storage::PreviousHistory { .. } | Storage::NextHistory
                 ),
-                Domain::CloudMarchColor | Domain::CloudTemporalDiagnostic => {
+                Domain::CloudMarchColor
+                | Domain::CloudTemporalDiagnostic
+                | Domain::CloudReducedTau
+                | Domain::CloudReducedDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

@@ -52,6 +52,7 @@ impl Kind {
             PassRecipe::FogVolume(_) => key(7, 0),
             PassRecipe::CloudTemporalMarch(_) => key(8, 0),
             PassRecipe::CloudTemporalResolve(_) => key(8, 1),
+            PassRecipe::CloudReducedMarch(_)|PassRecipe::CloudReducedCompose(_)=>Self::Unattributed,
             PassRecipe::CloudShadow(_) => key(8, 2),
             PassRecipe::WaterWetness(_) => key(9, 0),
             PassRecipe::WaterDetailFoam(_) => Self::Unattributed,

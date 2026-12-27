@@ -2124,6 +2124,107 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::CloudReducedOwnedLab => {
+            let march = "cloud_reduced_march_cs";
+            let compose = "cloud_reduced_compose_cs";
+            let resource = |name, program: &str, slot| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let uav = |name, program: &str, slot| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let mut inputs = vec![
+                resource(
+                    "current_full_unit_world_ray_and_opaque_distance_m",
+                    march,
+                    0,
+                ),
+                resource("current_full_scene_linear_rec709", compose, 0),
+                resource(
+                    "current_full_unit_world_ray_and_opaque_distance_m",
+                    compose,
+                    1,
+                ),
+                resource("current_exact_half_area_tau_entry_exit_steps", compose, 2),
+            ];
+            for program in [march, compose] {
+                for (name, format, offset_bytes) in [
+                    ("origin_time", "FLOAT4", 0),
+                    ("box_min_extinction_per_meter", "FLOAT4", 16),
+                    ("box_max_variation", "FLOAT4", 32),
+                    ("wind_scale", "FLOAT4", 48),
+                    ("sun_direction_g", "FLOAT4", 64),
+                    ("sun_radiance", "FLOAT4", 80),
+                    ("ambient", "FLOAT4", 96),
+                    ("full_extent_steps_seed", "UINT4", 112),
+                    (
+                        "coverage_extinction_gain_feather_vertical_taper",
+                        "FLOAT4",
+                        128,
+                    ),
+                    ("camera_right_tan_half_fov_x", "FLOAT4", 144),
+                    ("camera_up_tan_half_fov_y", "FLOAT4", 160),
+                    ("camera_forward_reserved_zero", "FLOAT4", 176),
+                ] {
+                    inputs.push(port(
+                        name,
+                        format,
+                        Binding::ProgramConstantField {
+                            stage: "compute".into(),
+                            slot: 0,
+                            program: program.into(),
+                            offset_bytes,
+                        },
+                    ));
+                }
+            }
+            let outputs = vec![
+                uav(
+                    "current_half_area_tau_entry_exit_actual_midpoints",
+                    march,
+                    0,
+                ),
+                uav("current_full_linear_composite_original_alpha", compose, 0),
+                uav(
+                    "current_full_tau_transmittance_mode_actual_fallback_midpoints",
+                    compose,
+                    1,
+                ),
+            ];
+            (
+                "gge.reference.cloud-reduced-owned-lab",
+                inputs,
+                outputs,
+                vec![
+                    "same_current_private_192_byte_b0_and_full_metric_ray_producer",
+                    "ceil_half_each_axis_complete_2x2_exact_sky_camera_ray_admission",
+                    "positive_metric_segments_endpoint_world_separation_quarter_lattice_cell",
+                    "four_coherent_positive_bounded_spread_tau_taps_or_fresh_full_midpoint_fallback",
+                    "full_actual_ray_phase_source_alpha_and_original_no_hit",
+                    "current_only_scratch_no_temporal_history_no_old_markers",
+                    "actual_density_midpoint_counts_not_gpu_timing_or_game_authority",
+                ],
+                "compute_no_viewport",
+                "current_metric_sky_coherence_full_fallback",
+                0,
+                0,
+            )
+        }
         Layout::AutoExposure => {
             let resource = |name, fmt, stage: &str, program: &str, slot| {
                 port(
@@ -2414,6 +2515,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 Layout::CloudReference
                     | Layout::CloudWeatherReference
                     | Layout::CloudTemporalLab
+                    | Layout::CloudReducedOwnedLab
                     | Layout::AoOwnedLab
                     | Layout::AoSpatialOwnedLab
                     | Layout::DepthHierarchyOwnedLab
@@ -2606,7 +2708,10 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 applicability: "owned_lab_bounded_coarse_steps_plus_five_refinement".into(),
                 levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
             }
-        } else if matches!(layout, Layout::CloudTemporalLab) {
+        } else if matches!(
+            layout,
+            Layout::CloudTemporalLab | Layout::CloudReducedOwnedLab
+        ) {
             Quality {
                 applicability: "owned_lab_fixed_midpoint_step_count".into(),
                 levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],

@@ -337,3 +337,39 @@ The multiplier is **incompatible with** `--export-cloud`, even at 1.
 The original default full-scale fixture and exact 1800-frame capture schema,
 motion/video verifier and physical acceptance requirements are unchanged.
 No game rendering, hardware performance comparison or FPS claim.
+
+## Distinct current-only reduced spatial cloud lab
+This optional owned two-pass family shares one private current 192-byte b0:
+the unchanged weather volume prefix (144 bytes) and three current calibrated
+camera basis/tangent rows. Only the single admitted current owner submission
+may use the actual pair. Old reference/weather/temporal programs, ABI, history
+and profiling ordinals are unchanged and cannot label this family.
+
+The first pass writes optical depth, entry/exit in metres and the actual
+midpoint count to ceil(width/2) × ceil(height/2) scratch. A complete 2×2 block
+requires all four actual full unit rays to agree with the explicit camera
+and the exact 100000-m sky sentinel. Both corresponding world-space interval
+endpoints must agree within a quarter noise lattice cell and a bounded metric
+distance. Odd incomplete, non-sky, invalid and incoherent blocks are empty
+scratch, never edge-clamped or borrowed.
+
+The full pass uses the actual current ray and original linear source. Four
+positive finite coherent optical-depth taps of bounded spread are required
+for convex bilinear reconstruction; all other valid intersecting rays execute
+the same full weather density midpoint path. The full actual ray still sets
+the analytic phase and source alpha. No-hit/invalid rays preserve the original
+valid source, and malformed source retains the original finite zero diagnostic.
+There is no temporal feedback or inferred geometry, and no implication of
+measured GPU performance. Quarter-area refers to the scratch dimensions;
+actual coarse/fallback density-evaluation counts are reported independently,
+and total work depends on scene coherence.
+
+Offline distinct development bundle (no runtime compiler):
+```powershell
+cargo run --locked -p gge-shader-pack -- build-cloud-reduced-owned-lab --fxc 'C:\absolute\SDK\fxc.exe' --shaders shaders/cloud --out target/cloud-reduced-new
+cargo run --locked -p gge-shader-pack -- verify-cloud-reduced-owned-lab --bundle target/cloud-reduced-new
+```
+The existing checked-graph WARP fixture includes the distinct actual native
+route, independent per-cell/pixel f64 reference, full fresh parity with the
+existing native volume, odd/mixed/invalid/no-hit handling and exact OFF. These
+are authored checks, not a physical GPU/FPS, full visual capture, or game claim.

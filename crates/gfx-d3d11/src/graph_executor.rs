@@ -29,7 +29,9 @@ use windows::{
     core::{IUnknown, Interface},
 };
 
+mod cloud_reduced;
 mod cloud_temporal;
+pub use cloud_reduced::{CloudReducedConstants, CloudReducedControlError, CloudReducedRecipe};
 mod depth_hierarchy;
 mod diffuse_hierarchy;
 mod ssr_hierarchy;
@@ -129,6 +131,7 @@ pub enum GraphError {
     /// Exact owned G08 volume and receiver controls not uploaded for this submission.
     InvalidCloudShadowControls(PlanId, PassId),
     StaleCloudTemporalControls(PlanId),
+    InvalidCloudReducedControls(PlanId, PassId),
     CombinedCloudMismatch(PlanId, PassId),
     ProfilingSchedule,
 }
@@ -295,6 +298,9 @@ pub enum PassRecipe<'a> {
     CloudTemporalMarch(CloudRecipe<'a>),
     /// Exact same current volume, qualified cold/warm ray-cloud history resolve.
     CloudTemporalResolve(CloudRecipe<'a>),
+    /// Quarter-area current cloud optical scratch and exact full fallback.
+    CloudReducedMarch(CloudReducedRecipe<'a>),
+    CloudReducedCompose(CloudReducedRecipe<'a>),
     Fullscreen(GraphicsRecipe<'a>),
 }
 impl PassRecipe<'_> {
@@ -320,6 +326,7 @@ impl PassRecipe<'_> {
             }
             Self::Bloom(r) => (r.plan, r.pass),
             Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
+            Self::CloudReducedMarch(r) | Self::CloudReducedCompose(r) => (r.plan, r.pass),
             Self::Compute(r)
             | Self::LuminanceHistogram(r)
             | Self::ExposureResolve(r)
@@ -821,6 +828,7 @@ pub struct GraphExecutor<'a> {
     // G08 closed sparse recipe and exact dual-CB upload proof.
     cloud_shadow_controls: Vec<(PlanId, PassId, &'a CloudShadowConstants)>,
     cloud_temporal_controls: Vec<cloud_temporal::Registration<'a>>,
+    cloud_reduced_controls: Vec<cloud_reduced::Registration<'a>>,
     fullscreen: Option<FullscreenStates>,
     binding_buffer: Vec<FrameBinding>,
     arena_set: Option<ResourceSet>,
@@ -1566,6 +1574,7 @@ impl<'a> GraphExecutor<'a> {
         let mut bloom_controls = Vec::new();
         let mut cloud_shadow_controls = Vec::new();
         let mut cloud_temporal_controls = Vec::new();
+        let mut cloud_reduced_controls = Vec::new();
         let mut cloud_lineages = Vec::new();
         for plan in &plans {
             for resource in plan.resources() {
@@ -1635,7 +1644,9 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::Bloom(_)
                         | PassRecipe::CloudShadow(_)
                         | PassRecipe::CloudTemporalMarch(_)
-                        | PassRecipe::CloudTemporalResolve(_) => RequiredView::Uav,
+                        | PassRecipe::CloudTemporalResolve(_)
+                        | PassRecipe::CloudReducedMarch(_)
+                        | PassRecipe::CloudReducedCompose(_) => RequiredView::Uav,
                         PassRecipe::Fullscreen(_)
                         | PassRecipe::ExposurePreview(_)
                         | PassRecipe::HudComposite(_)
@@ -2089,6 +2100,20 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::CloudReducedMarch(r) | PassRecipe::CloudReducedCompose(r) => {
+                        let (recipe, groups, registration) = cloud_reduced::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            cloud_reduced_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::CloudTemporalMarch(r) | PassRecipe::CloudTemporalResolve(r) => {
                         let (recipe, groups, tail, registration) = cloud_temporal::check_recipe(
                             context,
@@ -2242,6 +2267,7 @@ impl<'a> GraphExecutor<'a> {
             // current private controls for the closed four-stage chain.
             bloom::check_plan(plan.id(), &bloom_controls)?;
             g01_linear_display::check_plan(plan, recipes)?;
+            cloud_reduced::check_plan(plan.id(), recipes)?;
             // Exactly one actual march feeds exactly one resolve in a cloud
             // plan; never allow orphan March work without the paired stamp.
             let marches = recipes
@@ -2288,6 +2314,7 @@ impl<'a> GraphExecutor<'a> {
                 }
             }
         }
+        cloud_reduced::check_family(recipes)?;
         layered_color::check_family(&plans, recipes)?;
         if checked.len() != recipes.len() {
             return Err(GraphError::RecipeCount);
@@ -2310,6 +2337,13 @@ impl<'a> GraphExecutor<'a> {
                 // Any profiling registration of it fails UnsupportedRecipe
                 // before queries rather than labelling only hist/meter.
                 .filter(|r| !r.is_split_g01())
+                // The separate current-only route must never receive the old G08 ordinals.
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::CloudReducedMarch(_) | PassRecipe::CloudReducedCompose(_)
+                    )
+                })
                 // The detail/foam route is not the old per-effect G09 marker.
                 .filter(|r| !matches!(r, PassRecipe::WaterDetailFoam(_)))
                 // The old closed G02 marker schedule does not include the new filter.
@@ -2334,6 +2368,7 @@ impl<'a> GraphExecutor<'a> {
             bloom_controls,
             cloud_shadow_controls,
             cloud_temporal_controls,
+            cloud_reduced_controls,
             fullscreen,
             binding_buffer: Vec::with_capacity(MAX_RESOURCES),
             arena_set: None,
@@ -2668,6 +2703,9 @@ impl<'a> GraphExecutor<'a> {
                 reduced.pass,
             ));
         }
+        for registration in &self.cloud_reduced_controls {
+            registration.check_current(id, epoch, submission)?;
+        }
         // G07's shader can return before writing if a native CB declares a
         // different extent. The private control upload proof is exact to the
         // admitted current submission, and is checked before any bindings or
@@ -2944,6 +2982,11 @@ impl<'a> GraphExecutor<'a> {
                     .admit_current(cloud_owner, epoch, submission, r.history)
             })
             .transpose()?;
+        // The separate current-only cloud proof is also single-attempt, after
+        // actual binding/graph admission and before any native pass.
+        for registration in &self.cloud_reduced_controls {
+            registration.admit(id, epoch, submission)?;
+        }
         if self.arena_set.is_none() {
             self.arena_set = frame_set;
         }

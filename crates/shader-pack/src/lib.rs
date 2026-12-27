@@ -113,6 +113,7 @@ pub enum Layout {
     CloudReference,
     CloudWeatherReference,
     CloudTemporalLab,
+    CloudReducedOwnedLab,
     AoOwnedLab,
     AoSpatialOwnedLab,
     AoRuntimeLab,
@@ -149,6 +150,7 @@ impl Layout {
             Self::CloudReference => "gge.d3d11.cloud-reference.v1",
             Self::CloudWeatherReference => "gge.d3d11.cloud-weather-reference.v1",
             Self::CloudTemporalLab => "gge.d3d11.cloud-temporal-lab.v1",
+            Self::CloudReducedOwnedLab => "gge.d3d11.cloud-reduced-owned-lab.v1",
             Self::AoOwnedLab => "gge.d3d11.ao-owned-lab.v1",
             Self::AoSpatialOwnedLab => "gge.d3d11.ao-spatial-owned-lab.v1",
             Self::AoRuntimeLab => "gge.d3d11.ao-runtime-lab.v1",
@@ -516,6 +518,24 @@ impl Layout {
                     version: 0x0005_0050,
                 },
             ],
+            Self::CloudReducedOwnedLab => &[
+                ShaderSpec {
+                    id: "cloud_reduced_march_cs",
+                    source: "cloud_reduced_march_cs.hlsl",
+                    entry: "CSCloudReducedMarch",
+                    profile: "cs_5_0",
+                    file: "cloud_reduced_march_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "cloud_reduced_compose_cs",
+                    source: "cloud_reduced_compose_cs.hlsl",
+                    entry: "CSCloudReducedCompose",
+                    profile: "cs_5_0",
+                    file: "cloud_reduced_compose_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::AutoExposure => &[
                 ShaderSpec {
                     id: "exposure_histogram_cs",
@@ -849,6 +869,17 @@ pub fn verify_cloud_temporal_bundle(dir: &Path) -> Result<CloudTemporalPack, Pac
         resolve,
         manifest: manifest.into_boxed_slice(),
     })
+}
+
+/// Separate current-only quarter-area cloud scratch and full fallback programs.
+#[derive(Debug)]
+pub struct CloudReducedPack {
+    pub march: Box<[u8]>,
+    pub compose: Box<[u8]>,
+}
+pub fn verify_cloud_reduced_owned_bundle(dir: &Path) -> Result<CloudReducedPack, PackError> {
+    let [march, compose] = read_fixed(dir, Layout::CloudReducedOwnedLab)?;
+    Ok(CloudReducedPack { march, compose })
 }
 
 /// Exact optional current-frame AO filter, distinct from the original three-program bundle.

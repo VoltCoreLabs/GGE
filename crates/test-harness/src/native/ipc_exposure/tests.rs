@@ -3,7 +3,10 @@
 use super::*;
 use gge_ipc::{
     diagnostics::RawGpuOutcome,
-    protocol::{Availability, Command, ConfigDocument, ErrorCode, Reply, Request, Response},
+    protocol::{
+        Availability, Command, ConfigDocument, ErrorCode, OwnedGpuBackend, OwnedGpuObservation,
+        OwnedGpuRoute, OwnedGpuSnapshot, Reply, Request, Response,
+    },
     transport,
 };
 use gge_presets::{BuiltinProfile, EffectId, Preset};
@@ -24,6 +27,7 @@ struct Witness {
     refused: usize,
     first_by_revision: [Option<u64>; 4],
     accepted: Vec<Submission>,
+    gpu_read: Option<(u64, OwnedGpuSnapshot)>,
 }
 impl Witness {
     fn new() -> Self {
@@ -37,6 +41,7 @@ impl Witness {
             refused: 0,
             first_by_revision: [None; 4],
             accepted: Vec::new(),
+            gpu_read: None,
         }
     }
     fn step(&mut self, lab: &mut Lab<'_>, runtime: &mut RuntimeOwner) {
@@ -194,6 +199,41 @@ pub(in crate::native) fn exercise() {
         assert_eq!(witness.cold, 1);
         assert!(witness.warm > 0);
 
+        // A separate known-session read is served on the next actual owner
+        // frame, from the exact previous accepted post-settle snapshot.
+        let gpu = witness.pump(lab, &mut runtime, 7, Command::GetOwnedExposureGpuMetricsV1);
+        assert_eq!(gpu.runtime_revision(), 1);
+        let Reply::OwnedExposureGpuMetricsV1 {
+            read_frame,
+            observation: OwnedGpuObservation::Settled { snapshot },
+        } = gpu.reply()
+        else {
+            panic!("missing prior settled owned GPU observation");
+        };
+        assert_eq!(snapshot.frame_id.checked_add(1), Some(*read_frame));
+        assert_eq!(snapshot.revision, gpu.runtime_revision());
+        assert_eq!(snapshot.backend, Some(OwnedGpuBackend::Warp));
+        let read = witness.accepted[usize::try_from(*read_frame - 1).unwrap()];
+        let prior = witness.accepted[usize::try_from(snapshot.frame_id - 1).unwrap()];
+        let route = |kind| match kind {
+            Kind::Original => OwnedGpuRoute::Original,
+            Kind::Cold => OwnedGpuRoute::Cold,
+            Kind::Warm => OwnedGpuRoute::Warm,
+        };
+        assert_eq!((read.frame(), read.revision()), (*read_frame, snapshot.revision));
+        assert_eq!(
+            (prior.frame(), prior.revision(), route(prior.kind())),
+            (snapshot.frame_id, snapshot.revision, snapshot.route)
+        );
+        if let Some(sample) = snapshot.latest_calibrated {
+            let accepted = witness.accepted[usize::try_from(sample.frame_id - 1).unwrap()];
+            assert_eq!(
+                (accepted.frame(), accepted.revision(), route(accepted.kind())),
+                (sample.frame_id, sample.revision, sample.route)
+            );
+        }
+        witness.gpu_read = Some((*read_frame, *snapshot));
+
         let r = witness.pump(lab, &mut runtime, 3, Command::ApplyConfig {
             expected_revision: 1, config: neutral,
         });
@@ -294,6 +334,8 @@ fn verify_profile(lab: &mut Lab<'_>, witness: &Witness) {
     );
     let mut live_interval_seen = live.latest_calibrated.is_none();
     let mut live_attempt_seen = live.latest_attempt.is_none();
+    let (read_frame, wire_snapshot) = witness.gpu_read.expect("actual optional pipe read");
+    let mut wire_interval_seen = wire_snapshot.latest_calibrated.is_none();
 
     let mut report = Vec::new();
     lab.write_profile(&mut report).unwrap();
@@ -390,6 +432,19 @@ fn verify_profile(lab: &mut Lab<'_>, witness: &Witness) {
                 );
                 live_interval_seen = true;
             }
+            if let Some(sample) = wire_snapshot.latest_calibrated
+                && actual.is_some_and(|r| r.frame() == sample.frame_id)
+            {
+                assert_eq!(
+                    (sample.start_tick, sample.end_tick, sample.frequency_hz),
+                    (start, end, hz)
+                );
+                assert_eq!(
+                    sample.elapsed_ns(),
+                    Some(u128::from(end - start) * 1_000_000_000 / u128::from(hz))
+                );
+                wire_interval_seen = true;
+            }
             interval = Some((start, end, hz));
             valid += 1;
         } else {
@@ -432,7 +487,7 @@ fn verify_profile(lab: &mut Lab<'_>, witness: &Witness) {
             }
         }
     }
-    assert!(live_attempt_seen && live_interval_seen);
+    assert!(live_attempt_seen && live_interval_seen && wire_interval_seen);
     assert_eq!(accepted_active, declared_active);
     // Hosted actual WARP must witness a calibrated bracket, not a fictional
     // software FPS result. Other raw invalid/full/skipped rows remain visible.
@@ -454,6 +509,34 @@ fn verify_profile(lab: &mut Lab<'_>, witness: &Witness) {
     )
     .unwrap();
     stdout.write_all(local.as_bytes()).unwrap();
+    let wire_status = if wire_snapshot.latest_calibrated.is_some() {
+        "calibrated"
+    } else {
+        "unavailable"
+    };
+    write!(
+        stdout,
+        "OWNED_EXPOSURE_GPU_IPC_WITNESS scope=owned_exposure_graph_only_no_present backend=warp read_frame={read_frame} snapshot_frame={} revision={} sample_status={wire_status}",
+        wire_snapshot.frame_id,
+        wire_snapshot.revision,
+    )
+    .unwrap();
+    if let Some(sample) = wire_snapshot.latest_calibrated {
+        write!(
+            stdout,
+            " sample_frame={} sample_revision={} sample_route={:?} sample_freshness={:?} sample_start_tick={} sample_end_tick={} sample_hz={} sample_elapsed_ns={}",
+            sample.frame_id,
+            sample.revision,
+            sample.route,
+            sample.freshness,
+            sample.start_tick,
+            sample.end_tick,
+            sample.frequency_hz,
+            sample.elapsed_ns().unwrap()
+        )
+        .unwrap();
+    }
+    writeln!(stdout).unwrap();
     stdout.write_all(&report).unwrap();
     stdout.flush().unwrap();
 }

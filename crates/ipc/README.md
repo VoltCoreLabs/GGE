@@ -10,9 +10,11 @@ Each frame is a little-endian u32 length followed by one bounded UTF-8 compact
 object envelope (at most 65,536 body bytes, no framing-edge/trailing content).
 The v1 envelope contains `protocol_version`, nonzero `request_id`, `session`
 (opaque nonzero canonical 32-lowercase-hex runtime epoch, null only for initial
-`get_status`) and one closed command. The only methods are `get_status`,
+`get_status`) and one closed command. The original methods are `get_status`,
 `get_capabilities`, `get_metrics`, `get_config`, `apply_config`, `save_preset`,
-and `reset_effect`. Unknown/missing/duplicate/wrong-type fields, wrong version,
+and `reset_effect`. There is also the explicitly requested, separately closed
+`get_owned_exposure_gpu_metrics_v1` observation below; none of the original
+method or reply schemas changed. Unknown/missing/duplicate/wrong-type fields, wrong version,
 frame length/truncation, unsupported effects, wrong session/request correlation and
 stale revision fail closed. Config is the independently validated bounded v2
 preset codec, not arbitrary JSON or source code. No implicit v1 upgrade.
@@ -36,11 +38,45 @@ a new explicitly started peer has a new epoch. Query and reply consistency is
 checked at native and Manager boundaries; the Manager seeds a per-process
 nonzero native request sequence so independent restarts do not reuse 1..n.
 
-Only actual owned lab frame submissions and measured CPU submit duration may
-be returned; before evidence, fields are unavailable. These are not completed
-GPU timings, FPS or measurements of a physical GPU/GTA. Capabilities report
+The original `get_metrics` returns only actual owned lab frame submissions and
+measured CPU submit duration; before evidence, fields are unavailable. These
+are not completed GPU timings, FPS or measurements of a physical GPU/GTA.
+Capabilities report
 G01–G11 raw requested/master-effective intent independently; always unavailable
 and applied false in this card. No unsupported effect is claimed to run.
+
+## Optional settled owned-exposure GPU observation
+
+Only an explicit known-session `get_owned_exposure_gpu_metrics_v1` command
+requests the separate `owned_exposure_gpu_metrics_v1` reply. A non-Send
+RuntimeOwner has one bounded owner-only Copy slot, initially absent. The
+actual explicitly owned exposure Lab receives a nonforgeable single-use
+local owner stamp upon successful native callback/commit, and can publish
+a validated snapshot only after its existing accepted receipt and query
+settlement/poll. The stamp binds the exact session, frame, revision and route.
+The slot is consumed at the next attempted native submission; failure or
+invalid publication clears it. No worker/wire command changes the slot or
+activates a capture, samples GPU state, polls, waits or confers authority.
+
+The separate reply gives the next successful read frame and, when available,
+the exact prior settled snapshot (snapshot frame + 1 equals read frame,
+revision matches the reply). A missing or mismatched prior snapshot is an
+explicit unavailable reason without numeric values. The snapshot describes
+actual owned backend and latest attempt outcome, including pending, skipped,
+discarded and unavailable. A calibrated aggregate is separately labelled
+by the actual accepted frame/revision/Cold|Warm route, ticks/frequency and
+freshness relative to the settled snapshot, not the later read frame.
+Integer nanoseconds are derived from the exact raw interval, including
+measured zero; invalid intervals refuse. Disabled/retired/historical states
+never become current invented GPU metrics. No generic aggregate across
+arbitrary effects, Present/FPS/VRAM, physical benchmark or GTA claim.
+
+Older strict v1 peers may not recognize the optional command; ordinary reads
+and connecting still use the original methods/bytes. Explicit correlated
+unavailable/refusal is nonnumeric, and ambiguous transport/decode loss is
+not an accepted observation. No automatic probe, retry, version fallback or
+capture activation is implied by the optional method. The existing final
+diagnostic JSON/export contracts remain separate and unchanged.
 
 ## Windows local transport
 

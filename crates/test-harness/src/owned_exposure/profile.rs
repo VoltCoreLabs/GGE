@@ -11,9 +11,16 @@ use gge_gfx_d3d11::{
     },
     resources::OwnedResources,
 };
-use gge_ipc::diagnostics::{
-    AdapterClass, AdapterInfo, Backend, FeatureLevel, LabReport, LabUnavailable, QueryUnavailable,
-    RawGpuOutcome, RawGpuSample, RuntimeReport, RuntimeUnavailable, SkipReason, export_json,
+use gge_ipc::{
+    diagnostics::{
+        AdapterClass, AdapterInfo, Backend, FeatureLevel, LabReport, LabUnavailable,
+        QueryUnavailable, RawGpuOutcome, RawGpuSample, RuntimeReport, RuntimeUnavailable,
+        SkipReason, export_json,
+    },
+    protocol::{
+        OwnedGpuAttempt, OwnedGpuAttemptOutcome, OwnedGpuBackend, OwnedGpuCaptureState,
+        OwnedGpuFreshness, OwnedGpuReceipt, OwnedGpuRoute, OwnedGpuSample, OwnedGpuSnapshot,
+    },
 };
 use gge_presets::EffectId;
 use gge_profiler::{
@@ -185,6 +192,21 @@ pub struct LiveGpuMetrics {
     pub latest_attempt: Option<LiveGpuAttempt>,
     pub latest_calibrated: Option<LiveGpuInterval>,
 }
+pub(super) fn gpu_route(kind: Kind) -> OwnedGpuRoute {
+    match kind {
+        Kind::Original => OwnedGpuRoute::Original,
+        Kind::Cold => OwnedGpuRoute::Cold,
+        Kind::Warm => OwnedGpuRoute::Warm,
+    }
+}
+fn gpu_receipt(receipt: Submission) -> OwnedGpuReceipt {
+    OwnedGpuReceipt {
+        frame_id: receipt.frame(),
+        revision: receipt.revision(),
+        route: gpu_route(receipt.kind()),
+    }
+}
+
 impl LiveGpuMetrics {
     pub(super) fn silent(state: LiveGpuState, backend: Option<Backend>) -> Self {
         Self {
@@ -193,6 +215,81 @@ impl LiveGpuMetrics {
             latest_attempt: None,
             latest_calibrated: None,
         }
+    }
+
+    /// Convert only the existing settled owner projection to the separate
+    /// optional IPC snapshot. A poisoned or internally inconsistent result
+    /// cannot be published. No new query, poll or native authority.
+    pub(super) fn wire_snapshot(self, receipt: Submission) -> Option<OwnedGpuSnapshot> {
+        let capture_state = match self.state {
+            LiveGpuState::Disabled => OwnedGpuCaptureState::Disabled,
+            LiveGpuState::OwnerPoisoned => return None,
+            LiveGpuState::WaitingForAuto => OwnedGpuCaptureState::WaitingForAuto,
+            LiveGpuState::Collecting => OwnedGpuCaptureState::Collecting,
+            LiveGpuState::ActiveTarget => OwnedGpuCaptureState::ActiveTarget,
+            LiveGpuState::AttemptCap => OwnedGpuCaptureState::AttemptCap,
+            LiveGpuState::OwnerStopped => OwnedGpuCaptureState::OwnerStopped,
+            LiveGpuState::Retired(_) => OwnedGpuCaptureState::Retired,
+        };
+        let latest_attempt = match self.latest_attempt {
+            Some(attempt) => Some(OwnedGpuAttempt {
+                ordinal: u8::try_from(attempt.ordinal).ok()?,
+                intended_frame: attempt.intended_frame,
+                accepted: attempt.accepted.map(gpu_receipt),
+                outcome: match attempt.outcome {
+                    RawGpuOutcome::Interval { .. } => OwnedGpuAttemptOutcome::Calibrated,
+                    RawGpuOutcome::Pending => OwnedGpuAttemptOutcome::Pending,
+                    RawGpuOutcome::Discarded { .. } => OwnedGpuAttemptOutcome::Discarded,
+                    RawGpuOutcome::Skipped { .. } => OwnedGpuAttemptOutcome::Skipped,
+                    RawGpuOutcome::Unavailable { .. } => OwnedGpuAttemptOutcome::Unavailable,
+                },
+            }),
+            None => None,
+        };
+        let latest_calibrated = match self.latest_calibrated {
+            Some(interval) => {
+                let accepted = interval.receipt();
+                let raw = interval.sample();
+                if raw.frame != accepted.frame() {
+                    return None;
+                }
+                let sample = OwnedGpuSample {
+                    frame_id: accepted.frame(),
+                    revision: accepted.revision(),
+                    route: gpu_route(accepted.kind()),
+                    start_tick: raw.start_tick,
+                    end_tick: raw.end_tick,
+                    frequency_hz: raw.frequency_hz,
+                    freshness: match interval.freshness() {
+                        LiveGpuFreshness::ExactAcceptedFrame => {
+                            OwnedGpuFreshness::ExactAcceptedFrame
+                        }
+                        LiveGpuFreshness::EarlierSameRevisionAndRoute => {
+                            OwnedGpuFreshness::EarlierSameRevisionAndRoute
+                        }
+                        LiveGpuFreshness::Historical => OwnedGpuFreshness::Historical,
+                    },
+                };
+                if sample.elapsed_ns() != Some(interval.elapsed_ns()) {
+                    return None;
+                }
+                Some(sample)
+            }
+            None => None,
+        };
+        let snapshot = OwnedGpuSnapshot {
+            frame_id: receipt.frame(),
+            revision: receipt.revision(),
+            route: gpu_route(receipt.kind()),
+            backend: self.backend.map(|backend| match backend {
+                Backend::Hardware => OwnedGpuBackend::Hardware,
+                Backend::Warp => OwnedGpuBackend::Warp,
+            }),
+            capture_state,
+            latest_attempt,
+            latest_calibrated,
+        };
+        snapshot.is_valid().then_some(snapshot)
     }
 
     /// Closed local diagnostic receipt, not the RuntimeOwner wire protocol.

@@ -573,6 +573,9 @@ impl Lab<'_> {
     /// prior owner usable; any attempted native/consumer failure poisons it.
     pub fn submit_frame(&mut self, runtime: &mut RuntimeOwner) -> Result<Submission, Error> {
         if self.poisoned {
+            if self.runtime_session == Some(runtime.session()) {
+                runtime.clear_owned_exposure_gpu_metrics();
+            }
             return Err(Error::Poisoned);
         }
         if self
@@ -580,31 +583,41 @@ impl Lab<'_> {
             .is_some_and(|id| id != runtime.session())
             || runtime.submitted_frames() != self.last.map_or(0, |r| r.frame)
         {
+            // Do not touch a different runtime's slot. A divergent own
+            // session cannot retain an earlier observation as current.
+            if self.runtime_session == Some(runtime.session()) {
+                runtime.clear_owned_exposure_gpu_metrics();
+            }
             return Err(Error::Foreign);
         }
-        let frame = runtime
-            .submitted_frames()
-            .checked_add(1)
-            .ok_or(Error::Capacity)?;
+        let Some(frame) = runtime.submitted_frames().checked_add(1) else {
+            runtime.clear_owned_exposure_gpu_metrics();
+            return Err(Error::Capacity);
+        };
         let mut submitted = None;
-        let result = runtime.submit_frame(|p| {
-            submitted = Some(self.render(frame, p)?);
-            Ok(())
-        });
-        if let Err(why) = result {
-            let err = match why {
-                FrameError::Submit(e) => e,
-                FrameError::Capacity => Error::Capacity,
-                FrameError::Protocol(e) => Error::Protocol(e),
-            };
-            if !err.is_request_refusal() {
-                self.poisoned = true;
+        let stamp = match runtime.submit_owned_exposure_frame(|p| {
+            let kind = self.render(frame, p)?;
+            submitted = Some(kind);
+            Ok(profile::gpu_route(kind))
+        }) {
+            Ok(stamp) => stamp,
+            Err(why) => {
+                let err = match why {
+                    FrameError::Submit(e) => e,
+                    FrameError::Capacity => Error::Capacity,
+                    FrameError::Protocol(e) => Error::Protocol(e),
+                };
+                if !err.is_request_refusal() {
+                    self.poisoned = true;
+                }
+                runtime.clear_owned_exposure_gpu_metrics();
+                self.settle_profile(None);
+                return Err(err);
             }
-            self.settle_profile(None);
-            return Err(err);
-        }
+        };
         if runtime.submitted_frames() != frame || submitted.is_none() {
             self.poisoned = true;
+            runtime.clear_owned_exposure_gpu_metrics();
             self.settle_profile(None);
             return Err(Error::Receipt);
         }
@@ -616,6 +629,14 @@ impl Lab<'_> {
         self.runtime_session = Some(runtime.session());
         self.last = Some(receipt);
         self.settle_profile(Some(receipt));
+        // Only this actual accepted native owner and the existing post-return
+        // settle/poll can publish the optional prior-frame diagnostic. It
+        // cannot affect adoption, the accepted consumer or the next render.
+        if let Some(snapshot) = self.gpu_metrics_snapshot().wire_snapshot(receipt) {
+            let _ = runtime.publish_owned_exposure_gpu_metrics(stamp, snapshot);
+        } else {
+            runtime.clear_owned_exposure_gpu_metrics();
+        }
         Ok(receipt)
     }
     fn render(&mut self, frame: u64, preset: &Preset) -> Result<Kind, Error> {

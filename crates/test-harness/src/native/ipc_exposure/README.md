@@ -11,7 +11,8 @@ The actual adapter's software flag must match the request. Stop with Ctrl+C.
 This mode is mutually exclusive with baseline `--ipc-owned`, cloud, export,
 window/offscreen-only and debug options. It uses the same fixed local
 same-user/session named-pipe endpoint and rejects another live instance;
-it does not modify the existing Manager UIA/baseline peer or wire protocol.
+it does not modify the existing Manager UIA/baseline peer or the original
+wire-v1 method/reply contracts.
 
 The runtime first submits the original private synthetic HDR consumer before
 starting the server. Existing checked v2 master/post gates select original or
@@ -111,3 +112,17 @@ authority. The final bounded raw report and its existing wire-independent
 diagnostic JSON remain unchanged. Protocol v1 `get_metrics` remains the
 separate actual CPU-submission observation; this console projection is not
 a new pipe endpoint or a Manager runtime capability.
+
+The optional explicit known-session `get_owned_exposure_gpu_metrics_v1`
+pipe read uses the same local owned runtime boundary, without opening a
+capture. Exposure publishes only its validated latest accepted settled
+snapshot, after the existing poll. A single-use owner stamp matches the
+actual frame/revision/route; the next successful read frame may return only
+that adjacent prior snapshot with the same revision. Missing/invalid/stale
+observations are unavailable; disabled capture reports no measurement. The
+sample and attempt remain separate and any preceding calibrated sample
+retains its own accepted frame/revision/route and freshness relative to the
+snapshot, not the read frame. The actual native fixture's optional read
+correlates the prior and read frames with the existing owner witness, and
+any calibrated sample with the unchanged raw native report. Ordinary
+`get_metrics` CPU fields and final diagnostic JSON are unchanged.

@@ -9,6 +9,13 @@ use serde_json::value::RawValue;
 use std::fmt;
 use std::io::{self, Read};
 
+mod owned_gpu_metrics;
+pub use owned_gpu_metrics::{
+    OwnedGpuAttempt, OwnedGpuAttemptOutcome, OwnedGpuBackend, OwnedGpuCaptureState,
+    OwnedGpuFreshness, OwnedGpuObservation, OwnedGpuReceipt, OwnedGpuRoute, OwnedGpuSample,
+    OwnedGpuSnapshot, OwnedGpuUnavailableReason,
+};
+
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Protocol v1 accepts only explicit v2 settings, never implicit migration.
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
@@ -174,6 +181,9 @@ pub enum Command {
     GetStatus,
     GetCapabilities,
     GetMetrics,
+    /// Optional exact previously settled owned exposure diagnostic; no
+    /// capture activation, GPU polling or additional runtime authority.
+    GetOwnedExposureGpuMetricsV1,
     GetConfig,
     ApplyConfig {
         expected_revision: u64,
@@ -208,6 +218,7 @@ impl Command {
             Self::GetStatus => "get_status",
             Self::GetCapabilities => "get_capabilities",
             Self::GetMetrics => "get_metrics",
+            Self::GetOwnedExposureGpuMetricsV1 => "get_owned_exposure_gpu_metrics_v1",
             Self::GetConfig => "get_config",
             Self::ApplyConfig { .. } => "apply_config",
             Self::SavePreset { .. } => "save_preset",
@@ -358,6 +369,10 @@ pub enum Reply {
         submitted_frames: u64,
         cpu_submit_ns: Option<u64>,
     },
+    OwnedExposureGpuMetricsV1 {
+        read_frame: u64,
+        observation: OwnedGpuObservation,
+    },
     Config {
         config: ConfigDocument,
     },
@@ -385,6 +400,7 @@ impl Reply {
             Self::Status { .. } => "status",
             Self::Capabilities { .. } => "capabilities",
             Self::Metrics { .. } => "metrics",
+            Self::OwnedExposureGpuMetricsV1 { .. } => "owned_exposure_gpu_metrics_v1",
             Self::Config { .. } => "config",
             Self::AppliedConfig { .. } => "applied_config",
             Self::EffectReset { .. } => "effect_reset",
@@ -412,7 +428,7 @@ impl Response {
         if request_id == 0 {
             return Err(ProtocolError::InvalidId);
         }
-        validate_reply(&reply)?;
+        validate_reply(&reply, runtime_revision)?;
         Ok(Self {
             protocol_version: PROTOCOL_VERSION,
             request_id,
@@ -438,7 +454,7 @@ impl Response {
     }
 }
 
-fn validate_reply(reply: &Reply) -> Result<(), ProtocolError> {
+fn validate_reply(reply: &Reply, runtime_revision: u64) -> Result<(), ProtocolError> {
     let valid = match reply {
         Reply::Status {
             frame_id, applied, ..
@@ -469,6 +485,10 @@ fn validate_reply(reply: &Reply) -> Result<(), ProtocolError> {
             None => *submitted_frames == 0 && cpu_submit_ns.is_none(),
             Some(id) => *id > 0 && *submitted_frames > 0 && *id >= *submitted_frames,
         },
+        Reply::OwnedExposureGpuMetricsV1 {
+            read_frame,
+            observation,
+        } => observation.valid_for_reply(*read_frame, runtime_revision),
         Reply::AppliedConfig { frame_id, .. }
         | Reply::EffectReset { frame_id, .. }
         | Reply::PresetSnapshot { frame_id, .. } => *frame_id > 0,
@@ -489,7 +509,7 @@ pub fn validate_response(request: &Request, response: &Response) -> Result<(), P
     if request.request_id != response.request_id {
         return Err(ProtocolError::CorrelationMismatch);
     }
-    validate_reply(&response.reply)?;
+    validate_reply(&response.reply, response.runtime_revision)?;
     if let Some(session) = request.session
         && session != response.session
         && !matches!(
@@ -509,6 +529,7 @@ pub fn validate_response(request: &Request, response: &Response) -> Result<(), P
         (Command::GetStatus, Reply::Status { .. })
         | (Command::GetCapabilities, Reply::Capabilities { .. })
         | (Command::GetMetrics, Reply::Metrics { .. })
+        | (Command::GetOwnedExposureGpuMetricsV1, Reply::OwnedExposureGpuMetricsV1 { .. })
         | (Command::GetConfig, Reply::Config { .. }) => Ok(()),
         (
             Command::ApplyConfig {
@@ -637,6 +658,7 @@ enum Method {
     GetStatus,
     GetCapabilities,
     GetMetrics,
+    GetOwnedExposureGpuMetricsV1,
     GetConfig,
     ApplyConfig,
     SavePreset,
@@ -680,12 +702,17 @@ struct ResetWire {
 fn decode_command(raw: &str) -> Result<Command, ProtocolError> {
     let header: MethodHeader = parse_object(raw)?;
     Ok(match header.method {
-        Method::GetStatus | Method::GetCapabilities | Method::GetMetrics | Method::GetConfig => {
+        Method::GetStatus
+        | Method::GetCapabilities
+        | Method::GetMetrics
+        | Method::GetOwnedExposureGpuMetricsV1
+        | Method::GetConfig => {
             let _: NoArguments = parse_object(raw)?;
             match header.method {
                 Method::GetStatus => Command::GetStatus,
                 Method::GetCapabilities => Command::GetCapabilities,
                 Method::GetMetrics => Command::GetMetrics,
+                Method::GetOwnedExposureGpuMetricsV1 => Command::GetOwnedExposureGpuMetricsV1,
                 Method::GetConfig => Command::GetConfig,
                 _ => unreachable!("closed no-arguments methods"),
             }
@@ -738,6 +765,7 @@ enum ReplyKind {
     Status,
     Capabilities,
     Metrics,
+    OwnedExposureGpuMetricsV1,
     Config,
     AppliedConfig,
     EffectReset,
@@ -789,6 +817,14 @@ struct MetricsWire {
     submitted_frames: u64,
     #[serde(deserialize_with = "required_option")]
     cpu_submit_ns: Option<u64>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnedGpuMetricsWire {
+    #[serde(rename = "kind", deserialize_with = "enum_string")]
+    _kind: ReplyKind,
+    read_frame: u64,
+    observation: Box<RawValue>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -864,6 +900,13 @@ fn decode_reply(raw: &str) -> Result<Reply, ProtocolError> {
                 cpu_submit_ns: w.cpu_submit_ns,
             }
         }
+        ReplyKind::OwnedExposureGpuMetricsV1 => {
+            let w: OwnedGpuMetricsWire = parse_object(raw)?;
+            Reply::OwnedExposureGpuMetricsV1 {
+                read_frame: w.read_frame,
+                observation: owned_gpu_metrics::decode(w.observation.get())?,
+            }
+        }
         ReplyKind::Config => {
             let w: ConfigWire = parse_object(raw)?;
             Reply::Config {
@@ -900,7 +943,7 @@ fn decode_reply(raw: &str) -> Result<Reply, ProtocolError> {
     })
 }
 pub fn encode_response(response: &Response) -> Result<Vec<u8>, ProtocolError> {
-    validate_reply(&response.reply)?;
+    validate_reply(&response.reply, response.runtime_revision)?;
     encode_body(response)
 }
 pub fn decode_response(bytes: &[u8]) -> Result<Response, ProtocolError> {

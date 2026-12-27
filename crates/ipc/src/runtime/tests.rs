@@ -201,6 +201,67 @@ fn failed_submission_never_adopts_or_increments_frame_and_reset_is_one_effect() 
         _ => panic!("reset ack"),
     }
     assert_eq!(owner.revision(), 2);
+
+    // Pure boundary/slot contract only. Disabled capture deliberately
+    // provides no numeric/native GPU evidence in this fixture.
+    let stamp = owner
+        .submit_owned_exposure_frame(|_| Ok::<_, ()>(OwnedGpuRoute::Original))
+        .unwrap();
+    let snapshot = OwnedGpuSnapshot {
+        frame_id: 3,
+        revision: 2,
+        route: OwnedGpuRoute::Original,
+        backend: None,
+        capture_state: crate::protocol::OwnedGpuCaptureState::Disabled,
+        latest_attempt: None,
+        latest_calibrated: None,
+    };
+    owner
+        .publish_owned_exposure_gpu_metrics(stamp, snapshot)
+        .unwrap();
+    let read = req(&handle, 13, Command::GetOwnedExposureGpuMetricsV1);
+    let (rx, _) = queued(&handle, read.clone());
+    let stamp = owner
+        .submit_owned_exposure_frame(|_| Ok::<_, ()>(OwnedGpuRoute::Original))
+        .unwrap();
+    let reply = rx.try_recv().unwrap();
+    validate_response(&read, &reply).unwrap();
+    assert_eq!(
+        reply.reply(),
+        &Reply::OwnedExposureGpuMetricsV1 {
+            read_frame: 4,
+            observation: OwnedGpuObservation::Settled { snapshot },
+        }
+    );
+
+    owner
+        .publish_owned_exposure_gpu_metrics(
+            stamp,
+            OwnedGpuSnapshot {
+                frame_id: 4,
+                ..snapshot
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        owner.submit_frame(|_| Err("failed owner")),
+        Err(FrameError::Submit("failed owner"))
+    ));
+    assert_eq!(owner.submitted_frames(), 4);
+    let (rx, _) = queued(
+        &handle,
+        req(&handle, 14, Command::GetOwnedExposureGpuMetricsV1),
+    );
+    submit(&mut owner);
+    assert_eq!(
+        rx.try_recv().unwrap().reply(),
+        &Reply::OwnedExposureGpuMetricsV1 {
+            read_frame: 5,
+            observation: OwnedGpuObservation::Unavailable {
+                reason: OwnedGpuUnavailableReason::NoSettledSnapshot,
+            },
+        }
+    );
 }
 
 #[test]

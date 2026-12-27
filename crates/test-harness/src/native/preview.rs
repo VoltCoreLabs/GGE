@@ -208,16 +208,20 @@ impl Pass<'_> {
     }
 }
 
+/// The same fixed verified neutral display program for both explicitly owned
+/// producers. Device-only setup; no intermediate capture or context loan.
+pub(super) fn verified_program(device: &ID3D11Device) -> Result<PreparedPost, String> {
+    gge_shader_pack::verify_fullscreen_slices(COPY_META, FULL_VS, COPY_PS)
+        .map_err(|e| format!("embedded fullscreen: {e}"))?;
+    gge_shader_pack::verify_preview_sdr_slices(SDR_META, SDR_PS)
+        .map_err(|e| format!("embedded SDR: {e}"))?;
+    // SAFETY: explicit fixture-owned device on its owner thread; immutable setup only.
+    unsafe { PreparedPost::new(device) }.map_err(|e| format!("preview program: {e:?}"))
+}
+
 impl Output {
     fn new(device: &ID3D11Device) -> Result<Self, String> {
-        gge_shader_pack::verify_fullscreen_slices(COPY_META, FULL_VS, COPY_PS)
-            .map_err(|e| format!("embedded fullscreen: {e}"))?;
-        gge_shader_pack::verify_preview_sdr_slices(SDR_META, SDR_PS)
-            .map_err(|e| format!("embedded SDR: {e}"))?;
-        // SAFETY: explicit fixture-owned device on its owner thread. Device
-        // setup creates immutable shader/state objects, not a context lease.
-        let program =
-            unsafe { PreparedPost::new(device) }.map_err(|e| format!("preview program: {e:?}"))?;
+        let program = verified_program(device)?;
         let d = descriptor(SIZE.0, SIZE.1);
         let target = texture(device, &d)?;
         let rtv = view(device, &target)?;
@@ -369,7 +373,7 @@ impl Output {
 
 /// Independent double-precision check of the shipped fixed knee and one display transfer.
 /// Only compares a measured readback. The fixture never synthesizes output PNGs from this.
-fn reference_code(p: [f32; 4]) -> Result<[u8; 4], String> {
+pub(super) fn reference_code(p: [f32; 4]) -> Result<[u8; 4], String> {
     if !p.iter().all(|v| v.is_finite())
         || p[..3].iter().any(|v| *v < 0.)
         || !(0.0..=1.0).contains(&p[3])

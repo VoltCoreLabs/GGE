@@ -53,3 +53,11 @@ independent f64 volume comparison and explicit raw query status; no full
 sequence is manufactured by a test. Actual full capture, visual quality
 review, comparable physical timing and Legacy integration are separate
 acceptance tasks. No FPS or capability claim is made from the source.
+
+## Optional owned visible tour (no export)
+
+```powershell
+cargo run --locked -p gge-test-harness -- --cloud-lab --cloud-bundle <TRUSTED_DEVELOPMENT_BUNDLE> --preview-cloud-light-cycle --cloud-quality balanced
+```
+
+This explicit mode opens only the fixed owned 256×144 window with the same authored 1800 weather/solar/camera ticks and actual native temporal shader pair. Left-click the client to enable clouds; right-click to select Original; close the caption to stop. True clear/explicit OFF removes optional cloud work; the ordinary baseline display copy/draw/Present remains separate. No capture directory, raw/PNG/video output, CPU readback staging, timestamp query stream, external window or actual FPS claim. The driver is explicitly hardware unless `--warp` is selected; authoring remains 30-Hz, paced without catch-up bursts, and slower computation may take longer in wall time. The existing original/light-cycle capture formats and CLI remain unchanged. The separate hidden native six-tick fixture verifies actual current Original and active selected native F4 pixels through the real neutral SDR draw and own hidden chain; accepted/occluded Present outcomes are reported honestly, not physical display measurement.

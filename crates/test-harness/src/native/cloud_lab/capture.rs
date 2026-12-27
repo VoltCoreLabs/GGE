@@ -343,6 +343,47 @@ pub(super) fn run(
 }
 
 /// Extend the same named native CLI witness, without files or a 60s fake.
+/// Existing native fixture only: actual hidden backbuffer after the neutral
+/// display draw, before Present. No such CPU readback exists in the visible loop.
+fn verify_preview_pixels(
+    ctx: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    staging: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    back: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    selected: &[[f32; 4]],
+    original: &[[f32; 4]],
+) -> Result<usize, String> {
+    let e = cloud_scene::FIXTURE_EXTENT;
+    let n = (e[0] * e[1]) as usize;
+    if selected.len() != n || original.len() != n {
+        return Err("hidden cloud preview evidence extent".into());
+    }
+    unsafe {
+        ctx.CopyResource(staging, back);
+    }
+    let mut changed = 0usize;
+    crate::native::ReadMap::new(ctx, staging)?.rows((e[0], e[1]), |y, row| {
+        let (pixels, tail) = row.as_chunks::<4>();
+        if !tail.is_empty() || pixels.len() != e[0] as usize {
+            return Err("wrong actual preview row".into());
+        }
+        for (x, actual) in pixels.iter().enumerate() {
+            let i = y as usize * e[0] as usize + x;
+            let expected = crate::native::preview::reference_code(selected[i])?;
+            let base = crate::native::preview::reference_code(original[i])?;
+            if actual[3] != expected[3] || (0..3).any(|k| actual[k].abs_diff(expected[k]) > 1) {
+                return Err(format!(
+                    "actual cloud preview ({x},{y}) {actual:?} != f64 {expected:?}"
+                ));
+            }
+            if (0..3).any(|k| actual[k].abs_diff(base[k]) > 1) {
+                changed += 1;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(changed)
+}
+
 pub(super) fn exercise_light_cycle(
     device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
     ctx: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
@@ -352,6 +393,20 @@ pub(super) fn exercise_light_cycle(
 ) -> Result<(), String> {
     let mut lab = Lab::new(device, ctx, pack);
     let mut timing = Timings::deferred(ctx);
+    use windows::Win32::Graphics::Direct3D11::*;
+    let extent = cloud_scene::FIXTURE_EXTENT;
+    let surface = crate::native::swapchain::CloudPreviewSurface::new(device, extent, false)?;
+    let mut display = super::visible::Display::new(&lab, extent, 1)?;
+    let staging = crate::native::texture(
+        device,
+        &D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..crate::native::descriptor(extent[0], extent[1])
+        },
+    )?;
+    let mut preview_changed = 0usize;
     let mut prior = None;
     let mut active_frames = 0;
     let mut warm_pixels = 0;
@@ -372,7 +427,8 @@ pub(super) fn exercise_light_cycle(
             cloud_scene::light_cycle_frame(seq, 1, tick, cloud_scene::FIXTURE_EXTENT, quality)?;
         let source = cycle.scene()?;
         let before = lab.dispatches;
-        let frame = lab.render(true, cycle.frame, &source, &mut timing)?;
+        let frame =
+            lab.render_for_display(true, CoveredFrame::full(cycle.frame), &source, &mut timing)?;
         if frame.plan.map(|plan| plan.history()) != expected {
             return Err("light-cycle actual fixture admission".into());
         }
@@ -384,6 +440,18 @@ pub(super) fn exercise_light_cycle(
             }
             opaque_pixels += counts.opaque;
             active_frames += 1;
+            if i == 1 {
+                display.submit(&lab, &frame, &surface, |back| {
+                    preview_changed =
+                        verify_preview_pixels(ctx, &staging, back, &obs.composite, &source.source)?;
+                    Ok(())
+                })?;
+                if preview_changed == 0 {
+                    return Err(
+                        "active native cloud preview did not visibly differ from original".into(),
+                    );
+                }
+            }
             prior = Some(obs);
             if lab.dispatches - before != 2 {
                 return Err("light-cycle active fixture omitted actual dispatch".into());
@@ -398,15 +466,34 @@ pub(super) fn exercise_light_cycle(
                     .rays
                     .is_some()
                 || frame.texture.as_raw() != lab.inputs.as_ref().unwrap().background.tex.as_raw()
-                || lab
-                    .read(&frame.texture)?
-                    .iter()
-                    .map(|p| p.map(f32::to_bits))
-                    .ne(source.source.iter().map(|p| p.map(f32::to_bits)))
             {
                 return Err(
                     "light-cycle clear fixture changed original or allocated optional work".into(),
                 );
+            }
+            let actual = lab.read(&frame.texture)?;
+            if actual
+                .iter()
+                .map(|p| p.map(f32::to_bits))
+                .ne(source.source.iter().map(|p| p.map(f32::to_bits)))
+            {
+                return Err("light-cycle clear fixture changed raw original".into());
+            }
+            display.submit(&lab, &frame, &surface, |back| {
+                if verify_preview_pixels(ctx, &staging, back, &actual, &source.source)? != 0 {
+                    return Err("clear original preview differs from original".into());
+                }
+                Ok(())
+            })?;
+            let display_before = display.stats();
+            if display
+                .submit(&lab, &frame, &surface, |_| {
+                    Err("replay callback must not execute".into())
+                })
+                .is_ok()
+                || display.stats() != display_before
+            {
+                return Err("consumed cloud display receipt replayed".into());
             }
         }
     }
@@ -426,9 +513,25 @@ pub(super) fn exercise_light_cycle(
     {
         return Err("light-cycle actual clear/active/occlusion fixture counters".into());
     }
+    let display_stats = display.stats();
+    if display_stats.copies != 2
+        || display_stats.draws != 2
+        || display_stats.accepted + display_stats.occluded != 2
+        || preview_changed == 0
+    {
+        return Err("actual hidden cloud preview copy/draw/Present counters".into());
+    }
     println!(
         "PASS GGE_CLOUD_LIGHT_CYCLE clear_original=1 active_frames={active_frames} actual_dispatches={} warm_history_pixels={warm_pixels} opaque_pixels={opaque_pixels} lighting_change=Settings cut=Cut sunset=Clock",
         lab.dispatches
+    );
+    println!(
+        "PASS GGE_CLOUD_PREVIEW_NATIVE clear_original=1 active=1 verified_pixels={} active_changed_pixels={preview_changed} display_copies={} display_draws={} present_accepted={} present_occluded={} scope=owned_hidden_WARP_no_game",
+        2 * extent[0] * extent[1],
+        display_stats.copies,
+        display_stats.draws,
+        display_stats.accepted,
+        display_stats.occluded
     );
     Ok(())
 }

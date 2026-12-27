@@ -136,6 +136,7 @@ pub(crate) struct RuntimeState {
     pub snapshot: Option<RuntimeSnapshot>,
     pub draft: Draft<Target>,
     pub last_ack: Option<RuntimeAck>,
+    gpu_read_floor: Option<(Target, u64)>,
 }
 impl RuntimeState {
     pub(crate) fn target(&self) -> Option<Target> {
@@ -163,10 +164,43 @@ impl RuntimeState {
             .as_ref()
             .filter(|a| a.session_id == target.session && a.runtime_revision == target.revision)
             .and_then(|a| number(&a.frame_id));
-        frames.chain(ack).filter(|frame| *frame > 0).max()
+        let gpu = self
+            .gpu_read_floor
+            .as_ref()
+            .filter(|(prior, _)| prior == target)
+            .map(|(_, frame)| *frame);
+        frames
+            .chain(ack)
+            .chain(gpu)
+            .filter(|frame| *frame > 0)
+            .max()
+    }
+
+    fn record_gpu_read_frame(&mut self, target: &Target, frame: u64) -> bool {
+        if frame == 0
+            || self.target().as_ref() != Some(target)
+            || self
+                .known_gpu_frame_floor(target)
+                .is_some_and(|floor| frame <= floor)
+        {
+            return false;
+        }
+        self.gpu_read_floor = Some((target.clone(), frame));
+        true
+    }
+
+    fn retain_current_gpu_floor(&mut self) {
+        if self
+            .gpu_read_floor
+            .as_ref()
+            .is_some_and(|(prior, _)| self.target().as_ref() != Some(prior))
+        {
+            self.gpu_read_floor = None;
+        }
     }
 
     fn disconnect(&mut self) {
+        self.gpu_read_floor = None;
         self.current = None;
         self.snapshot = None;
         self.last_ack = None;
@@ -203,6 +237,7 @@ impl RuntimeState {
             config: snapshot.config_json.clone(),
         });
         self.snapshot = Some(snapshot);
+        self.retain_current_gpu_floor();
         if !same {
             self.last_ack = None;
         }
@@ -219,6 +254,7 @@ impl RuntimeState {
         });
         self.snapshot = None;
         self.last_ack = Some(ack);
+        self.retain_current_gpu_floor();
         if !self.draft.dirty || apply {
             self.load_draft(None);
         }
@@ -602,10 +638,20 @@ impl ManagerState {
         }
         let current = self.runtime.target().as_ref() == Some(target);
         match result {
-            Ok(OwnedGpuRead::Unavailable) if current => {
+            Ok(OwnedGpuRead::Unavailable { read_frame })
+                if current
+                    && read_frame
+                        .is_none_or(|frame| self.runtime.record_gpu_read_frame(target, frame)) =>
+            {
                 self.gpu_observation = GpuObservation::Unavailable;
             }
-            Ok(OwnedGpuRead::Settled(reading)) if current && reading.target() == target => {
+            Ok(OwnedGpuRead::Settled(reading))
+                if current
+                    && reading.target() == target
+                    && self
+                        .runtime
+                        .record_gpu_read_frame(target, reading.read_frame()) =>
+            {
                 self.gpu_observation = GpuObservation::Ready(reading);
             }
             result => {

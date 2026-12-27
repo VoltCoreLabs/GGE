@@ -252,7 +252,7 @@ pub(crate) fn collect_diagnostics(
 /// close on an unknown method without any correlated error receipt.
 #[derive(Clone, Debug)]
 pub(crate) enum OwnedGpuRead {
-    Unavailable,
+    Unavailable { read_frame: Option<u64> },
     Settled(OwnedGpuReading),
 }
 
@@ -302,11 +302,13 @@ pub(crate) fn read_owned_gpu(
     match response.reply() {
         Reply::Error {
             code: ErrorCode::Unavailable,
-        }
-        | Reply::OwnedExposureGpuMetricsV1 {
+        } => Ok(OwnedGpuRead::Unavailable { read_frame: None }),
+        Reply::OwnedExposureGpuMetricsV1 {
+            read_frame,
             observation: OwnedGpuObservation::Unavailable { .. },
-            ..
-        } => Ok(OwnedGpuRead::Unavailable),
+        } => Ok(OwnedGpuRead::Unavailable {
+            read_frame: Some(*read_frame),
+        }),
         Reply::Error { code } => Err(remote_error(*code)),
         Reply::OwnedExposureGpuMetricsV1 {
             read_frame,

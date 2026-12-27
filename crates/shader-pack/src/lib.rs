@@ -114,10 +114,12 @@ pub enum Layout {
     CloudWeatherReference,
     CloudTemporalLab,
     AoOwnedLab,
+    AoSpatialOwnedLab,
     AoRuntimeLab,
     DepthHierarchyOwnedLab,
     AoReducedOwnedLab,
     SsrOwnedLab,
+    SsrSpatialOwnedLab,
     SsrHierarchyOwnedLab,
     DiffuseOwnedLab,
     DiffuseHierarchyOwnedLab,
@@ -147,10 +149,12 @@ impl Layout {
             Self::CloudWeatherReference => "gge.d3d11.cloud-weather-reference.v1",
             Self::CloudTemporalLab => "gge.d3d11.cloud-temporal-lab.v1",
             Self::AoOwnedLab => "gge.d3d11.ao-owned-lab.v1",
+            Self::AoSpatialOwnedLab => "gge.d3d11.ao-spatial-owned-lab.v1",
             Self::AoRuntimeLab => "gge.d3d11.ao-runtime-lab.v1",
             Self::DepthHierarchyOwnedLab => "gge.d3d11.depth-hierarchy-owned-lab.v1",
             Self::AoReducedOwnedLab => "gge.d3d11.ao-reduced-owned-lab.v1",
             Self::SsrOwnedLab => "gge.d3d11.ssr-owned-lab.v1",
+            Self::SsrSpatialOwnedLab => "gge.d3d11.ssr-spatial-owned-lab.v1",
             Self::SsrHierarchyOwnedLab => "gge.d3d11.ssr-hierarchy-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
             Self::DiffuseHierarchyOwnedLab => "gge.d3d11.diffuse-hierarchy-owned-lab.v1",
@@ -404,6 +408,14 @@ impl Layout {
                 file: "ssr_hierarchy_trace_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::SsrSpatialOwnedLab => &[ShaderSpec {
+                id: "ssr_spatial_cs",
+                source: "ssr_spatial_cs.hlsl",
+                entry: "CSSsrSpatial",
+                profile: "cs_5_0",
+                file: "ssr_spatial_cs.dxbc",
+                version: 0x0005_0050,
+            }],
             Self::SsrOwnedLab => &[
                 ShaderSpec {
                     id: "ssr_trace_cs",
@@ -430,6 +442,14 @@ impl Layout {
                     version: 0x0005_0050,
                 },
             ],
+            Self::AoSpatialOwnedLab => &[ShaderSpec {
+                id: "ao_spatial_cs",
+                source: "ao_spatial_cs.hlsl",
+                entry: "CSAoSpatial",
+                profile: "cs_5_0",
+                file: "ao_spatial_cs.dxbc",
+                version: 0x0005_0050,
+            }],
             Self::AoOwnedLab => &AO_SHADERS,
             Self::AoRuntimeLab => &AO_RUNTIME_SHADERS,
             Self::AoReducedOwnedLab => &[
@@ -821,6 +841,12 @@ pub fn verify_cloud_temporal_bundle(dir: &Path) -> Result<CloudTemporalPack, Pac
     })
 }
 
+/// Exact optional current-frame AO filter, distinct from the original three-program bundle.
+pub fn verify_ao_spatial_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [spatial] = read_fixed(dir, Layout::AoSpatialOwnedLab)?;
+    Ok(spatial)
+}
+
 /// Exact checked development programs for the additive, owned metric AO lab ABI.
 #[derive(Debug)]
 pub struct AoOwnedPack {
@@ -868,6 +894,12 @@ pub fn verify_ao_runtime_bundle(dir: &Path) -> Result<AoRuntimePack, PackError> 
         geometry,
         manifest: manifest.into_boxed_slice(),
     })
+}
+
+/// Exact optional roughness spatial presentation filter; original SSR pack unchanged.
+pub fn verify_ssr_spatial_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [spatial] = read_fixed(dir, Layout::SsrSpatialOwnedLab)?;
+    Ok(spatial)
 }
 
 /// Exact checked development programs for the additive owned SSR lab.

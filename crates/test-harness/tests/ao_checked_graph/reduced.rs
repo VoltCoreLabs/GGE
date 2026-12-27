@@ -16,6 +16,9 @@ fn depth_layout() -> DepthHierarchyLayout {
     DepthHierarchyLayout::new([W, H], 1).unwrap()
 }
 fn reduced_plan(which: PlanId) -> CheckedExecutionPlan {
+    reduced_plan_with_spatial(which, false)
+}
+fn reduced_plan_with_spatial(which: PlanId, spatial: bool) -> CheckedExecutionPlan {
     let range = depth_layout().shape(1).unwrap();
     let sample = Shape {
         domain: Domain::AoReducedSample,
@@ -26,6 +29,16 @@ fn reduced_plan(which: PlanId) -> CheckedExecutionPlan {
         resource(RANGE.0, range, Storage::Retained),
         resource(HALF.0, sample, Storage::Retained),
     ]);
+    let spatial_shape = Shape {
+        domain: Domain::AmbientOcclusionSpatialFactor,
+        ..AO
+    };
+    if spatial {
+        decl.push(resource(15, spatial_shape, Storage::Retained));
+    }
+    let spatial_reads = [port(7, AO), port(6, POSITION), port(3, NORMAL)];
+    let spatial_writes = [port(15, spatial_shape)];
+    let spatial_composite = [port(0, HDR), port(1, AMBIENT), spatial_writes[0]];
     let variant = Variant::new(which.0).unwrap();
     let active = Variants::only(variant);
     let passes = [
@@ -83,6 +96,21 @@ fn reduced_plan(which: PlanId) -> CheckedExecutionPlan {
             variants: active,
         },
     ];
+    let mut passes = passes.to_vec();
+    if spatial {
+        passes.last_mut().unwrap().reads = &spatial_composite;
+        passes.insert(
+            5,
+            Pass {
+                id: PassId(35),
+                name: "unqualified reduced-to-full spatial route",
+                reads: &spatial_reads,
+                writes: &spatial_writes,
+                after: &[],
+                variants: active,
+            },
+        );
+    }
     let exports = [ResourceId(9)];
     let compiled = compile(&decl, &passes, &exports, variant).unwrap();
     CheckedExecutionPlan::new(
@@ -540,6 +568,37 @@ fn actual_reduced_ao_owned_quality_edge_resolve_and_distinct_consumer() {
         },
         Err(GraphError::InvalidRecipe(WARM, PassId(31)))
     ));
+    // A real reduced cold resolve cannot silently authorize the separately
+    // qualified full-resolution spatial presentation filter. Same current
+    // positions/normal, valid logical graph, real native recipe and shader.
+    let spatial = compute(
+        &d,
+        include_str!("../../../../shaders/ao/ao_spatial_cs.hlsl"),
+        s!("CSAoSpatial"),
+        &["ResolvedAo", "CurrentPosition", "CurrentNormal"],
+        &["SpatialAo"],
+        None,
+    );
+    let mut mixed_spatial = recipes[4..10].to_vec();
+    mixed_spatial.push(PassRecipe::AmbientOcclusionSpatial(recipe(
+        PERF,
+        35,
+        &spatial,
+        &[],
+    )));
+    let before_spatial = state(&c);
+    assert!(matches!(
+        unsafe {
+            GraphExecutor::attach_mixed(
+                &c,
+                ep,
+                vec![reduced_plan_with_spatial(PERF, true)],
+                &mixed_spatial,
+            )
+        },
+        Err(GraphError::InvalidRecipe(PERF, PassId(35)))
+    ));
+    assert_eq!(state(&c), before_spatial);
     let mut graph = unsafe {
         GraphExecutor::attach_mixed(
             &c,

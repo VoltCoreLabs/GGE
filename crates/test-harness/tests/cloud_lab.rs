@@ -609,6 +609,111 @@ fn actual_fxc_reflection_warp_temporal_and_native_cli_refusal() {
         out.write_all(&r.stdout).unwrap();
         out.flush().unwrap();
     }
+    // Actual standalone aggregate budget owner. WARP may report raw native
+    // calibrated intervals but can never adopt a hardware quality proposal.
+    // OFF has no optional passes/rings; manual and adaptive keep the requested
+    // native sample tier and complete the same owner/consumer path.
+    for (mode, frames, expected_dispatches) in
+        [("adaptive", 12, 24), ("manual", 12, 24), ("off", 2, 0)]
+    {
+        let r = bounded(
+            Command::new(env!("CARGO_BIN_EXE_gge-test-harness"))
+                .args(["--warp", "--cloud-lab", "--cloud-bundle"])
+                .arg(&a)
+                .args([
+                    "--cloud-quality",
+                    "high",
+                    "--cloud-adaptive",
+                    mode,
+                    "1",
+                    "16",
+                ])
+                .arg(frames.to_string()),
+            "native cloud aggregate adaptive owner",
+        );
+        let stdout = String::from_utf8_lossy(&r.stdout);
+        assert!(
+            r.status.success(),
+            "{}\n{stdout}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let rows: Vec<_> = stdout
+            .lines()
+            .filter(|l| l.starts_with("GGE_CLOUD_ADAPT_FRAME,"))
+            .collect();
+        assert_eq!(rows.len(), frames);
+        for (i, row) in rows.iter().enumerate() {
+            let f: Vec<_> = row.split(',').collect();
+            assert_eq!(f.len(), 8);
+            assert_eq!(f[1], (i + 1).to_string());
+            assert_eq!(&f[2..4], &["64", "0"]);
+            if mode == "off" {
+                assert_eq!(&f[4..8], &["Off", "Original", "0", "None"]);
+            } else {
+                assert_eq!(f[4], if i < 8 { "Warmup" } else { "Measured" });
+                assert_eq!(f[5], if i == 0 { "NoPrevious" } else { "Reproject" });
+                assert_eq!(f[6], "2");
+            }
+        }
+        let done = stdout
+            .lines()
+            .find(|l| l.starts_with("GGE_CLOUD_ADAPT_DONE,"))
+            .expect("actual owner receipt");
+        assert!(done.contains(
+            "requested_steps=64,actual_steps=64,quality_revision=0,adopted=0,refused=0,"
+        ));
+        assert!(done.contains(&format!("dispatches={expected_dispatches},")));
+        assert!(stdout.contains("adapter=Warp"));
+        assert!(
+            !stdout.contains("GGE_CLOUD_ADAPT_SETTLEMENT,")
+                && !stdout.contains("cloud_march,")
+                && !stdout.contains("cloud_temporal_resolve,")
+        );
+        let mut valid = 0;
+        for row in stdout
+            .lines()
+            .filter(|l| l.starts_with("GGE_CLOUD_ADAPT_TIMING,"))
+        {
+            let f: Vec<_> = row.split(',').collect();
+            assert_eq!(f.len(), 9);
+            assert_eq!(&f[2..4], &["0", "64"]);
+            if f[4] == "valid" {
+                let start = f[5].parse::<u64>().unwrap();
+                let end = f[6].parse::<u64>().unwrap();
+                let hz = f[7].parse::<u64>().unwrap();
+                let ns = f[8].parse::<u128>().unwrap();
+                assert!(hz > 0 && end >= start);
+                assert_eq!(ns, u128::from(end - start) * 1_000_000_000 / u128::from(hz));
+                valid += 1;
+            } else {
+                assert!(f[4].starts_with("discarded_"));
+                assert_eq!(&f[5..9], &["", "", "", ""]);
+            }
+        }
+        if mode == "off" {
+            assert_eq!(valid, 0);
+            assert!(
+                !stdout.contains("GGE_CLOUD_ADAPT_POLICY,")
+                    && !stdout.contains("GGE_CLOUD_ADAPT_MEMORY,")
+                    && !stdout.contains("GGE_CLOUD_ADAPT_QUERY_UNAVAILABLE,")
+            );
+        } else {
+            assert!(valid > 0, "missing actual calibrated aggregate");
+            let hold = if mode == "manual" {
+                "Manual"
+            } else {
+                "SoftwareAdapter"
+            };
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| l.starts_with("GGE_CLOUD_ADAPT_POLICY,") && l.ends_with(hold))
+            );
+        }
+        let mut out = std::io::stdout().lock();
+        out.write_all(&r.stdout).unwrap();
+        out.flush().unwrap();
+    }
     let missing_bundle = temp.path().join("not-present");
     let never_created = temp.path().join("never-created");
     for (args, message) in [
@@ -617,6 +722,26 @@ fn actual_fxc_reflection_warp_temporal_and_native_cli_refusal() {
         (vec!["--cloud-coverage", "inf"], "invalid cloud coverage"),
         (vec!["--cloud-coverage", "-0.1"], "invalid cloud coverage"),
         (vec!["--cloud-coverage", "1.1"], "invalid cloud coverage"),
+        (
+            vec!["--cloud-adaptive", "adaptive", "0", "16", "12"],
+            "invalid cloud aggregate budget ns",
+        ),
+        (
+            vec!["--cloud-adaptive", "adaptive", "1", "16", "513"],
+            "invalid cloud frame count",
+        ),
+        (
+            vec![
+                "--cloud-adaptive",
+                "adaptive",
+                "1",
+                "16",
+                "12",
+                "--cloud-coverage",
+                "0.5",
+            ],
+            "--cloud-adaptive is separate from coverage and capture",
+        ),
         (
             vec!["--cloud-coverage", "0.5", "--cloud-coverage", "0.5"],
             "unknown or duplicate argument",
@@ -627,7 +752,7 @@ fn actual_fxc_reflection_warp_temporal_and_native_cli_refusal() {
                 .args(["--warp", "--cloud-lab", "--cloud-bundle"])
                 .arg(&missing_bundle)
                 .args(args),
-            "invalid cloud coverage CLI",
+            "invalid cloud CLI",
         );
         assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains(message));
         assert!(r.stdout.is_empty());

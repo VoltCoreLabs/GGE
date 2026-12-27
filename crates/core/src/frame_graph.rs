@@ -66,6 +66,8 @@ pub enum Domain {
     DiffuseAmbient,
     /// Visibility, accepted support, validity, reserved; never scene color.
     AmbientOcclusionFactor,
+    /// Presentation-only spatially filtered current AO; never temporal history.
+    AmbientOcclusionSpatialFactor,
     /// Internal half-resolution visibility/support and actual representative full pixel XY.
     AoReducedSample,
     /// Reconstructed metric view-space XYZ and validity for owned forward depth.
@@ -79,6 +81,8 @@ pub enum Domain {
     ReflectionMaterial,
     /// Internal HDR reflected radiance and current confidence, never scene color.
     ReflectionSignal,
+    /// Presentation-only spatially filtered current reflection; never temporal history.
+    ReflectionSpatialSignal,
     /// Discrete reflected hit texel XY, metric depth and validity.
     ReflectionHit,
     /// SSR history weight, prior receiver pixel XY and rejection reason.
@@ -235,6 +239,7 @@ impl Shape {
             self.domain,
             Domain::DiffuseAmbient
                 | Domain::AmbientOcclusionFactor
+                | Domain::AmbientOcclusionSpatialFactor
                 | Domain::AoReducedSample
                 | Domain::MetricViewPosition
                 | Domain::AmbientOcclusionDiagnostic
@@ -245,6 +250,7 @@ impl Shape {
             self.domain,
             Domain::ReflectionMaterial
                 | Domain::ReflectionSignal
+                | Domain::ReflectionSpatialSignal
                 | Domain::ReflectionHit
                 | Domain::ReflectionDiagnostic
                 | Domain::ReflectionTraceCounts
@@ -746,6 +752,7 @@ pub fn compile(
                 ),
                 Domain::MetricViewPosition
                 | Domain::AmbientOcclusionDiagnostic
+                | Domain::AmbientOcclusionSpatialFactor
                 | Domain::AoReducedSample => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
@@ -768,7 +775,9 @@ pub fn compile(
                         | Storage::PreviousHistory { .. }
                         | Storage::NextHistory
                 ),
-                Domain::ReflectionDiagnostic | Domain::ReflectionTraceCounts => {
+                Domain::ReflectionDiagnostic
+                | Domain::ReflectionSpatialSignal
+                | Domain::ReflectionTraceCounts => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

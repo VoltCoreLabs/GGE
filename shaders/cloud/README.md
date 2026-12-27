@@ -94,8 +94,27 @@ taper and the existing 3D detail field then shape the participating medium;
 The gain scales optical extinction, not scene exposure. The seed, world
 coordinates and scripted wind advection are unchanged between weather
 endpoints, so blending never reseeds the volume or crossfades finished images.
-Each ray still uses at most 64 midpoint samples, with two bounded lattice
-fields per sample. No physical GPU cost has been measured.
+Each ray still uses the same at most 64 midpoint samples. An exact shared
+weather-density branch skips the second (3D detail) lattice field when the
+computed broad mask is zero, or when validated variation is zero (the old
+finite detail lerp is exactly one). The original sample positions, threshold,
+vertical taper, optical integration, centroid and final alpha are unchanged;
+all other samples evaluate the original detail and product. The temporal
+march and qualified ground-shadow use this same helper and retain their
+existing ABIs. This is not a new transparency cutoff, adaptive step change,
+or inference about unknown game weather.
+
+The existing native weather fixture uses the same chart and strict SDK FXC
+to compare the ordinary verified program against test-only unconditional
+and counted variants of this same source, preserving the independent f64
+check and exact raw composite/scatter bytes. The counter UAV exists only
+in that explicit diagnostic variant and reports original midpoint samples,
+actual logical detail-function invocations, exact zero-mask skips, and
+exact zero-variation skips. A mixed Cumulus frame requires both skipped and
+evaluated detail; zero variation requires positive attenuation without any
+detail. Wind and reversed wind use the same world field. The recorded counts
+are source-level per-lane evaluation counts, not physical instructions,
+transactions, elapsed GPU time, frame rate or measured speedup.
 
 Master off bypasses all optional inputs as before. Enabled requests validate
 base settings and blend before selecting. Globally empty weather returns

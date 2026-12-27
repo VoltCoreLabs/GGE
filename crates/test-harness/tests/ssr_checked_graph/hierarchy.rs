@@ -10,11 +10,21 @@ const HTRACE: &str = include_str!("../../../../shaders/ssr/ssr_hierarchy_trace_c
 const SEED: &str = include_str!("../../../../shaders/common/depth_hierarchy_seed_cs.hlsl");
 const REDUCE: &str = include_str!("../../../../shaders/common/depth_hierarchy_reduce_cs.hlsl");
 fn hiz_plan(layout: DepthHierarchyLayout) -> CheckedExecutionPlan {
+    hiz_plan_with_spatial(layout, false)
+}
+fn hiz_plan_with_spatial(layout: DepthHierarchyLayout, spatial: bool) -> CheckedExecutionPlan {
+    let spatial_shape = Shape {
+        domain: Domain::ReflectionSpatialSignal,
+        ..SIGNAL
+    };
     let v = Variant::new(HIZ.0).unwrap();
     let ranges = [1, 2, 3].map(|i| port(14 + u16::from(i), layout.shape(i).unwrap()));
     let mut decl = DECL.to_vec();
     decl.extend(ranges.map(|p| resource(p.id.0, p.expected, Storage::Retained)));
     decl.push(resource(18, COUNTS, Storage::Retained));
+    if spatial {
+        decl.push(resource(19, spatial_shape, Storage::Retained));
+    }
     let geo = [
         port(2, NORMAL),
         port(3, MOTION),
@@ -39,7 +49,23 @@ fn hiz_plan(layout: DepthHierarchyLayout) -> CheckedExecutionPlan {
         port(4, MATERIAL),
     ];
     let resolved = [port(7, SIGNAL), port(8, DIAG)];
-    let compose = [port(0, HDR), port(4, MATERIAL), port(7, SIGNAL)];
+    let spatial_reads = [
+        port(7, SIGNAL),
+        port(6, HIT),
+        port(1, DEPTH),
+        port(2, NORMAL),
+        port(4, MATERIAL),
+    ];
+    let spatial_writes = [port(19, spatial_shape)];
+    let compose = [
+        port(0, HDR),
+        port(4, MATERIAL),
+        if spatial {
+            spatial_writes[0]
+        } else {
+            port(7, SIGNAL)
+        },
+    ];
     let export = [ResourceId(9)];
     let composed = [port(9, HDR)];
     let pass = |id, name, reads, writes| Pass {
@@ -50,7 +76,7 @@ fn hiz_plan(layout: DepthHierarchyLayout) -> CheckedExecutionPlan {
         after: &[],
         variants: Variants::only(v),
     };
-    let passes = [
+    let mut passes = vec![
         pass(10, "geometry", &[], &geo),
         pass(11, "depth seed", &geo[3..], &ranges[..1]),
         pass(12, "depth reduce4", &ranges[..1], &ranges[1..2]),
@@ -59,6 +85,17 @@ fn hiz_plan(layout: DepthHierarchyLayout) -> CheckedExecutionPlan {
         pass(30, "cold resolve", &resolve, &resolved),
         pass(40, "composite", &compose, &composed),
     ];
+    if spatial {
+        passes.insert(
+            6,
+            pass(
+                35,
+                "unqualified hierarchical spatial continuation",
+                &spatial_reads,
+                &spatial_writes,
+            ),
+        );
+    }
     let compiled = compile(&decl, &passes, &export, v).unwrap();
     CheckedExecutionPlan::new(
         HIZ,
@@ -280,6 +317,38 @@ fn actual_owned_hierarchy_discrete_ssr_exact_original_hits_and_load_counts() {
         unsafe { GraphExecutor::attach_mixed(&c, epoch, mixed, &warm) },
         Err(GraphError::InvalidRecipe(WARM, PassId(31)))
     ));
+    // G05 spatial was qualified only for the original full-resolution trace.
+    // The actual Hi-Z route cannot be accidentally admitted by matching
+    // resolved/hit/geometry shapes alone.
+    let spatial = compute(
+        &d,
+        include_str!("../../../../shaders/ssr/ssr_spatial_cs.hlsl"),
+        s!("CSSsrSpatial"),
+        &[
+            "ResolvedReflection",
+            "CurrentHit",
+            "CurrentDepth",
+            "CurrentNormal",
+            "CurrentMaterial",
+        ],
+        &["SpatialReflection"],
+        None,
+    );
+    let mut spatial_recipes = recipes[4..].to_vec();
+    spatial_recipes.push(PassRecipe::ReflectionSpatial(r(HIZ, 35, &spatial, &[])));
+    let before_spatial = state(&c);
+    assert!(matches!(
+        unsafe {
+            GraphExecutor::attach_mixed(
+                &c,
+                epoch,
+                vec![hiz_plan_with_spatial(layout, true)],
+                &spatial_recipes,
+            )
+        },
+        Err(GraphError::InvalidRecipe(HIZ, PassId(35)))
+    ));
+    assert_eq!(state(&c), before_spatial);
     let mut graph = unsafe { GraphExecutor::attach_mixed(&c, epoch, plans(), &recipes) }.unwrap();
     assert!(matches!(
         unsafe { graph.create_profiler(&[HIZ], 1) },

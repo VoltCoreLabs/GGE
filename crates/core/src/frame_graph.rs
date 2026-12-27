@@ -79,6 +79,8 @@ pub enum Domain {
     AmbientOcclusionDiagnostic,
     /// Explicit owned roughness, reflectivity, validity and reserved zero.
     ReflectionMaterial,
+    /// Explicit current optical RGB F0 and raw validity, never history.
+    ReflectionOpticalF0,
     /// Internal HDR reflected radiance and current confidence, never scene color.
     ReflectionSignal,
     /// Presentation-only spatially filtered current reflection; never temporal history.
@@ -269,6 +271,7 @@ impl Shape {
         matches!(
             self.domain,
             Domain::ReflectionMaterial
+                | Domain::ReflectionOpticalF0
                 | Domain::ReflectionSignal
                 | Domain::ReflectionSpatialSignal
                 | Domain::ReflectionHit
@@ -794,6 +797,7 @@ pub fn compile(
         }
         if r.shape.is_ssr_domain() {
             let allowed = match r.shape.domain {
+                Domain::ReflectionOpticalF0 => matches!(r.storage, Storage::Input { .. }),
                 Domain::ReflectionMaterial | Domain::ReflectionHit => matches!(
                     r.storage,
                     Storage::PreviousHistory { .. } | Storage::NextHistory

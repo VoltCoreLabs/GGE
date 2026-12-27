@@ -63,6 +63,18 @@ same time as the existing owned IPC test peer. It does not launch GTA.
   requests. Do not infer success or automatically retry an uncertain/lost
   transport response; the existing protocol's uncertainty semantics still
   apply once actual owner work may have been admitted.
+* This actual owner uses the explicit checked lifecycle handoff after its
+  generation callback has ended. The exact old arena and same actual canonical
+  immediate context must be unbound in every relevant native read/output slot
+  before the owner can publish a no-layout next state. Unrelated native bindings
+  are preserved. A healthy bound/unqualified retirement refusal discards the
+  callback result, suspends this private device session and requires an explicit
+  fresh device start; actual device removal is reported separately. No implicit
+  unbind, ClearState, Flush, wait, data readback or physical COM/leak claim is added
+  at this boundary. Earlier genuinely acknowledged native submissions are not
+  fabricated or rolled back by retirement; no subsequent success can derive
+  from that refused generation. The CLI's existing stopped receipt follows
+  successful checked handoff, rather than preceding its qualification.
 * SavePreset remains capture-only at an actual submitted frame, not durable
   preset persistence; the accepted Manager's separate managed catalog CAS
   contract is unchanged. ResetEffect updates exact requested v2 config, not an
@@ -85,6 +97,14 @@ epoch refusal. The injected failure is not proof GPU commands were never
 executed; it proves no actual acknowledged owner boundary. This standalone
 fixture is not a game, actual visible presentation, physical GPU measurement,
 new card completion or a production effect capability.
+
+The same existing WARP test exercises checked clean layout retirement before
+resize/restart with zero tracked owner references. The existing
+`owned_lifecycle` resize/unwind fixture separately leaves a real original SRV
+bound, verifies typed refusal without clearing that actual binding through
+fixture-owned external references, and explicitly starts a fresh device after
+release. This is native owner/session accounting and actual state verification,
+not physical destruction or game evidence.
 
 Native CI remains required. Windows target check/Clippy or portable tests
 cannot substitute for actual WARP/Win32 pipe execution.

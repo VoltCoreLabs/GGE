@@ -804,6 +804,77 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::DofOwnedLab => {
+            let program = "owned_dof_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs: Vec<_> = [
+                (
+                    "explicit_current_owned_post_tone_display_linear_pretransfer_prehud",
+                    f,
+                ),
+                ("exact_current_native_forward_d32_depth", "R32_FLOAT"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (name, format))| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("actual_current_projection_near_far_tan_xy", "FLOAT4", 0),
+                (
+                    "focus_metres_aperture_proxy_px_metres_max_radius_zero",
+                    "FLOAT4",
+                    16,
+                ),
+                ("extent_reserved_zero", "UINT4", 32),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = vec![port(
+                "current_display_linear_defocus_original_alpha",
+                f,
+                Binding::ProgramUav {
+                    program: program.into(),
+                    slot: 0,
+                },
+            )];
+            (
+                "gge.reference.dof-owned-lab",
+                inputs,
+                outputs,
+                vec![
+                    "explicit_current_owned_display_depth_pair_native_identity",
+                    "actual_forward_metric_depth_bounded_signed_inverse_depth_defocus",
+                    "at_most_16_unique_in_range_axial_diagonal_disk_taps",
+                    "same_side_metric_coc_and_discrete_supercover_depth_continuity",
+                    "receiver_and_neighbor_coc_support_same_raw_alpha",
+                    "convex_current_color_original_focus_sky_nohit_alpha_off",
+                    "no_history_old_marker_hdr_bokeh_game_or_measured_timing",
+                ],
+                "compute_no_viewport",
+                "current_owned_metric_depth_display_linear_defocus",
+                0,
+                0,
+            )
+        }
         Layout::SharpenOwnedLab => {
             let program = "owned_sharpen_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -2134,6 +2205,78 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::SsrFresnelOwnedLab => {
+            let program = "ssr_fresnel_composite_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs: Vec<_> = [
+                ("current_owned_unreflected_linear_scene", f),
+                ("current_owned_roughness_legacy_blend_cap_valid_reserved", f),
+                (
+                    "actual_current_unweighted_resolved_reflection_rgb_confidence",
+                    f,
+                ),
+                ("current_exact_native_d32_receiver_and_hit", "R32_FLOAT"),
+                ("current_exact_world_normal_valid", f),
+                ("explicit_current_optical_f0_rgb_raw_valid1", f),
+                ("exact_current_nonself_hit_texel_xy_metric_z_valid", f),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (name, format))| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("same_current_trace_projection", "FLOAT4", 0),
+                ("same_current_trace_metric", "FLOAT4", 16),
+                ("same_current_trace_extent_steps", "UINT4", 32),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = vec![port(
+                "current_optical_fresnel_linear_composite_original_alpha",
+                f,
+                Binding::ProgramUav {
+                    program: program.into(),
+                    slot: 0,
+                },
+            )];
+            (
+                "gge.reference.ssr-fresnel-owned-lab",
+                inputs,
+                outputs,
+                vec![
+                    "same_actual_current_trace48_resolve64_holder_and_writer_lineage",
+                    "actual_nonself_current_hit_and_native_d32_metric_concordance",
+                    "explicit_raw_optical_f0_normal_or_zero_no_all_zero_layer",
+                    "actual_current_receiver_angle_bounded_schlick_f0_rgb",
+                    "legacy_independent_blend_cap_times_current_confidence_times_fresnel_convex",
+                    "malformed_optical_matte_or_miss_preserves_original_valid_source_alpha",
+                    "f0_and_composite_never_history_no_old_markers_no_game_authority",
+                ],
+                "compute_no_viewport",
+                "current_fixed_axis_receiver_angle_exact_hit_metric",
+                0,
+                0,
+            )
+        }
         Layout::SsrSpatialOwnedLab => {
             let program = "ssr_spatial_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -2870,6 +3013,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::AoReducedOwnedLab
                     | Layout::SsrOwnedLab
                     | Layout::SsrSpatialOwnedLab
+                    | Layout::SsrFresnelOwnedLab
                     | Layout::SsrHierarchyOwnedLab
                     | Layout::DiffuseOwnedLab
                     | Layout::DiffuseHierarchyOwnedLab
@@ -2888,6 +3032,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::ColorLutOwnedLab
                     | Layout::SpatialAaOwnedLab
                     | Layout::SharpenOwnedLab
+                    | Layout::DofOwnedLab
                     | Layout::BloomOwnedLab
             ) {
                 "compute_only"

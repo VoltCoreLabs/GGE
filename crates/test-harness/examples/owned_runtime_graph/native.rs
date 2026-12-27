@@ -417,7 +417,7 @@ pub(super) fn run(driver: Driver) -> std::result::Result<(), Box<dyn std::error:
     let generation = lifecycle
         .configure(state, extent, &[demo_desc(extent)])
         .map_err(Error::from)?;
-    let ended = lifecycle.with_generation(generation, |lease| {
+    let ended = lifecycle.with_generation_checked(generation, |lease| {
         with_demo(lease, |graph, demo| -> std::result::Result<(), Box<dyn std::error::Error>> {
             let first = step(&mut runtime, graph, demo, SubmitMode::Actual)?;
             // No endpoint readiness until the first REAL owned frame submitted.
@@ -438,7 +438,6 @@ pub(super) fn run(driver: Driver) -> std::result::Result<(), Box<dyn std::error:
             let stopped = server.stop();
             result?;
             stopped?;
-            println!("GGE owned runtime graph copy demo stopped: submitted_frames={}", runtime.submitted_frames());
             Ok(())
         })
     }).map_err(Error::from)?;
@@ -447,6 +446,10 @@ pub(super) fn run(driver: Driver) -> std::result::Result<(), Box<dyn std::error:
         return Err(Error::Lifecycle(LifecycleError::DeviceFault(fault)).into());
     }
     ended.value??;
+    println!(
+        "GGE owned runtime graph copy demo stopped: submitted_frames={}",
+        runtime.submitted_frames()
+    );
     Ok(())
 }
 

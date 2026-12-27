@@ -1,5 +1,7 @@
 //! Original owned-screen reflection lab; no game stage or off-screen radiance inference.
 use crate::ao::{Format, Frame as Geometry, Projection, Refusal, Stamp, View};
+pub mod fresnel;
+
 pub const TRACE_BYTES: usize = 48;
 pub const RESOLVE_BYTES: usize = 64;
 pub const HISTORY_WEIGHT: f32 = 0.625;

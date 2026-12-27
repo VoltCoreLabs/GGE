@@ -253,6 +253,46 @@ impl Route {
         }
     }
 }
+/// The exclusive standalone owner decides which actual current producer and
+/// consumer it supplies for this frame. This is not a preset, remote command,
+/// hardware capability assertion or external/game input authorization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnedFrameOffer {
+    Complete,
+    WithoutAmbientProducer,
+    WithoutDisplayConsumer,
+    OriginalOnly,
+}
+impl OwnedFrameOffer {
+    fn has_ambient(self) -> bool {
+        matches!(self, Self::Complete | Self::WithoutDisplayConsumer)
+    }
+    fn has_display(self) -> bool {
+        matches!(self, Self::Complete | Self::WithoutAmbientProducer)
+    }
+}
+/// An otherwise active request could not run because its exact current
+/// owned-frame producer or output consumer was not offered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnedUnavailableReason {
+    AmbientProducerAbsentThisFrame,
+    DisplayConsumerAbsentThisFrame,
+}
+#[derive(Clone, Copy)]
+struct CurrentInput<'a> {
+    input: &'a Input,
+    pixels: &'a [[f32; 4]],
+}
+struct CurrentOffer<'a> {
+    original: CurrentInput<'a>,
+    ambient: Option<CurrentInput<'a>>,
+    display: Option<&'a ID3D11Texture2D>,
+}
+struct Selection {
+    route: Route,
+    ao_unavailable: Option<OwnedUnavailableReason>,
+    g01_unavailable: Option<OwnedUnavailableReason>,
+}
 #[derive(Clone, Copy)]
 struct PreviousMeter {
     stream: Stream,
@@ -260,37 +300,54 @@ struct PreviousMeter {
     frame: u64,
     index: usize,
 }
-fn select(p: &Preset, frame: u64, prior: Option<PreviousMeter>) -> Result<Route, Error> {
-    // Both independent v2 gates before *any* producer/native step.
+fn select(
+    p: &Preset,
+    frame: u64,
+    prior: Option<PreviousMeter>,
+    offer: &CurrentOffer<'_>,
+) -> Result<Selection, Error> {
+    // Both independent v2 gates before *any* producer/native step: an absent
+    // producer/consumer must never turn malformed or unsupported intent into
+    // a successful fallback.
     let ao = owned_intent::ao(p).map_err(Error::Intent)?;
     let auto = owned_intent::auto_exposure(p).map_err(Error::ExposureIntent)?;
-    let strength = match ao {
-        AoRoute::Original => None,
-        AoRoute::Active { strength } => Some(strength),
+    let (strength, ao_unavailable) = match ao {
+        AoRoute::Original => (None, None),
+        AoRoute::Active { .. } if offer.ambient.is_none() => (
+            None,
+            Some(OwnedUnavailableReason::AmbientProducerAbsentThisFrame),
+        ),
+        AoRoute::Active { strength } => (Some(strength), None),
     };
-    if auto == owned_intent::ExposureRoute::Original {
-        return Ok(strength.map_or(Route::Original, |strength| Route::Ao { strength }));
-    }
-    let source = if strength.is_some() {
-        Stream::Ao
+    let g01_unavailable = (auto == owned_intent::ExposureRoute::Auto && offer.display.is_none())
+        .then_some(OwnedUnavailableReason::DisplayConsumerAbsentThisFrame);
+    let route = if auto == owned_intent::ExposureRoute::Original || g01_unavailable.is_some() {
+        strength.map_or(Route::Original, |strength| Route::Ao { strength })
     } else {
-        Stream::Original
-    };
-    let meter = if prior.is_some_and(|p| {
-        p.stream == source
-            && p.frame.checked_add(1) == Some(frame)
-            && p.strength_bits == strength.map(f32::to_bits)
-    }) {
-        MeterMode::Warm
-    } else {
-        MeterMode::Cold
-    };
-    Ok(
+        let source = if strength.is_some() {
+            Stream::Ao
+        } else {
+            Stream::Original
+        };
+        let meter = if prior.is_some_and(|p| {
+            p.stream == source
+                && p.frame.checked_add(1) == Some(frame)
+                && p.strength_bits == strength.map(f32::to_bits)
+        }) {
+            MeterMode::Warm
+        } else {
+            MeterMode::Cold
+        };
         strength.map_or(Route::Auto { meter }, |strength| Route::AoAuto {
             strength,
             meter,
-        }),
-    )
+        })
+    };
+    Ok(Selection {
+        route,
+        ao_unavailable,
+        g01_unavailable,
+    })
 }
 
 struct Palette {
@@ -323,6 +380,21 @@ pub struct Setup {
     palettes: [Palette; 3],
 }
 impl Setup {
+    fn current_offer(&self, frame: u64, selected: OwnedFrameOffer) -> CurrentOffer<'_> {
+        let palette = &self.palettes[((frame - 1) % 3) as usize];
+        CurrentOffer {
+            original: CurrentInput {
+                input: &self.original,
+                pixels: &palette.original,
+            },
+            ambient: selected.has_ambient().then_some(CurrentInput {
+                input: &self.ambient,
+                pixels: &palette.ambient,
+            }),
+            display: selected.has_display().then_some(&self.sdr_consumer),
+        }
+    }
+
     /// # Safety
     /// Actual standalone owner-thread device and explicitly trusted offline
     /// developer AO bundle. No other owner, imported backing or external input.
@@ -479,6 +551,8 @@ pub struct Submission {
     frame: u64,
     revision: u64,
     route: Route,
+    ao_unavailable: Option<OwnedUnavailableReason>,
+    g01_unavailable: Option<OwnedUnavailableReason>,
 }
 impl Submission {
     pub fn frame(self) -> u64 {
@@ -489,6 +563,12 @@ impl Submission {
     }
     pub fn route(self) -> Route {
         self.route
+    }
+    pub const fn ao_unavailable(self) -> Option<OwnedUnavailableReason> {
+        self.ao_unavailable
+    }
+    pub const fn g01_unavailable(self) -> Option<OwnedUnavailableReason> {
+        self.g01_unavailable
     }
 }
 pub struct Lab<'a> {
@@ -512,6 +592,18 @@ impl Lab<'_> {
         &self.setup.ao.manifest_sha256
     }
     pub fn submit_frame(&mut self, runtime: &mut RuntimeOwner) -> Result<Submission, Error> {
+        self.submit_frame_with_owned_offer(runtime, OwnedFrameOffer::Complete)
+    }
+
+    /// Only the exclusive owned laboratory caller supplies this frame offer.
+    /// Omitted current inputs/outputs are not written/read as effect inputs,
+    /// even if older backing exists in the fixed setup. No native failure is
+    /// downgraded or retried. The requested preset remains unchanged.
+    pub fn submit_frame_with_owned_offer(
+        &mut self,
+        runtime: &mut RuntimeOwner,
+        offer: OwnedFrameOffer,
+    ) -> Result<Submission, Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
@@ -528,7 +620,7 @@ impl Lab<'_> {
             .ok_or(Error::Capacity)?;
         let mut submitted = None;
         if let Err(why) = runtime.submit_frame(|p| {
-            submitted = Some(self.render(frame, p)?);
+            submitted = Some(self.render(frame, p, offer)?);
             Ok(())
         }) {
             let error = match why {
@@ -545,11 +637,13 @@ impl Lab<'_> {
             self.poisoned = true;
             return Err(Error::Receipt);
         }
-        let (route, previous) = submitted.expect("actual checked callback and consumer");
+        let (selection, previous) = submitted.expect("actual checked callback and consumer");
         let receipt = Submission {
             frame,
             revision: runtime.revision(),
-            route,
+            route: selection.route,
+            ao_unavailable: selection.ao_unavailable,
+            g01_unavailable: selection.g01_unavailable,
         };
         self.runtime_session = Some(runtime.session());
         self.last = Some(receipt);
@@ -562,11 +656,24 @@ impl Lab<'_> {
         &mut self,
         frame: u64,
         preset: &Preset,
-    ) -> Result<(Route, Option<PreviousMeter>), Error> {
-        let route = select(preset, frame, self.previous)?;
-        let which = route.plan();
+        selected: OwnedFrameOffer,
+    ) -> Result<(Selection, Option<PreviousMeter>), Error> {
         let s = self.setup;
+        let offer = s.current_offer(frame, selected);
+        let selection = select(preset, frame, self.previous, &offer)?;
+        let route = selection.route;
+        let which = route.plan();
+        // Availability is a healthy owner preflight, not a way to recover
+        // from failed native work. Preserve the original full-offer path.
+        if selection.ao_unavailable.is_some() || selection.g01_unavailable.is_some() {
+            native(unsafe { s.device.GetDeviceRemovedReason() })?;
+        }
         let strength = route.ao_strength();
+        let active_ambient = if strength.is_some() {
+            Some(offer.ambient.ok_or(Error::Receipt)?)
+        } else {
+            None
+        };
         let wire = strength
             .map(|v| {
                 make_frame(s.epoch, frame, v)?
@@ -575,6 +682,11 @@ impl Lab<'_> {
             })
             .transpose()?;
         let stream = stream(which);
+        let active_display = if stream.is_some() {
+            Some(offer.display.ok_or(Error::Receipt)?)
+        } else {
+            None
+        };
         let meter = stream
             .map(|stream| {
                 let (_, pair) = stream.physical();
@@ -605,22 +717,21 @@ impl Lab<'_> {
         if stream.is_some() && !warm(which) {
             self.graph.invalidate_history()?;
         }
-        let palette = &s.palettes[((frame - 1) % 3) as usize];
         unsafe {
             self.context.UpdateSubresource(
-                &s.original.texture,
+                &offer.original.input.texture,
                 0,
                 None,
-                palette.original.as_ptr().cast(),
+                offer.original.pixels.as_ptr().cast(),
                 W * 16,
                 0,
             );
-            if let Some(wire) = wire {
+            if let (Some(wire), Some(ambient)) = (wire, active_ambient) {
                 self.context.UpdateSubresource(
-                    &s.ambient.texture,
+                    &ambient.input.texture,
                     0,
                     None,
-                    palette.ambient.as_ptr().cast(),
+                    ambient.pixels.as_ptr().cast(),
                     W * 16,
                     0,
                 );
@@ -635,7 +746,7 @@ impl Lab<'_> {
             }
         }
         native(unsafe { s.device.GetDeviceRemovedReason() })?;
-        let original = s.original.binding(0, s.epoch, frame);
+        let original = offer.original.input.binding(0, s.epoch, frame);
         let mut bindings = [original; 20];
         let planned = self.graph.plan(which).ok_or(Error::Plan)?.resources();
         let n = planned.len();
@@ -650,7 +761,10 @@ impl Lab<'_> {
                     continue;
                 }
                 1 => {
-                    *slot = s.ambient.binding(1, s.epoch, frame);
+                    *slot = active_ambient
+                        .ok_or(Error::Receipt)?
+                        .input
+                        .binding(1, s.epoch, frame);
                     continue;
                 }
                 2..=9 => (usize::from(id - 2), None),
@@ -684,7 +798,11 @@ impl Lab<'_> {
                 return Err(Error::Plan);
             };
             if stream.is_some() {
-                (texture, &s.sdr_consumer, DXGI_FORMAT_R8G8B8A8_UNORM)
+                (
+                    texture,
+                    active_display.ok_or(Error::Receipt)?,
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                )
             } else {
                 (texture, &s.hdr_consumer, DXGI_FORMAT_R32G32B32A32_FLOAT)
             }
@@ -732,7 +850,7 @@ impl Lab<'_> {
         }
         self.session = Some(owner);
         self.poisoned = false;
-        Ok((route, meter))
+        Ok((selection, meter))
     }
 }
 

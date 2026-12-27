@@ -9,7 +9,7 @@ use gge_gfx_d3d11::{
         ArenaBinding, GenerationLease, GraphGeneration, Layout, LifecycleError, OwnedLifecycle,
         RenderChoice,
     },
-    resources::{ArenaError, ResourceDesc, TextureFormat, TextureRole},
+    resources::{ArenaError, CheckedRetireError, ResourceDesc, TextureFormat, TextureRole},
 };
 use std::num::NonZeroU64;
 use windows::{
@@ -922,7 +922,7 @@ fn actual_failed_resize_empty_state_and_unwind_retire_without_aba() {
     // recipes. The actual original producer still runs and is exported.
     let original_only = owner.configure(third, a, &[]).unwrap();
     let ended = owner
-        .with_generation(original_only, |lease| {
+        .with_generation_checked(original_only, |lease| {
             let off = plans(a)
                 .into_iter()
                 .filter(|plan| plan.id() == OFF)
@@ -946,7 +946,84 @@ fn actual_failed_resize_empty_state_and_unwind_retire_without_aba() {
             .unwrap()
         })
         .unwrap();
-    assert_eq!(ended.retired_arena.native_refs, 0);
+    assert!(ended.fault.is_none());
+    assert!(!ended.retired_arena.active);
+    assert_eq!(
+        (
+            ended.retired_arena.allocations,
+            ended.retired_arena.native_refs,
+            ended.retired_arena.logical_bytes
+        ),
+        (0, 0, 0)
+    );
+    let next = ended.next_state.unwrap();
+    assert_eq!(next.revision(), original_only.state().revision() + 1);
+    assert_eq!(owner.state(), Some(next));
+    assert!(owner.generation().is_none());
+
+    // Deliberately leave an actual arena original SRV bound on the same
+    // canonical immediate context after a normal callback return. Only the
+    // fixture retains independent native witness clones, not arena tickets.
+    let bound_generation = owner.configure(next, a, &[output_desc(a)]).unwrap();
+    let mut witness = None;
+    let refused = owner.with_generation_checked(bound_generation, |lease| {
+        graph(lease, |g| {
+            produce(g, 1, [1.0, 0.0, 0.0, 1.0]);
+            let srv = unsafe {
+                g.run_frame(1, RenderChoice::Off, |r| {
+                    r.exports().next().unwrap().srv().clone()
+                })
+            }
+            .unwrap();
+            let backing = unsafe { srv.GetResource() }.unwrap();
+            assert_eq!(identity(&backing), identity(g.original_texture()));
+            let context = g.context().clone();
+            unsafe { context.PSSetShaderResources(5, Some(&[Some(srv.clone())])) };
+            let before = snapshot(&context);
+            let mut observed = [None];
+            unsafe { context.PSGetShaderResources(5, Some(&mut observed)) };
+            assert_eq!(identity(observed[0].as_ref().unwrap()), identity(&srv));
+            witness = Some((context, srv, before));
+            // This normal callback value must not become a successful handoff.
+            17u32
+        })
+    });
+    assert!(matches!(
+        refused,
+        Err(LifecycleError::CheckedRetirement(
+            CheckedRetireError::StillBound
+        ))
+    ));
+    assert_eq!(owner.phase(), Phase::Suspended);
+    assert!(owner.last_fault().is_none());
+    assert!(owner.state().is_none() && owner.generation().is_none());
+    assert!(matches!(
+        owner.with_generation_checked::<()>(bound_generation, |_| panic!("refused lease reused")),
+        Err(LifecycleError::StaleGeneration)
+    ));
+    assert!(matches!(
+        owner.check_health(bound_generation.state()),
+        Err(LifecycleError::StaleState)
+    ));
+    let (context, srv, before) = witness.unwrap();
+    // Independent actual getters through fixture-only retained clones:
+    // refusal did not unbind, restore, flush or ClearState on our behalf.
+    assert_eq!(snapshot(&context), before);
+    let mut observed = [None];
+    unsafe { context.PSGetShaderResources(5, Some(&mut observed)) };
+    assert_eq!(identity(observed[0].as_ref().unwrap()), identity(&srv));
+    // Release the deliberate fixture binding and external references ourselves.
+    unsafe { context.PSSetShaderResources(5, Some(&[None])) };
+    drop(observed);
+    drop(srv);
+    drop(context);
+    let fresh = owner.start(Driver::Warp, budget()).unwrap();
+    assert!(fresh.device_generation() > bound_generation.state().device_generation());
+    assert!(matches!(
+        owner.with_generation_checked::<()>(bound_generation, |_| panic!("old device lease")),
+        Err(LifecycleError::StaleGeneration)
+    ));
+    assert_eq!(owner.state(), Some(fresh));
     owner.shutdown();
 }
 

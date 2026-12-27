@@ -5,7 +5,9 @@ use gge_ipc::protocol::{Availability, Command, ConfigDocument, ErrorCode, Reply}
 use gge_presets::EffectId;
 use gge_test_harness::owned_ao::{
     PIXELS, W,
-    combined::{Lab, MeterMode, Pixels, Route, Submission},
+    combined::{
+        Lab, MeterMode, OwnedFrameOffer, OwnedUnavailableReason, Pixels, Route, Submission,
+    },
 };
 #[path = "../../../tests/common/g01_oracle.rs"]
 mod g01;
@@ -24,7 +26,7 @@ fn bytes(p: &Pixels) -> Vec<u8> {
 }
 #[derive(Default)]
 struct Proof {
-    first: [Option<Submission>; 7],
+    first: [Option<Submission>; 8],
     previous: Option<(Option<u32>, u64, f64)>,
     last_bytes: Vec<u8>,
     warm: [usize; 2],
@@ -34,13 +36,25 @@ struct Proof {
 }
 impl Proof {
     fn step(&mut self, lab: &mut Lab<'_>, owner: &mut RuntimeOwner) {
+        self.step_offer(lab, owner, None);
+    }
+    fn step_offer(
+        &mut self,
+        lab: &mut Lab<'_>,
+        owner: &mut RuntimeOwner,
+        offer: Option<OwnedFrameOffer>,
+    ) {
         let before = (
             owner.submitted_frames(),
             owner.revision(),
             lab.counts(),
             lab.latest(),
         );
-        let receipt = match lab.submit_frame(owner) {
+        let result = match offer {
+            Some(offer) => lab.submit_frame_with_owned_offer(owner, offer),
+            None => lab.submit_frame(owner),
+        };
+        let receipt = match result {
             Ok(r) => r,
             Err(e) if e.is_request_refusal() => {
                 assert_eq!(
@@ -62,6 +76,10 @@ impl Proof {
             (receipt.frame(), receipt.revision()),
             (before.0 + 1, owner.revision())
         );
+        if offer.is_none() {
+            assert_eq!(receipt.ao_unavailable(), None);
+            assert_eq!(receipt.g01_unavailable(), None);
+        }
         let route = receipt.route();
         let ao = route.ao_strength();
         let auto = route.meter();
@@ -165,6 +183,21 @@ impl Proof {
         self.first[receipt.revision() as usize].get_or_insert(receipt);
     }
 }
+fn expect_offer(
+    receipt: Submission,
+    route: Route,
+    ao: Option<OwnedUnavailableReason>,
+    g01: Option<OwnedUnavailableReason>,
+) {
+    assert_eq!(
+        (
+            receipt.route(),
+            receipt.ao_unavailable(),
+            receipt.g01_unavailable()
+        ),
+        (route, ao, g01)
+    );
+}
 pub(super) fn exercise(options: &Options) {
     with_combined(options,|lab|{
         let (mut owner,handle)=RuntimeOwner::new().unwrap();
@@ -202,6 +235,34 @@ pub(super) fn exercise(options: &Options) {
             }
         }
         assert!(proof.warm.into_iter().all(|n|n>0)&&proof.shifted>0&&proof.adapted>0);
+        // Keep the existing same-user ACK path and independent actual pixel,
+        // histogram and meter oracle; the requested both-active preset is
+        // unchanged while the exclusive host withholds current inputs/sink.
+        let cfg=post_config(true,true,0.75,true,"auto");
+        let no_ao=Some(OwnedUnavailableReason::AmbientProducerAbsentThisFrame);
+        let no_g01=Some(OwnedUnavailableReason::DisplayConsumerAbsentThisFrame);
+        let response=exchange(&mut owner,15,Command::ApplyConfig{expected_revision:6,config:cfg.clone()},|o|proof.step_offer(lab,o,Some(OwnedFrameOffer::WithoutAmbientProducer)));
+        let first=proof.first[7].unwrap();
+        expect_offer(first,Route::Auto{meter:MeterMode::Cold},no_ao,None);
+        assert_eq!(response.runtime_revision(),7);
+        assert!(matches!(response.reply(),Reply::AppliedConfig{frame_id,config} if *frame_id==first.frame()&&config==&cfg));
+        proof.step_offer(lab,&mut owner,Some(OwnedFrameOffer::WithoutAmbientProducer));
+        expect_offer(lab.latest().unwrap(),Route::Auto{meter:MeterMode::Warm},no_ao,None);
+        proof.step(lab,&mut owner);
+        expect_offer(lab.latest().unwrap(),Route::AoAuto{strength:0.75,meter:MeterMode::Cold},None,None);
+        proof.step_offer(lab,&mut owner,Some(OwnedFrameOffer::WithoutDisplayConsumer));
+        expect_offer(lab.latest().unwrap(),Route::Ao{strength:0.75},None,no_g01);
+        proof.step_offer(lab,&mut owner,Some(OwnedFrameOffer::OriginalOnly));
+        expect_offer(lab.latest().unwrap(),Route::Original,no_ao,no_g01);
+        let refused=proof.refused;
+        let invalid=post_config(true,true,0.75,true,"neutral");
+        let r=exchange(&mut owner,16,Command::ApplyConfig{expected_revision:7,config:invalid},|o|proof.step_offer(lab,o,Some(OwnedFrameOffer::OriginalOnly)));
+        assert_eq!(r.runtime_revision(),7);
+        assert!(matches!(r.reply(),Reply::Error{code:ErrorCode::Unavailable}));
+        assert_eq!(proof.refused,refused+1);
+        proof.step(lab,&mut owner);
+        expect_offer(lab.latest().unwrap(),Route::AoAuto{strength:0.75,meter:MeterMode::Cold},None,None);
+        assert_eq!(owner.revision(),7);
         server.stop().unwrap();
         use std::io::Write;
         writeln!(std::io::stdout().lock(),"OWNED_IPC_AO_AUTO_OK rev={} submitted={} warm_original={} warm_ao={} shifted_hist={} adapted={} refused={} dispatches={} draws={} effects_applied=0",owner.revision(),owner.submitted_frames(),proof.warm[0],proof.warm[1],proof.shifted,proof.adapted,proof.refused,lab.counts().0,lab.counts().1).unwrap();

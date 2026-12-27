@@ -506,7 +506,7 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
     let generation_a = lifecycle.configure(initial, a, &[demo_desc(a)]).unwrap();
     let (mut runtime, handle) = RuntimeOwner::new().unwrap();
     let first = lifecycle
-        .with_generation(generation_a, |lease| {
+        .with_generation_checked(generation_a, |lease| {
             with_demo(lease, |graph, demo| {
                 let state = sentinel(graph);
                 let first =
@@ -763,7 +763,7 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
         (3, frame_before_resize)
     );
     assert!(matches!(
-        lifecycle.with_generation(generation_a, |_| panic!("retired graph resumed")),
+        lifecycle.with_generation_checked::<()>(generation_a, |_| panic!("retired graph resumed")),
         Err(LifecycleError::StaleGeneration)
     ));
     let generation_b = lifecycle.configure(state, b, &[demo_desc(b)]).unwrap();
@@ -774,7 +774,7 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
     );
 
     let second = lifecycle
-        .with_generation(generation_b, |lease| {
+        .with_generation_checked(generation_b, |lease| {
             with_demo(lease, |graph, demo| {
                 let state = sentinel(graph);
                 // First real resized frame reconciles prior intent; expired job cannot
@@ -858,7 +858,7 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
         .configure(second.next_state.unwrap(), a, &[demo_desc(a)])
         .unwrap();
     let third = lifecycle
-        .with_generation(generation_c, |lease| {
+        .with_generation_checked(generation_c, |lease| {
             with_demo(lease, |graph, demo| {
                 let state = sentinel(graph);
                 let first =

@@ -202,6 +202,16 @@ fn shader_for(
     reads: &[&str],
     writes: &[&str],
 ) -> ID3D11ComputeShader {
+    shader_for_layout(d, source, entry, reads, writes, false)
+}
+fn shader_for_layout(
+    d: &ID3D11Device,
+    source: &[u8],
+    entry: PCSTR,
+    reads: &[&str],
+    writes: &[&str],
+    local: bool,
+) -> ID3D11ComputeShader {
     let (mut code, mut diagnostic) = (None, None);
     let result = unsafe {
         D3DCompile(
@@ -306,8 +316,7 @@ fn shader_for(
     unsafe {
         cb.GetDesc(&mut bd).unwrap();
     }
-    assert_eq!((bd.Size, bd.Variables), (128, 8));
-    for (i, name) in [
+    let names = [
         s!("Projection"),
         s!("CameraDistance"),
         s!("Medium"),
@@ -316,10 +325,12 @@ fn shader_for(
         s!("AmbientRadiance"),
         s!("MediumTint"),
         s!("ExtentSteps"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+        s!("EmitterCenterRadius"),
+        s!("EmitterRadiance"),
+    ];
+    let count = if local { 10 } else { 8 };
+    assert_eq!((bd.Size, bd.Variables), (count * 16, count));
+    for (i, name) in names.into_iter().take(count as usize).enumerate() {
         let v = unsafe { cb.GetVariableByName(name) }.unwrap();
         let mut d = D3D11_SHADER_VARIABLE_DESC::default();
         unsafe {
@@ -1193,8 +1204,11 @@ fn checked_owned_fog_graph_current_controls_fallback_and_guard() {
         d.GetDeviceRemovedReason().unwrap();
     }
     reduced_fixture::exercise(&d, &c, &shader);
+    local_fixture::exercise(&d, &c, &shader);
 }
 
+#[path = "fog_graph_local/mod.rs"]
+mod local_fixture;
 #[path = "profiled_single_support/mod.rs"]
 mod profiled_single;
 #[path = "fog_graph_reduced/mod.rs"]

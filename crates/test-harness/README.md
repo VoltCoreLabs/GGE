@@ -168,6 +168,22 @@ AO strength refuses the entire candidate. Master/disabled/zero routes
 select the actual original or exactly the requested available reference
 passes; all game capability rows remain unavailable/unapplied.
 
+The exclusive owned library caller can also use
+`Lab::submit_frame_with_owned_offer` to omit the actual current ambient
+producer, the current SDR display consumer, or both. The default CLI and
+`submit_frame` still supply the complete offer. A missing current producer
+or sink is represented by absence inside the private frame offer, not a
+dummy texture or an assertion that the hardware/game lacks a capability.
+Both existing intent gates still run first; malformed/unsupported requests
+are still refusals. An otherwise active effect with an absent prerequisite
+is skipped while the independently admitted peer uses its existing checked
+variant and exact native consumer. The unavailable reason is exposed only
+on the accepted owned submission; it does not change requested config or
+game IPC capability rows. Old preallocated backing is not current producer
+authority and is not rebound for the omitted effect. No recovery or retry
+follows failed native work. Actual route changes reset meter lineage as
+before, and an omitted display route has no current meter or encoded-display diagnostic.
+
 Six immutable variants: OFF original F4; AO-only F4; original HDR Auto
 cold/warm; actual AO-result HDR Auto cold/warm. The same complete history
 schema contains two independent meter keys and distinct physical meter/

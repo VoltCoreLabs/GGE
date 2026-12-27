@@ -1,12 +1,19 @@
-//! Explicit finalization of one already-applied Update whose final receipt
-//! was never published. Mixed/partial states, arbitrary cleanup and rollback
-//! are deliberately not recoverable through this route.
+//! Explicit recovery of two exact Update cut shapes. Only a fully applied
+//! missing receipt or the pre-publication old Manager backup cut is admitted.
+//! Other mixed states, arbitrary cleanup and rollback remain blocked.
 use super::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryKind {
+    Finalization,
+    ManagerBackupCut,
+}
 
 /// A comparison-only UI binding. The actual one-use review is non-Clone and
 /// is consumed by finalization; these opaque values are never displayed.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct RecoveryBinding {
+    kind: RecoveryKind,
     base: Token,
     intent: Seal,
     prepared: Seal,
@@ -25,6 +32,9 @@ pub struct RecoveryReview {
     new_version: String,
 }
 impl RecoveryReview {
+    pub fn kind(&self) -> RecoveryKind {
+        self.binding.kind
+    }
     pub fn binding(&self) -> RecoveryBinding {
         self.binding
     }
@@ -45,12 +55,15 @@ struct PendingUpdate {
     _intent_pin: Pin,
     _prepared_pin: Pin,
     current: BTreeMap<String, Seal>,
+    manager_stage: Seal,
+    maintenance_stage: Option<Seal>,
     next: Receipt,
 }
 fn read_pending_update(
     control: &Directory,
     owner: &Owner,
     owner_seal: Seal,
+    kind: RecoveryKind,
 ) -> Result<(Receipt, [u8; 32], PendingUpdate)> {
     let (old, digest, mut expected) = history_prefix(control, owner, owner_seal)?;
     let rev = old
@@ -98,13 +111,21 @@ fn read_pending_update(
         maintenance: prepared.next_maintenance,
     };
     validate_step(&old, digest, &intent, &prepared, &next)?;
-    let current = BTreeMap::from([(intent_leaf, intent_seal), (prepared_leaf, prepared_seal)]);
+    let manager_stage = prepared.manager_stage.ok_or(Error::Integrity)?;
+    let mut current = BTreeMap::from([(intent_leaf, intent_seal), (prepared_leaf, prepared_seal)]);
+    if kind == RecoveryKind::ManagerBackupCut {
+        current.insert(staging('m', rev), manager_stage);
+        current.insert(backup('m', rev), old_active.manager);
+        if let Some(seal) = prepared.maintenance_stage {
+            current.insert(staging('s', rev), seal);
+        }
+    }
     for (name, seal) in &current {
         if !expected.insert(name.clone()) || control.observe(name, seal.bytes)? != Some(*seal) {
             return Err(Error::Conflict);
         }
     }
-    // No stage, backup, final-pending, extra journal or unknown private file.
+    // No files beyond the precise chosen cut shape and committed history.
     if expected != control.names()? {
         return Err(Error::Incomplete);
     }
@@ -118,6 +139,8 @@ fn read_pending_update(
             _intent_pin: intent_pin,
             _prepared_pin: prepared_pin,
             current,
+            manager_stage,
+            maintenance_stage: prepared.maintenance_stage,
             next,
         },
     ))
@@ -143,10 +166,30 @@ impl Session {
         let status = session.finalize_update_with(&roots, review)?;
         Ok((session, status))
     }
-    pub(super) fn review_finalization_with(&self, roots: &Roots) -> Result<RecoveryReview> {
-        Ok(self.finalization_plan(roots)?.review)
+    /// Explicit read-only review of the exact old-Manager backup cut.
+    pub fn review_backup_resume() -> Result<RecoveryReview> {
+        let session = Self::current()?;
+        let roots = Roots::current()?;
+        session.review_backup_resume_with(&roots)
     }
-    fn finalization_plan(&self, roots: &Roots) -> Result<RecoveryPlan> {
+    /// Consume that exact review and continue the existing prepared Update.
+    pub fn resume_backup_update(review: RecoveryReview) -> Result<(Self, Status)> {
+        let session = Self::current()?;
+        let roots = Roots::current()?;
+        let status = session.resume_backup_update_with(&roots, review)?;
+        Ok((session, status))
+    }
+    pub(super) fn review_finalization_with(&self, roots: &Roots) -> Result<RecoveryReview> {
+        Ok(self
+            .recovery_plan(roots, RecoveryKind::Finalization)?
+            .review)
+    }
+    pub(super) fn review_backup_resume_with(&self, roots: &Roots) -> Result<RecoveryReview> {
+        Ok(self
+            .recovery_plan(roots, RecoveryKind::ManagerBackupCut)?
+            .review)
+    }
+    fn recovery_plan(&self, roots: &Roots, kind: RecoveryKind) -> Result<RecoveryPlan> {
         let bundle = self.bundle.ok_or(Error::Bundle)?;
         if bundle.is_empty()
             || bundle.len() > MAX_EXE_BYTES
@@ -162,7 +205,9 @@ impl Session {
             .dir
             .open_dir(INSTALL_ROOT)?
             .ok_or(Error::WrongAction)?;
-        let (owned, pending) = roots.open_owned_with(root, read_pending_update)?;
+        let (owned, pending) = roots.open_owned_with(root, |control, owner, seal| {
+            read_pending_update(control, owner, seal, kind)
+        })?;
         let next_active = pending.next.active.as_ref().ok_or(Error::Integrity)?;
         let next_maintenance = pending.next.maintenance.ok_or(Error::Integrity)?;
         if next_active.version != bundle.version()
@@ -173,9 +218,13 @@ impl Session {
         {
             return Err(Error::Bundle);
         }
-        Self::verify_finalization_state(roots, &owned, &pending)?;
+        match kind {
+            RecoveryKind::Finalization => Self::verify_finalization_state(roots, &owned, &pending)?,
+            RecoveryKind::ManagerBackupCut => Self::verify_backup_cut(roots, &owned, &pending)?,
+        }
         self.source.verify_current()?;
         let binding = RecoveryBinding {
+            kind,
             base: owned.token(roots),
             intent: pending.intent_seal,
             prepared: pending.prepared_seal,
@@ -205,6 +254,15 @@ impl Session {
         owned: &Owned,
         pending: &PendingUpdate,
     ) -> Result<()> {
+        let rev = pending.next.revision;
+        if pending.current
+            != BTreeMap::from([
+                (intent_name(rev), pending.intent_seal),
+                (prepared_name(rev), pending.prepared_seal),
+            ])
+        {
+            return Err(Error::Incomplete);
+        }
         owned.verify_history(roots, &pending.current)?;
         if roots
             .programs
@@ -221,19 +279,183 @@ impl Session {
         owned.verify_history(roots, &pending.current)
     }
 
+    fn verify_backup_cut(roots: &Roots, owned: &Owned, pending: &PendingUpdate) -> Result<()> {
+        owned.verify_history(roots, &pending.current)?;
+        if roots
+            .programs
+            .dir
+            .exact(&shortcut_stage(owned.owner.token, pending.next.revision))?
+        {
+            return Err(Error::Incomplete);
+        }
+        let old = owned.receipt.active.as_ref().ok_or(Error::Integrity)?;
+        let observed = owned.observe(roots)?;
+        if observed.manager.is_some()
+            || observed.maintenance != owned.receipt.maintenance
+            || observed.shortcut != Some(old.shortcut)
+            || observed.registry != owned.expected_registry(Some(old))?
+        {
+            return Err(Error::Incomplete);
+        }
+        owned.verify_history(roots, &pending.current)
+    }
+
+    pub(super) fn resume_backup_update_with(
+        &self,
+        roots: &Roots,
+        review: RecoveryReview,
+    ) -> Result<Status> {
+        let RecoveryPlan {
+            owned,
+            mut pending,
+            review: fresh,
+        } = self.recovery_plan(roots, RecoveryKind::ManagerBackupCut)?;
+        if review.binding != fresh.binding {
+            return Err(Error::Conflict);
+        }
+        let rev = pending.next.revision;
+        let old = owned.receipt.active.as_ref().ok_or(Error::Integrity)?;
+        let old_manager = old.manager;
+        let old_maintenance = owned.receipt.maintenance.ok_or(Error::Integrity)?;
+        let active = pending
+            .next
+            .active
+            .as_ref()
+            .ok_or(Error::Integrity)?
+            .clone();
+        let manager_stage = pending.manager_stage;
+        let maintenance_stage = pending.maintenance_stage;
+        let next_maintenance = pending.next.maintenance;
+        let registry_before = owned.expected_registry(Some(old))?;
+        let registry_after = owned.expected_registry(Some(&active))?;
+        let shortcut_pin = roots
+            .programs
+            .dir
+            .open_file(SHORTCUT)?
+            .ok_or(Error::Modified)?;
+        if shortcut_pin.seal(MAX_SHORTCUT as u64)? != old.shortcut {
+            return Err(Error::Modified);
+        }
+        // Confirm every exact source is movable/removable before the first
+        // possible mutation. The actual native operations reacquire and
+        // reverify their exclusive handle/seal; never overwrite a target.
+        drop(
+            owned
+                .control
+                .exclusive_delete(&staging('m', rev), manager_stage)?,
+        );
+        drop(
+            owned
+                .control
+                .exclusive_delete(&backup('m', rev), old_manager)?,
+        );
+        if let Some(seal) = maintenance_stage {
+            drop(owned.control.exclusive_delete(&staging('s', rev), seal)?);
+            drop(
+                owned
+                    .maintenance
+                    .exclusive_delete(SETUP_EXE, old_maintenance)?,
+            );
+        }
+        let admission = roots.registration.check_mutation(false, false)?;
+        let registry_prepared = roots.registration.prepare_mutation(
+            admission,
+            registry_before.as_ref(),
+            registry_after.as_ref(),
+        )?;
+        // Update admission never permits creation of a missing shared parent.
+        Self::verify_backup_cut(roots, &owned, &pending)?;
+        roots.registration.reverify_prepared(&registry_prepared)?;
+        self.source.verify_current()?;
+        let result = (|| -> Result<Status> {
+            owned.control.move_owned(
+                &staging('m', rev),
+                &owned.manager,
+                MANAGER_EXE,
+                manager_stage,
+            )?;
+            pending.current.remove(&staging('m', rev));
+            roots.cut("resume-manager-published");
+            owned.verify_history(roots, &pending.current)?;
+            if let Some(seal) = maintenance_stage {
+                owned.maintenance.move_owned(
+                    SETUP_EXE,
+                    &owned.control,
+                    &backup('s', rev),
+                    old_maintenance,
+                )?;
+                pending.current.insert(backup('s', rev), old_maintenance);
+                owned.control.move_owned(
+                    &staging('s', rev),
+                    &owned.maintenance,
+                    SETUP_EXE,
+                    seal,
+                )?;
+                pending.current.remove(&staging('s', rev));
+            }
+            owned.verify_history(roots, &pending.current)?;
+            // Hold the real new files before registry publication/backup
+            // cleanup; exact observations on these pins deny write/delete.
+            let manager_pin = owned
+                .manager
+                .open_file(MANAGER_EXE)?
+                .ok_or(Error::Modified)?;
+            let maintenance_pin = owned
+                .maintenance
+                .open_file(SETUP_EXE)?
+                .ok_or(Error::Modified)?;
+            if manager_pin.seal(MAX_EXE_BYTES)? != active.manager
+                || Some(maintenance_pin.seal(MAX_EXE_BYTES)?) != next_maintenance
+                || shortcut_pin.seal(MAX_SHORTCUT as u64)? != active.shortcut
+            {
+                return Err(Error::Modified);
+            }
+            self.source.verify_current()?;
+            roots.registration.apply_prepared(registry_prepared)?;
+            owned.exactly(roots, Some(&active), next_maintenance)?;
+            owned.verify_history(roots, &pending.current)?;
+            owned.control.remove_owned(&backup('m', rev), old_manager)?;
+            pending.current.remove(&backup('m', rev));
+            roots.cut("resume-manager-backup-removed");
+            if maintenance_stage.is_some() {
+                owned.verify_history(roots, &pending.current)?;
+                owned
+                    .control
+                    .remove_owned(&backup('s', rev), old_maintenance)?;
+                pending.current.remove(&backup('s', rev));
+            }
+            // Keep the actual new payload pins held through the same receipt
+            // settlement used for final-ready recovery. Other cuts stay held.
+            let status = self.commit_pending(roots, owned, pending, review.binding.next_digest)?;
+            drop((manager_pin, maintenance_pin, shortcut_pin));
+            Ok(status)
+        })();
+        result.map_err(|_| Error::Interrupted)
+    }
+
     pub(super) fn finalize_update_with(
         &self,
         roots: &Roots,
         review: RecoveryReview,
     ) -> Result<Status> {
         let RecoveryPlan {
-            mut owned,
+            owned,
             pending,
             review: fresh,
-        } = self.finalization_plan(roots)?;
+        } = self.recovery_plan(roots, RecoveryKind::Finalization)?;
         if review.binding != fresh.binding {
             return Err(Error::Conflict);
         }
+        self.commit_pending(roots, owned, pending, review.binding.next_digest)
+    }
+
+    fn commit_pending(
+        &self,
+        roots: &Roots,
+        mut owned: Owned,
+        pending: PendingUpdate,
+        next_digest: [u8; 32],
+    ) -> Result<Status> {
         let next = &pending.next;
         let active = next.active.as_ref().ok_or(Error::Integrity)?;
         let maintenance = next.maintenance.ok_or(Error::Integrity)?;
@@ -260,7 +482,7 @@ impl Session {
         Self::verify_finalization_state(roots, &owned, &pending)?;
         self.source.verify_current()?;
         let next_raw = encode(next)?;
-        if hash(&next_raw) != review.binding.next_digest {
+        if hash(&next_raw) != next_digest {
             return Err(Error::Conflict);
         }
         // Only this one existing no-clobber record publication may mutate.

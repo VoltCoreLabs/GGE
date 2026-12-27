@@ -61,3 +61,17 @@ cargo run --locked -p gge-test-harness -- --cloud-lab --cloud-bundle <TRUSTED_DE
 ```
 
 This explicit mode opens only the fixed owned 256×144 window with the same authored 1800 weather/solar/camera ticks and actual native temporal shader pair. Left-click the client to enable clouds; right-click to select Original; close the caption to stop. True clear/explicit OFF removes optional cloud work; the ordinary baseline display copy/draw/Present remains separate. No capture directory, raw/PNG/video output, CPU readback staging, timestamp query stream, external window or actual FPS claim. The driver is explicitly hardware unless `--warp` is selected; authoring remains 30-Hz, paced without catch-up bursts, and slower computation may take longer in wall time. The existing original/light-cycle capture formats and CLI remain unchanged. The separate hidden native six-tick fixture verifies actual current Original and active selected native F4 pixels through the real neutral SDR draw and own hidden chain; accepted/occluded Present outcomes are reported honestly, not physical display measurement.
+
+The fixed D3D11 two-buffer flip-discard surface creates its native
+backbuffer-zero RTV once during setup, then explicitly rebinds it for each
+neutral draw without adding a copy. [D3D11 implicitly rotates the native
+backing behind the logical buffer-zero object](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-1-4-improvements).
+Every submit still retrieves a scoped current buffer-zero witness and
+requires its canonical identity, device, extent and format to match the
+cached generation. The actual RTV backing and device health are checked;
+the post scope restores state before Present. A mismatched identity,
+extent, or native failure stops the owner; the fixed preview never resizes
+or retargets the cached view. On teardown its RTV and backing drop before
+the swapchain, HWND and window class. The same hidden two-Present fixture
+also requires one actual setup RTV creation and zero further creations
+during submissions. This is not a measured performance or FPS result.

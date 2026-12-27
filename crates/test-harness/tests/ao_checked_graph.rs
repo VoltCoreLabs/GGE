@@ -22,6 +22,8 @@ use compiler::compile_native;
 #[path = "ao_checked_graph/oracle.rs"]
 mod oracle;
 use oracle::{close, expected, expected_kernel, point, z64};
+#[path = "ao_checked_graph/dof.rs"]
+mod dof_fixture;
 #[path = "ao_checked_graph/intent.rs"]
 mod intent;
 #[path = "ao_checked_graph/post_chain.rs"]
@@ -957,7 +959,7 @@ fn actual_owned_ao_graph_native_geometry_cold_warm_history_and_original_off() {
     let Configured::Allocated(set) = arena
         .configure(&[
             depth, depth, color, color, storage, storage, color, storage, storage, storage,
-            storage, depth,
+            storage, depth, storage,
         ])
         .unwrap()
     else {
@@ -1193,6 +1195,22 @@ fn actual_owned_ao_graph_native_geometry_cold_warm_history_and_original_off() {
         );
         assert_eq!(state(&c), before);
         let observed = check_frame(&d, &c, &arena, ts, current, variant, previous.as_ref());
+        if submission == 3 {
+            dof_fixture::run(
+                &d,
+                &c,
+                &arena,
+                dof_fixture::Probe {
+                    epoch,
+                    submission,
+                    current_depth: ts[current],
+                    wrong_depth: arena.ticket(set, 11).unwrap(),
+                    output: arena.ticket(set, 12).unwrap(),
+                    depth_pixels: &observed.depth,
+                },
+            );
+            assert_eq!(state(&c), before);
+        }
         if submission == 2 {
             let old = previous.as_ref().unwrap();
             assert_eq!(observed.depth, old.depth);

@@ -548,6 +548,13 @@ impl SelfSource {
             },
         })
     }
+    /// Requalify the exact previously observed Setup source without writing.
+    pub(super) fn verify_current(&self) -> Result<()> {
+        if Self::observe(self.path.clone())?.seal != self.seal {
+            return Err(NativeError::Source);
+        }
+        Ok(())
+    }
     pub fn copy_to(&self, dir: &Directory, name: &str) -> Result<Seal> {
         let root = NativeRoot::open(self.path.parent().ok_or(NativeError::InvalidPath)?)?;
         let mut pin = root

@@ -625,8 +625,12 @@ fn interruption_child() {
                 Action::Install,
             )
         }
-        "old-manager-backed-up" => {
-            roots.cut.set(Some("old-manager-backed-up"));
+        "old-manager-backed-up" | "final-ready" => {
+            roots.cut.set(Some(if phase == "final-ready" {
+                "final-ready"
+            } else {
+                "old-manager-backed-up"
+            }));
             (
                 Session::fixture(
                     Bundle::fixture("0.2.0", b"fixture Manager version two"),
@@ -705,8 +709,9 @@ fn actual_process_interruption_after_native_old_payload_move_preserves_backup_an
     let installed = f.install();
     let old_link = fs::read(f.roots.programs.dir.path().join(SHORTCUT)).unwrap();
     let old_key = f.roots.registration.observe().unwrap().unwrap();
-    let _newer = f.newer();
+    let newer = f.newer();
     cut_process(&f, "old-manager-backed-up");
+    assert!(newer.review_finalization_with(&f.roots).is_err());
     assert!(matches!(
         f.session.inspect_with(&f.roots),
         Err(Error::Incomplete)
@@ -736,4 +741,101 @@ fn actual_process_interruption_after_native_old_payload_move_preserves_backup_an
     );
     assert!(f.roots.registration.observe().unwrap().as_ref() == Some(&old_key));
     f.preserve();
+
+    // A real process exit one step later leaves all new artifacts and the
+    // exact journal applied, with only the final receipt missing.
+    let ready = Fixture::new();
+    let installed = ready.install();
+    let newer = ready.newer();
+    cut_process(&ready, "final-ready");
+    assert!(matches!(
+        newer.inspect_with(&ready.roots),
+        Err(Error::Incomplete)
+    ));
+    assert!(
+        ready
+            .session
+            .review_finalization_with(&ready.roots)
+            .is_err()
+    );
+    let root = ready
+        .roots
+        .local
+        .dir
+        .open_dir(INSTALL_ROOT)
+        .unwrap()
+        .unwrap();
+    let control = root.open_dir(CONTROL).unwrap().unwrap();
+    let manager = root.open_dir(MANAGER).unwrap().unwrap();
+    let maintenance = root.open_dir(MAINTENANCE).unwrap().unwrap();
+    let manager_seal = manager
+        .observe(MANAGER_EXE, MAX_EXE_BYTES)
+        .unwrap()
+        .unwrap();
+    let maintenance_seal = maintenance
+        .observe(SETUP_EXE, MAX_EXE_BYTES)
+        .unwrap()
+        .unwrap();
+    let shortcut_seal = ready
+        .roots
+        .programs
+        .dir
+        .observe(SHORTCUT, MAX_SHORTCUT as u64)
+        .unwrap()
+        .unwrap();
+    let registry = ready.roots.registration.observe().unwrap().unwrap();
+    let old_names = control.names().unwrap();
+    assert!(!old_names.contains(&receipt_name(2)));
+    assert_eq!(
+        fs::read(&installed.install_path).unwrap(),
+        b"fixture Manager version two"
+    );
+    let refused = newer.review_finalization_with(&ready.roots).unwrap();
+    assert_eq!(refused.revision(), 2);
+    assert_eq!(refused.old_version(), "0.1.0");
+    assert_eq!(refused.new_version(), "0.2.0");
+    assert_eq!(control.names().unwrap(), old_names);
+    // Changed exact review target refuses without touching the extra object.
+    let foreign = control.path().join("foreign-recovery.bin");
+    fs::write(&foreign, b"fixture foreign").unwrap();
+    assert!(newer.finalize_update_with(&ready.roots, refused).is_err());
+    assert_eq!(fs::read(&foreign).unwrap(), b"fixture foreign");
+    assert!(!control.exact(&receipt_name(2)).unwrap());
+    fs::remove_file(&foreign).unwrap();
+    let stale = newer.review_finalization_with(&ready.roots).unwrap();
+    let reviewed = newer.review_finalization_with(&ready.roots).unwrap();
+    let final_status = newer.finalize_update_with(&ready.roots, reviewed).unwrap();
+    assert_eq!(final_status.revision, Some(2));
+    assert_eq!(final_status.installed_version.as_deref(), Some("0.2.0"));
+    assert!(final_status.can_launch);
+    assert!(newer.finalize_update_with(&ready.roots, stale).is_err());
+    let mut expected = old_names;
+    expected.insert(receipt_name(2));
+    assert_eq!(control.names().unwrap(), expected);
+    assert_eq!(
+        manager.observe(MANAGER_EXE, MAX_EXE_BYTES).unwrap(),
+        Some(manager_seal)
+    );
+    assert_eq!(
+        maintenance.observe(SETUP_EXE, MAX_EXE_BYTES).unwrap(),
+        Some(maintenance_seal)
+    );
+    assert_eq!(
+        ready
+            .roots
+            .programs
+            .dir
+            .observe(SHORTCUT, MAX_SHORTCUT as u64)
+            .unwrap(),
+        Some(shortcut_seal)
+    );
+    assert_eq!(
+        ready.roots.registration.observe().unwrap().as_ref(),
+        Some(&registry)
+    );
+    assert_eq!(
+        newer.inspect_with(&ready.roots).unwrap().token,
+        final_status.token
+    );
+    ready.preserve();
 }

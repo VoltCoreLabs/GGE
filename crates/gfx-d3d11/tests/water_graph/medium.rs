@@ -1,7 +1,7 @@
 //! Additional native medium work within the existing named G09 fixture.
 use super::*;
 use gge_gfx_d3d11::graph_executor::{
-    WaterMediumConstants, WaterMediumNativeInput, WaterMediumRecipe,
+    WaterMediumConstants, WaterMediumControlError, WaterMediumNativeInput, WaterMediumRecipe,
 };
 use gge_shader_pack::{ao, water, weather_light::Weather};
 fn shader_for_medium(d: &ID3D11Device) -> ID3D11ComputeShader {
@@ -493,6 +493,68 @@ pub(super) fn run(
         ),
         Err(water::Error::InvalidSettings)
     );
+    // Same typed current R32_FLOAT SRV over ordinary R32_TYPELESS is
+    // insufficient if the native backing cannot actually serve as D32 depth.
+    // Replace each depth role independently and provide its own exact proof.
+    for index in [1, 5] {
+        let values = if index == 1 {
+            channel(&src.values, |p| p.surface_depth)
+        } else {
+            channel(&src.values, |p| p.background_depth)
+        };
+        let candidate = texture(
+            d,
+            values.as_ptr().cast(),
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            W * 4,
+        );
+        let mut srv = None;
+        unsafe {
+            d.CreateShaderResourceView(
+                &candidate,
+                Some(&D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                        },
+                    },
+                }),
+                Some(&mut srv),
+            )
+            .unwrap();
+        }
+        let candidate = Input {
+            texture: candidate,
+            srv: srv.unwrap(),
+        };
+        let mut changed = proof;
+        let resource = NonZeroU64::new(identity(&candidate.texture) as u64).unwrap();
+        if index == 1 {
+            changed.base.surface_depth.view.resource = resource;
+        } else {
+            changed.base.background_depth.view.resource = resource;
+        }
+        let mut planner = water::MediumPlanner::default();
+        let water::MediumAction::Apply(candidate_work) =
+            planner.plan(true, frame, Some(changed), SETTINGS).unwrap()
+        else {
+            panic!("qualified typed depth evidence reaches native backing guard");
+        };
+        let mut candidate_pins = pins(src, native_detail);
+        candidate_pins[index] = WaterMediumNativeInput {
+            texture: &candidate.texture,
+            srv: &candidate.srv,
+        };
+        let holder = unsafe { WaterMediumConstants::new(c, ep, EXTENT).unwrap() };
+        assert_eq!(
+            unsafe { holder.update(c, ep, src.submission, candidate_work, candidate_pins) },
+            Err(WaterMediumControlError::InvalidInputs)
+        );
+    }
     let mut planner = water::MediumPlanner::default();
     let action = planner.plan(true, frame, Some(proof), SETTINGS).unwrap();
     let water::MediumAction::Apply(work) = action else {

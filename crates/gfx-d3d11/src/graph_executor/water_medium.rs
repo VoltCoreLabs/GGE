@@ -225,6 +225,18 @@ impl WaterMediumConstants {
                 },
             )
             .map_err(|_| WaterMediumControlError::InvalidInputs)?;
+            if matches!(
+                INPUT_DOMAINS[i],
+                Domain::WaterSurfaceDepth | Domain::WaterBackgroundDepth
+            ) {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe {
+                    input.texture.GetDesc(&mut desc);
+                }
+                if desc.BindFlags & D3D11_BIND_DEPTH_STENCIL.0 as u32 == 0 {
+                    return Err(WaterMediumControlError::InvalidInputs);
+                }
+            }
             let texture = n(input.texture.cast::<IUnknown>())?;
             if texture.as_raw() as usize as u64 != work.inputs()[i].get()
                 || pins[..i].iter().flatten().any(|v| v.texture == texture)

@@ -153,6 +153,8 @@ pub enum Domain {
     WaterBackgroundDepth,
     WaterBackgroundNormal,
     WaterBackgroundColor,
+    /// Explicit same-frame world optical detail normal and foam coverage.
+    WaterDetailFoam,
     /// Internal actual discrete reflected/transmitted hit and lane diagnostics.
     WaterReflectionHit,
     WaterTransmissionHit,
@@ -313,6 +315,7 @@ impl Shape {
                 | Domain::WaterBackgroundDepth
                 | Domain::WaterBackgroundNormal
                 | Domain::WaterBackgroundColor
+                | Domain::WaterDetailFoam
                 | Domain::WaterReflectionHit
                 | Domain::WaterTransmissionHit
                 | Domain::WaterDiagnostic
@@ -879,7 +882,8 @@ pub fn compile(
                 | Domain::WaterDiffuseComponent
                 | Domain::WaterBackgroundDepth
                 | Domain::WaterBackgroundNormal
-                | Domain::WaterBackgroundColor => matches!(r.storage, Storage::Input { .. }),
+                | Domain::WaterBackgroundColor
+                | Domain::WaterDetailFoam => matches!(r.storage, Storage::Input { .. }),
                 Domain::WaterReflectionHit
                 | Domain::WaterTransmissionHit
                 | Domain::WaterDiagnostic => {

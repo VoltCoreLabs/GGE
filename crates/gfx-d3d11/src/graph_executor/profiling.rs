@@ -54,6 +54,7 @@ impl Kind {
             PassRecipe::CloudTemporalResolve(_) => key(8, 1),
             PassRecipe::CloudShadow(_) => key(8, 2),
             PassRecipe::WaterWetness(_) => key(9, 0),
+            PassRecipe::WaterDetailFoam(_) => Self::Unattributed,
             PassRecipe::MaterialLighting(_) => key(10, 0),
             PassRecipe::WeatherLight(_) => key(11, 0),
             // The new explicit owned display-linear grade has no existing G01

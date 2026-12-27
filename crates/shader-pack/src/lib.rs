@@ -127,6 +127,7 @@ pub enum Layout {
     WeatherLightLab,
     FogOwnedLab,
     WaterOwnedLab,
+    WaterDetailFoamOwnedLab,
     MaterialOwnedLab,
     CloudShadowLab,
     ColorGradeOwnedLab,
@@ -162,6 +163,7 @@ impl Layout {
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
+            Self::WaterDetailFoamOwnedLab => "gge.d3d11.water-detail-foam-owned-lab.v2",
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
@@ -322,6 +324,14 @@ impl Layout {
                 entry: "CSWaterWetness",
                 profile: "cs_5_0",
                 file: "water_wetness_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::WaterDetailFoamOwnedLab => &[ShaderSpec {
+                id: "water_detail_foam_cs",
+                source: "water_detail_foam_cs.hlsl",
+                entry: "CSWaterDetailFoam",
+                profile: "cs_5_0",
+                file: "water_detail_foam_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::FogOwnedLab => &[ShaderSpec {
@@ -978,6 +988,18 @@ pub struct WaterOwnedPack {
 pub fn verify_water_owned_bundle(dir: &Path) -> Result<WaterOwnedPack, PackError> {
     let [water] = read_fixed(dir, Layout::WaterOwnedLab)?;
     Ok(WaterOwnedPack { water })
+}
+
+/// Distinct checked owned water detail/foam development program.
+#[derive(Debug)]
+pub struct WaterDetailFoamOwnedPack {
+    pub water: Box<[u8]>,
+}
+pub fn verify_water_detail_foam_owned_bundle(
+    dir: &Path,
+) -> Result<WaterDetailFoamOwnedPack, PackError> {
+    let [water] = read_fixed(dir, Layout::WaterDetailFoamOwnedLab)?;
+    Ok(WaterDetailFoamOwnedPack { water })
 }
 
 /// Integrity-verified fixed owned final-LDR development layout. This is not

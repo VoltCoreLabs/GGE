@@ -85,3 +85,47 @@ label or G11 weather request with observed water/geometry. OFF retires prior
 work and returns original; the existing planner can also keep a logical
 known dry transition without GPU work. Its sealed active 96B wire and exact
 native graph receipt remain required before an owner commits active work.
+
+## Distinct owned detail normal and foam v2
+
+The additive `gge.d3d11.water-detail-foam-owned-lab.v2` uses its own shader,
+manifest, typed owner receipt and closed current graph recipe. It retains the
+original 96-byte constant wire and four native output lanes; t8
+`OwnedDetailFoam` is a distinct, current Rgba32Float owner input. The original
+v1 shader, pack, route, OFF and old G09 profiler marker remain unchanged.
+There is no standalone game or harness CLI; the trusted development pack
+entry points are `build-water-detail-foam-owned-lab` and
+`verify-water-detail-foam-owned-lab`.
+
+An all-raw-zero texel (including signed zero) uses the original optics or
+wetness path. Other texels require an explicit qualified water class, finite
+unit world-space normal with normal-or-zero components, dot(geometric,detail)
+>=0.94 and facing the same incident ray. Coverage w is raw finite
+nonnegative normal/zero <=1. Geometric front depth and normal are unchanged:
+ray origins offset using geometric normal, while the explicitly qualified
+detail normal determines Snell transmission, Schlick Fresnel and reflection.
+Both directions must leave the correct opposing geometric hemispheres before
+the existing bounded real opaque dual-hit trace. Invalid fields and failed
+hits preserve the raw original and neutral receipts; no fallback is invented.
+
+A nonzero foam coverage additionally needs a positive .02–.45m local
+separation between the actual front and opaque depth points projected along
+the geometric normal. This only guards explicit authored shore coverage; it
+does not discover a physical shore or thickness. Blend the known two-hit
+water optical target with bounded achromatic Lambert foam under the explicit
+solar-adjusted directional light, according to coverage:
+`(1-coverage)*water + coverage*(.78/pi)*max(Ndetail·sun,0)*SunRadiance`.
+No additive emissive foam, ambient/environment invention or unowned scene
+relighting. Water strength blends this target onto the original, exactly as
+in v1. The existing dry/wettable weather transition remains independent.
+
+The analytic owned-plane helper authors the gradient of two small traveling
+sine-height components in current world coordinates and a bounded periodic
+clock. It uses a separately supplied distance to an authored shore edge for
+a smooth coverage band. The actual front D32 plane is not displaced; this is
+detail shading rather than physical wave simulation or vehicle interaction.
+The existing named native graph fixture uses an explicit owned water plane,
+known opaque wall and known boundary; actual raw t8 inputs, native dual-hit
+receipts and independent f64 energy, malformed/zero coverage, nonwater,
+current alias/stale/OFF and profile refusal are checked. No GTA material,
+tessellation, physical performance or visual acceptance claim.

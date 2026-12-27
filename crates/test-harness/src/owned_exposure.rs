@@ -2,7 +2,12 @@
 //! HDR source is synthetic, and there is no HUD, HWND, injection or physical
 //! timing. Fixed verified SM5 objects are prepared once (no runtime FXC).
 use gge_core::{execution_plan::*, frame_graph::*};
-use gge_gfx_d3d11::{graph_executor::*, resources::*};
+use gge_gfx_d3d11::{
+    graph_executor::*,
+    graph_retained::{GraphRetainedArena, GraphRetainedFamily, RetainedError, RetainedVariant},
+    graph_scratch::Writer,
+    resources::*,
+};
 use gge_ipc::{
     diagnostics::Backend,
     runtime::{FrameError, RuntimeOwner},
@@ -92,6 +97,14 @@ impl From<GraphError> for Error {
 impl From<ArenaError> for Error {
     fn from(v: ArenaError) -> Self {
         Self::Arena(v)
+    }
+}
+impl From<RetainedError> for Error {
+    fn from(v: RetainedError) -> Self {
+        match v {
+            RetainedError::Arena(error) => Self::Arena(error),
+            _ => Self::Plan,
+        }
     }
 }
 fn native<T>(result: windows::core::Result<T>) -> Result<T, Error> {
@@ -346,7 +359,7 @@ fn texture(
 pub struct Setup {
     device: ID3D11Device,
     epoch: GraphEpoch,
-    arena: OwnedResources,
+    arena: GraphRetainedArena,
     tickets: [Ticket; 4],
     source: ID3D11Texture2D,
     srv: ID3D11ShaderResourceView,
@@ -364,35 +377,89 @@ impl Setup {
         if device_generation == 0 {
             return Err(Error::Foreign);
         }
-        let mut arena =
-            unsafe { OwnedResources::new(device, NonZeroU64::new(1_000_000).unwrap()) }?;
+        // Prepare the actual fixed writer program and exact checked family
+        // once. The same stored plans and native recipes attach the Lab.
+        let program = unsafe { ExposureProgram::prepare(device) }?;
+        let plans = [plan(OFF)?, plan(COLD)?, plan(WARM)?];
+        let [
+            PassRecipe::LuminanceHistogram(cold_hist),
+            PassRecipe::ExposureResolve(cold_meter),
+            PassRecipe::ExposurePreview(cold_color),
+            PassRecipe::LuminanceHistogram(warm_hist),
+            PassRecipe::ExposureResolve(warm_meter),
+            PassRecipe::ExposurePreview(warm_color),
+        ] = program.recipes()
+        else {
+            return Err(Error::Plan);
+        };
+        if [cold_hist.plan, cold_meter.plan, cold_color.plan] != [COLD; 3]
+            || [warm_hist.plan, warm_meter.plan, warm_color.plan] != [WARM; 3]
+        {
+            return Err(Error::Plan);
+        }
+        let cold_writers = [
+            (cold_hist.pass, Writer::Compute),
+            (cold_color.pass, Writer::Fullscreen),
+        ];
+        let warm_writers = [
+            (warm_hist.pass, Writer::Compute),
+            (warm_color.pass, Writer::Fullscreen),
+        ];
+        // The two history meters are explicitly independent owner extras.
+        // Neither the allocator nor their shape chooses previous/next.
         let meter = ResourceDesc::Texture {
             width: 1,
             height: 1,
             format: TextureFormat::Rgba32Float,
             role: TextureRole::Storage,
         };
-        let color = ResourceDesc::Texture {
-            width: W,
-            height: H,
-            format: TextureFormat::Rgba8Unorm,
-            role: TextureRole::Color,
-        };
-        let Configured::Allocated(set) =
-            arena.configure(&[ResourceDesc::LuminanceHistogram, meter, meter, color])?
-        else {
-            return Err(Error::Plan);
-        };
+        let family = GraphRetainedFamily::new(
+            &[
+                RetainedVariant {
+                    plan: &plans[0],
+                    writers: &[],
+                },
+                RetainedVariant {
+                    plan: &plans[1],
+                    writers: &cold_writers,
+                },
+                RetainedVariant {
+                    plan: &plans[2],
+                    writers: &warm_writers,
+                },
+            ],
+            &[meter, meter],
+        )?;
+        let arena = unsafe { family.allocate(device, NonZeroU64::new(1_000_000).unwrap()) }?;
+        // Preserve the established logical ticket order for the actual
+        // render loop, although retained allocation order follows logical ID.
         let tickets = [
-            arena.ticket(set, 0)?,
-            arena.ticket(set, 1)?,
-            arena.ticket(set, 2)?,
-            arena.ticket(set, 3)?,
+            arena.retained_ticket(&plans[1], ResourceId(1))?,
+            arena.extra_ticket(0)?,
+            arena.extra_ticket(1)?,
+            arena.retained_ticket(&plans[1], ResourceId(4))?,
         ];
+        if tickets[0] != arena.retained_ticket(&plans[2], ResourceId(1))?
+            || tickets[3] != arena.retained_ticket(&plans[2], ResourceId(4))?
+            || !matches!(
+                arena.retained_ticket(&plans[0], ResourceId(1)),
+                Err(RetainedError::NotRetained(ResourceId(1)))
+            )
+            || !matches!(
+                arena.retained_ticket(&plans[0], ResourceId(4)),
+                Err(RetainedError::NotRetained(ResourceId(4)))
+            )
+            || tickets
+                .iter()
+                .enumerate()
+                .any(|(i, ticket)| tickets[..i].contains(ticket))
+        {
+            return Err(Error::Plan);
+        }
         let epoch = GraphEpoch {
             device_owner: owner,
             device_generation,
-            resource_generation: set.generation(),
+            resource_generation: arena.generation(),
         };
         let source = texture(
             device,
@@ -415,7 +482,7 @@ impl Setup {
             srv: object(srv)?,
             hdr,
             sdr,
-            program: unsafe { ExposureProgram::prepare(device) }?,
+            program,
         })
     }
     /// Borrow the complete private setup, including both meter history
@@ -440,7 +507,7 @@ impl Setup {
             GraphExecutor::attach_mixed(
                 context,
                 self.epoch,
-                vec![plan(OFF)?, plan(COLD)?, plan(WARM)?],
+                self.arena.plans().to_vec(),
                 &self.program.recipes(),
             )
         }?;
@@ -514,6 +581,10 @@ impl Error {
 impl Lab<'_> {
     pub fn counts(&self) -> (u64, u64) {
         (self.graph.issued_dispatches(), self.graph.issued_draws())
+    }
+    /// Actual logical arena accounting, not driver memory residency.
+    pub fn arena_stats(&self) -> Stats {
+        self.setup.arena.arena().stats()
     }
     pub fn latest(&self) -> Option<Submission> {
         self.last
@@ -681,7 +752,8 @@ impl Lab<'_> {
         let (expected, consumer) = if bypass {
             (&s.source, &s.hdr)
         } else {
-            let NativeView::Texture { texture, .. } = s.arena.view(s.tickets[3])?.native else {
+            let NativeView::Texture { texture, .. } = s.arena.arena().view(s.tickets[3])?.native
+            else {
                 return Err(Error::Plan);
             };
             (texture, &s.sdr)
@@ -694,7 +766,7 @@ impl Lab<'_> {
                     which,
                     s.epoch,
                     frame,
-                    (!bypass).then_some(&s.arena),
+                    (!bypass).then_some(s.arena.arena()),
                     &bindings[..count],
                 )
             }?;

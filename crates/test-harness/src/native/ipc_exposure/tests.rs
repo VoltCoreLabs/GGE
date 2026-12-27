@@ -160,6 +160,9 @@ pub(in crate::native) fn exercise() {
         ..Default::default()
     };
     with_lab(&options, |lab| {
+        let arena_stats = lab.arena_stats();
+        assert!(arena_stats.active);
+        assert_eq!((arena_stats.allocations, arena_stats.logical_bytes), (4, 2348));
         // SAFETY: this fixture's separate owned WARP DeviceSession has only
         // this one optional graph ring, no other open disjoint interval or
         // context alias mutation while the capture/owner runs.
@@ -214,6 +217,7 @@ pub(in crate::native) fn exercise() {
 
         server.stop().unwrap();
         verify_profile(lab, &witness);
+        assert_eq!(lab.arena_stats(), arena_stats);
         let mut stdout = std::io::stdout().lock();
         writeln!(stdout,"OWNED_IPC_EXPOSURE_OK WARP submitted={} original={} cold={} warm={} refused={} revision=3 hud=absent effects_applied=false",runtime.submitted_frames(),witness.original,witness.cold,witness.warm,witness.refused).unwrap();
         stdout.flush().unwrap();

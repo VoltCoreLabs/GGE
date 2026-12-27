@@ -163,7 +163,8 @@ impl Display {
     }
     /// The callback is only for the existing hidden native evidence fixture.
     /// Visible owner supplies a no-op; actual Present happens after the
-    /// neutral post scope and backbuffer references have dropped.
+    /// neutral post scope and frame-local backbuffer witness have ended.
+    /// The surface's fixed cached native view/backing stays until teardown.
     pub(super) fn submit(
         &mut self,
         lab: &Lab<'_>,

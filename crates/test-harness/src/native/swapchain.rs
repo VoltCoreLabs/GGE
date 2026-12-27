@@ -354,10 +354,106 @@ impl Drop for CloudWindowClass {
     }
 }
 
+fn qualify_cloud_backbuffer(
+    back: &ID3D11Texture2D,
+    device: &IUnknown,
+    size: (u32, u32),
+) -> Result<(), String> {
+    let mut d = D3D11_TEXTURE2D_DESC::default();
+    unsafe {
+        back.GetDesc(&mut d);
+    }
+    let actual: ID3D11Device = checked("cloud preview backbuffer device", unsafe {
+        back.GetDevice()
+    })?;
+    let actual: IUnknown = checked("cloud preview backbuffer identity", actual.cast())?;
+    if actual != *device
+        || (d.Width, d.Height) != size
+        || d.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+        || d.MipLevels != 1
+        || d.ArraySize != 1
+        || d.SampleDesc.Count != 1
+        || d.SampleDesc.Quality != 0
+    {
+        return Err("unqualified owned cloud backbuffer".into());
+    }
+    Ok(())
+}
+
+/// D3D11 rotates the buffers behind the logical backbuffer-zero object on
+/// this flip-model chain. The one admitted RTV refers to that object for the
+/// entire fixed generation; there is no resize or replacement in this owner.
+struct CloudPreviewTarget {
+    // Declaration order releases the view before the backing resource.
+    rtv: ID3D11RenderTargetView,
+    back: ID3D11Texture2D,
+    successful_creations: u32,
+}
+impl CloudPreviewTarget {
+    fn new(
+        device: &ID3D11Device,
+        owner: &IUnknown,
+        swap: &IDXGISwapChain1,
+        size: (u32, u32),
+    ) -> Result<Self, String> {
+        checked("cloud preview setup device health", unsafe {
+            device.GetDeviceRemovedReason()
+        })?;
+        let back: ID3D11Texture2D = checked("cloud preview setup GetBuffer(0)", unsafe {
+            swap.GetBuffer(0)
+        })?;
+        qualify_cloud_backbuffer(&back, owner, size)?;
+        let mut successful_creations = 0u32;
+        // The only view creation for this surface generation. Count only the
+        // actual successful native CreateRenderTargetView through view().
+        let rtv = view(device, &back)?;
+        successful_creations += 1;
+        let mut desc = D3D11_RENDER_TARGET_VIEW_DESC::default();
+        let backing = unsafe {
+            rtv.GetDesc(&mut desc);
+            checked("cloud preview setup RTV backing", rtv.GetResource())?
+        };
+        let backing_identity: IUnknown = checked("cloud preview RTV identity", backing.cast())?;
+        let back_identity: IUnknown = checked("cloud preview setup buffer identity", back.cast())?;
+        if backing_identity != back_identity
+            || desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+            || desc.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D
+            || unsafe { desc.Anonymous.Texture2D }.MipSlice != 0
+        {
+            return Err("unqualified cached owned cloud RTV".into());
+        }
+        checked("cloud preview target device health", unsafe {
+            device.GetDeviceRemovedReason()
+        })?;
+        Ok(Self {
+            rtv,
+            back,
+            successful_creations,
+        })
+    }
+
+    fn qualify_current(
+        &self,
+        current: &ID3D11Texture2D,
+        device: &IUnknown,
+        size: (u32, u32),
+    ) -> Result<(), String> {
+        qualify_cloud_backbuffer(current, device, size)?;
+        let cached: IUnknown = checked("cloud preview cached buffer identity", self.back.cast())?;
+        let actual: IUnknown = checked("cloud preview current buffer identity", current.cast())?;
+        if cached != actual {
+            return Err("owned cloud backbuffer-zero identity changed".into());
+        }
+        Ok(())
+    }
+}
+
 /// Exclusive fixed-size owned window/flip chain for the optional cloud
 /// preview. Neither a game nor a desktop surface, and no global input hook.
 pub(super) struct CloudPreviewSurface {
-    // Drop the chain before its owned HWND.
+    // The generation's cached view/backing must drop before the chain, then
+    // the chain before its owned HWND, then the window before its class.
+    target: CloudPreviewTarget,
     swap: IDXGISwapChain1,
     window: Window,
     _class: CloudWindowClass,
@@ -383,11 +479,14 @@ impl CloudPreviewSurface {
         let class = CloudWindowClass::new()?;
         let window = Window::new_cloud(size, visible, class.instance)?;
         let swap = chain_for_extent(&factory, device, &window, size)?;
+        let identity: IUnknown = checked("cloud preview device identity", device.cast())?;
+        let target = CloudPreviewTarget::new(device, &identity, &swap, size)?;
         let result = Self {
+            target,
             swap,
             window,
             _class: class,
-            device: checked("cloud preview device identity", device.cast())?,
+            device: identity,
             size,
             visible,
         };
@@ -453,9 +552,16 @@ impl CloudPreviewSurface {
         Ok(self.window.extent()? == self.size
             && (!self.visible || unsafe { IsWindowVisible(self.window.handle) }.as_bool()))
     }
-    /// Call the qualified draw/optional evidence callback on the actual
-    /// current RGBA8 backbuffer, then drop every scoped buffer/view before
-    /// Present. The callback must not retain native COM references.
+    pub(super) const fn rtv_creations(&self) -> u32 {
+        self.target.successful_creations
+    }
+
+    /// The scoped GetBuffer witness must still match the generation's cached
+    /// D3D11 logical backbuffer zero, including after Present. The qualified
+    /// callback validates the actual RTV backing and rebinds/restores its
+    /// native state. Drop the witness and callback borrows before Present;
+    /// only the surface's fixed cached pair survives until teardown. The
+    /// callback must not retain native COM references.
     pub(super) fn submit(
         &self,
         device: &ID3D11Device,
@@ -465,32 +571,22 @@ impl CloudPreviewSurface {
         if identity != self.device || self.window.extent()? != self.size {
             return Err("cloud preview surface owner/extent mismatch".into());
         }
+        checked("cloud preview submit device health", unsafe {
+            device.GetDeviceRemovedReason()
+        })?;
         {
             let back: ID3D11Texture2D = checked("cloud preview GetBuffer(0)", unsafe {
                 self.swap.GetBuffer(0)
             })?;
-            let mut d = D3D11_TEXTURE2D_DESC::default();
-            unsafe {
-                back.GetDesc(&mut d);
-            }
-            let actual: ID3D11Device = checked("cloud preview backbuffer device", unsafe {
-                back.GetDevice()
-            })?;
-            let actual: IUnknown = checked("cloud preview backbuffer identity", actual.cast())?;
-            if actual != self.device
-                || (d.Width, d.Height) != self.size
-                || d.Format != DXGI_FORMAT_R8G8B8A8_UNORM
-                || d.MipLevels != 1
-                || d.ArraySize != 1
-                || d.SampleDesc.Count != 1
-                || d.SampleDesc.Quality != 0
-            {
-                return Err("unqualified owned cloud backbuffer".into());
-            }
-            let rtv = view(device, &back)?;
-            draw(&back, &rtv)?;
+            self.target
+                .qualify_current(&back, &self.device, self.size)?;
+            draw(&back, &self.target.rtv)?;
         }
-        present(&self.swap).map(|(_, status)| status)
+        let (_, status) = present(&self.swap)?;
+        checked("cloud preview post-Present device health", unsafe {
+            device.GetDeviceRemovedReason()
+        })?;
+        Ok(status)
     }
 }
 

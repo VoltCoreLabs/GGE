@@ -3,9 +3,14 @@ use crate::advanced_diagnostics::ReportStatus;
 use crate::diagnostics::{self, Diagnostics};
 use crate::editor::{self, Editor};
 use crate::lab_diagnostics::{self, LabDiagnostics, Status as LabStatus};
+use crate::parameter_controls::{self, Reason, Scope};
+use crate::preset_files::{self, PresetFile, PresetFiles, SavedSource, Status as PresetFileStatus};
 use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveTarget};
+use crate::release_preflight::{self, Outcome as ReleaseOutcome};
 use crate::runtime_live;
 use crate::state::{self, ManagerState, RuntimeAction};
+use gge_installer::native::authenticode::ArtifactRole;
+use gge_presets::parameter_edit::{Setting, Value};
 use gpui::{
     AccessibleAction, App, Bounds, Context, Entity, FocusHandle, KeyBinding, Role, SharedString,
     Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
@@ -52,6 +57,92 @@ fn known_folder(folder: &windows_sys::core::GUID) -> Result<PathBuf, LocalError>
 }
 
 actions!(manager, [TabNext, TabPrevious]);
+
+/// Uncommitted numeric input belongs to exactly one currently eligible JSON
+/// draft. Raw editor changes and every authoritative load retire the old input,
+/// even if the numeric value happens to be the same.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum NumericSource {
+    Local(state::LocalOrigin),
+    Runtime(state::Target),
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct NumericBinding {
+    source: NumericSource,
+    draft_generation: u64,
+    raw_edit_generation: u64,
+}
+struct NumericEditors {
+    fields: [Entity<Editor>; 2],
+    binding: Option<NumericBinding>,
+    generation: u64,
+}
+impl NumericEditors {
+    const SETTINGS: [Setting; 2] = [Setting::TargetExtraGpuMs, Setting::MaxVramMib];
+
+    fn new(scope: Scope, cx: &mut Context<Desktop>) -> Self {
+        let ids = match scope {
+            Scope::Local => [
+                "preset-parameter-gpu-budget-input",
+                "preset-parameter-vram-budget-input",
+            ],
+            Scope::Runtime => [
+                "lab-parameter-gpu-budget-input",
+                "lab-parameter-vram-budget-input",
+            ],
+        };
+        let fields = [
+            cx.new(|cx| Editor::new(ids[0], "Extra GPU budget, ms", false, 64, cx)),
+            cx.new(|cx| Editor::new(ids[1], "VRAM limit, MiB", false, 10, cx)),
+        ];
+        for field in &fields {
+            cx.observe(field, |_, _, cx| cx.notify()).detach();
+        }
+        Self {
+            fields,
+            binding: None,
+            generation: 0,
+        }
+    }
+    fn field(&self, setting: Setting) -> Option<&Entity<Editor>> {
+        Self::SETTINGS
+            .iter()
+            .position(|&s| s == setting)
+            .map(|i| &self.fields[i])
+    }
+    fn sync(
+        &mut self,
+        source: Option<(NumericBinding, gge_presets::Preset)>,
+        english: bool,
+        cx: &mut Context<Desktop>,
+    ) {
+        let next = source.as_ref().map(|(key, _)| key.clone());
+        if self.binding != next {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .expect("numeric input generation exhausted");
+            self.binding = next;
+            for (field, setting) in self.fields.iter().zip(Self::SETTINGS) {
+                let text = source
+                    .as_ref()
+                    .and_then(|(_, preset)| preset.setting(setting))
+                    .and_then(parameter_controls::numeric_text)
+                    .unwrap_or_default();
+                field.update(cx, |field, cx| field.load(&text, self.generation, cx));
+            }
+        }
+        for (field, setting) in self.fields.iter().zip(Self::SETTINGS) {
+            field.update(cx, |field, cx| {
+                field.configure(
+                    parameter_controls::field(setting, english).name,
+                    self.binding.is_some(),
+                    cx,
+                )
+            });
+        }
+    }
+}
 struct Desktop {
     state: ManagerState,
     focus: FocusHandle,
@@ -61,6 +152,8 @@ struct Desktop {
     local_editor: Entity<Editor>,
     runtime_editor: Entity<Editor>,
     imported_lab_name: Entity<Editor>,
+    local_numeric: NumericEditors,
+    runtime_numeric: NumericEditors,
     local_effect: gge_presets::EffectId,
     runtime_effect: gge_presets::EffectId,
     show_local_exports: bool,
@@ -70,6 +163,10 @@ struct Desktop {
     show_details: bool,
     diagnostics: Diagnostics,
     lab_diagnostics: LabDiagnostics,
+    preset_files: PresetFiles,
+    release: release_preflight::Panel,
+    release_receipt: Entity<Editor>,
+    show_release_preflight: bool,
     stale_action: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,11 +174,13 @@ struct ButtonBinding {
     authority: state::ActionBinding,
     local_effect: gge_presets::EffectId,
     runtime_effect: gge_presets::EffectId,
-    editors: [u64; 4],
+    editors: [u64; 8],
     diagnostics: (u64, bool, Option<usize>),
     advanced_open: bool,
     imported_lab: (u64, LabStatus),
     imported_lab_name_generation: u64,
+    preset_files: (u64, PresetFileStatus, bool),
+    release: (bool, release_preflight::Binding),
 }
 impl Desktop {
     fn label(&self, ru: &'static str, en: &'static str) -> &'static str {
@@ -119,6 +218,8 @@ impl Desktop {
                 cx,
             )
         });
+        let local_numeric = NumericEditors::new(Scope::Local, cx);
+        let runtime_numeric = NumericEditors::new(Scope::Runtime, cx);
         let imported_lab_name = cx.new(|cx| {
             Editor::new(
                 "imported-lab-export-name",
@@ -130,6 +231,20 @@ impl Desktop {
         });
         cx.observe(&imported_lab_name, |_, _, cx| cx.notify())
             .detach();
+        let release_receipt = cx.new(|cx| {
+            Editor::new(
+                "release-expected-receipt",
+                "Версия, размер в байтах, SHA-256",
+                false,
+                release_preflight::MAX_RECEIPT_BYTES,
+                cx,
+            )
+        });
+        cx.observe(&release_receipt, |this, editor, cx| {
+            this.release.retire_edit(editor.read(cx).edit_generation());
+            cx.notify();
+        })
+        .detach();
         cx.observe(&name, |_, _, cx| cx.notify()).detach();
         cx.observe(&rollback, |_, _, cx| cx.notify()).detach();
         cx.observe(&local_editor, |this, editor, cx| {
@@ -159,6 +274,8 @@ impl Desktop {
             local_editor,
             runtime_editor,
             imported_lab_name,
+            local_numeric,
+            runtime_numeric,
             local_effect: gge_presets::EffectId::G01,
             runtime_effect: gge_presets::EffectId::G01,
             show_local_exports: false,
@@ -168,6 +285,10 @@ impl Desktop {
             show_details: false,
             diagnostics: Diagnostics::default(),
             lab_diagnostics: LabDiagnostics::default(),
+            preset_files: PresetFiles::default(),
+            release: release_preflight::Panel::default(),
+            release_receipt,
+            show_release_preflight: false,
             stale_action: false,
         }
     }
@@ -187,7 +308,7 @@ impl Desktop {
             )
         });
     }
-    fn configure_editors(&self, cx: &mut Context<Self>) {
+    fn configure_editors(&mut self, cx: &mut Context<Self>) {
         let enabled = !self.state.local_busy();
         let rollback = enabled
             && self
@@ -222,6 +343,16 @@ impl Desktop {
                 cx,
             )
         });
+        self.release_receipt.update(cx, |field, cx| {
+            field.configure(
+                self.label(
+                    "Версия, размер в байтах, SHA-256",
+                    "Version, size in bytes, SHA-256",
+                ),
+                self.show_release_preflight,
+                cx,
+            )
+        });
         self.runtime_editor.update(cx, |field, cx| {
             field.configure(
                 self.label("JSON намерения runtime (v2)", "Runtime intent JSON (v2)"),
@@ -239,11 +370,58 @@ impl Desktop {
                 cx,
             )
         });
+        let local = self.numeric_source(Scope::Local, cx);
+        let runtime = self.numeric_source(Scope::Runtime, cx);
+        self.local_numeric.sync(local, self.english, cx);
+        self.runtime_numeric.sync(runtime, self.english, cx);
+        self.preset_files
+            .retire_if_stale(self.state.preset_file_binding().as_ref());
     }
     fn can_edit_imported_lab_name(&self) -> bool {
         self.show_advanced_diagnostics
             && self.lab_diagnostics.can_export()
             && !self.diagnostics.busy()
+    }
+    fn numeric_source(
+        &self,
+        scope: Scope,
+        cx: &Context<Self>,
+    ) -> Option<(NumericBinding, gge_presets::Preset)> {
+        let view = self.state.parameter_view(scope).ok()?;
+        if !view.writable() {
+            return None;
+        }
+        let binding = match scope {
+            Scope::Local => {
+                let draft = &self.state.local_draft;
+                if self.local_editor.read(cx).text != draft.text {
+                    return None;
+                }
+                NumericBinding {
+                    source: NumericSource::Local(draft.origin.clone()?),
+                    draft_generation: draft.generation,
+                    raw_edit_generation: self.local_editor.read(cx).edit_generation(),
+                }
+            }
+            Scope::Runtime => {
+                let draft = &self.state.runtime.draft;
+                if self.runtime_editor.read(cx).text != draft.text {
+                    return None;
+                }
+                NumericBinding {
+                    source: NumericSource::Runtime(draft.origin.clone()?),
+                    draft_generation: draft.generation,
+                    raw_edit_generation: self.runtime_editor.read(cx).edit_generation(),
+                }
+            }
+        };
+        Some((binding, view.preset))
+    }
+    fn numeric_editors(&self, scope: Scope) -> &NumericEditors {
+        match scope {
+            Scope::Local => &self.local_numeric,
+            Scope::Runtime => &self.runtime_numeric,
+        }
     }
     fn button_binding(&self, cx: &Context<Self>) -> ButtonBinding {
         ButtonBinding {
@@ -255,11 +433,21 @@ impl Desktop {
                 self.rollback.read(cx).edit_generation(),
                 self.local_editor.read(cx).edit_generation(),
                 self.runtime_editor.read(cx).edit_generation(),
+                self.local_numeric.fields[0].read(cx).edit_generation(),
+                self.local_numeric.fields[1].read(cx).edit_generation(),
+                self.runtime_numeric.fields[0].read(cx).edit_generation(),
+                self.runtime_numeric.fields[1].read(cx).edit_generation(),
             ],
             diagnostics: self.diagnostics.binding(),
             advanced_open: self.show_advanced_diagnostics,
             imported_lab: self.lab_diagnostics.binding(),
             imported_lab_name_generation: self.imported_lab_name.read(cx).edit_generation(),
+            preset_files: self.preset_files.binding(),
+            release: (
+                self.show_release_preflight,
+                self.release
+                    .binding(self.release_receipt.read(cx).edit_generation()),
+            ),
         }
     }
     fn run_bound<F>(&mut self, binding: &ButtonBinding, action: &F, cx: &mut Context<Self>)
@@ -513,6 +701,189 @@ impl Desktop {
             cx,
         );
     }
+    fn choose_preset_file(&mut self, cx: &mut Context<Self>) {
+        let Some(binding) = self.state.preset_file_binding() else {
+            return;
+        };
+        let Some(ticket) = self.preset_files.begin_import(binding) else {
+            return;
+        };
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                self.label("Выбрать JSON пресета", "Select preset JSON")
+                    .into(),
+            ),
+        });
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            let result = match prompt.await {
+                Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                    let allowed = entity
+                        .update(cx, |this, cx| {
+                            let allowed = this
+                                .preset_files
+                                .admit_read(ticket, this.state.preset_file_binding().as_ref());
+                            cx.notify();
+                            allowed
+                        })
+                        .unwrap_or(false);
+                    if allowed {
+                        let path = paths.pop().expect("one exact selected preset");
+                        Some(
+                            executor
+                                .spawn(async move { preset_files::read_selected(&path) })
+                                .await,
+                        )
+                    } else {
+                        None
+                    }
+                }
+                Ok(Ok(None)) => None,
+                _ => Some(Err(())),
+            };
+            let _ = entity.update(cx, |this, cx| {
+                this.preset_files.finish_import(
+                    ticket,
+                    this.state.preset_file_binding().as_ref(),
+                    result,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn import_preset_file(&mut self, cx: &mut Context<Self>) {
+        let binding = self.state.preset_file_binding();
+        let Some(json) = self.preset_files.take_import(binding.as_ref()) else {
+            return;
+        };
+        // Same native catalogue CAS as the existing raw Import as new, never
+        // Save/rename/select or load into the active profile's editor.
+        self.change_local(Operation::Import { json }, cx);
+        if !self.state.local_busy() {
+            self.preset_files.refuse_request();
+        }
+    }
+    fn saved_preset_file(&self, source: SavedSource) -> Option<PresetFile> {
+        self.state.preset_file_binding()?;
+        let snapshot = self.state.local_snapshot.as_ref()?;
+        let text = match source {
+            SavedSource::Current => snapshot.current_json.as_deref(),
+            SavedSource::Original => snapshot.original_json.as_deref(),
+        }?;
+        PresetFile::from_saved(text)
+    }
+    /// Only the actual explicitly selected candidate; no automatic discovery
+    /// or path scan. A busy/ambiguous selection is not evidence of disjointness.
+    fn preset_export_game_root(
+        &self,
+    ) -> Result<Option<std::sync::Arc<gge_installer::discovery::Candidate>>, ()> {
+        if self.diagnostics.busy() {
+            return Err(());
+        }
+        match self.diagnostics.selected() {
+            Some(index) => self.diagnostics.candidate(index).map(Some).ok_or(()),
+            None => Ok(None),
+        }
+    }
+    fn save_preset_file(&mut self, source: SavedSource, cx: &mut Context<Self>) {
+        let Some(binding) = self.state.preset_file_binding() else {
+            return;
+        };
+        let Some(file) = self.saved_preset_file(source) else {
+            return;
+        };
+        let Some(ticket) = self.preset_files.begin_export(binding) else {
+            return;
+        };
+        let game_binding = self.diagnostics.binding();
+        let Ok(game_root) = self.preset_export_game_root() else {
+            self.preset_files.finish_export(
+                ticket,
+                self.state.preset_file_binding().as_ref(),
+                ReportStatus::Refused,
+            );
+            return;
+        };
+        let Ok(directory) = known_folder(&FOLDERID_Documents) else {
+            self.preset_files.finish_export(
+                ticket,
+                self.state.preset_file_binding().as_ref(),
+                ReportStatus::Refused,
+            );
+            return;
+        };
+        let filename = match source {
+            SavedSource::Current => "gge-preset.json",
+            SavedSource::Original => "gge-preset-original.json",
+        };
+        let prompt = cx.prompt_for_new_path(&directory, Some(filename));
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            let outcome = match prompt.await {
+                Ok(Ok(Some(path))) => {
+                    let allowed = entity
+                        .update(cx, |this, cx| {
+                            let same_game =
+                                match (this.preset_export_game_root(), game_root.as_ref()) {
+                                    (Ok(None), None) => true,
+                                    (Ok(Some(current)), Some(expected)) => {
+                                        std::sync::Arc::ptr_eq(&current, expected)
+                                    }
+                                    _ => false,
+                                };
+                            let exact = this.diagnostics.binding() == game_binding
+                                && same_game
+                                && this
+                                    .saved_preset_file(source)
+                                    .is_some_and(|current| current.bytes() == file.bytes());
+                            let allowed = exact
+                                && this
+                                    .preset_files
+                                    .admit_write(ticket, this.state.preset_file_binding().as_ref());
+                            cx.notify();
+                            allowed
+                        })
+                        .unwrap_or(false);
+                    if allowed {
+                        executor
+                            .spawn(async move {
+                                // Re-observe the actual Known Folder immediately
+                                // before creation, then the anchored writer pins it.
+                                if known_folder(&FOLDERID_Documents).ok().as_ref()
+                                    != Some(&directory)
+                                {
+                                    return ReportStatus::Refused;
+                                }
+                                crate::diagnostic_export::write_preset_new(
+                                    &path,
+                                    &directory,
+                                    game_root.as_deref(),
+                                    &file,
+                                )
+                            })
+                            .await
+                    } else {
+                        ReportStatus::Refused
+                    }
+                }
+                Ok(Ok(None)) => ReportStatus::Canceled,
+                _ => ReportStatus::Refused,
+            };
+            let _ = entity.update(cx, |this, cx| {
+                this.preset_files.finish_export(
+                    ticket,
+                    this.state.preset_file_binding().as_ref(),
+                    outcome,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn use_saved(&mut self, cx: &mut Context<Self>) {
         self.state.load_local_draft();
         self.sync_editors(cx);
@@ -601,25 +972,25 @@ impl Desktop {
         .detach();
     }
     fn scan_games(&mut self, cx: &mut Context<Self>) {
-        if !self.diagnostics.start() {
+        let Some(ticket) = self.diagnostics.start() else {
             return;
-        }
+        };
         let work = cx
             .background_executor()
             .spawn(async move { gge_installer::discovery::discover_windows() });
         cx.spawn(async move |entity, cx| {
             let result = work.await;
             let _ = entity.update(cx, |this, cx| {
-                this.diagnostics.accept_scan(result);
+                this.diagnostics.accept_scan(ticket, result);
                 cx.notify();
             });
         })
         .detach();
     }
     fn choose_game(&mut self, cx: &mut Context<Self>) {
-        if !self.diagnostics.start() {
+        let Some(ticket) = self.diagnostics.start() else {
             return;
-        }
+        };
         let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
             directories: true,
@@ -648,15 +1019,89 @@ impl Desktop {
                     .spawn(async move { gge_installer::discovery::manual_candidate(&path) })
                     .await;
                 let _ = entity.update(cx, |this, cx| {
-                    this.diagnostics.accept_manual(result);
+                    this.diagnostics.accept_manual(ticket, result);
                     cx.notify();
                 });
             } else {
                 let _ = entity.update(cx, |this, cx| {
-                    this.diagnostics.cancel();
+                    this.diagnostics.cancel(ticket);
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+    fn toggle_release_preflight(&mut self, _: &mut Context<Self>) {
+        self.show_release_preflight = !self.show_release_preflight;
+        if !self.show_release_preflight {
+            self.release.invalidate();
+        }
+    }
+    fn choose_release_artifact(&mut self, cx: &mut Context<Self>) {
+        if !self.show_release_preflight || self.diagnostics.busy() {
+            return;
+        }
+        let role = self.release.role();
+        let editor = self.release_receipt.read(cx);
+        let Some(expected) = release_preflight::expected(role, &editor.text) else {
+            return;
+        };
+        let Some(ticket) = self.release.begin(editor.edit_generation()) else {
+            return;
+        };
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                self.label("Выбрать файл выпуска", "Select release artifact")
+                    .into(),
+            ),
+        });
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            let selected = prompt
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .and_then(|paths| {
+                    if paths.len() == 1 {
+                        paths.into_iter().next()
+                    } else {
+                        None
+                    }
+                });
+            let admitted = entity
+                .update(cx, |this, cx| {
+                    let edit = this.release_receipt.read(cx).edit_generation();
+                    if selected.is_some()
+                        && this.show_release_preflight
+                        && this.release.may_read(ticket, edit)
+                    {
+                        true
+                    } else {
+                        this.release.finish(ticket, edit, ReleaseOutcome::Cancelled);
+                        cx.notify();
+                        false
+                    }
+                })
+                .ok()
+                == Some(true);
+            if !admitted {
+                return;
+            }
+            let Some(path) = selected else {
+                return;
+            };
+            let outcome = executor
+                .spawn(async move { release_preflight::inspect(&path, expected) })
+                .await;
+            let _ = entity.update(cx, |this, cx| {
+                let edit = this.release_receipt.read(cx).edit_generation();
+                this.release.finish(ticket, edit, outcome);
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -664,16 +1109,18 @@ impl Desktop {
         let Some(candidate) = self.diagnostics.candidate(index) else {
             return;
         };
-        if !self.diagnostics.start() {
+        let Some(ticket) = self.diagnostics.start() else {
             return;
-        }
+        };
+        let expected = candidate.clone();
         let work = cx
             .background_executor()
             .spawn(async move { gge_installer::inspect::preflight_selected(&candidate, None) });
         cx.spawn(async move |entity, cx| {
             let result = work.await;
             let _ = entity.update(cx, |this, cx| {
-                this.diagnostics.accept_inspection(index, result);
+                this.diagnostics
+                    .accept_inspection(ticket, index, &expected, result);
                 cx.notify();
             });
         })
@@ -1128,6 +1575,264 @@ impl Desktop {
                 )
             }))
     }
+    fn parameter_panel(&self, scope: Scope, cx: &Context<Self>) -> impl IntoElement {
+        let (prefix, effect, help, reset) = match scope {
+            Scope::Local => ("preset-parameter", self.local_effect,
+                self.label("Меняет только черновик. Сохраните выбранный профиль явно. Сброс поля — из исходного профиля.", "Edits the draft only. Explicitly save the selected profile. Reset a field from the original profile."),
+                self.label("Сбросить поле по исходному", "Reset field to original")),
+            Scope::Runtime => ("lab-parameter", self.runtime_effect,
+                self.label("Меняет только черновик привязанной ревизии стенда. Отправьте намерение явно; ожидайте точную квитанцию. Сброс поля — из текущего JSON стенда.", "Edits only the draft bound to the lab revision. Explicitly send intent and await the exact acknowledgement. Reset a field from current lab JSON."),
+                self.label("Сбросить поле по текущему", "Reset field to current")),
+        };
+        let title = self.label("Параметры запроса v2", "Requested v2 settings");
+        let mut group = div().id(prefix).accessibility_id(prefix).role(Role::Group).aria_label(title)
+            .flex().flex_col().gap_1()
+            .child(title).child(help)
+            .child(self.label("Стоимость GPU / FPS / VRAM: нет связанного замера. Доступность не меняется черновиком.", "GPU cost / FPS / VRAM: no linked measurement. A draft does not change availability."));
+        let view = match self.state.parameter_view(scope) {
+            Ok(view) => view,
+            Err(reason) => return group.child(reason.label(self.english)),
+        };
+        let writable = view.writable();
+        if !writable {
+            group = group.child(Reason::Builtin.label(self.english));
+        }
+        let settings = [
+            Setting::Master,
+            Setting::Tier,
+            Setting::Look,
+            Setting::BudgetMode,
+            Setting::TargetExtraGpuMs,
+            Setting::MaxVramMib,
+            Setting::Enabled(effect),
+        ]
+        .into_iter()
+        .chain(Setting::parameters(effect).iter().copied());
+        for setting in settings {
+            let Some(value) = view.preset.setting(setting) else {
+                continue;
+            };
+            let field = parameter_controls::field(setting, self.english);
+            let id = format!("{prefix}-{}", field.id);
+            let value_id = SharedString::from(format!("{id}-value"));
+            let label = format!(
+                "{} · {}: {}",
+                field.name,
+                self.label("Запрошено", "Requested"),
+                parameter_controls::value_label(value, self.english)
+            );
+            let mut field_row = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .id(value_id.clone())
+                        .accessibility_id(value_id)
+                        .role(Role::Group)
+                        .aria_label(label.clone())
+                        .child(label),
+                )
+                .child(field.description);
+            let mut options = row();
+            if writable && let Some(input) = self.numeric_editors(scope).field(setting) {
+                let parsed = setting.parse_numeric_text(&input.read(cx).text);
+                let bound = self
+                    .numeric_editors(scope)
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| {
+                        self.numeric_source(scope, cx)
+                            .is_some_and(|(current, _)| current == *binding)
+                    });
+                field_row = field_row.child(input.clone()).child(self.label(
+                    "Введите точное число и внесите в черновик. Незавершённый ввод сбрасывается при изменении исходного черновика.",
+                    "Enter an exact number and set it in the draft. Pending input reloads when the source draft changes.",
+                ));
+                if parsed.is_none() {
+                    field_row = field_row.child(self.label(
+                        "Некорректное число: проверьте диапазон и единицы.",
+                        "Invalid number: check the range and units.",
+                    ));
+                }
+                options = options.child(self.button(
+                    format!("{id}-set"),
+                    format!(
+                        "{}: {}",
+                        field.name,
+                        self.label("Внести в черновик", "Set draft value")
+                    ),
+                    bound && parsed.is_some_and(|v| v != value),
+                    move |this, cx| this.set_numeric_parameter(scope, setting, cx),
+                    cx,
+                ));
+            }
+            for (index, &choice) in parameter_controls::choices(value).iter().enumerate() {
+                let choice_label = format!(
+                    "{}: {}{}",
+                    field.name,
+                    parameter_controls::value_label(choice, self.english),
+                    if value == choice { " ✓" } else { "" }
+                );
+                options = options.child(self.button(
+                    format!("{id}-choice-{index}"),
+                    choice_label,
+                    writable && value != choice,
+                    move |this, cx| this.change_parameter(scope, setting, Some(choice), cx),
+                    cx,
+                ));
+            }
+            if let Value::Fraction(current) = value {
+                // Fine adjustment stays within the actual validated [0,1] range;
+                // arbitrary valid precision is still available in the JSON editor.
+                for (suffix, delta, label) in [
+                    (
+                        "minus",
+                        -0.05,
+                        self.label("Уменьшить на 0.05", "Decrease by 0.05"),
+                    ),
+                    (
+                        "plus",
+                        0.05,
+                        self.label("Увеличить на 0.05", "Increase by 0.05"),
+                    ),
+                ] {
+                    let adjusted = Value::Fraction((current + delta).clamp(0.0, 1.0));
+                    options = options.child(self.button(
+                        format!("{id}-{suffix}"),
+                        format!("{}: {label}", field.name),
+                        writable && adjusted != value,
+                        move |this, cx| this.change_parameter(scope, setting, Some(adjusted), cx),
+                        cx,
+                    ));
+                }
+            }
+            options = options.child(self.button(
+                format!("{id}-reset"),
+                format!("{}: {reset}", field.name),
+                writable,
+                move |this, cx| this.change_parameter(scope, setting, None, cx),
+                cx,
+            ));
+            field_row = field_row.child(options);
+            group = group.child(field_row);
+        }
+        group
+    }
+    fn set_numeric_parameter(&mut self, scope: Scope, setting: Setting, cx: &mut Context<Self>) {
+        let editors = self.numeric_editors(scope);
+        // Recheck the exact numeric-input source as well as the existing
+        // rendered ButtonBinding. An old editor may never retarget itself to
+        // a new profile/revision or modify a raw draft that has since changed.
+        let value = self.numeric_source(scope, cx).and_then(|(key, _)| {
+            (editors.binding.as_ref() == Some(&key))
+                .then(|| editors.field(setting))
+                .flatten()
+                .and_then(|input| setting.parse_numeric_text(&input.read(cx).text))
+        });
+        if let Some(value) = value {
+            self.change_parameter(scope, setting, Some(value), cx);
+        } else {
+            self.stale_action = true;
+        }
+    }
+    fn change_parameter(
+        &mut self,
+        scope: Scope,
+        setting: Setting,
+        value: Option<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.edit_parameter(scope, setting, value) {
+            self.sync_editors(cx);
+            // Even a no-op reset restores the current numeric entry, never
+            // leaves an invalid/pending value masquerading as reset.
+            if value.is_none() && NumericEditors::SETTINGS.contains(&setting) {
+                match scope {
+                    Scope::Local => self.local_numeric.binding = None,
+                    Scope::Runtime => self.runtime_numeric.binding = None,
+                }
+            }
+        } else {
+            self.stale_action = true;
+        }
+    }
+    fn game_conflicts_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let d = &self.diagnostics;
+        let report = d
+            .inspection()
+            .map(|inspection| inspection.graphics_conflicts());
+        let state = if d.busy() {
+            self.label(
+                "Проверяем выбранные источники; прежний отчёт скрыт.",
+                "Checking selected sources; prior report retired.",
+            )
+        } else if let Some(report) = &report {
+            diagnostics::conflict_state(report, self.english)
+        } else {
+            self.label(
+                "Конфликты не проверены. Выберите папку игры и кандидата.",
+                "Conflicts not checked. Select a game folder and candidate.",
+            )
+        };
+        panel().id("game-conflict-panel").accessibility_id("game-conflict-panel").role(Role::Group)
+            .aria_label(self.label("Конфликты графических модов (только чтение)","Graphics mod conflicts (read only)"))
+            .child(self.label("Только 11 известных имён и пространство gge выбранной папки; не определяет активные моды, их разработчика или совместимость. Не заменяйте и не удаляйте чужие файлы автоматически.","Only 11 known names and the gge namespace in the selected root; not active mods, vendor identity or compatibility. Never automatically replace or delete foreign files."))
+            .child(status("game-conflict-status",state))
+            .when_some((!d.busy()).then(||d.selected().and_then(|i|d.candidate(i))).flatten(),|el,candidate| {
+                // The selected path is already part of this local-only
+                // candidate UI; label it explicitly instead of showing an
+                // ambiguous report beside several candidate paths.
+                el.child(status("game-conflict-selected",format!("{}: {}",self.label("Выбранная папка","Selected folder"),candidate.local_path().display())))
+            })
+            .child(self.button("game-conflicts-refresh",self.label("Перепроверить конфликты","Recheck conflicts"),!d.busy()&&d.selected().is_some(),Self::refresh_status,cx))
+            .when_some(report, |el,r| {
+                el.child(status("game-conflict-scope",diagnostics::conflict_scope(&r,self.english)))
+                    .child(status("game-conflict-counts",diagnostics::conflict_counts(r.counts,self.english)))
+                    .children(r.groups.iter().map(|group|{
+                        let label=diagnostics::conflict_group(*group,self.english);
+                        let id=SharedString::from(format!("game-conflict-{}",group.category.id()));
+                        div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).child(label)
+                            .children(r.rows.iter().filter(|row|row.category==group.category).map(|row|{
+                                let label=diagnostics::conflict_row(*row,self.english);
+                                let id=SharedString::from(format!("game-conflict-marker-{}",row.fixed_name));
+                                div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).child(label)
+                            }))
+                    }))
+                    .child(status("game-conflict-namespace",diagnostics::conflict_namespace(&r,self.english)))
+            })
+    }
+    fn offline_support_report(
+        &self,
+    ) -> Result<crate::offline_support::LocalSupportReport, crate::offline_support::Refusal> {
+        if self.preset_files.busy() || self.lab_diagnostics.busy() {
+            return Err(crate::offline_support::Refusal::Busy);
+        }
+        crate::offline_support::LocalSupportReport::current(&self.diagnostics, &self.state)
+    }
+    fn copy_offline_support(&mut self, cx: &mut Context<Self>) {
+        // The existing rendered ButtonBinding has already rechecked the exact
+        // diagnostics sequence/selection and storage/runtime authority. Derive
+        // the allowlisted report again; never copy cached bytes or a raw path.
+        if let Ok(report) = self.offline_support_report() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(report.json()));
+        } else {
+            self.stale_action = true;
+        }
+    }
+    fn offline_support_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let report = self.offline_support_report();
+        let title = self.label("Автономный отчёт поддержки", "Offline support summary");
+        let text = match &report {
+            Ok(_) => self.label("Снимок готов к копированию.", "Observation ready to copy."),
+            Err(reason) => reason.label(self.english),
+        };
+        div().id("offline-support-panel").accessibility_id("offline-support-panel").role(Role::Group).aria_label(title)
+            .flex().flex_col().gap_1().child(title)
+            .child(self.label("Только завершённая проверка выбранной папки, известные имена и локальная квитанция. Без путей, имён профилей, идентификаторов, замеров или подтверждения совместимости. Не отправляется автоматически.", "Completed selected-root observation, known marker names and local receipt only. No paths, profile names, identifiers, measurements or compatibility clearance. Never sent automatically."))
+            .child(status("offline-support-status",text))
+            .child(self.button("offline-support-copy",self.label("Копировать очищенный JSON поддержки","Copy redacted support JSON"),report.is_ok(),Self::copy_offline_support,cx))
+    }
     fn game_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let d = &self.diagnostics;
         panel().child(heading("game-title",if d.selected().is_some(){self.label("Локальная диагностика игры","Local game diagnostics")}else{self.label("Копия игры не выбрана","No game copy selected")}))
@@ -1141,10 +1846,108 @@ impl Desktop {
                 div().flex().flex_col().gap_1().child(self.button(format!("game-candidate-{i}"),path,!d.busy(),move|this,cx|this.inspect_game(i,cx),cx)).child(sources)
             }))
             .when_some(d.inspection(),|el,report|el.children(diagnostics::report_lines(report,self.english).into_iter().map(|line|div().child(line))))
+            .child(self.game_conflicts_panel(cx))
+            .child(self.offline_support_panel(cx))
             .child(row().child(self.label("Совместимость: не подтверждена","Compatibility: unverified")).child(self.label("Производительность игры: нет данных","Game performance: no data")))
             .child(row().child(field_label(self.label("Версия менеджера","Manager version"))).child(status("manager-version",env!("CARGO_PKG_VERSION"))))
             .child(row().child(self.button("game-install",self.label("Установить","Install"),false,|_,_|{},cx))
               .child(self.button("status-refresh",self.label("Обновить статус","Refresh status"),!d.busy(),Self::refresh_status,cx)))
+    }
+    fn preset_file_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let binding = self.state.preset_file_binding();
+        let file_busy = self.preset_files.busy();
+        let title = self.label("Файлы пресетов JSON", "Preset JSON files");
+        div().id("preset-file-panel").accessibility_id("preset-file-panel").role(Role::Group).aria_label(title)
+            .flex().flex_col().gap_1().child(title)
+            .child(self.label("Выбор файла — только проверка, черновик и выбранный профиль не меняются. Импорт добавляет новый отдельный профиль. Новый экспорт — только имя файла в папке Документы; перезапись, выбранная или имеющая признаки игры папка и неоднозначные предки отклоняются. JSON включает имя пресета, но не путь или идентификаторы хранилища.", "Choosing a file only validates it; the draft and selected profile stay unchanged. Import adds a separate new profile. New exports must be filenames directly in Documents; overwrite and any selected/known game-shaped destination or ambiguous ancestor are refused. JSON includes the preset name but no path or store identifiers."))
+            .child(status("preset-file-status",self.preset_files.status().label(self.english)))
+            .child(row().child(self.button("preset-file-open",self.label("Выбрать JSON пресета","Choose preset JSON"),binding.is_some()&&!file_busy,Self::choose_preset_file,cx))
+                .child(self.button("preset-file-save-current",self.label("Сохранить текущий JSON в новый файл","Save current JSON to new file"),!file_busy&&self.saved_preset_file(SavedSource::Current).is_some(),|this,cx|this.save_preset_file(SavedSource::Current,cx),cx))
+                .child(self.button("preset-file-save-original",self.label("Сохранить исходный JSON в новый файл","Save original JSON to new file"),!file_busy&&self.saved_preset_file(SavedSource::Original).is_some(),|this,cx|this.save_preset_file(SavedSource::Original,cx),cx)))
+            .when_some(self.preset_files.candidate(binding.as_ref()),|el,file|{
+                let preset = file.preset();
+                el.child(status("preset-file-preview",format!("{} · v{} · {}",preset.name(),preset.schema_version(),self.label("Только локальный запрос","Local intent only"))))
+                .child(readonly_json("preset-file-source",self.label("Проверенный JSON файла (предпросмотр)","Validated file JSON (preview)"),file.text(),self.english,cx,self))
+                .child(self.button("preset-file-import",self.label("Импортировать файл как новый профиль","Import file as new profile"),!file_busy,Self::import_preset_file,cx))
+            })
+    }
+    fn saved_comparison_panel(&self) -> impl IntoElement {
+        let comparison = crate::preset_compare::Comparison::current(&self.state);
+        let unavailable = comparison.is_none();
+        let title = self.label(
+            "Сохранённый пресет и неизменяемый оригинал",
+            "Saved preset vs immutable original",
+        );
+        div().id("preset-compare-panel").accessibility_id("preset-compare-panel").role(Role::Group).aria_label(title)
+            .flex().flex_col().gap_1().child(title)
+            .child(self.label("Только подтверждённые сохранённые значения: оригинал → сохранённый. Черновик, применённые эффекты и замеры сюда не входят. Отсутствие поля v1 не означает выключенный эффект.","Confirmed saved values only: original → saved. No draft, applied effects or measured performance. An absent v1 field does not mean an effect is off."))
+            .when_some(comparison,|el,comparison|el.child(status("preset-compare-status",comparison.status(self.english)))
+                .children(comparison.rows(self.english).map(|(id,label)|status(id,label))))
+            .when(unavailable,|el|el.child(status("preset-compare-status",self.label("Сравнение недоступно: нужна текущая подтверждённая локальная квитанция.","Comparison unavailable: a current confirmed local receipt is required."))))
+    }
+    fn release_preflight_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let role = self.release.role();
+        let editor = self.release_receipt.read(cx);
+        let valid = release_preflight::expected(role, &editor.text).is_some();
+        let ready = valid && self.release.can_start() && !self.diagnostics.busy();
+        panel()
+            .id("release-preflight")
+            .role(Role::Group)
+            .aria_label(self.label("Проверка файла выпуска", "Release artifact preflight"))
+            .child(heading(
+                "release-preflight-title",
+                self.label("Проверка файла выпуска", "Release artifact preflight"),
+            ))
+            .child(self.label(
+                "Введите данные из отдельной квитанции выпуска, не из самого файла.",
+                "Enter the expected values from a separate receipt, not from the artifact.",
+            ))
+            .child(row().children([ArtifactRole::Manager, ArtifactRole::Setup].map(|choice| {
+                let id = match choice {
+                    ArtifactRole::Manager => "release-role-manager",
+                    ArtifactRole::Setup => "release-role-setup",
+                };
+                self.button(
+                    id,
+                    release_preflight::filename(choice),
+                    role != choice,
+                    move |this, _| this.release.select_role(choice),
+                    cx,
+                )
+            })))
+            .child(format!(
+                "{}: {}",
+                self.label("Ожидаемое имя", "Expected filename"),
+                release_preflight::filename(role),
+            ))
+            .child(field_label(self.label(
+                "Формат: А.Б.В.Г байты SHA-256 (64 строчных hex-символа), через пробел",
+                "Format: A.B.C.D bytes SHA-256 (64 lowercase hex characters), space-separated",
+            )))
+            .child(self.release_receipt.clone())
+            .child(self.button(
+                "release-artifact-choose",
+                self.label("Выбрать и проверить файл", "Select and check artifact"),
+                ready,
+                Self::choose_release_artifact,
+                cx,
+            ))
+            .when(self.release.busy(), |el| {
+                el.child(status(
+                    "release-artifact-busy",
+                    self.label(
+                        "Дождитесь завершения выбора или проверки.",
+                        "Waiting for selection or verification to finish.",
+                    ),
+                ))
+            })
+            .when_some(self.release.outcome(editor.edit_generation()), |el, outcome| {
+                el.child(status("release-artifact-status", outcome.status(self.english)))
+            })
+            .child(self.label(
+                "Только чтение, подпись проверяется по кешу Windows. Это не разрешение на запуск, установку или выпуск.",
+                "Read-only, using Windows cached trust. This does not authorize launch, installation or release.",
+            ))
     }
     fn preset_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.state.local_busy();
@@ -1156,7 +1959,8 @@ impl Desktop {
         });
         let catalog = snapshot.is_some_and(|s| s.mode == "catalog");
         let editable = !busy && active.is_some_and(|a| !a.builtin);
-        let v2 = editable && active.is_some_and(|a| a.schema_version == 2);
+        let can_inspect_v2 = !busy && active.is_some_and(|a| a.schema_version == 2);
+        let v2 = editable && can_inspect_v2;
         let name = &self.name.read(cx).text;
         let valid_name = !name.is_empty() && name.len() <= gge_presets::MAX_NAME_BYTES;
         let valid_json =
@@ -1185,14 +1989,17 @@ impl Desktop {
                         .child(self.button("preset-rename",self.label("Переименовать","Rename"),editable&&valid_name,Self::rename_local,cx))
                         .child(self.button("preset-reset",self.label("Сбросить выбранный","Reset selected"),editable,Self::reset_local,cx))
                         .child(self.button("preset-migrate",self.label("Мигрировать выбранный","Migrate selected"),editable&&active.is_some_and(|a|a.schema_version==1),Self::migrate_local,cx)))
-                    .child(self.effects("preset-effects",self.local_effect,v2,false,cx))
-                    .child(self.button("preset-reset-effect",self.label("Сбросить эффект","Reset effect"),v2,Self::reset_local_effect,cx));
+                    .child(self.effects("preset-effects",self.local_effect,can_inspect_v2,false,cx))
+                    .child(self.parameter_panel(Scope::Local,cx))
+                    .child(self.button("preset-reset-effect",self.label("Сбросить эффект","Reset effect"),v2,Self::reset_local_effect,cx))
+                    .child(self.preset_file_panel(cx));
                 }
                 el.child(field_label(self.label("Версия для восстановления","Revision to restore"))).child(self.rollback.clone())
                     .child(self.button("preset-rollback",self.label("Восстановить отдельной новой версией","Restore as a new separate revision"),!busy&&rollback_rev.is_some_and(|r|r>0&&r<s.revision),Self::rollback_local,cx))
                     .child(self.button("preset-exports",self.label("Сохранённый JSON / исходный JSON","Saved JSON / original JSON"),true,|this,_|this.show_local_exports = !this.show_local_exports,cx))
                     .when(self.show_local_exports,|el|el.child(readonly_json("local-current",self.label("Сохранённый JSON (экспорт)","Saved JSON (export)"),s.current_json.as_deref().unwrap_or(""),self.english,cx,self))
                        .child(readonly_json("local-original",self.label("Исходный JSON (сравнение)","Original JSON (compare)"),s.original_json.as_deref().unwrap_or(""),self.english,cx,self))
+                       .child(self.saved_comparison_panel())
                        .child(self.button("preset-use-saved",self.label("Заменить черновик сохранённым JSON","Replace draft with saved JSON"),!busy&&s.current_json.is_some(),Self::use_saved,cx)))
                     .child(field_label(if self.state.local_draft.dirty{self.label("JSON · Несохранённый черновик","JSON · Unsaved draft")}else{self.label("JSON для локального сохранения или импорта","JSON for local save or import")}))
                     .child(self.local_editor.clone())
@@ -1433,6 +2240,7 @@ impl Desktop {
                     .child(self.button("lab-use-local",self.label("Загрузить сохранённый локальный пресет v2","Load saved local v2 preset"),available&&!self.state.local_busy()&&local_v2,Self::use_local_runtime,cx))
                     .child(self.button("lab-apply",self.label("Отправить намерение","Send intent"),available&&runtime.can_apply(),Self::apply_runtime,cx)))
                  .child(self.effects("lab-effects",self.runtime_effect,available,true,cx))
+                 .child(self.parameter_panel(Scope::Runtime,cx))
                  .child(self.button("lab-reset",self.label("Сбросить эффект на стенде","Reset effect in lab"),available,Self::reset_effect,cx))
                  .child(self.label("Сохраняется подтверждённый снимок runtime в выбранный пользовательский профиль v2, а не черновик.","Save uses the acknowledged runtime snapshot, not the editor draft, in the selected existing custom v2 profile."))
                  .child(self.state.capture_target().map(|target|{
@@ -1463,6 +2271,8 @@ impl Render for Desktop {
                 .when(self.stale_action,|el|el.child(status("stale-action",self.label("Состояние изменилось. Действие отклонено, сначала проверьте текущий выбор.","State changed. Action refused; review the current selection first."))))
                 .child(self.game_panel(cx))
                 .child(self.runtime_panel(cx)).child(self.preset_panel(cx)).child(self.advanced_panel(cx))
+                .child(self.button("release-preflight-toggle",self.label("Проверить файл выпуска","Check release artifact"),true,Self::toggle_release_preflight,cx))
+                .when(self.show_release_preflight,|el|el.child(self.release_preflight_panel(cx)))
                 .child(self.button("check-details",self.label("Что проверяет менеджер?","What does the manager check?"),true,|this,_|this.show_details = !this.show_details,cx))
                 .when(self.show_details,|el|el.child(self.label("Локальный статус менеджера не означает подключение к игре. Менеджер не меняет файлы игры. Отдельно можно явно подключиться к собственному стенду; это не подтверждает FPS или активные игровые эффекты.","Local Manager status does not mean a game connection. The Manager does not change game files. A separate owned lab connection can be requested explicitly; this does not establish game FPS or active game effects."))))
     }

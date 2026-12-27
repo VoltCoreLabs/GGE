@@ -7,10 +7,11 @@ use gge_gfx_d3d11::{
         ComputeRecipe, GraphError, GraphExecutor, GraphicsRecipe, NativeBinding, PassRecipe, Source,
     },
     graph_scratch::{GraphScratchLayout, ScratchError, Writer},
+    graph_storage::{GraphStorageFamily, StorageError, StorageVariant},
     pass_state::PassError,
     resources::{
-        ArenaError, Configured, NativeView, OwnedResources, ResourceDesc, ResourceSet,
-        TextureFormat, TextureRole, Ticket,
+        ArenaError, CheckedRetireError, Configured, NativeView, OwnedResources, ResourceDesc,
+        ResourceSet, TextureFormat, TextureRole, Ticket,
     },
 };
 use std::num::NonZeroU64;
@@ -1288,6 +1289,7 @@ impl MixedShaders {
     }
 }
 const MIXED: PlanId = PlanId(3);
+const MIXED_ALT: PlanId = PlanId(4);
 const DEPTH_SHAPE: Shape = Shape {
     format: Format::R32DepthFamily,
     domain: Domain::DeviceDepthLess,
@@ -1297,8 +1299,16 @@ fn mixed_plan(id: PlanId) -> CheckedExecutionPlan {
     mixed_plan_with_scratch_depth(id, false)
 }
 fn mixed_plan_with_scratch_depth(id: PlanId, scratch_depth: bool) -> CheckedExecutionPlan {
-    let v = Variant::new(if id == OFF { 0 } else { 1 }).unwrap();
-    let run = Variants::only(Variant::new(1).unwrap());
+    let v = Variant::new(if id == OFF {
+        0
+    } else if id == MIXED_ALT {
+        2
+    } else {
+        1
+    })
+    .unwrap();
+    let full = Variants::only(Variant::new(1).unwrap());
+    let run = full.union(Variants::only(Variant::new(2).unwrap()));
     let resources = [
         r(0, Storage::Input { backing: 20 }),
         r(1, Storage::Input { backing: 21 }),
@@ -1360,18 +1370,29 @@ fn mixed_plan_with_scratch_depth(id: PlanId, scratch_depth: bool) -> CheckedExec
             reads: &c_and_color,
             writes: &final_out,
             after: &[],
-            variants: run,
+            variants: full,
         },
     ];
     let active_out = [ResourceId(4), ResourceId(6), ResourceId(7)];
     let bypass_out = [ResourceId(0)];
     let scratch_depth_out = [ResourceId(6), ResourceId(7)];
+    let alternate_out = [ResourceId(4), ResourceId(7)];
+    let alternate_scratch_depth_out = [ResourceId(7)];
     let (mode, exports): (_, &[_]) = if id == OFF {
         (
             Mode::Bypass {
                 original: ResourceId(0),
             },
             &bypass_out,
+        )
+    } else if id == MIXED_ALT {
+        (
+            Mode::Execute,
+            if scratch_depth {
+                &alternate_scratch_depth_out[..]
+            } else {
+                &alternate_out[..]
+            },
         )
     } else {
         (
@@ -1554,27 +1575,196 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
         unsafe { layout().allocate(&d, NonZeroU64::new(logical - 1).unwrap()) },
         Err(ScratchError::Arena(ArenaError::OverBudget))
     ));
-    let mut scratch = unsafe { layout().allocate(&d, NonZeroU64::new(logical).unwrap()) }.unwrap();
-    let arena = scratch.arena();
-    let scratch_ticket = |id| {
-        scratch
-            .scratch_ticket(&active_plan, ResourceId(id))
-            .unwrap()
-    };
-    let tickets = [
-        scratch_ticket(2),
-        scratch_ticket(3),
-        scratch.extra_ticket(0).unwrap(),
+    // Keep the original single-plan native allocation/ticket/retirement
+    // witness. It remains usable independently of the new unified family.
+    {
+        let mut single =
+            unsafe { layout().allocate(&d, NonZeroU64::new(logical).unwrap()) }.unwrap();
+        let a = single.scratch_ticket(&active_plan, ResourceId(2)).unwrap();
+        let b = single.scratch_ticket(&active_plan, ResourceId(3)).unwrap();
+        assert_eq!(
+            single.scratch_ticket(&active_plan, ResourceId(5)).unwrap(),
+            a
+        );
+        assert_ne!(a, b);
+        assert!(matches!(
+            single.scratch_ticket(&depth_plan, ResourceId(2)),
+            Err(ScratchError::WrongPlan)
+        ));
+        assert!(matches!(
+            single
+                .arena()
+                .view(single.extra_ticket(0).unwrap())
+                .unwrap()
+                .native,
+            NativeView::Depth { .. }
+        ));
+        assert_eq!(
+            (
+                single.arena().stats().allocations,
+                single.arena().stats().logical_bytes
+            ),
+            (3, logical)
+        );
+        single.check_health().unwrap();
+        single.retire();
+        assert!(matches!(
+            single.scratch_ticket(&active_plan, ResourceId(2)),
+            Err(ScratchError::Arena(ArenaError::StaleTicket))
+        ));
+        assert_eq!(single.arena().stats().allocations, 0);
+    }
+    let off_plan = mixed_plan(OFF);
+    let alternate_plan = mixed_plan(MIXED_ALT);
+    let variants = [
+        StorageVariant {
+            plan: &off_plan,
+            writers: &[],
+        },
+        StorageVariant {
+            plan: &active_plan,
+            writers: &writers,
+        },
+        StorageVariant {
+            plan: &alternate_plan,
+            writers: &writers,
+        },
     ];
-    assert_eq!(scratch_ticket(5), tickets[0]);
-    assert_ne!(tickets[0], tickets[1]);
+    let family = || GraphStorageFamily::new(&variants, &[]).unwrap();
+    // Two equivalent descriptor occurrences in one checked variant remain
+    // separate slots, even though each may later be shared across variants.
+    let homogeneous = plan(COLD);
+    let homogeneous_writers = [
+        (PassId(10), Writer::Compute),
+        (PassId(20), Writer::Compute),
+        (PassId(30), Writer::Compute),
+        (PassId(40), Writer::Compute),
+    ];
+    let homogeneous_storage = GraphStorageFamily::new(
+        &[StorageVariant {
+            plan: &homogeneous,
+            writers: &homogeneous_writers,
+        }],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(homogeneous_storage.scratch_descriptors().len(), 2);
+    assert_eq!(
+        homogeneous_storage.scratch_descriptors()[0],
+        homogeneous_storage.scratch_descriptors()[1]
+    );
+    assert_eq!(
+        family().scratch_descriptors(),
+        layout().scratch_descriptors()
+    );
+    assert_eq!(family().retained_descriptors(), retained);
+    assert_eq!(family().logical_bytes(), logical);
+    assert_eq!(
+        GraphStorageFamily::new(&variants, &[ResourceDesc::Constants { bytes: 16 }])
+            .unwrap()
+            .logical_bytes(),
+        logical + 16
+    );
     assert!(matches!(
-        scratch.scratch_ticket(&depth_plan, ResourceId(2)),
-        Err(ScratchError::WrongPlan)
+        unsafe { family().allocate(&d, NonZeroU64::new(logical - 1).unwrap()) },
+        Err(StorageError::Arena(ArenaError::OverBudget))
     ));
-    assert_eq!(arena.stats().allocations, 3);
-    assert_eq!(arena.stats().logical_bytes, logical);
-    let ep = epoch(scratch.generation());
+    assert!(matches!(
+        GraphStorageFamily::new(
+            &[StorageVariant {
+                plan: &off_plan,
+                writers: &[]
+            }],
+            &retained
+        ),
+        Err(StorageError::NoStorage)
+    ));
+    assert!(matches!(
+        GraphStorageFamily::new(
+            &[StorageVariant {
+                plan: &active_plan,
+                writers: &writers[..2]
+            }],
+            &[]
+        ),
+        Err(StorageError::WriterMap)
+    ));
+    let alternate_conflict = mixed_plan_with_scratch_depth(MIXED_ALT, true);
+    assert!(matches!(
+        GraphStorageFamily::new(
+            &[
+                StorageVariant {
+                    plan: &active_plan,
+                    writers: &writers
+                },
+                StorageVariant {
+                    plan: &alternate_conflict,
+                    writers: &writers
+                }
+            ],
+            &[]
+        ),
+        Err(StorageError::RoleChanged(ResourceId(4)))
+    ));
+    let mut storage = unsafe { family().allocate(&d, NonZeroU64::new(logical).unwrap()) }.unwrap();
+    let arena = storage.arena();
+    let tickets = [
+        storage.scratch_ticket(&active_plan, ResourceId(2)).unwrap(),
+        storage.scratch_ticket(&active_plan, ResourceId(3)).unwrap(),
+        storage
+            .retained_ticket(&active_plan, ResourceId(4))
+            .unwrap(),
+    ];
+    // Both *active* variants get the very same physical scratch tickets, but
+    // distinct checked slots within either variant never collapse.
+    for plan in [&active_plan, &alternate_plan] {
+        assert_eq!(
+            storage.scratch_ticket(plan, ResourceId(2)).unwrap(),
+            tickets[0]
+        );
+        assert_eq!(
+            storage.scratch_ticket(plan, ResourceId(5)).unwrap(),
+            tickets[0]
+        );
+        assert_eq!(
+            storage.scratch_ticket(plan, ResourceId(3)).unwrap(),
+            tickets[1]
+        );
+        assert_eq!(
+            storage.retained_ticket(plan, ResourceId(4)).unwrap(),
+            tickets[2]
+        );
+    }
+    assert!(tickets[0] != tickets[1] && tickets[0] != tickets[2] && tickets[1] != tickets[2]);
+    assert!(matches!(
+        storage.scratch_ticket(&depth_plan, ResourceId(2)),
+        Err(StorageError::WrongPlan)
+    ));
+    assert!(matches!(
+        storage.scratch_ticket(&active_plan, ResourceId(4)),
+        Err(StorageError::NotScratch(ResourceId(4)))
+    ));
+    assert!(matches!(
+        storage.retained_ticket(&active_plan, ResourceId(2)),
+        Err(StorageError::NotRetained(ResourceId(2)))
+    ));
+    assert!(matches!(
+        storage.scratch_ticket(&off_plan, ResourceId(2)),
+        Err(StorageError::NotScratch(ResourceId(2)))
+    ));
+    assert!(matches!(
+        storage.retained_ticket(&off_plan, ResourceId(4)),
+        Err(StorageError::NotRetained(ResourceId(4)))
+    ));
+    assert!(matches!(
+        storage.extra_ticket(0),
+        Err(StorageError::ExtraIndex)
+    ));
+    assert_eq!(
+        (arena.stats().allocations, arena.stats().logical_bytes),
+        (3, logical)
+    );
+    let ep = epoch(storage.generation());
     let input = texture(&d);
     let stamp = texture(&d);
     let external_graphics = texture(&d);
@@ -1699,9 +1889,20 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
         ));
     }
     assert_eq!(graphics_state(&c), before);
+    let mut family_recipes = recipes.to_vec();
+    family_recipes.extend(recipes[..3].iter().map(|r| match r {
+        PassRecipe::Compute(r) => PassRecipe::Compute(ComputeRecipe {
+            plan: MIXED_ALT,
+            ..*r
+        }),
+        PassRecipe::Fullscreen(r) => PassRecipe::Fullscreen(GraphicsRecipe {
+            plan: MIXED_ALT,
+            ..*r
+        }),
+        _ => unreachable!(),
+    }));
     let mut graph = unsafe {
-        GraphExecutor::attach_mixed(&c, ep, vec![mixed_plan(OFF), mixed_plan(MIXED)], &recipes)
-            .unwrap()
+        GraphExecutor::attach_mixed(&c, ep, storage.plans().to_vec(), &family_recipes).unwrap()
     };
     let off = [NativeBinding {
         id: ResourceId(0),
@@ -1764,10 +1965,15 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
                 2 | 3 | 5 => (
                     None,
                     Source::Arena {
-                        ticket: scratch.scratch_ticket(active, id).unwrap(),
+                        ticket: storage.scratch_ticket(active, id).unwrap(),
                     },
                 ),
-                4 => (None, Source::Arena { ticket: tickets[2] }),
+                4 => (
+                    None,
+                    Source::Arena {
+                        ticket: storage.retained_ticket(active, id).unwrap(),
+                    },
+                ),
                 6 => (
                     Some(26),
                     Source::ExternalOutput {
@@ -1844,6 +2050,7 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
     );
     assert_eq!(read(&d, &c, exported[1].texture()), final_pixels);
     assert_eq!(read(&d, &c, exported[2].texture()), ext);
+    drop(exported);
     let NativeView::Texture {
         texture: a_reused, ..
     } = arena.view(tickets[0]).unwrap().native
@@ -1859,6 +2066,85 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
     assert_eq!(read(&d, &c, a_reused), c_expected);
     assert_eq!(read(&d, &c, b_texture), b);
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (2, 2));
+    assert_eq!(arena.stats(), stats);
+    assert_eq!(graphics_state(&c), before);
+
+    // Select a genuinely different checked route: pass40/compute export6 are
+    // absent, but the same retained D32 and scratch region are freshly written
+    // with a new actual native producer. The preceding compute output survives.
+    let alt_source = pixels(11.);
+    let alt_stamp = pixels(13.);
+    upload(&c, &input, &alt_source);
+    upload(&c, &stamp, &alt_stamp);
+    let alt = graph.plan(MIXED_ALT).unwrap();
+    let mut alt_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r.id != ResourceId(6))
+        .copied()
+        .collect();
+    for row in &mut alt_rows {
+        match row.id.0 {
+            0 | 1 => {
+                if let Source::Input {
+                    producer_submission,
+                    ..
+                } = &mut row.source
+                {
+                    *producer_submission = 2;
+                } else {
+                    panic!()
+                }
+            }
+            2 | 3 | 5 => {
+                row.source = Source::Arena {
+                    ticket: storage.scratch_ticket(alt, row.id).unwrap(),
+                }
+            }
+            4 => {
+                row.source = Source::Arena {
+                    ticket: storage.retained_ticket(alt, row.id).unwrap(),
+                }
+            }
+            _ => (),
+        }
+    }
+    let alt_b = plus(
+        &plus(&alt_source, [1., 2., 3., 0.]),
+        [alt_stamp[0][0], 0., 0., 0.],
+    );
+    let alt_c = plus(&alt_b, [0.25, 0.25, 0.25, 0.]);
+    let alt_ext = plus(&alt_c, [1., 0., 0., 0.]);
+    let alt_receipt =
+        unsafe { graph.execute_frame(MIXED_ALT, ep, 2, Some(arena), &alt_rows) }.unwrap();
+    assert_eq!(
+        (
+            alt_receipt.logical().plan(),
+            alt_receipt.logical().submission()
+        ),
+        (MIXED_ALT, 2)
+    );
+    let alt_exports: Vec<_> = alt_receipt.exports().collect();
+    assert_eq!(
+        alt_exports
+            .iter()
+            .map(|e| e.receipt().binding().id)
+            .collect::<Vec<_>>(),
+        [ResourceId(4), ResourceId(7)]
+    );
+    let NativeView::Depth { texture: depth, .. } = arena.view(tickets[2]).unwrap().native else {
+        panic!()
+    };
+    assert_eq!(identity(alt_exports[0].texture()), identity(depth));
+    assert_eq!(
+        identity(alt_exports[1].texture()),
+        identity(&external_graphics.texture)
+    );
+    assert_eq!(read(&d, &c, alt_exports[1].texture()), alt_ext);
+    drop(alt_exports);
+    assert_eq!(read(&d, &c, &external_compute.texture), final_pixels);
+    assert_eq!(read(&d, &c, a_reused), alt_c);
+    assert_eq!(read(&d, &c, b_texture), alt_b);
+    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (3, 4));
     assert_eq!(arena.stats(), stats);
     assert_eq!(graphics_state(&c), before);
     // State was independently verified before explicit diagnostic unbinding.
@@ -1890,14 +2176,14 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
             ..
         } = &mut row.source
         {
-            *producer_submission = 2;
+            *producer_submission = 3;
         }
     }
     assert!(matches!(
-        unsafe { graph.execute_frame(MIXED, ep, 2, Some(arena), &second_rows) },
+        unsafe { graph.execute_frame(MIXED, ep, 3, Some(arena), &second_rows) },
         Err(GraphError::Guard(PassError::Aliased))
     ));
-    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (3, 2));
+    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (4, 4));
     assert_eq!(graphics_state(&c), partial_before);
     let mut high = [None];
     unsafe {
@@ -1907,9 +2193,10 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
     unsafe {
         c.PSSetShaderResources(127, Some(&[None]));
     }
+    drop(high);
     assert_eq!(read(&d, &c, a_reused), plus(&new_input, [1., 2., 3., 0.]));
-    assert_eq!(read(&d, &c, b_texture), b);
-    assert_eq!(read(&d, &c, &external_graphics.texture), ext);
+    assert_eq!(read(&d, &c, b_texture), alt_b);
+    assert_eq!(read(&d, &c, &external_graphics.texture), alt_ext);
     assert_eq!(read(&d, &c, &external_compute.texture), final_pixels);
     for row in &mut second_rows {
         if let Source::Input {
@@ -1917,22 +2204,58 @@ fn actual_mixed_compute_fullscreen_d32_depth_and_external_color_graph() {
             ..
         } = &mut row.source
         {
-            *producer_submission = 3;
+            *producer_submission = 4;
         }
     }
     assert!(matches!(
-        unsafe { graph.execute_frame(MIXED, ep, 3, Some(arena), &second_rows) },
+        unsafe { graph.execute_frame(MIXED, ep, 4, Some(arena), &second_rows) },
         Err(GraphError::Logical(ExecutionError::Poisoned))
     ));
-    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (3, 2));
+    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (4, 4));
     assert_eq!(arena.stats(), stats);
-    scratch.check_health().unwrap();
-    scratch.retire();
+
+    // Exact getter-only family retirement also sees the actual bound backing
+    // after the graph lease has ended. Keep one fixture-only witness clone.
+    let held = b_srv.clone();
+    drop(graph);
+    storage.check_health().unwrap();
+    unsafe { c.PSSetShaderResources(127, Some(&[Some(held.clone())])) };
+    let before_retire = graphics_state(&c);
+    assert_eq!(
+        unsafe { storage.retire_layout_unbound(&c) },
+        Err(CheckedRetireError::StillBound)
+    );
+    assert_eq!(storage.arena().stats(), stats);
+    assert_eq!(
+        storage
+            .scratch_ticket(&alternate_plan, ResourceId(3))
+            .unwrap(),
+        tickets[1]
+    );
+    assert_eq!(graphics_state(&c), before_retire);
+    let mut observed = [None];
+    unsafe {
+        c.PSGetShaderResources(127, Some(&mut observed));
+    }
+    assert_eq!(identity(observed[0].as_ref().unwrap()), identity(&held));
+    unsafe { c.PSSetShaderResources(127, Some(&[None])) };
+    drop(observed);
+    drop(held);
+    unsafe { storage.retire_layout_unbound(&c) }.unwrap();
     assert!(matches!(
-        scratch.scratch_ticket(&active_plan, ResourceId(2)),
-        Err(ScratchError::Arena(ArenaError::StaleTicket))
+        storage.scratch_ticket(&active_plan, ResourceId(2)),
+        Err(StorageError::Arena(ArenaError::StaleTicket))
     ));
-    assert_eq!(scratch.arena().stats().allocations, 0);
+    assert!(matches!(
+        storage.retained_ticket(&alternate_plan, ResourceId(4)),
+        Err(StorageError::Arena(ArenaError::StaleTicket))
+    ));
+    let gone = storage.arena().stats();
+    assert!(!gone.active);
+    assert_eq!(
+        (gone.allocations, gone.native_refs, gone.logical_bytes),
+        (0, 0, 0)
+    );
 }
 
 #[path = "graph_executor/color_grade.rs"]

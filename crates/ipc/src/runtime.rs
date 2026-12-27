@@ -1,8 +1,9 @@
 //! Authoritative configuration state for the explicitly owned frame-submission thread.
 //! No game access, pipe, filesystem, waits, or claimed effect application on this thread.
 use crate::protocol::{
-    Command, ConfigDocument, ErrorCode, ProtocolError, Reply, Request, Response, RuntimeScope,
-    SessionId, capability_rows,
+    Command, ConfigDocument, ErrorCode, OwnedGpuObservation, OwnedGpuRoute, OwnedGpuSnapshot,
+    OwnedGpuUnavailableReason, ProtocolError, Reply, Request, Response, RuntimeScope, SessionId,
+    capability_rows,
 };
 use gge_presets::{BuiltinProfile, Preset};
 use std::collections::HashSet;
@@ -114,6 +115,18 @@ struct Prepared {
     refusal: Option<ErrorCode>,
 }
 
+/// Local single-use stamp issued only by the explicit owned-exposure owner
+/// submission entry point, after a real successful callback/commit. Not
+/// serializable or accessible from a transport worker; the actual native
+/// owner remains responsible for the GPU/source semantics.
+pub struct OwnedExposureMetricStamp {
+    session: SessionId,
+    frame: u64,
+    revision: u64,
+    route: OwnedGpuRoute,
+    _owner: PhantomData<Rc<()>>,
+}
+
 /// Owner-only state. Construct and use on the single actual render/submission owner thread
 /// (non-Send/non-Sync). The only adoption entry point invokes the real submission callback
 /// and commits an exact successful boundary; a timer or transport message is not a frame.
@@ -125,6 +138,9 @@ pub struct RuntimeOwner {
     published_revision: Arc<AtomicU64>,
     submitted_frames: u64,
     cpu_submit_ns: Option<u64>,
+    // Single owner-only prior successful settled diagnostic; never a queue
+    // of native samples or an atomically published generic worker metric.
+    owned_exposure_gpu: Option<OwnedGpuSnapshot>,
     queue: Receiver<Job>,
     seen: HashSet<u64>,
     _owner: PhantomData<Rc<()>>,
@@ -146,6 +162,7 @@ impl RuntimeOwner {
                 published_revision: Arc::clone(&revision),
                 submitted_frames: 0,
                 cpu_submit_ns: None,
+                owned_exposure_gpu: None,
                 queue,
                 seen: HashSet::with_capacity(MAX_REQUESTS_PER_SESSION),
                 _owner: PhantomData,
@@ -166,6 +183,75 @@ impl RuntimeOwner {
     pub fn submitted_frames(&self) -> u64 {
         self.submitted_frames
     }
+    /// Explicit local owned-exposure consumer route. The caller attests
+    /// that this callback is its actual checked native owner submission,
+    /// returning the actual accepted route; other runtime owners continue
+    /// using submit_frame without a diagnostic publisher.
+    pub fn submit_owned_exposure_frame<E>(
+        &mut self,
+        submit: impl FnOnce(&Preset) -> Result<OwnedGpuRoute, E>,
+    ) -> Result<OwnedExposureMetricStamp, FrameError<E>> {
+        let mut route = None;
+        self.submit_frame(|preset| {
+            route = Some(submit(preset)?);
+            Ok::<_, E>(())
+        })?;
+        let route = route.ok_or(FrameError::Protocol(ProtocolError::InvalidResponse))?;
+        Ok(OwnedExposureMetricStamp {
+            session: self.epoch,
+            frame: self.submitted_frames,
+            revision: self.revision,
+            route,
+            _owner: PhantomData,
+        })
+    }
+
+    /// After the native owner settles its actual calibrated query ledger,
+    /// consume the one exact latest-frame stamp. Invalid publication clears
+    /// this optional slot, never adopts config or affects actual frame state.
+    pub fn publish_owned_exposure_gpu_metrics(
+        &mut self,
+        stamp: OwnedExposureMetricStamp,
+        snapshot: OwnedGpuSnapshot,
+    ) -> Result<(), ProtocolError> {
+        self.owned_exposure_gpu = None;
+        if stamp.session != self.epoch
+            || stamp.frame != self.submitted_frames
+            || stamp.revision != self.revision
+            || snapshot.frame_id != stamp.frame
+            || snapshot.revision != stamp.revision
+            || snapshot.route != stamp.route
+            || !snapshot.is_valid()
+        {
+            return Err(ProtocolError::InvalidResponse);
+        }
+        self.owned_exposure_gpu = Some(snapshot);
+        Ok(())
+    }
+
+    /// Owner-side refusal/teardown only. No transport method mutates this slot.
+    pub fn clear_owned_exposure_gpu_metrics(&mut self) {
+        self.owned_exposure_gpu = None;
+    }
+
+    fn prior_owned_gpu(
+        &self,
+        snapshot: Option<OwnedGpuSnapshot>,
+        read_frame: u64,
+    ) -> OwnedGpuObservation {
+        let unavailable = |reason| OwnedGpuObservation::Unavailable { reason };
+        let Some(snapshot) = snapshot else {
+            return unavailable(OwnedGpuUnavailableReason::NoSettledSnapshot);
+        };
+        if snapshot.frame_id.checked_add(1) != Some(read_frame) {
+            return unavailable(OwnedGpuUnavailableReason::PriorFrameMismatch);
+        }
+        if snapshot.revision != self.revision {
+            return unavailable(OwnedGpuUnavailableReason::RevisionChanged);
+        }
+        OwnedGpuObservation::Settled { snapshot }
+    }
+
     fn prepare(&mut self, job: Job) -> Prepared {
         let mut prepared = Prepared {
             job,
@@ -252,6 +338,9 @@ impl RuntimeOwner {
         &mut self,
         submit: impl FnOnce(&Preset) -> Result<(), E>,
     ) -> Result<(), FrameError<E>> {
+        // Consume any prior settled diagnostic exactly once at the next
+        // attempted owner boundary. Failure cannot preserve stale authority.
+        let prior_gpu = self.owned_exposure_gpu.take();
         let frame_id = self
             .submitted_frames
             .checked_add(1)
@@ -310,6 +399,10 @@ impl RuntimeOwner {
                         frame_id: Some(frame_id),
                         submitted_frames: self.submitted_frames,
                         cpu_submit_ns: self.cpu_submit_ns,
+                    },
+                    Command::GetOwnedExposureGpuMetricsV1 => Reply::OwnedExposureGpuMetricsV1 {
+                        read_frame: frame_id,
+                        observation: self.prior_owned_gpu(prior_gpu, frame_id),
                     },
                     Command::GetConfig => Reply::Config {
                         config: self.config.clone(),

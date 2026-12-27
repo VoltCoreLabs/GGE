@@ -6,7 +6,7 @@ use gge_ipc::{
     runtime::RuntimeOwner,
     transport::{ConsoleStop, OwnedServer},
 };
-use gge_test_harness::owned_exposure::{Kind, Lab, Setup};
+use gge_test_harness::owned_exposure::{Kind, Lab, LiveGpuMetrics, Setup};
 use std::time::Duration;
 use windows::{
     Win32::Graphics::Dxgi::{DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice},
@@ -86,6 +86,18 @@ pub(super) fn run(options: Options) -> Result<(), String> {
             "GGE IPC owned exposure lab ready: driver={} scope=owned_harness hdr=synthetic hud=absent effects_applied=false; Ctrl+C to stop",
             if options.warp { "warp" } else { "hardware" }
         );
+        // Only the already explicit finite capture opt-in enables the
+        // live local view. It reads settled state outside the actual measured
+        // callback and never consumes/drains the existing capture ring.
+        let mut last_live = if options.profile_active.is_some() {
+            let metrics = lab.gpu_metrics_snapshot();
+            metrics
+                .write_local(std::io::stdout().lock())
+                .ok()
+                .map(|()| metrics)
+        } else {
+            None
+        };
         let result = loop {
             if console.requested() {
                 break Ok(());
@@ -93,7 +105,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
             if !server.is_running() {
                 break Err("owned exposure IPC worker stopped".into());
             }
-            match lab.submit_frame(&mut owner) {
+            let submitted = lab.submit_frame(&mut owner);
+            emit_live_metrics(lab, &mut last_live);
+            match submitted {
                 Ok(_) => {}
                 Err(e) if e.is_request_refusal() => {} // actual Unavailable reply, no adoption; prior owner continues
                 Err(e) => break Err(format!("owned exposure native frame: {e:?}")), // never retry uncertain native history
@@ -120,6 +134,21 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         );
         Ok(())
     })
+}
+
+// Suppress duplicate snapshots (especially idle frames after capture cap).
+// If the optional console write fails, disable only this projection; actual
+// owner processing and the pre-existing final finite report remain separate.
+fn emit_live_metrics(lab: &Lab<'_>, previous: &mut Option<LiveGpuMetrics>) {
+    if let Some(prior) = *previous {
+        let next = lab.gpu_metrics_snapshot();
+        if next != prior {
+            *previous = next
+                .write_local(std::io::stdout().lock())
+                .ok()
+                .map(|()| next);
+        }
+    }
 }
 
 #[cfg(test)]

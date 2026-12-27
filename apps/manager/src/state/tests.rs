@@ -863,4 +863,69 @@ fn advanced_stale_read_or_file_choice_cannot_retarget_after_disconnect() {
     assert!(state.runtime_busy());
     state.finish_diagnostic_export(choose, ReportStatus::Canceled);
     assert!(!state.runtime_busy() && !state.can_export_diagnostics());
+
+    // Optional GPU read owns the same runtime lease. Only a correlated
+    // unavailable observation retains the previous v1 target.
+    let unavailable = |read_frame| Ok(OwnedGpuRead::Unavailable { read_frame });
+    let mut gpu = connected();
+    let target = gpu.runtime.target().unwrap();
+    assert_eq!(gpu.runtime.known_gpu_frame_floor(&target), Some(2));
+    gpu.runtime.last_ack = Some(ack(RuntimeAction::Capture));
+    assert_eq!(gpu.runtime.known_gpu_frame_floor(&target), Some(5));
+    gpu.runtime.last_ack = Some(ack(RuntimeAction::Apply));
+    assert_eq!(gpu.runtime.known_gpu_frame_floor(&target), Some(2));
+    let mut before_submission = snapshot("0", SESSION);
+    before_submission.status_frame_id = None;
+    before_submission.metrics_frame_id = None;
+    before_submission.submitted_frames = "0".into();
+    before_submission.cpu_submit_ns = None;
+    assert!(valid_runtime(&before_submission));
+    gpu.runtime.accept_snapshot(before_submission);
+    assert_eq!(gpu.runtime.known_gpu_frame_floor(&target), None);
+    let read = gpu.begin_runtime(RuntimeAction::ReadGpuMetrics).unwrap();
+    assert!(matches!(
+        gpu.gpu_observation(),
+        Some(GpuObservation::Reading)
+    ));
+    assert!(gpu.begin_runtime(RuntimeAction::Refresh).is_none());
+    gpu.finish_gpu_metrics(read, &target, unavailable(Some(3)));
+    assert_eq!(gpu.runtime.target().as_ref(), Some(&target));
+    assert_eq!(gpu.runtime.known_gpu_frame_floor(&target), Some(3));
+    assert!(matches!(
+        gpu.gpu_observation(),
+        Some(GpuObservation::Unavailable)
+    ));
+    let repeated = gpu.begin_runtime(RuntimeAction::ReadGpuMetrics).unwrap();
+    assert_eq!(gpu.runtime.known_gpu_frame_floor(&target), Some(3));
+    gpu.finish_gpu_metrics(repeated, &target, unavailable(None));
+    assert_eq!(gpu.runtime.known_gpu_frame_floor(&target), Some(3));
+    let duplicate = gpu.begin_runtime(RuntimeAction::ReadGpuMetrics).unwrap();
+    gpu.finish_gpu_metrics(duplicate, &target, unavailable(Some(3)));
+    assert!(gpu.runtime.target().is_none() && gpu.gpu_observation().is_none());
+    assert!(gpu.runtime.gpu_read_floor.is_none());
+
+    let mut gpu = connected();
+    let target = gpu.runtime.target().unwrap();
+    let read = gpu.begin_runtime(RuntimeAction::ReadGpuMetrics).unwrap();
+    gpu.finish_gpu_metrics(read, &target, unavailable(Some(3)));
+    let reset = gpu
+        .begin_runtime(RuntimeAction::Reset(EffectId::G01))
+        .unwrap();
+    gpu.finish_ack(reset, &target, Ok(ack(RuntimeAction::Reset(EffectId::G01))));
+    let target = gpu.runtime.target().unwrap();
+    assert!(gpu.runtime.gpu_read_floor.is_none());
+    assert_eq!(gpu.runtime.known_gpu_frame_floor(&target), Some(5));
+    let read = gpu.begin_runtime(RuntimeAction::ReadGpuMetrics).unwrap();
+    gpu.finish_gpu_metrics(read, &target, unavailable(Some(6)));
+    let slow = gpu.begin_runtime(RuntimeAction::ReadGpuMetrics).unwrap();
+    assert!(gpu.expire_runtime(slow) && gpu.runtime_busy());
+    gpu.finish_gpu_metrics(slow, &target, unavailable(Some(7)));
+    assert!(gpu.runtime.target().is_none() && gpu.gpu_observation().is_none());
+    assert!(gpu.runtime.gpu_read_floor.is_none() && !gpu.runtime_busy());
+
+    let mut gpu = connected();
+    let target = gpu.runtime.target().unwrap();
+    let read = gpu.begin_runtime(RuntimeAction::ReadGpuMetrics).unwrap();
+    gpu.finish_gpu_metrics(read, &target, Err(BridgeError::Unavailable));
+    assert!(gpu.runtime.target().is_none() && gpu.gpu_observation().is_none());
 }

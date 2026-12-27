@@ -80,7 +80,7 @@ impl CloudCamera {
             && dot32(cross(self.right, self.up), self.forward) >= 0.9999
     }
 }
-fn volume_valid(bytes: &[u8; CLOUD_VOLUME_BYTES], extent: [u32; 2]) -> bool {
+pub(super) fn volume_valid(bytes: &[u8; CLOUD_VOLUME_BYTES], extent: [u32; 2]) -> bool {
     let w = words::<36>(bytes);
     let f = w.map(f32::from_bits);
     let zero = |i: usize| w[i] & 0x7fff_ffff == 0;

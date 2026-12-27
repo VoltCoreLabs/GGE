@@ -1052,6 +1052,11 @@ try{
     $script:importStage='source-receipt'
     [void](Control 'imported-lab-status' 'Imported report structure checked. Source unauthenticated.')
     [void](Control 'imported-lab-source' 'Unauthenticated source: WARP (software adapter) · D3D11 FL 11_0')
+    [void](Control 'imported-lab-graph-source' 'Unauthenticated source · WARP (software adapter)')
+    $graphMax=[Numerics.BigInteger]::Zero
+    foreach($r in $rows){if($r.outcome.status -ceq 'interval'){$v=[Numerics.BigInteger]::Parse($r.outcome.elapsed_ns);if($v -gt $graphMax){$graphMax=$v}}}
+    [void](Control 'imported-lab-graph-scale' "G01 · Pass 0 · Lab frames 0..3 · Reported elapsed scale 0..$graphMax ns")
+    if((Control 'imported-lab-graph-effect-G01' 'Effect G01 (selected)').Current.IsEnabled -or (Control 'imported-lab-graph-pass-0' 'Pass 0 (selected)').Current.IsEnabled){throw 'Expected exact selected reported series, no redundant action.'}
     for($i=0;$i -lt 11;$i++){
         $id='G{0:d2}' -f ($i+1);$c=$summary[$i].counts
         if($summary[$i].effect -cne $id){throw 'Source effect order mismatch.'}
@@ -1067,6 +1072,8 @@ try{
             default{throw 'Unexpected actual recorder row.'}
         }
         [void](Control "imported-lab-sample-$($r.effect)-$($r.frame_index)-$($r.pass_index)" "Lab frame $($r.frame_index) · Pass $($r.pass_index) · $detail")
+        $mark=if($o.status -ceq 'interval'){'Point'}else{'Gap (no timing)'}
+        [void](Control "imported-lab-graph-point-$($r.effect)-$($r.frame_index)-$($r.pass_index)" "$mark · Lab frame $($r.frame_index) · Pass $($r.pass_index) · $detail")
     }
     Set-Clipboard -Value 'GGE_OWNED_IMPORT_CLIPBOARD_SENTINEL'
     Invoke-Button 'imported-lab-copy-csv' 'Copy reported timing CSV'
@@ -1128,7 +1135,7 @@ try{
     Dialog-Path 'Select standalone lab JSON' $bad
     $script:importStage='malformed-receipt'
     [void](Control 'imported-lab-status' 'Operation refused; source and existing files unchanged.')
-    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-copy-csv').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or (Control 'imported-lab-save-documents').Current.IsEnabled -or $null -ne (Find-Id (Read-Document) 'imported-lab-source')){throw 'Rejected replacement retained an actionable prior report.'}
+    if((Control 'imported-lab-copy').Current.IsEnabled -or (Control 'imported-lab-copy-csv').Current.IsEnabled -or (Control 'imported-lab-save').Current.IsEnabled -or (Control 'imported-lab-save-documents').Current.IsEnabled -or $null -ne (Find-Id (Read-Document) 'imported-lab-source') -or $null -ne (Find-Id (Read-Document) 'imported-lab-graph')){throw 'Rejected replacement retained an actionable prior report.'}
     if((Get-Clipboard -Raw) -cne $text){throw 'Invalid import wrote clipboard.'}
     $retiredEditor=Control 'imported-lab-export-name' 'New JSON filename in Documents'
     if($retiredEditor.Current.ControlType -ne [Windows.Automation.ControlType]::Edit){throw 'Retired filename editor role changed.'}

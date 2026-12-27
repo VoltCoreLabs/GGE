@@ -205,6 +205,7 @@ struct ButtonBinding {
     diagnostics: (u64, bool, Option<usize>),
     advanced_open: bool,
     imported_lab: (u64, LabStatus),
+    imported_lab_graph: (u64, Option<lab_diagnostics::SeriesKey>),
     imported_lab_name_generation: u64,
     preset_files: (u64, PresetFileStatus, bool),
     release: (bool, release_preflight::Binding),
@@ -539,6 +540,7 @@ impl Desktop {
             diagnostics: self.diagnostics.binding(),
             advanced_open: self.show_advanced_diagnostics,
             imported_lab: self.lab_diagnostics.binding(),
+            imported_lab_graph: self.lab_diagnostics.graph_binding(),
             imported_lab_name_generation: self.imported_lab_name.read(cx).edit_generation(),
             preset_files: self.preset_files.binding(),
             release: (
@@ -2587,8 +2589,264 @@ impl Desktop {
             self.label("Нет", "No")
         }
     }
+    fn imported_lab_sample_label(&self, sample: &gge_ipc::diagnostics::ImportedSample) -> String {
+        use gge_ipc::diagnostics::RawGpuOutcome;
+        let raw = sample.raw;
+        let evidence = match raw.outcome {
+            RawGpuOutcome::Interval {
+                start_tick,
+                end_tick,
+                frequency_hz,
+            } => format!(
+                "{} ns · ticks {start_tick}..{end_tick} · {frequency_hz} Hz",
+                sample.elapsed_ns.expect("validated exact interval")
+            ),
+            RawGpuOutcome::Discarded { reason } => format!(
+                "{}: {reason:?}",
+                self.label(
+                    "Отброшено, время недоступно",
+                    "Discarded, timing unavailable"
+                )
+            ),
+            RawGpuOutcome::Skipped { reason } => format!(
+                "{}: {reason:?}",
+                self.label("Пропущено, время недоступно", "Skipped, timing unavailable")
+            ),
+            RawGpuOutcome::Unavailable { reason } => {
+                format!("{}: {reason:?}", self.label("Недоступно", "Unavailable"))
+            }
+            RawGpuOutcome::Pending => self
+                .label("Ожидает, время недоступно", "Pending, timing unavailable")
+                .to_owned(),
+        };
+        format!(
+            "{} {} · {} {} · {evidence}",
+            self.label("Кадр стенда", "Lab frame"),
+            raw.frame_index,
+            self.label("Проход", "Pass"),
+            raw.pass_index
+        )
+    }
+    fn imported_lab_graph(
+        &self,
+        report: &gge_ipc::diagnostics::ImportedLabReport,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        use gge_ipc::diagnostics::{Backend, MAX_PASS_INDEX, RawGpuOutcome};
+        let lab = &self.lab_diagnostics;
+        let mut group = div().id("imported-lab-graph").accessibility_id("imported-lab-graph").role(Role::Group)
+            .aria_label(self.label("График заявленных интервалов отдельного стенда", "Reported standalone lab timing graph"))
+            .flex().flex_col().gap_2()
+            .child(self.label("Заявленные интервалы, источник не подтверждён; не игровой GPU, не FPS и не суммарное время эффекта.", "Reported intervals, source unauthenticated; not game GPU, FPS or aggregate effect timing."));
+        let Some(plot) = lab.graph_plot() else {
+            return group.child(status(
+                "imported-lab-graph-scale",
+                self.label(
+                    "Нет заявленных строк для графика.",
+                    "No reported rows to plot.",
+                ),
+            ));
+        };
+        let source = match report.adapter().map(|a| a.backend) {
+            Some(Backend::Warp) => self.label(
+                "Неподтверждённый источник · WARP (программный адаптер)",
+                "Unauthenticated source · WARP (software adapter)",
+            ),
+            Some(Backend::Hardware) => self.label(
+                "Неподтверждённый источник · аппаратный адаптер (заявлено)",
+                "Unauthenticated source · Hardware adapter (reported)",
+            ),
+            None => self.label(
+                "Неподтверждённый источник · адаптер недоступен",
+                "Unauthenticated source · adapter unavailable",
+            ),
+        };
+        let series = plot.series;
+        let enabled = !lab.busy();
+        group = group
+            .child(status("imported-lab-graph-source", source))
+            .child(field_label(
+                self.label("Эффект (только заявленные)", "Effect (reported only)"),
+            ))
+            .child(
+                row().children(
+                    gge_presets::EffectId::ALL
+                        .into_iter()
+                        .filter(|effect| {
+                            report
+                                .samples()
+                                .iter()
+                                .any(|sample| sample.raw.effect == *effect)
+                        })
+                        .map(|effect| {
+                            let selected = effect == series.effect;
+                            let label = format!(
+                                "{} {}{}",
+                                self.label("Эффект", "Effect"),
+                                effect.as_str(),
+                                if selected {
+                                    self.label(" (выбран)", " (selected)")
+                                } else {
+                                    ""
+                                }
+                            );
+                            self.button(
+                                format!("imported-lab-graph-effect-{}", effect.as_str()),
+                                label,
+                                enabled && !selected,
+                                move |this, _| {
+                                    if !this.lab_diagnostics.select_graph_effect(effect) {
+                                        this.stale_action = true;
+                                    }
+                                },
+                                cx,
+                            )
+                        }),
+                ),
+            )
+            .child(field_label(
+                self.label("Проход (только заявленные)", "Pass (reported only)"),
+            ))
+            .child(
+                row().children(
+                    (0..=MAX_PASS_INDEX)
+                        .filter(|pass| {
+                            report.samples().iter().any(|sample| {
+                                sample.raw.effect == series.effect && sample.raw.pass_index == *pass
+                            })
+                        })
+                        .map(|pass| {
+                            let selected = pass == series.pass;
+                            let label = format!(
+                                "{} {pass}{}",
+                                self.label("Проход", "Pass"),
+                                if selected {
+                                    self.label(" (выбран)", " (selected)")
+                                } else {
+                                    ""
+                                }
+                            );
+                            self.button(
+                                format!("imported-lab-graph-pass-{pass}"),
+                                label,
+                                enabled && !selected,
+                                move |this, _| {
+                                    if !this.lab_diagnostics.select_graph_pass(pass) {
+                                        this.stale_action = true;
+                                    }
+                                },
+                                cx,
+                            )
+                        }),
+                ),
+            );
+        let scale = if let Some(max) = plot.max_ns {
+            format!(
+                "{} 0..{max} ns",
+                self.label("Заявленная шкала времени", "Reported elapsed scale")
+            )
+        } else {
+            self.label("Числовая шкала недоступна", "No numeric scale")
+                .to_owned()
+        };
+        let scale = format!(
+            "{} · {} {} · {} {}..{} · {scale}",
+            series.effect.as_str(),
+            self.label("Проход", "Pass"),
+            series.pass,
+            self.label("Кадры стенда", "Lab frames"),
+            plot.first_frame,
+            plot.last_frame
+        );
+        const DISCARDED_COLOR: u32 = 0xf18a7e;
+        const SKIPPED_COLOR: u32 = 0xf4cb7a;
+        const PENDING_COLOR: u32 = 0xa2c5ef;
+        const UNAVAILABLE_COLOR: u32 = 0xb9a6d8;
+        // Plot pixel coordinates are strictly bounded integers. No line joins,
+        // zero-fill, interpolation or float duration arithmetic.
+        let chart = div()
+            .relative()
+            .w(px(280.))
+            .h(px(156.))
+            .rounded_md()
+            .bg(rgb(0x10191d))
+            .when(plot.max_ns.is_some(), |chart| {
+                chart.child(
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .top(px(8. + f32::from(lab_diagnostics::TIMING_SPAN_PX)))
+                        .w(px(f32::from(lab_diagnostics::FRAME_SPAN_PX)))
+                        .h(px(1.))
+                        .bg(rgb(0x64807f)),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(px(8.))
+                    .top(px(140.))
+                    .w(px(f32::from(lab_diagnostics::FRAME_SPAN_PX)))
+                    .h(px(1.))
+                    .bg(rgb(0x645b48)),
+            )
+            .children(plot.points.iter().map(|point| {
+                let raw = point.sample.raw;
+                let id = SharedString::from(format!(
+                    "imported-lab-graph-point-{}-{}-{}",
+                    raw.effect.as_str(),
+                    raw.frame_index,
+                    raw.pass_index
+                ));
+                let numeric = point.y.is_some();
+                let detail = self.imported_lab_sample_label(&point.sample);
+                let label = format!(
+                    "{} · {detail}",
+                    if numeric {
+                        self.label("Точка", "Point")
+                    } else {
+                        self.label("Разрыв (нет времени)", "Gap (no timing)")
+                    }
+                );
+                let color = match raw.outcome {
+                    RawGpuOutcome::Interval { .. } => 0x89e4c8,
+                    RawGpuOutcome::Discarded { .. } => DISCARDED_COLOR,
+                    RawGpuOutcome::Skipped { .. } => SKIPPED_COLOR,
+                    RawGpuOutcome::Pending => PENDING_COLOR,
+                    RawGpuOutcome::Unavailable { .. } => UNAVAILABLE_COLOR,
+                };
+                let x = 8. + f32::from(point.x) - 3.;
+                let y = point.y.map_or(140., |y| 8. + f32::from(y)) - 3.;
+                div()
+                    .id(id.clone())
+                    .accessibility_id(id)
+                    .role(Role::Group)
+                    .aria_label(label)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(7.))
+                    .h(px(7.))
+                    .bg(rgb(color))
+                    .when(numeric, |el| el.rounded_full())
+            }));
+        let missing_legend = [
+            (DISCARDED_COLOR, self.label("Отброшено", "Discarded")),
+            (SKIPPED_COLOR, self.label("Пропущено", "Skipped")),
+            (PENDING_COLOR, self.label("Ожидает", "Pending")),
+            (UNAVAILABLE_COLOR, self.label("Недоступно", "Unavailable")),
+        ];
+        group.child(status("imported-lab-graph-scale", scale))
+            .child(chart)
+            .child(row().children(missing_legend.into_iter().map(|(color, label)| {
+                div().flex().gap_1().items_center()
+                    .child(div().w(px(7.)).h(px(7.)).bg(rgb(color)))
+                    .child(field_label(label))
+            })))
+            .child(field_label(self.label("Круги — заявленные интервалы (ноль на нижней оси); квадраты в отдельной нижней полосе — без времени. Пустые кадры не заполнены; точки могут перекрываться на экране. Точные исходные строки ниже.", "Circles are reported intervals (zero on the lower numeric axis); squares in the separate lower lane have no timing. Unreported frames stay blank; points may overlap at screen resolution. Exact raw rows below.")))
+    }
     fn imported_lab_panel(&self, cx: &Context<Self>) -> impl IntoElement {
-        use gge_ipc::diagnostics::{Backend, FeatureLevel, RawGpuOutcome};
+        use gge_ipc::diagnostics::{Backend, FeatureLevel};
         let lab = &self.lab_diagnostics;
         let text = match lab.status {
             LabStatus::Empty => self.label(
@@ -2646,6 +2904,7 @@ impl Desktop {
                     format!("{}: {:?}", self.label("Заявленные измерения недоступны", "Reported measurements unavailable"), report.unavailable().expect("closed unavailable report"))
                 };
                 el.child(status("imported-lab-source", adapter))
+                    .child(self.imported_lab_graph(report, cx))
                     .children(gge_presets::EffectId::ALL.into_iter().zip(report.counts()).map(|(effect, counts)| {
                         let measured = if counts.valid != 0 {
                             self.label("Заявленные действительные интервалы", "Reported valid intervals")
@@ -2659,14 +2918,7 @@ impl Desktop {
                         div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).child(label)
                             .children(report.samples().iter().filter(|sample| sample.raw.effect == effect).map(|sample| {
                                 let raw = sample.raw;
-                                let evidence = match raw.outcome {
-                                    RawGpuOutcome::Interval { start_tick, end_tick, frequency_hz } => format!("{} ns · ticks {start_tick}..{end_tick} · {frequency_hz} Hz", sample.elapsed_ns.expect("validated exact interval")),
-                                    RawGpuOutcome::Discarded { reason } => format!("{}: {reason:?}", self.label("Отброшено, время недоступно", "Discarded, timing unavailable")),
-                                    RawGpuOutcome::Skipped { reason } => format!("{}: {reason:?}", self.label("Пропущено, время недоступно", "Skipped, timing unavailable")),
-                                    RawGpuOutcome::Unavailable { reason } => format!("{}: {reason:?}", self.label("Недоступно", "Unavailable")),
-                                    RawGpuOutcome::Pending => self.label("Ожидает, время недоступно", "Pending, timing unavailable").to_owned(),
-                                };
-                                let label = format!("{} {} · {} {} · {evidence}", self.label("Кадр стенда", "Lab frame"), raw.frame_index, self.label("Проход", "Pass"), raw.pass_index);
+                                let label = self.imported_lab_sample_label(sample);
                                 let id=SharedString::from(format!("imported-lab-sample-{}-{}-{}", effect.as_str(), raw.frame_index, raw.pass_index));
                                 div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).child(label)
                             }))

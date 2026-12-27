@@ -8,6 +8,9 @@ use gge_ipc::diagnostics::ImportedLabReport;
 use gge_ipc::diagnostics::MAX_DIAGNOSTIC_BYTES;
 use std::path::Path;
 
+mod timing_graph;
+pub(crate) use timing_graph::{FRAME_SPAN_PX, SeriesKey, TIMING_SPAN_PX, TimingPlot};
+
 /// A new Documents leaf, never an arbitrary path. The narrow portable spelling
 /// is intentional: one ASCII stem, no dot/space/path/device/ADS aliases.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,6 +66,7 @@ pub(crate) struct LabDiagnostics {
     sequence: u64,
     pub(crate) status: Status,
     report: Option<ImportedLabReport>,
+    graph: timing_graph::Selection,
 }
 impl LabDiagnostics {
     pub(crate) fn binding(&self) -> (u64, Status) {
@@ -73,6 +77,28 @@ impl LabDiagnostics {
             self.status,
             Status::ChoosingImport | Status::Reading | Status::ChoosingExport | Status::Writing
         )
+    }
+    pub(crate) fn graph_binding(&self) -> (u64, Option<SeriesKey>) {
+        self.graph.binding()
+    }
+    pub(crate) fn graph_plot(&self) -> Option<TimingPlot> {
+        self.graph.plot(self.report.as_ref()?)
+    }
+    pub(crate) fn select_graph_effect(&mut self, effect: gge_presets::EffectId) -> bool {
+        if self.busy() {
+            return false;
+        }
+        self.report
+            .as_ref()
+            .is_some_and(|report| self.graph.select_effect(report, effect))
+    }
+    pub(crate) fn select_graph_pass(&mut self, pass: u8) -> bool {
+        if self.busy() {
+            return false;
+        }
+        self.report
+            .as_ref()
+            .is_some_and(|report| self.graph.select_pass(report, pass))
     }
     pub(crate) fn report(&self) -> Option<&ImportedLabReport> {
         self.report.as_ref()
@@ -94,6 +120,7 @@ impl LabDiagnostics {
     pub(crate) fn begin_import(&mut self) -> Option<Ticket> {
         let ticket = self.begin(Status::ChoosingImport)?;
         self.report = None; // old data cannot remain actionable on failed replacement
+        self.graph.retire();
         Some(ticket)
     }
     pub(crate) fn admit_read(&mut self, ticket: Ticket) -> bool {
@@ -113,6 +140,7 @@ impl LabDiagnostics {
         }
         self.status = match result {
             Some(Ok(report)) if self.is(ticket, Status::Reading) => {
+                self.graph.initialize(&report);
                 self.report = Some(report);
                 Status::Ready
             }

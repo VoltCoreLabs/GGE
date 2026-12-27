@@ -232,3 +232,55 @@ physical memory savings, or per-effect summed timing. No hardware quality
 transition claim until observed in an explicitly authorized real lab run.
 Full P04.2 per-effect priorities, spatial resolution/optional-effect
 actuators, smoothing calibration and actual gameplay integration remain open.
+
+## Explicit owned final-LDR smoke (not GTA)
+
+This opt-in standalone mode uses the actual [H0 owned color bridge](../gfx-d3d11/docs/owned-color-bridge.md)
+on its own D3D11 device, window and swapchain. It never acquires another
+application's device, window, source or input. It renders a known synthetic
+RGBA8 sRGB-encoded swatch chart, not game or desktop footage. A real user
+can see OFF → linear brightness gain → OFF in the same generation. It is
+not an installation or game-effect test.
+
+First build the explicitly trusted development shader bundle **offline**
+with the existing fixed-layout builder and a trusted Windows SDK x64 FXC:
+
+```powershell
+cargo run --locked -p gge-shader-pack -- build-ldr-gain-owned-lab --fxc <absolute SDK fxc.exe> --shaders shaders/post --out <new-directory>
+cargo run --locked -p gge-shader-pack -- verify-ldr-gain-owned-lab --bundle <directory>
+```
+
+Then use the already built executable or Cargo, for example:
+
+```powershell
+cargo run --locked --release -p gge-test-harness -- --owned-ldr-smoke --ldr-bundle <trusted-directory> --gain 1.5 --visible
+```
+
+`--visible` is explicit: the owned non-resizable window is shown without
+foreground activation, each phase is held for about two seconds using only
+its own message pump, then the window closes. A close request or invalid
+client extent stops the run, without another draw. Without `--visible` the
+same three actual native submissions run on a hidden owned window without
+any dwell. `--warp` explicitly selects software WARP; hardware is the default,
+with no fallback. Gain defaults to 1.5 and accepts only finite binary32
+0.5 through 2 excluding exactly 1 (the H0 identity-only case). A value so
+close to 1 that the actual chart has no changed UNORM codes fails rather
+than claim visible adjustment. No IPC/cloud/export/debug or unrelated mode
+flags may be combined with this mode.
+
+The runtime verifies the exact fixed-layout bundle before creating native
+objects; no SDK or shader compiler is invoked at runtime. Active gain uses
+the original shader's decode/linear multiply/clamp/encode once, no HDR or
+semantic HUD inference. The owner makes a separate actual backbuffer copy,
+checks selected and backbuffer pixels against the current source, calls
+Present, and the bridge checks actual device health. Each `OWNED_LDR_SMOKE`
+row reports the actual adapter, software flag, feature level, generation,
+submission, requested/effective gain bits, device-owner Present status,
+changed pixels and actual native source/selected/backbuffer byte SHA-256
+plus verified program SHA-256. OFF rows require exact source/native identity;
+active RGB comparison uses independent f64 transfer math and alpha is exact.
+Only three successful receipts with one actual gain draw and a clean scoped
+retirement produce `OWNED_LDR_SMOKE_OK`. An occlusion status is explicitly
+reported, never inferred to mean visible scanout. Readback is intentionally
+blocking evidence collection, not a timing/FPS/physical performance test.
+No screenshots, recordings, reports or other files are written by this mode.

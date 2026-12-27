@@ -632,8 +632,8 @@ $csvLines=@('scope,source_authentication,backend,feature_level,effect,frame_inde
 foreach($row in $rows){
     $o=$row.outcome
     $columns=@('standalone_owned_lab','source_unauthenticated',$observation.lab.observation.adapter.backend,$observation.lab.observation.adapter.feature_level,$row.effect,[string]$row.frame_index,[string]$row.pass_index,$o.status)
-    $tail=@([string]$o.reason,'','','','')
     if($o.status -ceq 'interval'){$tail=@('',[string]$o.start_tick,[string]$o.end_tick,[string]$o.frequency_hz,[string]$o.elapsed_ns)}
+    else{$tail=@([string]$o.reason,'','','','')}
     if($columns.Count -ne 8 -or $tail.Count -ne 5){throw 'Expected exact closed CSV column count.'}
     $csvLines+=(($columns+$tail) -join ',')
 }

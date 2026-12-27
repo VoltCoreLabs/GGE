@@ -11,7 +11,11 @@ mod diagnostics;
 #[cfg(windows)]
 mod editor;
 #[cfg(windows)]
+mod history_preview;
+#[cfg(windows)]
 mod lab_diagnostics;
+#[cfg(windows)]
+mod language_preference;
 #[cfg(windows)]
 mod offline_support;
 #[cfg(windows)]

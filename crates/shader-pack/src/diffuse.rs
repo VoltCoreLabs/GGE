@@ -779,3 +779,176 @@ pub fn composite(original: [f32; 4], b: [f32; 4], sky: [f32; 4]) -> [f64; 4] {
     }
     c
 }
+
+/// Only current, already accepted joint diffuse signals and their exact current
+/// source geometry, never prior light or a filtered history.
+#[derive(Clone, Copy)]
+pub struct SpatialImage<'a> {
+    pub depth: &'a [f32],
+    pub normals: &'a [[f32; 4]],
+    pub albedo: &'a [[f32; 4]],
+    pub bounce: &'a [[f32; 4]],
+    pub sky: &'a [[f32; 4]],
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpatialSample {
+    pub bounce: [f64; 4],
+    pub sky: [f64; 4],
+    pub accepted: [u32; 2],
+}
+fn spatial_raw_nonnegative(v: f32) -> bool {
+    let b = v.to_bits();
+    b & 0x8000_0000 == 0 || b & 0x7fff_ffff == 0
+}
+fn spatial_layer(v: [f32; 4]) -> bool {
+    valid_layer(v)
+        && v.into_iter().all(spatial_raw_nonnegative)
+        && ((v[3].to_bits() & 0x7fff_ffff != 0 && v[3] >= f32::MIN_POSITIVE)
+            || v.into_iter().all(|x| x.to_bits() & 0x7fff_ffff == 0))
+}
+/// Independent f64 reconstruction. Center support is never invented and
+/// center inactive channel bits must survive; filtered output is a convex
+/// current-only neighborhood average, never a new temporal source.
+pub fn spatial(f: Frame, px: [u32; 2], image: SpatialImage<'_>) -> Result<SpatialSample, Refusal> {
+    f.validate()?;
+    let g = f.geometry;
+    let e = g.extent;
+    let p = g.projection;
+    let count = (e[0] * e[1]) as usize;
+    if px[0] >= e[0]
+        || px[1] >= e[1]
+        || [
+            image.depth.len(),
+            image.normals.len(),
+            image.albedo.len(),
+            image.bounce.len(),
+            image.sky.len(),
+        ]
+        .into_iter()
+        .any(|n| n != count)
+    {
+        return Err(Refusal::InvalidViews);
+    }
+    let empty = SpatialSample {
+        bounce: [0.; 4],
+        sky: [0.; 4],
+        accepted: [0; 2],
+    };
+    let i = idx(e, px);
+    let n = image.normals[i];
+    let a = image.albedo[i];
+    if !spatial_raw_nonnegative(image.depth[i]) || !a.into_iter().all(spatial_raw_nonnegative) {
+        return Ok(empty);
+    }
+    let Some(center) = crate::ao::reconstruct(p, e, px, image.depth[i])
+        .ok()
+        .flatten()
+    else {
+        return Ok(empty);
+    };
+    if !normal(n) || !albedo(a) || dot(v3(n), center) >= -0.001 {
+        return Ok(empty);
+    }
+    let mask = f.settings.effective().lane_mask();
+    let mut centers = [image.bounce[i], image.sky[i]];
+    for (lane, v) in centers.iter_mut().enumerate() {
+        if mask & (1 << lane) == 0 || !spatial_layer(*v) {
+            *v = [0.; 4];
+        }
+    }
+    let mut totals = centers.map(|v| 4. * f64::from(v[3]));
+    let mut differences = [[0.; 3]; 2];
+    let mut accepted = [0; 2];
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let q = [px[0] as i32 + dx, px[1] as i32 + dy];
+            if (0..2).any(|k| q[k] < 0 || q[k] >= e[k] as i32) {
+                continue;
+            }
+            let q = q.map(|v| v as u32);
+            let j = idx(e, q);
+            let qn = image.normals[j];
+            let qa = image.albedo[j];
+            if !spatial_raw_nonnegative(image.depth[j])
+                || !qa.into_iter().all(spatial_raw_nonnegative)
+                || !normal(qn)
+                || !albedo(qa)
+                || qa.map(f32::to_bits) != a.map(f32::to_bits)
+            {
+                continue;
+            }
+            let Some(qp) = crate::ao::reconstruct(p, e, q, image.depth[j])
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            if dot(v3(qn), qp) >= -0.001 {
+                continue;
+            }
+            let cosine = dot(v3(n), v3(qn)).min(1.);
+            if cosine <= 0.95 {
+                continue;
+            }
+            let cap = (0.015 * center[2].min(qp[2])).max(0.01);
+            let dz = (qp[2] - center[2]).abs();
+            if dz >= cap {
+                continue;
+            }
+            let delta = sub(qp, center);
+            let plane = dot(v3(n), delta).abs().max(dot(v3(qn), delta).abs());
+            if plane >= 0.025 {
+                continue;
+            }
+            let geometric = (if dx == 0 || dy == 0 { 2. } else { 1. }) * (cosine - 0.95) / 0.05
+                * (1. - dz / cap)
+                * (1. - plane / 0.025);
+            for (lane, neighbor) in [image.bounce[j], image.sky[j]].into_iter().enumerate() {
+                let c = centers[lane];
+                if !lit(c)
+                    || !spatial_layer(neighbor)
+                    || !lit(neighbor)
+                    || (c[3] - neighbor[3]).abs() > 8.
+                {
+                    continue;
+                }
+                let difference: [f64; 3] =
+                    std::array::from_fn(|k| f64::from(neighbor[k]) - f64::from(c[k]));
+                if (0..3).any(|k| {
+                    difference[k].abs() > 0.025f64.max(0.35 * f64::from(neighbor[k].min(c[k])))
+                }) {
+                    continue;
+                }
+                let w = geometric * f64::from(neighbor[3].min(c[3]));
+                if w <= 0. {
+                    continue;
+                }
+                for (d, v) in differences[lane].iter_mut().zip(difference) {
+                    *d += v * w;
+                }
+                totals[lane] += w;
+                accepted[lane] += 1;
+            }
+        }
+    }
+    let mut lanes = centers.map(|v| v.map(f64::from));
+    for (lane, center) in centers.into_iter().enumerate() {
+        if !lit(center) || accepted[lane] == 0 {
+            continue;
+        }
+        for (k, v) in lanes[lane].iter_mut().enumerate().take(3) {
+            let delta = differences[lane][k] / totals[lane];
+            if center[k] >= f32::MIN_POSITIVE && delta.abs() >= f64::from(f32::MIN_POSITIVE) {
+                *v = (*v + delta).clamp(0., f64::from(MAX_LIGHT));
+            }
+        }
+    }
+    Ok(SpatialSample {
+        bounce: lanes[0],
+        sky: lanes[1],
+        accepted,
+    })
+}

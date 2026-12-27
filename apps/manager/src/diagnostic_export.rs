@@ -45,7 +45,7 @@ fn handle(file: &File) -> HANDLE {
     file.as_raw_handle().cast()
 }
 
-fn identity(file: &File, directory: bool) -> Option<(u64, [u8; 16])> {
+pub(crate) fn identity(file: &File, directory: bool) -> Option<(u64, [u8; 16])> {
     let mut standard = BY_HANDLE_FILE_INFORMATION::default();
     let mut id = FILE_ID_INFO::default();
     // SAFETY: held live handle and exact writable repr(C) output buffers.
@@ -71,7 +71,7 @@ fn identity(file: &File, directory: bool) -> Option<(u64, [u8; 16])> {
     }
     Some((id.VolumeSerialNumber, id.FileId.Identifier))
 }
-fn case_insensitive(file: &File) -> bool {
+pub(crate) fn case_insensitive(file: &File) -> bool {
     let mut info = FILE_CASE_SENSITIVE_INFO::default();
     // SAFETY: live directory handle and exact repr(C) output buffer.
     (unsafe {
@@ -85,7 +85,7 @@ fn case_insensitive(file: &File) -> bool {
         && info.Flags == 0
 }
 
-fn open_parent(root: &NativeRoot) -> std::io::Result<File> {
+pub(crate) fn open_parent(root: &NativeRoot) -> std::io::Result<File> {
     OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -117,14 +117,41 @@ pub(crate) fn write_preset_new(
         path,
         preset.bytes(),
         gge_presets::MAX_DOCUMENT_BYTES,
-        WriteScope::Preset(selected_game),
+        WriteScope::Documents {
+            selected_game,
+            expected_root: None,
+        },
     )
 }
 
+/// Separate closed support capability. A completed selected-root observation
+/// is mandatory; the held identity and game markers still guard Documents.
+pub(crate) fn write_support_new(
+    path: &Path,
+    documents: &NativeRoot,
+    selected_game: &gge_installer::discovery::Candidate,
+    report: &crate::offline_support::SupportBytes,
+) -> ReportStatus {
+    if path.parent() != Some(documents.path()) {
+        return ReportStatus::Refused;
+    }
+    write_closed(
+        path,
+        report.bytes(),
+        crate::offline_support::MAX_SUPPORT_EXPORT_BYTES,
+        WriteScope::Documents {
+            selected_game: Some(selected_game),
+            expected_root: Some(documents.identity()),
+        },
+    )
+}
 #[derive(Clone, Copy)]
 enum WriteScope<'a> {
     Diagnostic,
-    Preset(Option<&'a gge_installer::discovery::Candidate>),
+    Documents {
+        selected_game: Option<&'a gge_installer::discovery::Candidate>,
+        expected_root: Option<gge_installer::native::FileIdentity>,
+    },
 }
 
 /// The retained NativeRoot already holds every ordinary physical ancestor
@@ -132,7 +159,7 @@ enum WriteScope<'a> {
 /// fixed known-shape probes and native-identity comparison. No game bytes,
 /// process, inventory recursion, unrelated file content or compatibility
 /// claim. Any present/ambiguous name or inaccessible ancestor refuses.
-fn preset_destination_clear(root: &NativeRoot, selected: Option<&NativeRoot>) -> bool {
+pub(crate) fn preset_destination_clear(root: &NativeRoot, selected: Option<&NativeRoot>) -> bool {
     fn clear(root: &NativeRoot, selected: Option<&NativeRoot>) -> bool {
         !selected.is_some_and(|game| game.identity() == root.identity())
             && [
@@ -230,19 +257,28 @@ fn write_closed(path: &Path, bytes: &[u8], max: usize, scope: WriteScope<'_>) ->
     let Ok(root) = NativeRoot::open(parent) else {
         return ReportStatus::Refused;
     };
+    // Support also retains the exact Documents directory observed before
+    // the chooser; no same-spelling replacement may acquire authority.
+    if matches!(scope, WriteScope::Documents { expected_root: Some(expected), .. } if root.identity() != expected)
+    {
+        return ReportStatus::Refused;
+    }
     // If a game root was explicitly selected, keep its actual native identity
     // pinned through the write. A missing/unverified selected root is not
     // treated as disjoint. The destination's own pinned ancestors are retained.
     let selected = match scope {
-        WriteScope::Preset(Some(candidate)) => match NativeRoot::open(candidate.local_path()) {
+        WriteScope::Documents {
+            selected_game: Some(candidate),
+            ..
+        } => match NativeRoot::open(candidate.local_path()) {
             Ok(game) if candidate.matches_observed_root(&game) => Some(game),
             _ => return ReportStatus::Refused,
         },
         _ => None,
     };
     let guard = |root: &NativeRoot| preset_destination_clear(root, selected.as_ref());
-    let guard =
-        matches!(scope, WriteScope::Preset(_)).then_some(&guard as &dyn Fn(&NativeRoot) -> bool);
+    let guard = matches!(scope, WriteScope::Documents { .. })
+        .then_some(&guard as &dyn Fn(&NativeRoot) -> bool);
     write_rooted(&root, name, bytes, guard)
 }
 
@@ -433,6 +469,33 @@ mod tests {
         );
         assert!(!folder.join("new.json").exists());
         fs::remove_dir(&junction).unwrap();
+        crate::language_preference::assert_native_fixture(&dir);
+
+        // Same private destination guard with independently typed redacted
+        // bytes. The selected root is an inert test folder, not a game claim.
+        let game = dir.join("owned-support-game");
+        fs::create_dir(&game).unwrap();
+        let candidate = gge_installer::discovery::manual_candidate(&game).unwrap();
+        let support = crate::offline_support::fixture_support_bytes();
+        let output = folder.join("support.json");
+        let documents = NativeRoot::open(&folder).unwrap();
+        assert_eq!(
+            write_support_new(&output, &documents, &candidate, &support),
+            ReportStatus::Saved
+        );
+        assert_eq!(fs::read(&output).unwrap(), support.bytes());
+        assert_eq!(
+            write_support_new(&output, &documents, &candidate, &support),
+            ReportStatus::Refused
+        );
+        let forbidden = game.join("support.json");
+        let game_as_documents = NativeRoot::open(&game).unwrap();
+        assert_eq!(
+            write_support_new(&forbidden, &game_as_documents, &candidate, &support),
+            ReportStatus::Refused
+        );
+        assert!(!forbidden.exists());
+        assert_eq!(fs::read(&output).unwrap(), support.bytes());
 
         // Same proven writer, narrower explicit Documents scope. Synthetic
         // private roots only; no real user Known Folder writes in Rust tests.

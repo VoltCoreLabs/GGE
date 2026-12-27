@@ -105,6 +105,11 @@ pub enum Domain {
     DiffuseVisibilityCounts,
     /// Previous receiver pixel XY and independent lane rejection reasons.
     DiffuseTemporalDiagnostic,
+    /// Current-only filtered bounced and sky lanes, never temporal history.
+    DiffuseSpatialBounce,
+    DiffuseSpatialSky,
+    /// Actual current accepted neighbor taps and changed lanes.
+    DiffuseSpatialDiagnostic,
     /// Explicit same-frame background radiance for the owned fog producer.
     FogBackground,
     /// Distinct ordinary opaque/known-sky D32 source (forward depth).
@@ -213,6 +218,10 @@ pub enum Domain {
     CloudMarchColor,
     /// Temporal weight, prior pixel XY and rejection reason.
     CloudTemporalDiagnostic,
+    /// Quarter-area current cloud optical depth, segment and actual samples.
+    CloudReducedTau,
+    /// Full current tau/transmittance/route/actual fallback sample diagnostic.
+    CloudReducedDiagnostic,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Shape {
@@ -287,6 +296,9 @@ impl Shape {
                 | Domain::DiffuseGatherDiagnostic
                 | Domain::DiffuseVisibilityCounts
                 | Domain::DiffuseTemporalDiagnostic
+                | Domain::DiffuseSpatialBounce
+                | Domain::DiffuseSpatialSky
+                | Domain::DiffuseSpatialDiagnostic
         )
     }
     pub const fn is_fog_domain(self) -> bool {
@@ -382,6 +394,8 @@ impl Shape {
                 | Domain::CloudGeometry
                 | Domain::CloudMarchColor
                 | Domain::CloudTemporalDiagnostic
+                | Domain::CloudReducedTau
+                | Domain::CloudReducedDiagnostic
         )
     }
     pub const fn is_depth_hierarchy(self) -> bool {
@@ -834,7 +848,10 @@ pub fn compile(
                 ),
                 Domain::DiffuseGatherDiagnostic
                 | Domain::DiffuseTemporalDiagnostic
-                | Domain::DiffuseVisibilityCounts => {
+                | Domain::DiffuseVisibilityCounts
+                | Domain::DiffuseSpatialBounce
+                | Domain::DiffuseSpatialSky
+                | Domain::DiffuseSpatialDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,
@@ -983,7 +1000,10 @@ pub fn compile(
                     r.storage,
                     Storage::PreviousHistory { .. } | Storage::NextHistory
                 ),
-                Domain::CloudMarchColor | Domain::CloudTemporalDiagnostic => {
+                Domain::CloudMarchColor
+                | Domain::CloudTemporalDiagnostic
+                | Domain::CloudReducedTau
+                | Domain::CloudReducedDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

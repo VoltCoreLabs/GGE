@@ -48,6 +48,7 @@ pub(crate) enum Status {
     Reading,
     Ready,
     CopyRequested,
+    CsvCopyRequested,
     ChoosingExport,
     Writing,
     Saved,
@@ -126,6 +127,14 @@ impl LabDiagnostics {
         let export = ExportBytes::from_imported(self.report.as_ref()?)?;
         self.status = Status::CopyRequested;
         Some(export)
+    }
+    pub(crate) fn copy_timing_csv(&mut self) -> Option<String> {
+        if !self.can_export() {
+            return None;
+        }
+        let csv = self.report.as_ref()?.timing_csv()?;
+        self.status = Status::CsvCopyRequested;
+        Some(csv)
     }
     pub(crate) fn begin_export(&mut self) -> Option<Ticket> {
         if !self.can_export() {

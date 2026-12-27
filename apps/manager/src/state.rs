@@ -427,6 +427,35 @@ impl ManagerState {
         let snapshot = self.local_snapshot.as_ref()?;
         valid_local(snapshot).then_some(snapshot)
     }
+    /// A preview has no local write lease and does not change the current
+    /// message. It binds only the latest successful receipt, exact store,
+    /// requested old revision and current input editor generation.
+    pub(crate) fn history_preview_binding(
+        &self,
+        revision: u16,
+        editor_generations: [u64; 5],
+    ) -> Option<crate::history_preview::Binding> {
+        if self.local_busy()
+            || !matches!(
+                self.local_message,
+                LocalMessage::Loaded | LocalMessage::Saved | LocalMessage::Unchanged
+            )
+        {
+            return None;
+        }
+        let snapshot = self.local_snapshot.as_ref()?;
+        if revision == 0 || revision >= snapshot.revision || !valid_local(snapshot) {
+            return None;
+        }
+        Some(crate::history_preview::Binding {
+            store: snapshot.store_id.clone(),
+            current_revision: snapshot.revision,
+            revision,
+            active_profile: snapshot.active_profile.clone(),
+            local_sequence: self.local_request.sequence,
+            editor_generations,
+        })
+    }
     pub(crate) fn local_editor_enabled(&self) -> bool {
         !self.local_busy()
             && self
@@ -1449,6 +1478,49 @@ fn valid_recovery(r: &RecoveryExport) -> bool {
             && r.selected_profile
                 .as_ref()
                 .is_some_and(|id| r.profiles.iter().any(|row| row.id == *id))
+    }
+}
+pub(crate) fn valid_historical_preview(preview: &crate::preset_store::HistoryPreview) -> bool {
+    let historical = &preview.historical;
+    if !hex_id(&preview.store)
+        || historical.revision == 0
+        || historical.revision >= preview.current_revision
+        || preview.current_revision > gge_presets::storage::MAX_REVISIONS
+        || !matches!(preview.current_mode, "legacy" | "catalog")
+        || preview.current_profile_count > 35
+        || preview.absent_profiles.len() > preview.current_profile_count
+        || !valid_recovery(historical)
+    {
+        return false;
+    }
+    if (preview.current_mode == "legacy") != (preview.current_profile_count == 0) {
+        return false;
+    }
+    let parse = |text: &str| {
+        let preset = Preset::from_json(text.as_bytes()).ok()?;
+        (preset.to_json().ok()?.as_slice() == text.as_bytes()).then_some(preset)
+    };
+    let Some(current) = historical.current_json.as_deref().and_then(parse) else {
+        return false;
+    };
+    if historical
+        .original_json
+        .as_deref()
+        .and_then(parse)
+        .is_none()
+    {
+        return false;
+    }
+    if historical.profiles.is_empty() {
+        historical.selected_profile.is_none() && historical.current_json == historical.original_json
+    } else {
+        historical.selected_profile.as_ref().is_some_and(|id| {
+            historical.profiles.iter().any(|p| {
+                &p.id == id
+                    && p.schema_version == current.schema_version()
+                    && p.name == current.name()
+            })
+        })
     }
 }
 fn matches_local_receipt(ack: &RuntimeAck, snapshot: &LocalSnapshot, target: &LocalOrigin) -> bool {

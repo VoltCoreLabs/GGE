@@ -42,4 +42,50 @@ cargo test --locked -p gge-gfx-d3d11 --test device_epochs
 
 The WARP test source uses actual native independent getters, real dynamic classes and GS/HS/DS objects, FL11.1 CB1 ranges, distinct shader/texture/buffer/view identities, actual FL11.0 last UAV slot 7 and slot-8 refusal, high FL11.1 OM/CS UAV slot 63 and SRV t127, SO, shared-flag, incompatible OM native state and foreign-device refusals, predication/blend/depth/raster/IA state, success/error/unwind/OFF, actual RGBA8 output and actual compute word/hidden counter readback (`CopyStructureCount`) **only in fixtures**. Test-only original HLSL in `tests/fixtures/pass-state/` compiles through native Windows D3DCompile47, with actual HRESULT and native shader creation required; no production runtime compiler or fake bytecode. Heterogeneous arena tests verify actual native formats/flags/identities, budget and stale ticket retirement, separate new WARP devices, and initialized arena-backed draw. Optional native destruction notifier fixture verifies external binding lifetime before actual destruction callbacks. `--ignored` explicitly requests physical hardware/debug layer/notifier witnesses; these are not silently replaced by WARP or a fake result. Hosted Windows native execution and optional hardware/debug/destruction evidence are separate requirements; cross-target type-check/lints are not execution, and no GTA/physical FPS/VRAM claim follows from these fixtures.
 
+## Explicit owned hardware lifecycle receipt (P01.4)
+
+The ordinary `owned_lifecycle` WARP stress retains the same entry and summary.
+For later authorized Windows x64 physical execution, the thin ignored hardware
+entry uses the **same** bounded native workload, not a second imitation of it:
+
+```powershell
+cargo test --locked -p gge-gfx-d3d11 --test owned_lifecycle stress::actual_owned_hardware_repeated_resize_recipe_switch_and_retirement_stress -- --ignored --exact
+```
+
+This developer qualification requires an available hardware D3D11 driver and
+the existing fixture's D3DCompile47, with no hardware-to-WARP fallback. Each
+of the four actual selected devices must report the matching DXGI
+`IDXGIAdapter1::GetDesc1` software flag, a nonzero hardware PCI vendor/device
+pair, and native FL11.0/11.1. Its receipt includes four actual
+`owned_lifecycle_stress_adapter` rows (ordinal, FL, vendor/device IDs,
+software flag), followed by an actual stress summary only after successful
+shutdown. No adapter LUID, identity pointer, local path or machine ID is
+published. Capture exact source and executable SHA-256, driver, UTC and raw
+output separately; a failure or absent row never proves completion.
+
+The fixed plan reuses each generation for five real owner submissions: 100
+total (50 OFF, 50 ON), 20 actual positive `ResizeBuffers` calls including 12
+same-extent, four separate zero-layout suspensions with no zero-size native
+resize, 20 retired arenas and actual stale/foreign/replay refusals. Native
+canonical exported texture/SRV identity pairs and arena accounting stay stable
+within each route/generation. The existing independent actual output/original
+pixels, hidden backbuffer and sentinel D3D11 bindings/state are checked on each
+submission. Temporary diagnostic readback and native setup are not a performance
+measurement. The actual owner retirement requires zero tracked native
+references/allocations/logical bytes and stale tickets, not proof that no
+external COM clone or pending GPU work holds a backing. The fixture never calls
+Present or launches GTA. Its cooperative 120 s limit is not a watchdog for
+a hung driver. No peak VRAM, FPS, physical destruction/leak or game claim.
+
+Separate existing explicit hardware gates remain for broader graphics
+state/hazards:
+`cargo test --locked -p gge-gfx-d3d11 --test pass_state hardware_graphics_state_restoration -- --ignored --exact`
+and
+`cargo test --locked -p gge-gfx-d3d11 --test post_state hardware_fl11_1_state_and_high_uav_slot -- --ignored --exact`.
+Optional debug-layer/destruction-notifier evidence is distinct. The standalone
+`owned_resource_qualification --hardware` format/view matrix and owned DXGI
+memory-budget observation likewise establish different, limited native
+observations. P01.4 must not be marked complete from this source, ordinary
+WARP, or prior P01.3 hardware evidence alone.
+
 API references: [OM render targets/UAVs](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-omsetrendertargetsandunorderedaccessviews), [CS UAV initial counts](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-cssetunorderedaccessviews), [CB1 ranges](https://learn.microsoft.com/en-us/windows/win32/api/d3d11_1/nf-d3d11_1-id3d11devicecontext1-vssetconstantbuffers1), [shared resource identity boundary](https://learn.microsoft.com/en-us/windows/win32/api/d3d11_1/nf-d3d11_1-id3d11device1-opensharedresource1).

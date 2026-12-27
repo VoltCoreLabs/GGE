@@ -125,7 +125,7 @@ pub(super) fn check_recipe(
             .ok_or(error)
     };
     let (constant_bytes, tail) = match selected {
-        PassRecipe::DiffuseGather(_) => {
+        PassRecipe::DiffuseGather(_) | PassRecipe::DiffuseSpatialGather(_) => {
             let [depth, normal, direct, albedo, sky, bounce, sky_out, diag] = p else {
                 return Err(error);
             };
@@ -160,7 +160,8 @@ pub(super) fn check_recipe(
             }
             (48, 0)
         }
-        PassRecipe::DiffuseResolve(_) => {
+        PassRecipe::DiffuseResolve(_) | PassRecipe::DiffuseSpatialResolve(_) => {
+            let spatial = matches!(selected, PassRecipe::DiffuseSpatialResolve(_));
             let (
                 fresh_bounce,
                 fresh_sky,
@@ -210,12 +211,18 @@ pub(super) fn check_recipe(
                 return Err(error);
             }
             let gather = writer(fresh_bounce.id).ok_or(error)?;
-            if writer(fresh_sky.id).map(|x| x.id()) != Some(gather.id())
-                || !matches!(
+            let valid_gather = if spatial {
+                matches!(
+                    registered_for(gather.id()),
+                    Some(PassRecipe::DiffuseSpatialGather(_))
+                )
+            } else {
+                matches!(
                     registered_for(gather.id()),
                     Some(PassRecipe::DiffuseGather(_) | PassRecipe::DiffuseHierarchyGather(_))
                 )
-            {
+            };
+            if writer(fresh_sky.id).map(|x| x.id()) != Some(gather.id()) || !valid_gather {
                 return Err(error);
             }
             let (gd, gn, ga) = match gather.ports() {

@@ -267,19 +267,52 @@ impl Drop for Window {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AdapterWitness {
+    feature_level: &'static str,
+    vendor_id: u32,
+    device_id: u32,
+    software: bool,
+}
+
 fn swapchain(device: &ID3D11Device, window: HWND, layout: Layout) -> IDXGISwapChain1 {
+    swapchain_for_driver(device, window, layout, Driver::Warp).0
+}
+
+fn swapchain_for_driver(
+    device: &ID3D11Device,
+    window: HWND,
+    layout: Layout,
+    driver: Driver,
+) -> (IDXGISwapChain1, AdapterWitness) {
     let dxgi = device.cast::<IDXGIDevice>().unwrap();
     let adapter = unsafe { dxgi.GetAdapter() }.unwrap();
     let adapter1 = adapter.cast::<IDXGIAdapter1>().unwrap();
     let desc = unsafe { adapter1.GetDesc1() }.unwrap();
-    assert_ne!(
-        desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32,
-        0,
-        "actual WARP software adapter"
+    let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+    assert_eq!(
+        software,
+        driver == Driver::Warp,
+        "actual adapter must match explicitly requested driver"
     );
+    let feature_level = match unsafe { device.GetFeatureLevel() } {
+        D3D_FEATURE_LEVEL_11_0 => "11_0",
+        D3D_FEATURE_LEVEL_11_1 => "11_1",
+        _ => panic!("unqualified actual native feature level"),
+    };
+    if driver == Driver::Hardware {
+        assert_ne!(desc.VendorId, 0, "missing actual hardware vendor ID");
+        assert_ne!(desc.DeviceId, 0, "missing actual hardware device ID");
+    }
+    let witness = AdapterWitness {
+        feature_level,
+        vendor_id: desc.VendorId,
+        device_id: desc.DeviceId,
+        software,
+    };
     let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }.unwrap();
     let [width, height] = layout.extent();
-    unsafe {
+    let chain = unsafe {
         factory
             .CreateSwapChainForHwnd(
                 device,
@@ -303,7 +336,8 @@ fn swapchain(device: &ID3D11Device, window: HWND, layout: Layout) -> IDXGISwapCh
                 None::<&IDXGIOutput>,
             )
             .unwrap()
-    }
+    };
+    (chain, witness)
 }
 fn copy_to_backbuffer(
     device: &ID3D11Device,

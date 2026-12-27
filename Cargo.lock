@@ -917,6 +917,7 @@ dependencies = [
 name = "gge-presets"
 version = "0.1.0"
 dependencies = [
+ "gge-installer",
  "rustix",
  "serde",
  "serde_json",

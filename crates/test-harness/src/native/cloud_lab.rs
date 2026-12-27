@@ -6,6 +6,7 @@ mod coverage;
 mod defence;
 mod profile_matrix;
 mod timing;
+mod visible;
 
 use super::{ReadMap, checked, create_device, debug, output, texture};
 use crate::{
@@ -25,7 +26,7 @@ use gge_shader_pack::{
     preview::{View, ViewFormat},
     verify_cloud_temporal_bundle,
 };
-use std::num::NonZeroU64;
+use std::{cell::Cell, num::NonZeroU64, rc::Rc};
 use timing::Timings;
 use windows::{
     Win32::Graphics::{
@@ -256,10 +257,13 @@ struct Inputs {
     generation: u64,
     background: Tex,
     rays: Option<Tex>,
-    staging: ID3D11Texture2D,
+    staging: Option<ID3D11Texture2D>,
 }
 impl Inputs {
     fn new(device: &ID3D11Device, frame: Frame) -> Result<Self, String> {
+        Self::with_readback(device, frame, true)
+    }
+    fn with_readback(device: &ID3D11Device, frame: Frame, readback: bool) -> Result<Self, String> {
         let extent = frame.extent;
         // The producer's upstream scene exists whether or not cloud work is scheduled.
         if extent.contains(&0)
@@ -270,14 +274,18 @@ impl Inputs {
         {
             return Err("cloud producer extent invalid".into());
         }
-        let staging = texture(
-            device,
-            &D3D11_TEXTURE2D_DESC {
-                Usage: D3D11_USAGE_STAGING,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                ..desc(extent, 0)
-            },
-        )?;
+        let staging = readback
+            .then(|| {
+                texture(
+                    device,
+                    &D3D11_TEXTURE2D_DESC {
+                        Usage: D3D11_USAGE_STAGING,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        ..desc(extent, 0)
+                    },
+                )
+            })
+            .transpose()?;
         Ok(Self {
             extent,
             generation: frame.generation,
@@ -309,11 +317,15 @@ impl Inputs {
         {
             return Err("cloud readback texture mismatch".into());
         }
+        let staging = self
+            .staging
+            .as_ref()
+            .ok_or("cloud readback not configured for this owner")?;
         unsafe {
-            ctx.CopyResource(&self.staging, tex);
+            ctx.CopyResource(staging, tex);
         }
         let mut pixels = Vec::with_capacity((self.extent[0] * self.extent[1]) as usize);
-        ReadMap::new(ctx, &self.staging)?.rows_for_format(
+        ReadMap::new(ctx, staging)?.rows_for_format(
             (self.extent[0], self.extent[1]),
             FORMAT,
             |_, row| {
@@ -474,11 +486,23 @@ struct Lab<'a> {
     last_slot: usize,
     dispatches: u64,
     last_attempted: u64,
+    readback: bool,
+    owner: Rc<()>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ReceiptStamp {
+    generation: u64,
+    sequence: u64,
+    extent: [u32; 2],
 }
 struct Receipt {
     texture: ID3D11Texture2D,
     plan: Option<CoveredResolve>,
     slot: usize,
+    stamp: ReceiptStamp,
+    owner: Rc<()>,
+    display_ready: bool,
+    displayed: Cell<bool>,
 }
 impl<'a> Lab<'a> {
     fn new(
@@ -496,6 +520,18 @@ impl<'a> Lab<'a> {
             last_slot: 0,
             dispatches: 0,
             last_attempted: 0,
+            readback: true,
+            owner: Rc::new(()),
+        }
+    }
+    fn without_readback(
+        device: &'a ID3D11Device,
+        ctx: &'a ID3D11DeviceContext,
+        pack: &'a CloudTemporalPack,
+    ) -> Self {
+        Self {
+            readback: false,
+            ..Self::new(device, ctx, pack)
         }
     }
     fn render(
@@ -516,6 +552,33 @@ impl<'a> Lab<'a> {
         timing: &mut Timings<'_>,
     ) -> Result<Receipt, String> {
         self.render_with(enabled, current, scene, timing)
+    }
+
+    /// Display admission explicitly verifies the actual authored source before
+    /// either the Original or trusted cloud route. This is separate from all
+    /// existing capture paths and never reads back a visible frame.
+    fn render_for_display(
+        &mut self,
+        enabled: bool,
+        current: CoveredFrame,
+        scene: &Scene,
+        timing: &mut impl WorkTiming,
+    ) -> Result<Receipt, String> {
+        let e = current.frame.extent;
+        if e[0]
+            .checked_mul(e[1])
+            .is_none_or(|n| n as usize != scene.source.len())
+            || scene.source.iter().any(|c| {
+                c.iter().any(|v| !v.is_finite() || *v < 0.)
+                    || c[3] > 1.
+                    || c[..3].iter().any(|&v| v > 10000.)
+            })
+        {
+            return Err("invalid actual owned display source".into());
+        }
+        let mut receipt = self.render_with(enabled, current, scene, timing)?;
+        receipt.display_ready = true;
+        Ok(receipt)
     }
 
     fn render_with(
@@ -541,7 +604,11 @@ impl<'a> Lab<'a> {
             .as_ref()
             .is_none_or(|i| i.extent != frame.extent || i.generation != frame.generation)
         {
-            self.inputs = Some(Inputs::new(self.device, frame)?);
+            self.inputs = Some(if self.readback {
+                Inputs::new(self.device, frame)?
+            } else {
+                Inputs::with_readback(self.device, frame, false)?
+            });
             self.resources = None;
         }
         let inputs = self.inputs.as_mut().ok_or("missing owned producer")?;
@@ -555,6 +622,14 @@ impl<'a> Lab<'a> {
                 texture: inputs.background.tex.clone(),
                 plan: None,
                 slot: self.last_slot,
+                stamp: ReceiptStamp {
+                    generation: frame.generation,
+                    sequence: frame.sequence,
+                    extent: frame.extent,
+                },
+                owner: self.owner.clone(),
+                display_ready: false,
+                displayed: Cell::new(false),
             });
         };
         // Only active work needs optional rays and cloud scratch resources. Producer identity is
@@ -687,6 +762,14 @@ impl<'a> Lab<'a> {
             texture: res.composite.tex.clone(),
             plan: Some(plan),
             slot,
+            stamp: ReceiptStamp {
+                generation: frame.generation,
+                sequence: frame.sequence,
+                extent: frame.extent,
+            },
+            owner: self.owner.clone(),
+            display_ready: false,
+            displayed: Cell::new(false),
         })
     }
     fn read(&self, t: &ID3D11Texture2D) -> Result<Image, String> {
@@ -1087,6 +1170,17 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     }
     let driver = if software { "warp" } else { "hardware" };
     let name = String::from_utf16_lossy(info.Description.split(|&v| v == 0).next().unwrap_or(&[]));
+    if options.preview_cloud_light_cycle {
+        let receipt = visible::run(&device, &ctx, &pack, quality)?;
+        if let Some(audit) = audit {
+            audit.verify()?;
+        }
+        checked("cloud preview final device status", unsafe {
+            device.GetDeviceRemovedReason()
+        })?;
+        println!("{receipt}");
+        return Ok(());
+    }
     let mut lab = Lab::new(&device, &ctx, &pack);
     if let Some(budget) = options.cloud_adaptive {
         let receipt = adaptive::run(&mut lab, budget, quality, software)?;

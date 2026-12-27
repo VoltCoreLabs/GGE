@@ -19,7 +19,7 @@ mod surface_model;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "gge-test-harness [--warp] [--debug-layer] [--offscreen-only] [--export-scene <NEW_ABSOLUTE_DIRECTORY>]\ngge-test-harness --owned-ldr-smoke --ldr-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--gain 0.5..2 (nonidentity)] [--warp] [--visible]\nLDR smoke: own synthetic color chart, OFF/gain/OFF, default gain 1.5, optional bounded visible window; no game or screenshots.\ngge-test-harness --ipc-owned [--warp]\ngge-test-harness --ipc-owned-exposure [--warp] [--profile-active 1..32]\ngge-test-harness --ipc-owned-ao --ao-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--warp] [--with-auto-exposure]\n--ipc-owned-ao: standalone owned analytic D32/MRT AO, current cold frames only; no game/display; Ctrl+C stops.\n--ipc-owned-exposure: standalone owned synthetic HDR Auto exposure, no HUD/game/display; Ctrl+C stops.\n--ipc-owned: explicit standalone owned offscreen D3D11 submission peer, no GTA access; Ctrl+C stops.\nOpt-in: write three RGBA8/sRGB PNGs under a trusted local parent with no concurrent changes. Requires a new directory; existing files are not overwritten.\ngge-test-harness --cloud-lab --cloud-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--warp] [--debug-layer] [--cloud-quality low|balanced|high] [--cloud-coverage <0..1> | --export-cloud <NEW_ABSOLUTE_DIRECTORY> | --export-cloud-light-cycle <NEW_ABSOLUTE_DIRECTORY> | --cloud-adaptive <adaptive|manual|off> <target-ns> <owned-limit-MiB> <frames>]\nCloud lab: explicit synthetic sky/opaque rays. --cloud-adaptive is a bounded standalone aggregate budget experiment (1..512 frames, no game or FPS). --cloud-coverage scales the known weather mask in a separate short non-export run; export writes 1800 captured 256x144 raw linear frames + PNG at scripted 30 Hz (about 1.1 GB raw); light-cycle is the separately tagged authored solar/weather tour with true clear-weather bypass; no GTA.\nDefault: Windows x64 hardware D3D11. --warp explicitly selects software. No silent fallback. Default also exercises a hidden owned HWND; --offscreen-only runs no window test.";
+const USAGE: &str = "gge-test-harness [--warp] [--debug-layer] [--offscreen-only] [--export-scene <NEW_ABSOLUTE_DIRECTORY>]\ngge-test-harness --owned-ldr-smoke --ldr-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--gain 0.5..2 (nonidentity)] [--warp] [--visible]\nLDR smoke: own synthetic color chart, OFF/gain/OFF, default gain 1.5, optional bounded visible window; no game or screenshots.\ngge-test-harness --ipc-owned [--warp]\ngge-test-harness --ipc-owned-exposure [--warp] [--profile-active 1..32]\ngge-test-harness --ipc-owned-ao --ao-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--warp] [--with-auto-exposure]\n--ipc-owned-ao: standalone owned analytic D32/MRT AO, current cold frames only; no game/display; Ctrl+C stops.\n--ipc-owned-exposure: standalone owned synthetic HDR Auto exposure, no HUD/game/display; Ctrl+C stops.\n--ipc-owned: explicit standalone owned offscreen D3D11 submission peer, no GTA access; Ctrl+C stops.\nOpt-in: write three RGBA8/sRGB PNGs under a trusted local parent with no concurrent changes. Requires a new directory; existing files are not overwritten.\ngge-test-harness --cloud-lab --cloud-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--warp] [--debug-layer] [--cloud-quality low|balanced|high] [--cloud-coverage <0..1> | --export-cloud <NEW_ABSOLUTE_DIRECTORY> | --export-cloud-light-cycle <NEW_ABSOLUTE_DIRECTORY> | --cloud-adaptive <adaptive|manual|off> <target-ns> <owned-limit-MiB> <frames> | --preview-cloud-light-cycle]\nCloud lab: explicit synthetic sky/opaque rays. --cloud-adaptive is a bounded standalone aggregate budget experiment (1..512 frames, no game or FPS). --cloud-coverage scales the known weather mask in a separate short non-export run; export writes 1800 captured 256x144 raw linear frames + PNG at scripted 30 Hz (about 1.1 GB raw); light-cycle is the separately tagged authored solar/weather tour with true clear-weather bypass; no GTA. --preview-cloud-light-cycle opens only the owned visible tour (left click ON, right click OFF, close to stop; no files or FPS measurement).\nDefault: Windows x64 hardware D3D11. --warp explicitly selects software. No silent fallback. Default also exercises a hidden owned HWND; --offscreen-only runs no window test.";
 
 #[derive(Default)]
 struct Options {
@@ -38,6 +38,7 @@ struct Options {
     cloud_bundle: Option<std::path::PathBuf>,
     export_cloud: Option<std::path::PathBuf>,
     export_cloud_light_cycle: Option<std::path::PathBuf>,
+    preview_cloud_light_cycle: bool,
     cloud_quality: Option<String>,
     cloud_coverage: Option<f64>,
     cloud_adaptive: Option<CloudBudgetOptions>,
@@ -176,6 +177,9 @@ fn entry() -> Result<(), String> {
                         .into(),
                 );
             }
+            Some("--preview-cloud-light-cycle") if !options.preview_cloud_light_cycle => {
+                options.preview_cloud_light_cycle = true
+            }
             Some("--cloud-quality") if options.cloud_quality.is_none() => {
                 let quality = args
                     .next()
@@ -226,6 +230,7 @@ fn entry() -> Result<(), String> {
             || options.cloud_lab
             || options.cloud_bundle.is_some()
             || options.export_cloud.is_some()
+            || options.preview_cloud_light_cycle
             || options.cloud_quality.is_some()
             || options.cloud_coverage.is_some()
             || options.debug
@@ -238,6 +243,14 @@ fn entry() -> Result<(), String> {
         return Err("LDR smoke options require --owned-ldr-smoke".into());
     }
     if options.cloud_lab {
+        if options.preview_cloud_light_cycle
+            && (options.export_cloud.is_some()
+                || options.export_cloud_light_cycle.is_some()
+                || options.cloud_coverage.is_some()
+                || options.cloud_adaptive.is_some())
+        {
+            return Err("--preview-cloud-light-cycle is separate from all export, coverage and adaptive cloud modes".into());
+        }
         if options.export_cloud_light_cycle.is_some()
             && (options.export_cloud.is_some()
                 || options.cloud_coverage.is_some()
@@ -269,6 +282,7 @@ fn entry() -> Result<(), String> {
     } else if options.cloud_bundle.is_some()
         || options.export_cloud.is_some()
         || options.export_cloud_light_cycle.is_some()
+        || options.preview_cloud_light_cycle
         || options.cloud_quality.is_some()
         || options.cloud_coverage.is_some()
         || options.cloud_adaptive.is_some()

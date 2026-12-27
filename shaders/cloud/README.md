@@ -373,3 +373,13 @@ The existing checked-graph WARP fixture includes the distinct actual native
 route, independent per-cell/pixel f64 reference, full fresh parity with the
 existing native volume, odd/mixed/invalid/no-hit handling and exact OFF. These
 are authored checks, not a physical GPU/FPS, full visual capture, or game claim.
+
+### Owned current-only volumetric self-shadow
+
+The separate `CloudSelfShadowOwnedLab` bundle contains the exact unchanged native `CSCloudTemporalMarch` shader and a distinct self-shadow composite. One sealed current owner holder uploads the original 144-byte weather prefix and its exact 160-byte extension to separate private native b0s. Actual current native scene-linear and metric-world-ray texture/SRV identities must match the one-use selection. OFF or empty weather returns Original before optional source evidence or dispatch. The original, reduced and temporal routes are unchanged and cannot be retagged as this closed pair.
+
+The first pass writes actual original march color, premultiplied scatter/transmittance and geometry into three internal current-only scratch slots (never previous/next history). The second pass reads exactly those same registered writer outputs and original current source/rays. It copies raw first-pass T and alpha in every case, and raw color/scatter on zero direct loss, miss or malformed source. Its active loss integrates independent opacity over the actual first-pass current entry/exit, not `1−T` (which cannot recover the old stable-opacity formula), and 2 or 4 additional same-advected-density midpoint samples per positive primary optical along the actual forward sun box ray (400 km conservative finite clip). The separated ambient/attenuated direct terms and active composite are capped by the actual first-pass scatter/color. No external scene/ground occlusion, multiple scattering, history, game weather or GTA compatibility is inferred.
+
+The diagnostic records actual **second-pass** primary/secondary density evaluations, direct loss and independently integrated opacity. Worst case 64 original + 64 second-pass primary + 64×4 secondary = 384 total density evaluations per ray, at most 100,663,296 for the bounded 262,144-pixel lab. These are sample counts, not measured GPU time/FPS. The existing native sparse cloud fixture checks both actual first-pass outputs and their strict raw parity to the unchanged independent native march, exact inherited raw T/alpha/no-loss, active f64 and dense tiny-positive ambient; no new named test.
+
+Build/verify the separate trusted offline `build-cloud-self-shadow-owned-lab` / `verify-cloud-self-shadow-owned-lab` bundle from the owned shader source directory; the old markers and profiles do not authorize this distinct mode.

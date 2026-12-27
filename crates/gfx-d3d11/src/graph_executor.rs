@@ -90,6 +90,11 @@ pub use water::{
 };
 mod color_lut;
 pub use color_lut::{ColorLutAtlas, ColorLutError, ColorLutRecipe};
+mod cloud_self_shadow;
+pub use cloud_self_shadow::{
+    CloudSelfShadowConstants, CloudSelfShadowControlError, CloudSelfShadowNativeInputs,
+    CloudSelfShadowRecipe,
+};
 mod spatial_aa;
 pub use spatial_aa::{
     SPATIAL_AA_CONSTANT_BYTES, SpatialAaConstants, SpatialAaControlError, SpatialAaRecipe,
@@ -149,6 +154,7 @@ pub enum GraphError {
     InvalidColorGradeControls(PlanId, PassId),
     InvalidColorLutAtlas(PlanId, PassId),
     InvalidSpatialAaControls(PlanId, PassId),
+    InvalidCloudSelfShadowControls(PlanId, PassId),
     InvalidSharpenControls(PlanId, PassId),
     InvalidBloomControls(PlanId, PassId),
     /// Exact owned G08 volume and receiver controls not uploaded for this submission.
@@ -330,6 +336,9 @@ pub enum PassRecipe<'a> {
     DisplayColorLut(ColorLutRecipe<'a>),
     /// Conservative qualified owned display-linear spatial edge smoothing.
     DisplaySpatialAa(SpatialAaRecipe<'a>),
+    /// Explicit current owned weather self-shadow proxy, no history.
+    CloudSelfShadowBaseline(CloudSelfShadowRecipe<'a>),
+    CloudSelfShadow(CloudSelfShadowRecipe<'a>),
     /// Conservative bounded owned display-linear local luma sharpening.
     DisplaySharpen(SharpenRecipe<'a>),
     /// Four closed current owned HDR bloom stages with exact shared lineage.
@@ -371,6 +380,7 @@ impl PassRecipe<'_> {
                 (r.plan, r.pass)
             }
             Self::DisplaySpatialAa(r) => (r.plan, r.pass),
+            Self::CloudSelfShadowBaseline(r) | Self::CloudSelfShadow(r) => (r.plan, r.pass),
             Self::DisplaySharpen(r) => (r.plan, r.pass),
             Self::Bloom(r) => (r.plan, r.pass),
             Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
@@ -880,6 +890,7 @@ pub struct GraphExecutor<'a> {
     color_grade_controls: Vec<(PlanId, PassId, &'a ColorGradeConstants)>,
     color_lut_atlases: Vec<color_lut::Registration<'a>>,
     spatial_aa_controls: Vec<(PlanId, PassId, &'a SpatialAaConstants)>,
+    cloud_self_shadow_controls: Vec<cloud_self_shadow::Registration<'a>>,
     sharpen_controls: Vec<(PlanId, PassId, &'a SharpenConstants)>,
     bloom_controls: Vec<bloom::Registration<'a>>,
     // G08 closed sparse recipe and exact dual-CB upload proof.
@@ -1595,6 +1606,9 @@ impl<'a> GraphExecutor<'a> {
     /// separate direct/known-sky sources and that the new indirect terms are
     /// not already included in that original. Shapes/COM identity alone
     /// cannot authorize those semantics; unknown sources are not admitted.
+    /// CloudSelfShadowBaseline/CloudSelfShadow require actual trusted native
+    /// programs from the paired pack: the unchanged CSCloudTemporalMarch and
+    /// distinct CSCloudSelfShadow. Native identity checks cannot attest DXBC.
     pub unsafe fn attach_mixed(
         context: &'a ID3D11DeviceContext,
         epoch: GraphEpoch,
@@ -1633,6 +1647,7 @@ impl<'a> GraphExecutor<'a> {
         let mut color_grade_controls = Vec::new();
         let mut color_lut_atlases = Vec::new();
         let mut spatial_aa_controls = Vec::new();
+        let mut cloud_self_shadow_controls = Vec::new();
         let mut sharpen_controls = Vec::new();
         let mut bloom_controls = Vec::new();
         let mut cloud_shadow_controls = Vec::new();
@@ -1714,6 +1729,8 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::DisplayColorGrade(_)
                         | PassRecipe::DisplayColorLut(_)
                         | PassRecipe::DisplaySpatialAa(_)
+                        | PassRecipe::CloudSelfShadowBaseline(_)
+                        | PassRecipe::CloudSelfShadow(_)
                         | PassRecipe::DisplaySharpen(_)
                         | PassRecipe::Bloom(_)
                         | PassRecipe::CloudShadow(_)
@@ -2210,6 +2227,20 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::CloudSelfShadowBaseline(r) | PassRecipe::CloudSelfShadow(r) => {
+                        let (recipe, groups, registration) = cloud_self_shadow::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            cloud_self_shadow_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::DisplaySpatialAa(r) => {
                         let (recipe, groups) =
                             spatial_aa::check_recipe(context, &device, epoch, plan, pass, r)?;
@@ -2555,6 +2586,7 @@ impl<'a> GraphExecutor<'a> {
         }
         diffuse_spatial::check_family(recipes)?;
         cloud_reduced::check_family(recipes)?;
+        cloud_self_shadow::check_family(recipes)?;
         layered_color::check_family(&plans, recipes)?;
         if checked.len() != recipes.len() {
             return Err(GraphError::RecipeCount);
@@ -2592,6 +2624,13 @@ impl<'a> GraphExecutor<'a> {
                     !matches!(
                         r,
                         PassRecipe::CloudReducedMarch(_) | PassRecipe::CloudReducedCompose(_)
+                    )
+                })
+                // The separate self-shadow proxy has no old G08 marker.
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::CloudSelfShadowBaseline(_) | PassRecipe::CloudSelfShadow(_)
                     )
                 })
                 // The detail/foam route is not the old per-effect G09 marker.
@@ -2632,6 +2671,7 @@ impl<'a> GraphExecutor<'a> {
             color_grade_controls,
             color_lut_atlases,
             spatial_aa_controls,
+            cloud_self_shadow_controls,
             sharpen_controls,
             bloom_controls,
             cloud_shadow_controls,
@@ -3024,6 +3064,9 @@ impl<'a> GraphExecutor<'a> {
                 return Err(GraphError::InvalidColorGradeControls(plan_id, pass_id));
             }
         }
+        for registration in &self.cloud_self_shadow_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         for &(plan_id, pass_id, controls) in &self.spatial_aa_controls {
             if plan_id == id && !controls.is_current(epoch, submission) {
                 return Err(GraphError::InvalidSpatialAaControls(plan_id, pass_id));
@@ -3279,6 +3322,9 @@ impl<'a> GraphExecutor<'a> {
         // actual binding/graph admission and before any native pass.
         for registration in &self.cloud_reduced_controls {
             registration.admit(id, epoch, submission)?;
+        }
+        for registration in &self.cloud_self_shadow_controls {
+            registration.admit(id, submission);
         }
         if self.arena_set.is_none() {
             self.arena_set = frame_set;

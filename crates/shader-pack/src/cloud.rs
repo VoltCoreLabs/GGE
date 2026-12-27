@@ -3,6 +3,7 @@
 use crate::preview::{View, ViewFormat};
 
 pub mod reduced;
+pub mod self_shadow;
 pub mod temporal;
 pub mod weather;
 

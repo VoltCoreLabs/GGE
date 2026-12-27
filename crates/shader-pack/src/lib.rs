@@ -145,6 +145,7 @@ pub enum Layout {
     MaterialOwnedLab,
     MaterialClearCoatOwnedLab,
     CloudShadowLab,
+    CloudSelfShadowOwnedLab,
     ColorGradeOwnedLab,
     ColorLutOwnedLab,
     SpatialAaOwnedLab,
@@ -189,6 +190,7 @@ impl Layout {
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::MaterialClearCoatOwnedLab => "gge.d3d11.material-clear-coat-owned-lab.v2",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
+            Self::CloudSelfShadowOwnedLab => "gge.d3d11.cloud-self-shadow-owned-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
             Self::ColorLutOwnedLab => "gge.d3d11.color-lut-owned-lab.v1",
             Self::SpatialAaOwnedLab => "gge.d3d11.spatial-aa-owned-lab.v1",
@@ -235,6 +237,24 @@ impl Layout {
                 file: "cloud_weather_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::CloudSelfShadowOwnedLab => &[
+                ShaderSpec {
+                    id: "cloud_temporal_march_cs",
+                    source: "cloud_temporal_march_cs.hlsl",
+                    entry: "CSCloudTemporalMarch",
+                    profile: "cs_5_0",
+                    file: "cloud_temporal_march_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "cloud_self_shadow_cs",
+                    source: "cloud_self_shadow_cs.hlsl",
+                    entry: "CSCloudSelfShadow",
+                    profile: "cs_5_0",
+                    file: "cloud_self_shadow_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::CloudShadowLab => &[ShaderSpec {
                 id: "cloud_shadow_cs",
                 source: "cloud_shadow_cs.hlsl",
@@ -1258,6 +1278,17 @@ pub fn verify_material_clear_coat_owned_bundle(
 #[derive(Debug)]
 pub struct CloudShadowPack {
     pub shadow: Box<[u8]>,
+}
+/// Separate current-only pair: exact unchanged old native march and new
+/// self-shadow composition. No old temporal marker or history alias.
+#[derive(Debug)]
+pub struct CloudSelfShadowPack {
+    pub baseline: Box<[u8]>,
+    pub shadow: Box<[u8]>,
+}
+pub fn verify_cloud_self_shadow_owned_bundle(dir: &Path) -> Result<CloudSelfShadowPack, PackError> {
+    let [baseline, shadow] = read_fixed(dir, Layout::CloudSelfShadowOwnedLab)?;
+    Ok(CloudSelfShadowPack { baseline, shadow })
 }
 pub fn verify_cloud_shadow_bundle(dir: &Path) -> Result<CloudShadowPack, PackError> {
     let [shadow] = read_fixed(dir, Layout::CloudShadowLab)?;

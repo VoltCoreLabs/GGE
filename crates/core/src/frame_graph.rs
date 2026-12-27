@@ -222,6 +222,14 @@ pub enum Domain {
     CloudReducedTau,
     /// Full current tau/transmittance/route/actual fallback sample diagnostic.
     CloudReducedDiagnostic,
+    /// Actual current literal old-march outputs, internal to the self-shadow pair.
+    CloudSelfShadowBaselineColor,
+    CloudSelfShadowBaselineScatterT,
+    CloudSelfShadowBaselineGeometry,
+    /// Distinct current-only self-shadow premultiplied scatter/transmittance, never history.
+    CloudSelfShadowScatterT,
+    /// Actual current primary/secondary samples and bounded direct optical loss.
+    CloudSelfShadowDiagnostic,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Shape {
@@ -396,6 +404,11 @@ impl Shape {
                 | Domain::CloudTemporalDiagnostic
                 | Domain::CloudReducedTau
                 | Domain::CloudReducedDiagnostic
+                | Domain::CloudSelfShadowBaselineColor
+                | Domain::CloudSelfShadowBaselineScatterT
+                | Domain::CloudSelfShadowBaselineGeometry
+                | Domain::CloudSelfShadowScatterT
+                | Domain::CloudSelfShadowDiagnostic
         )
     }
     pub const fn is_depth_hierarchy(self) -> bool {
@@ -1003,7 +1016,12 @@ pub fn compile(
                 Domain::CloudMarchColor
                 | Domain::CloudTemporalDiagnostic
                 | Domain::CloudReducedTau
-                | Domain::CloudReducedDiagnostic => {
+                | Domain::CloudReducedDiagnostic
+                | Domain::CloudSelfShadowBaselineColor
+                | Domain::CloudSelfShadowBaselineScatterT
+                | Domain::CloudSelfShadowBaselineGeometry
+                | Domain::CloudSelfShadowScatterT
+                | Domain::CloudSelfShadowDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

@@ -2,8 +2,8 @@
 use gge_presets::capability::production_gate;
 use gge_presets::catalog::{Catalog, CatalogError, ProfileId};
 use gge_presets::storage::{
-    CatalogSnapshot, CatalogState, Durability, Error as StorageError, MAX_REVISIONS, Receipt,
-    RecoveryReader, Store,
+    CatalogSnapshot, CatalogState, Durability, Error as StorageError, HistoricalRestoreReceipt,
+    MAX_REVISIONS, Receipt, RecoveryReader, Store,
 };
 use gge_presets::{EffectId, MAX_DOCUMENT_BYTES, MAX_NAME_BYTES, Preset};
 use serde::{Deserialize, Serialize};
@@ -59,7 +59,7 @@ pub(crate) struct LocalSnapshot {
     pub(crate) original_json: Option<String>,
     pub(crate) gates: Vec<GateRow>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProfileRow {
     pub(crate) id: String,
@@ -127,16 +127,44 @@ struct EditRequestFields {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
     InitializeCatalog,
-    Select { profile: String },
-    Create { name: String },
-    Duplicate { profile: String, name: String },
-    Rename { profile: String, name: String },
-    Save { profile: String, json: String },
-    Import { json: String },
-    Reset { profile: String },
-    ResetEffect { profile: String, effect: String },
-    Migrate { profile: String },
-    Rollback { revision: u16 },
+    Select {
+        profile: String,
+    },
+    Create {
+        name: String,
+    },
+    Duplicate {
+        profile: String,
+        name: String,
+    },
+    Rename {
+        profile: String,
+        name: String,
+    },
+    Save {
+        profile: String,
+        json: String,
+    },
+    Import {
+        json: String,
+    },
+    /// In-process explicit Manager action only. The existing external closed
+    /// JSON command grammar cannot deserialize this operation.
+    #[serde(skip_deserializing)]
+    CreateSafetyProfileAndSelect,
+    Reset {
+        profile: String,
+    },
+    ResetEffect {
+        profile: String,
+        effect: String,
+    },
+    Migrate {
+        profile: String,
+    },
+    Rollback {
+        revision: u16,
+    },
 }
 
 impl EditRequest {
@@ -503,6 +531,34 @@ fn change(catalog: &mut Catalog, operation: Operation) -> Result<(), LocalError>
             catalog.import(json.as_bytes()).map_err(catalog_error)?;
             Ok(())
         }
+        Operation::CreateSafetyProfileAndSelect => {
+            use gge_presets::{
+                BuiltinProfile,
+                parameter_edit::{Setting, Value},
+            };
+            // The catalogue's immutable Natural preset is verified and v2.
+            // Construct a completely separate validated request, not a change
+            // to any existing profile, original or the active user draft.
+            let mut safety = catalog
+                .profile(ProfileId::Builtin(BuiltinProfile::Natural))
+                .ok_or(LocalError::Unavailable)?
+                .current
+                .with_name("GGE Local Safe Mode")
+                .map_err(|_| LocalError::Invalid)?
+                .with_setting(Setting::Master, Value::Bool(false))
+                .map_err(|_| LocalError::Invalid)?;
+            for effect in EffectId::ALL {
+                safety = safety
+                    .with_setting(Setting::Enabled(effect), Value::Bool(false))
+                    .map_err(|_| LocalError::Invalid)?;
+            }
+            let bytes = safety.to_json().map_err(|_| LocalError::Invalid)?;
+            let id = catalog.import(&bytes).map_err(catalog_error)?;
+            // Both changes stay in this in-memory catalogue. edit_local
+            // publishes them together in its single exact native CAS; any
+            // error discards this local copy, never a partial new profile.
+            catalog.select(id).map_err(catalog_error)
+        }
         Operation::Reset { profile } => catalog.reset(profile_id(&profile)?).map_err(catalog_error),
         Operation::ResetEffect { profile, effect } => catalog
             .reset_effect(profile_id(&profile)?, effect_id(&effect)?)
@@ -520,16 +576,23 @@ pub(crate) fn recover_local(
 ) -> Result<RecoveryExport, LocalError> {
     let reader = RecoveryReader::open_managed_in_app_data(root).map_err(storage_error)?;
     let snapshot = reader.last_good().map_err(storage_error)?;
+    recovery_projection(snapshot.version.revision(), snapshot.state, profile)
+}
+fn recovery_projection(
+    revision: u16,
+    state: CatalogState,
+    profile: Option<&str>,
+) -> Result<RecoveryExport, LocalError> {
     let mut result = RecoveryExport {
         schema_version: PROTOCOL_VERSION,
-        revision: snapshot.version.revision(),
+        revision,
         selected_profile: None,
         profiles: Vec::new(),
         current_json: None,
         original_json: None,
         read_only: true,
     };
-    match snapshot.state {
+    match state {
         CatalogState::Empty => {
             if profile.is_some() {
                 return Err(LocalError::Invalid);
@@ -567,6 +630,116 @@ pub(crate) fn recover_local(
         }
     }
     Ok(result)
+}
+
+/// Internal read-only preview; never part of the external JSON edit grammar.
+/// Store identity is retained for UI binding only, not displayed or exported.
+#[derive(Clone, Debug)]
+pub(crate) struct HistoryPreview {
+    pub(crate) store: String,
+    pub(crate) current_revision: u16,
+    pub(crate) current_mode: &'static str,
+    pub(crate) current_profile_count: usize,
+    pub(crate) absent_profiles: Vec<String>,
+    pub(crate) historical: RecoveryExport,
+    restore: HistoricalRestoreReceipt,
+}
+fn same_preview_receipt(expected: &LocalSnapshot, actual: &LocalSnapshot) -> bool {
+    expected.schema_version == actual.schema_version
+        && expected.store_id == actual.store_id
+        && expected.revision == actual.revision
+        && expected.mode == actual.mode
+        && expected.active_profile == actual.active_profile
+        && expected.profiles == actual.profiles
+        && expected.current_json == actual.current_json
+        && expected.original_json == actual.original_json
+}
+/// A healthy, existing managed store is required. Recheck the retained store
+/// version and exact displayed current receipt against the actual store, then
+/// read one earlier validated record. Reopen current managed identity after
+/// the read too; no `open_local` (which can initialize) or write command.
+pub(crate) fn preview_local(
+    root: &Path,
+    expected: &LocalSnapshot,
+    revision: u16,
+) -> Result<HistoryPreview, LocalError> {
+    if revision == 0 || revision >= expected.revision || expected.revision > MAX_REVISIONS {
+        return Err(LocalError::Invalid);
+    }
+    let store = Store::reopen_managed_in_app_data(root).map_err(storage_error)?;
+    if token(&store) != expected.store_id {
+        return Err(LocalError::Conflict);
+    }
+    let snapshot = store.catalog_snapshot().map_err(storage_error)?;
+    let version = snapshot.version;
+    let actual = local_snapshot(&store, snapshot, "loaded", None)?;
+    if !same_preview_receipt(expected, &actual) {
+        return Err(LocalError::Conflict);
+    }
+    let (state, restore) = store
+        .preview_revision_for_restore(version, revision)
+        .map_err(storage_error)?;
+    let historical = recovery_projection(revision, state, None)?;
+    let reopened = Store::reopen_managed_in_app_data(root).map_err(storage_error)?;
+    if reopened.identity() != store.identity() {
+        return Err(LocalError::Conflict);
+    }
+    let snapshot = reopened.catalog_snapshot().map_err(storage_error)?;
+    if snapshot.version != version
+        || !same_preview_receipt(
+            expected,
+            &local_snapshot(&reopened, snapshot, "loaded", None)?,
+        )
+    {
+        return Err(LocalError::Conflict);
+    }
+    let absent_profiles = actual
+        .profiles
+        .iter()
+        .filter(|row| !historical.profiles.iter().any(|prior| prior.id == row.id))
+        .map(|row| row.name.clone())
+        .collect();
+    Ok(HistoryPreview {
+        store: actual.store_id,
+        current_revision: actual.revision,
+        current_mode: actual.mode,
+        current_profile_count: actual.profiles.len(),
+        absent_profiles,
+        historical,
+        restore,
+    })
+}
+
+/// Desktop confirmation only. Reopen the existing managed identity and bind
+/// the exact displayed current receipt before requalifying the full native
+/// records and publishing exactly one new revision. No JSON edit command.
+pub(crate) fn restore_local(
+    root: &Path,
+    expected: &LocalSnapshot,
+    preview: &HistoryPreview,
+) -> Result<LocalSnapshot, LocalError> {
+    if preview.store != expected.store_id || preview.current_revision != expected.revision {
+        return Err(LocalError::Conflict);
+    }
+    let store = Store::reopen_managed_in_app_data(root).map_err(storage_error)?;
+    if token(&store) != expected.store_id {
+        return Err(LocalError::Conflict);
+    }
+    let actual = local_snapshot(
+        &store,
+        store.catalog_snapshot().map_err(storage_error)?,
+        "loaded",
+        None,
+    )?;
+    if !same_preview_receipt(expected, &actual) {
+        return Err(LocalError::Conflict);
+    }
+    finish_saved(
+        &store,
+        store
+            .rollback_confirmed(&preview.restore)
+            .map_err(storage_error)?,
+    )
 }
 
 #[cfg(test)]

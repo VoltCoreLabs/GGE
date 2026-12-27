@@ -46,14 +46,21 @@ fn exact_standalone_import_and_export_lease_never_retargets() {
     let a = s.begin_import().unwrap();
     assert!(s.begin_import().is_none());
     assert!(s.copy().is_none());
+    assert!(s.copy_timing_csv().is_none());
     assert!(s.admit_read(a));
     s.finish_import(a, Some(Ok(report())));
     assert!(s.can_export());
+    let csv = s.copy_timing_csv().unwrap();
+    assert_eq!(s.status, Status::CsvCopyRequested);
+    assert!(csv.ends_with(
+        "standalone_owned_lab,source_unauthenticated,,,,,,report_unavailable,not_measured,,,,\r\n"
+    ));
     let copy = s.copy().unwrap();
     assert_eq!(copy.bytes(), source());
     let save = s.begin_export().unwrap();
     assert!(s.begin_import().is_none());
     assert!(s.admit_write(a).is_none());
+    assert!(s.copy_timing_csv().is_none());
     let bytes = s.admit_write(save).unwrap();
     assert_eq!(bytes.bytes(), source());
     s.finish_export(save, ReportStatus::Saved);
@@ -66,6 +73,7 @@ fn exact_standalone_import_and_export_lease_never_retargets() {
     s.finish_import(b, Some(Err(())));
     assert_eq!(s.status, Status::Refused);
     assert!(s.copy().is_none());
+    assert!(s.copy_timing_csv().is_none());
     let c = s.begin_import().unwrap();
     s.finish_import(c, None);
     assert_eq!(s.status, Status::Canceled);

@@ -220,3 +220,75 @@ The exact rendered action binding guards rechecks, selection, receipt changes
 and connection changes; the report is reconstructed on click rather than
 cached. Copy affects only the local clipboard on that explicit action; no file,
 network, runtime, installation or support submission is initiated.
+
+**Optional support JSON file.** The offline support panel also offers a separate
+explicit **Save new support JSON** chooser. It uses precisely the same closed
+redacted projection as Copy, at most 4 KiB; the report contains no path, user,
+profile/store/session identifier or runtime/measurement data. This never shares
+or sends a report. A current completed selected-root observation and successful
+local receipt are required; the exact candidate, observation and receipt
+binding and bytes are rechecked when the chooser returns. Stale, busy,
+unknown or connected scope is refused. The new file must be directly in the
+actual current-user Documents Known Folder, under the ordinary root retained
+through the chooser and rechecked immediately before publication, with the same no-clobber, game-ancestor/selected-root and post-write native
+checks as preset-file export. No new directory, existing file replacement,
+retry, game file change, network or protocol action is made. If current state
+changes after an already-admitted native write, the receipt identifies it as
+an earlier confirmed snapshot, never current or applied game evidence. An
+uncertain write preserves any possible output rather than deleting it.
+
+**Historical revision preview.** Enter an earlier revision in the existing
+restore field and choose **Preview revision (read only)**. This is separate
+from Restore: it opens only the existing healthy managed store, checks the
+exact current store and revision plus the displayed receipt before and after
+reading the validated historical record, and never initializes or writes a
+catalogue. The preview shows the historical active preset, its saved/original
+JSON and profile membership, including which currently listed profiles are
+absent from that earlier record. A changed input or current receipt makes the
+preview stale; the worker does not overwrite the current draft or selection.
+The existing Restore action remains a distinct explicit CAS that appends the
+entire earlier record as a new revision; old revisions are preserved. No
+runtime apply, game write, download, clipboard or export is triggered by
+previewing.
+
+### Explicit local safety profile
+
+**Create and select local safety profile**, followed by its exact catalogue-bound
+confirmation, creates a new custom v2 `GGE Local Safe Mode` preset from the
+verified bundled Natural template. Master and all eleven effect requests are OFF.
+Creation and selection happen in the same in-process catalogue operation and
+one native store/revision CAS; existing originals and saved profiles remain
+unchanged. The Rust-only operation is not accepted by the existing external JSON
+command decoder. Capacity, stale confirmation or a refused/uncertain receipt
+never authorizes a partial or automatic replacement. An unsaved prior draft is
+retained under its old binding rather than silently loaded or sent.
+
+The displayed OFF status describes the last confirmed saved local selection,
+not game application, module unload, or a live runtime ACK. Nothing changes in
+a connected runtime or in the game from this operation alone. To leave the
+local safety profile, explicitly select a previous profile or use the existing
+recovery flow; no automatic deletion, restore, Send or foreign-file change.
+
+### Remember language locally
+
+The existing Russian/English toggle remains transient. Only the separate
+**Remember language locally** action saves the current selection. Startup reads
+only a dedicated ordinary current-user LocalAppData sibling
+`io.voltcorelabs.gge.manager.settings-v1`, defaults to Russian if no valid
+receipt is available, and never creates that directory or a preset catalogue.
+A user toggle made while the read is pending wins for the current session.
+
+Each remembered change is one bounded canonical local v1 record (at most
+128 bytes, immutable contiguous revisions 1–128). The first explicit
+publication winner alone may create the dedicated directory. Existing files
+are never overwritten, adopted, or deleted. The exact observed record identities
+and bytes are revalidated before an exclusive fixed stage is flushed, checked and
+published by same-parent native no-clobber rename, then re-opened and verified.
+The held stage's stream inventory is checked immediately before rename and the
+published file is checked again; this is not an atomic per-stream lock.
+Unexpected, invalid, aliased, locked or incomplete settings refuse rather than
+silently replace; an uncertain artifact is preserved and there is no automatic
+retry. At capacity, old records remain intact. This is a flushed and observed
+local namespace publication, not a power-loss durability guarantee. No paths or
+owner identifiers are displayed or exported, and no profile, game, runtime,
+network or system language setting is changed.

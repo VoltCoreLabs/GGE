@@ -376,16 +376,57 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
             .iter()
             .all(|row| !row.applied && row.disposition == "off")
     );
-    let rolled = edit_local(
-        p,
-        request(
-            &selected_import,
-            Operation::Rollback {
-                revision: selected.revision,
-            },
-        ),
-    )
-    .unwrap();
+    // Actual historical active profile/immutable original and whole
+    // catalogue membership, without consuming the next revision.
+    let preview = preview_local(p, &selected_import, selected.revision).unwrap();
+    assert_eq!(preview.current_revision, selected_import.revision);
+    assert_eq!(preview.historical.revision, selected.revision);
+    assert_eq!(preview.historical.selected_profile, selected.active_profile);
+    assert_eq!(preview.historical.current_json, selected.current_json);
+    assert_eq!(preview.historical.original_json, selected.original_json);
+    assert_eq!(preview.historical.profiles, selected.profiles);
+    let absent: std::collections::BTreeSet<_> =
+        preview.absent_profiles.iter().map(String::as_str).collect();
+    assert_eq!(absent, ["Copy", "Imported"].into_iter().collect());
+    assert!(matches!(
+        preview_local(p, &saved, selected.revision),
+        Err(LocalError::Conflict)
+    ));
+    assert!(matches!(
+        preview_local(p, &selected_import, selected_import.revision),
+        Err(LocalError::Invalid)
+    ));
+    assert_eq!(open_local(p).unwrap().revision, selected_import.revision);
+    let mut manager = crate::state::ManagerState::default();
+    let local = manager.begin_local().unwrap();
+    manager.finish_local(local, Ok(selected_import.clone()), false);
+    let bound = manager
+        .history_preview_binding(selected.revision, [1; 5])
+        .unwrap();
+    let changed_input = manager
+        .history_preview_binding(selected.revision, [1, 1, 2, 1, 1])
+        .unwrap();
+    let mut view = crate::history_preview::Preview::default();
+    let old = view.begin(bound.clone()).unwrap();
+    view.finish(old, Some(&changed_input), Ok(preview.clone()));
+    assert!(view.receipt(Some(&changed_input)).is_none());
+    let fresh = view.begin(bound.clone()).unwrap();
+    view.finish(fresh, Some(&bound), Ok(preview.clone()));
+    assert!(view.receipt(Some(&bound)).is_some());
+    assert!(view.confirm(Some(&changed_input)).is_none());
+    assert!(view.retire_if_stale(Some(&changed_input)));
+    assert!(!view.retire_if_stale(Some(&changed_input)));
+    assert!(view.confirm(Some(&bound)).is_none());
+    let cancel = view.begin(bound.clone()).unwrap();
+    view.finish(cancel, Some(&bound), Ok(preview.clone()));
+    assert!(view.cancel(Some(&bound)));
+    assert!(view.confirm(Some(&bound)).is_none());
+    assert_eq!(open_local(p).unwrap().revision, selected_import.revision);
+    let next = view.begin(bound.clone()).unwrap();
+    view.finish(next, Some(&bound), Ok(preview));
+    let admitted = view.confirm(Some(&bound)).unwrap();
+    assert!(view.confirm(Some(&bound)).is_none());
+    let rolled = restore_local(p, &selected_import, &admitted).unwrap();
     assert_eq!(rolled.revision, selected_import.revision + 1);
     assert_eq!(rolled.current_json, selected.current_json);
     assert_eq!(active(&rolled), custom);
@@ -417,6 +458,95 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
     wrong.0.store_id = "0".repeat(32);
     assert_eq!(edit_local(p, wrong).unwrap_err(), LocalError::Conflict);
     assert_eq!(open_local(p).unwrap().revision, restarted.revision);
+
+    // One actual native CAS creates AND selects a fresh local safety profile.
+    // Read every previous profile's exact original/current canonical bytes
+    // from the owned store before/after, not just its display label.
+    let before = {
+        let store = Store::reopen_managed_in_app_data(p).unwrap();
+        let CatalogState::Catalog(catalog) = store.catalog_snapshot().unwrap().state else {
+            panic!("catalogue fixture");
+        };
+        catalog
+            .profiles()
+            .into_iter()
+            .map(|profile| {
+                (
+                    profile.id,
+                    profile.original.to_json().unwrap(),
+                    profile.current.to_json().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let safety = edit_local(
+        p,
+        request(&restarted, Operation::CreateSafetyProfileAndSelect),
+    )
+    .unwrap();
+    assert_eq!(safety.revision, restarted.revision + 1);
+    assert_eq!(safety.store_id, restarted.store_id);
+    assert_eq!(safety.profiles.len(), restarted.profiles.len() + 1);
+    assert_eq!(safety.persistence, "saved");
+    assert_eq!(safety.durability, Some("file_synced_and_visible"));
+    let safety_id = profile_id(&active(&safety)).unwrap();
+    assert!(matches!(safety_id, ProfileId::Custom(_)));
+    assert!(before.iter().all(|(id, _, _)| *id != safety_id));
+    let current = Preset::from_json(safety.current_json.as_deref().unwrap().as_bytes()).unwrap();
+    assert_eq!(safety.current_json, safety.original_json);
+    assert_eq!(current.name(), "GGE Local Safe Mode");
+    assert_eq!(current.schema_version(), gge_presets::SCHEMA_VERSION);
+    assert!(!current.master_requested());
+    assert!(
+        EffectId::ALL
+            .into_iter()
+            .all(|effect| !current.effect_intent(effect))
+    );
+    assert!(!safety.applied && safety.runtime_link == "not_connected");
+    assert!(
+        safety.gates.iter().all(|row| !row.requested
+            && !row.effective
+            && !row.applied
+            && row.disposition == "off")
+    );
+    {
+        let store = Store::reopen_managed_in_app_data(p).unwrap();
+        let CatalogState::Catalog(catalog) = store.catalog_snapshot().unwrap().state else {
+            panic!("catalogue fixture");
+        };
+        assert_eq!(catalog.active(), safety_id);
+        for (id, original, saved) in &before {
+            let profile = catalog.profile(*id).unwrap();
+            assert_eq!(profile.original.to_json().unwrap(), *original);
+            assert_eq!(profile.current.to_json().unwrap(), *saved);
+        }
+    }
+    assert_eq!(
+        edit_local(
+            p,
+            request(&restarted, Operation::CreateSafetyProfileAndSelect)
+        )
+        .unwrap_err(),
+        LocalError::Conflict
+    );
+    assert_eq!(open_local(p).unwrap().revision, safety.revision);
+    // Explicit ordinary selection restores the prior saved profile without
+    // deleting the new safety profile or changing either original.
+    let restored = edit_local(
+        p,
+        request(
+            &safety,
+            Operation::Select {
+                profile: active(&restarted),
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(restored.revision, safety.revision + 1);
+    assert_eq!(active(&restored), active(&restarted));
+    assert_eq!(restored.current_json, restarted.current_json);
+    assert_eq!(restored.original_json, restarted.original_json);
+    assert_eq!(restored.profiles.len(), safety.profiles.len());
 }
 
 #[test]
@@ -514,6 +644,7 @@ fn native_edit_command_accepts_only_closed_objects() {
         r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"select","profile":"builtin:natural","profile":"builtin:performance"}}"#,
         r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"select","profile":"builtin:natural","extra":false}}"#,
         r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"unknown"}}"#,
+        r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"create_safety_profile_and_select"}}"#,
     ] {
         assert!(
             from_str::<EditRequest>(malformed).is_err(),

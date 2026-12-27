@@ -24,11 +24,16 @@ fn regular(file: File) -> io::Result<File> {
 }
 
 #[cfg(windows)]
+pub(super) type DirectoryIdentity = gge_installer::native::FileIdentity;
+#[cfg(target_os = "linux")]
+pub(super) type DirectoryIdentity = (u64, u64);
+
+#[cfg(windows)]
 pub(super) struct Dir {
     path: std::path::PathBuf,
     // Pin each ancestor and the leaf without delete sharing. An open directory handle
     // prevents replacing it with a junction between checking attributes and using a child path.
-    _pins: Vec<File>,
+    pins: Vec<File>,
 }
 #[cfg(windows)]
 impl Dir {
@@ -60,7 +65,18 @@ impl Dir {
             }
             pins.push(f);
         }
-        Ok(Self { path, _pins: pins })
+        Ok(Self { path, pins })
+    }
+    pub fn identity(&self) -> Option<DirectoryIdentity> {
+        gge_installer::native::held_directory_identity(self.pins.last()?).ok()
+    }
+    /// Preserve the original exact path and all existing directory pins, but
+    /// compare the actual held handles as well: a DOS mapping can change the
+    /// physical meaning of the same drive spelling.
+    pub fn same_identity(&self, other: &Self, expected: DirectoryIdentity) -> bool {
+        self.path == other.path
+            && self.identity() == Some(expected)
+            && other.identity() == Some(expected)
     }
     pub fn child(&self, name: &str, create: bool) -> io::Result<Self> {
         let path = self.path.join(name);
@@ -123,6 +139,13 @@ impl Dir {
             }
         }
         Ok(Self(d))
+    }
+    pub fn identity(&self) -> Option<DirectoryIdentity> {
+        use std::os::unix::fs::MetadataExt;
+        self.0.metadata().ok().map(|m| (m.dev(), m.ino()))
+    }
+    pub fn same_identity(&self, other: &Self, expected: DirectoryIdentity) -> bool {
+        self.identity() == Some(expected) && other.identity() == Some(expected)
     }
     pub fn child(&self, name: &str, create: bool) -> io::Result<Self> {
         use rustix::fs::{Mode, OFlags, mkdirat, openat};

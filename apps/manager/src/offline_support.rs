@@ -1,7 +1,11 @@
 //! Redacted offline support projection, not a game admission or runtime report.
 //! No path, profile label, store/session ID, raw metadata or pasted text enters
-//! the report; no worker, discovery, file writer or protocol call is made.
-use crate::{diagnostics::Diagnostics, preset_store::LocalSnapshot, state::ManagerState};
+//! the report. Copy and optional explicit file export share this exact projection;
+//! no discovery or protocol call is made here.
+use crate::{
+    advanced_diagnostics::ReportStatus, diagnostics::Diagnostics, preset_store::LocalSnapshot,
+    state::ManagerState,
+};
 use gge_installer::inspect::{
     Blocker, ConflictCategory, ConflictCounts, ConflictState, EditionHint, GraphicsConflicts,
     ObservedState,
@@ -107,6 +111,119 @@ impl StorageReceipt {
     }
 }
 
+/// Independent bounded support-file capability. Private construction only from
+/// the closed report below; never arbitrary text or diagnostic/preset bytes.
+pub(crate) const MAX_SUPPORT_EXPORT_BYTES: usize = 4096;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SupportBytes(String);
+impl SupportBytes {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum FileStatus {
+    #[default]
+    Idle,
+    Choosing,
+    Writing,
+    Saved,
+    SavedPrior,
+    Canceled,
+    Refused,
+    Stale,
+    Uncertain,
+}
+impl FileStatus {
+    pub(crate) fn label(self, en: bool) -> &'static str {
+        let (ru, english) = match self {
+            Self::Idle => ("Файл поддержки не сохранялся.", "No support file saved."),
+            Self::Choosing => (
+                "Выберите новое имя JSON в папке Документы.",
+                "Choose a new JSON filename in Documents.",
+            ),
+            Self::Writing => (
+                "Записываем проверенный снимок в новый файл.",
+                "Writing the confirmed snapshot to a new file.",
+            ),
+            Self::Saved => (
+                "Новый очищенный JSON записан и проверен.",
+                "New redacted JSON written and verified.",
+            ),
+            Self::SavedPrior => (
+                "Сохранён ранее подтверждённый снимок; текущее состояние изменилось.",
+                "Earlier confirmed snapshot saved; current state changed.",
+            ),
+            Self::Canceled => ("Сохранение отменено.", "Save canceled."),
+            Self::Refused => (
+                "Файл или операция отклонены; запись не подтверждена.",
+                "File or operation refused; no confirmed write.",
+            ),
+            Self::Stale => (
+                "Снимок изменился; выберите файл заново.",
+                "Snapshot changed; choose the file again.",
+            ),
+            Self::Uncertain => (
+                "Запись не подтверждена; возможный файл оставлен без удаления.",
+                "Write unconfirmed; any possible file was left in place.",
+            ),
+        };
+        if en { english } else { ru }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FileTicket(u64);
+#[derive(Default)]
+pub(crate) struct SupportFile {
+    sequence: u64,
+    status: FileStatus,
+}
+impl SupportFile {
+    pub(crate) fn binding(&self) -> (u64, FileStatus) {
+        (self.sequence, self.status)
+    }
+    pub(crate) fn status(&self) -> FileStatus {
+        self.status
+    }
+    pub(crate) fn busy(&self) -> bool {
+        matches!(self.status, FileStatus::Choosing | FileStatus::Writing)
+    }
+    pub(crate) fn begin(&mut self) -> Option<FileTicket> {
+        if self.busy() {
+            return None;
+        }
+        self.sequence = self.sequence.checked_add(1)?;
+        self.status = FileStatus::Choosing;
+        Some(FileTicket(self.sequence))
+    }
+    pub(crate) fn admit_write(&mut self, ticket: FileTicket, current: bool) -> bool {
+        if self.sequence != ticket.0 || self.status != FileStatus::Choosing || !current {
+            return false;
+        }
+        self.status = FileStatus::Writing;
+        true
+    }
+    pub(crate) fn finish(&mut self, ticket: FileTicket, current: bool, result: ReportStatus) {
+        if self.sequence != ticket.0 || !self.busy() {
+            return;
+        }
+        self.status = match result {
+            ReportStatus::Saved if self.status == FileStatus::Writing => {
+                if current {
+                    FileStatus::Saved
+                } else {
+                    FileStatus::SavedPrior
+                }
+            }
+            ReportStatus::Uncertain if self.status == FileStatus::Writing => FileStatus::Uncertain,
+            _ if !current => FileStatus::Stale,
+            ReportStatus::Canceled => FileStatus::Canceled,
+            _ => FileStatus::Refused,
+        };
+    }
+}
+
 /// This type retains only the actual closed fixed-name projection and the
 /// allowlisted storage receipt. It never retains Diagnostics/Inspection,
 /// LocalSnapshot, Candidate, runtime metadata or a filesystem path.
@@ -203,6 +320,11 @@ impl LocalSupportReport {
         Ok(Self { conflicts, storage })
     }
 
+    pub(crate) fn export(&self) -> Option<SupportBytes> {
+        let bytes = self.json();
+        (!bytes.is_empty() && bytes.len() <= MAX_SUPPORT_EXPORT_BYTES)
+            .then_some(SupportBytes(bytes))
+    }
     /// JSON serialization over bounded closed literal codes, validated static
     /// marker names, booleans and integers only. No arbitrary input text or
     /// serialization dependency, and never an imported/runtime report.
@@ -269,10 +391,9 @@ impl LocalSupportReport {
 }
 
 #[cfg(test)]
-pub(crate) fn assert_policy_fixture(local: &LocalSnapshot) {
+fn fixture_conflicts() -> GraphicsConflicts {
     use ConflictCategory::{EnbNameHint, GraphicsProxy, OtherLoaderNameHint, ReShadeNameHint};
     use gge_installer::inspect::{ConflictGroup, ConflictRow};
-    use serde_json::{Value, json};
     // Pure closed policy witness only, no claim of observing an actual game.
     let markers = [
         ("d3d11.dll", GraphicsProxy, false),
@@ -313,7 +434,7 @@ pub(crate) fn assert_policy_fixture(local: &LocalSnapshot) {
             }
         },
     });
-    let conflicts = GraphicsConflicts {
+    GraphicsConflicts {
         state: ConflictState::MarkersObserved,
         counts: ConflictCounts {
             present: 1,
@@ -324,10 +445,32 @@ pub(crate) fn assert_policy_fixture(local: &LocalSnapshot) {
         rows,
         gge_namespace: ObservedState::Missing,
         legacy_shape_complete: true,
-    };
-    let text = LocalSupportReport::project(conflicts.clone(), local)
-        .unwrap()
-        .json();
+    }
+}
+#[cfg(test)]
+pub(crate) fn fixture_support_bytes() -> SupportBytes {
+    LocalSupportReport {
+        conflicts: fixture_conflicts(),
+        storage: StorageReceipt {
+            mode: "catalog",
+            revision: 7,
+            persistence: "loaded",
+            durability: "not_recorded",
+        },
+    }
+    .export()
+    .unwrap()
+}
+#[cfg(test)]
+pub(crate) fn assert_policy_fixture(local: &LocalSnapshot) {
+    use serde_json::{Value, json};
+    let conflicts = fixture_conflicts();
+    let groups = conflicts.groups;
+    let rows = conflicts.rows;
+    let report = LocalSupportReport::project(conflicts.clone(), local).unwrap();
+    let text = report.json();
+    assert_eq!(report.export().unwrap().bytes(), text.as_bytes());
+    assert_eq!(fixture_support_bytes().bytes(), text.as_bytes());
     let value: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         value,
@@ -348,6 +491,16 @@ pub(crate) fn assert_policy_fixture(local: &LocalSnapshot) {
     assert!(!text.contains(&local.store_id));
     assert!(!text.contains(local.active_profile.as_deref().unwrap()));
     assert!(!text.contains("Custom"));
+    let mut file = SupportFile::default();
+    let stale = file.begin().unwrap();
+    assert!(!file.admit_write(stale, false));
+    file.finish(stale, false, ReportStatus::Refused);
+    assert_eq!(file.status(), FileStatus::Stale);
+    let current = file.begin().unwrap();
+    assert!(!file.admit_write(stale, true));
+    assert!(file.admit_write(current, true));
+    file.finish(current, false, ReportStatus::Saved);
+    assert_eq!(file.status(), FileStatus::SavedPrior);
     let mut unknown = conflicts.clone();
     unknown.rows[0].state = ObservedState::Unavailable;
     assert_eq!(

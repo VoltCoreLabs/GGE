@@ -195,6 +195,7 @@ pub(in crate::native) fn exercise() {
         ao_bundle: Some(temp.path().to_owned()),
         ..Default::default()
     };
+    let mut baseline_balanced = None;
     with_lab(&options,|lab| {
         assert_eq!(lab.bundle_manifest_sha256(),gge_shader_pack::sha256_hex(&std::fs::read(temp.path().join("manifest.json")).unwrap()));
         let (mut owner,handle)=RuntimeOwner::new().unwrap();
@@ -214,6 +215,7 @@ pub(in crate::native) fn exercise() {
             assert_eq!(r.runtime_revision(),revision);
             assert!(matches!(r.reply(),Reply::AppliedConfig { frame_id,config:c } if c==&config && Some(*frame_id)==first));
             if index==2 {
+                baseline_balanced=Some(lab.readback().unwrap().pixels().to_vec());
                 let caps=pump(lab,&mut owner,11,Command::GetCapabilities,|_|{});
                 assert!(matches!(caps.reply(),Reply::Capabilities { effects } if effects.len()==11
                     && effects.iter().all(|e|e.availability==Availability::Unavailable && !e.applied)
@@ -245,6 +247,142 @@ pub(in crate::native) fn exercise() {
         writeln!(std::io::stdout().lock(),"OWNED_IPC_AO_OK rev={} submitted={} dispatches={} draws={} history=cold effects_applied=0",owner.revision(),owner.submitted_frames(),lab.counts().0,lab.counts().1).unwrap();
         Ok(())
     }).unwrap();
+    // Same actual verified development bundle; explicit independent own
+    // hardware/software budget owner never opens a pipe or changes the old
+    // peer's preset. WARP cannot be used to fabricate adaptive changes.
+    use gge_core::adaptive_budget::{Mode, Tier};
+    use gge_test_harness::owned_ao::adaptive::{self, Options as BudgetOptions, Workload};
+    use std::num::NonZeroU64;
+    let n = |v| NonZeroU64::new(v).unwrap();
+    let mut low_pixels = None;
+    let mut high_pixels = None;
+    for (mode, requested, actual, kernel) in [
+        (Mode::Manual, Tier::Performance, Tier::Performance, [4, 2]),
+        (Mode::Manual, Tier::Balanced, Tier::Balanced, [8, 2]),
+        (Mode::Manual, Tier::Quality, Tier::Quality, [8, 4]),
+        (Mode::Adaptive, Tier::Quality, Tier::Performance, [4, 2]),
+    ] {
+        let options = BudgetOptions {
+            driver: Driver::Warp,
+            workload: Workload::Active {
+                mode,
+                requested,
+                target_ns: n(1_500_000),
+            },
+            working_set_limit: n(1_000_000),
+            frames: 10,
+        };
+        let mut out = Vec::new();
+        let receipt = adaptive::run(options, Some(temp.path()), &mut out).unwrap();
+        assert_eq!(
+            (
+                receipt.frames,
+                receipt.draws,
+                receipt.dispatches,
+                receipt.owner_copies
+            ),
+            (10, 10, 30, 10)
+        );
+        assert_eq!(
+            (
+                receipt.active_tier,
+                receipt.quality_revision,
+                receipt.adopted,
+                receipt.refused
+            ),
+            (Some(actual), 0, 0, 0)
+        );
+        assert_eq!(receipt.working_set_bytes, adaptive::ACTIVE_BYTES);
+        let depth = receipt.final_depth.as_ref().unwrap();
+        for (i, pixel) in receipt.final_pixels.iter().enumerate() {
+            let (factor, _) = oracle::expected_kernel(i, depth, None, kernel, 1.);
+            let expected = std::array::from_fn(|k| {
+                if k == 3 {
+                    f64::from(COLOR[k])
+                } else {
+                    f64::from(COLOR[k]) - f64::from(LIGHT[k]) * (1. - factor[0])
+                }
+            });
+            oracle::close(*pixel, expected, 3e-4);
+        }
+        let log = std::str::from_utf8(&out).unwrap();
+        assert!(log.contains("GGE_AO_BUDGET_DONE") && !log.contains(",Proposed,"));
+        if mode == Mode::Adaptive {
+            // Only count actual terminal policy decisions. Pending or absent
+            // samples do not become fabricated WARP holds.
+            assert_eq!(
+                receipt.software_holds,
+                log.lines()
+                    .filter(|l| l.contains(",Hold,SoftwareAdapter"))
+                    .count() as u64
+            );
+        } else {
+            match actual {
+                Tier::Performance => low_pixels = Some(receipt.final_pixels),
+                Tier::Balanced => assert_eq!(
+                    receipt.final_pixels.as_slice(),
+                    baseline_balanced.as_deref().unwrap()
+                ),
+                Tier::Quality => high_pixels = Some(receipt.final_pixels),
+                Tier::Ultra => unreachable!(),
+            }
+        }
+        use std::io::Write;
+        std::io::stdout().lock().write_all(&out).unwrap();
+    }
+    assert_ne!(
+        low_pixels.unwrap(),
+        high_pixels.unwrap(),
+        "actual distinct AO kernel response"
+    );
+    let mut out = Vec::new();
+    let off_options = BudgetOptions {
+        driver: Driver::Warp,
+        workload: Workload::Off,
+        working_set_limit: n(adaptive::OFF_BYTES),
+        frames: 2,
+    };
+    let off = adaptive::run(off_options, None, &mut out).unwrap();
+    assert_eq!(
+        (off.frames, off.working_set_bytes, off.owner_copies),
+        (2, adaptive::OFF_BYTES, 2)
+    );
+    assert_eq!(
+        (
+            off.active_tier,
+            off.draws,
+            off.dispatches,
+            off.valid_aggregate,
+            off.unresolved
+        ),
+        (None, 0, 0, 0, 0)
+    );
+    assert!(
+        off.final_pixels
+            .iter()
+            .all(|p| p.map(f32::to_bits) == COLOR.map(f32::to_bits))
+    );
+    assert!(off.final_depth.is_none());
+    assert!(
+        !std::str::from_utf8(&out)
+            .unwrap()
+            .contains("GGE_AO_BUDGET_TIMING")
+    );
+    use std::io::Write;
+    std::io::stdout().lock().write_all(&out).unwrap();
+    out.clear();
+    assert!(
+        adaptive::run(
+            BudgetOptions {
+                working_set_limit: n(adaptive::OFF_BYTES - 1),
+                ..off_options
+            },
+            None,
+            &mut out
+        )
+        .is_err()
+    );
+    assert!(out.is_empty(), "cap refusal occurs before native setup");
     // Same fixed endpoint, only after standalone AO server has stopped. Reuse
     // this actual verified offline bundle, no additional shader compilation.
     combined_tests::exercise(&Options {

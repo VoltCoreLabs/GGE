@@ -2,6 +2,7 @@
 //! analytic D32/normal/motion are actually drawn by the checked graph; no
 //! game data, native hook, runtime shader compilation or performance claim.
 mod abi;
+pub mod adaptive;
 mod capture;
 pub mod combined;
 pub use capture::Capture;
@@ -252,6 +253,14 @@ fn constants(device: &ID3D11Device, words: &[u32]) -> Result<ID3D11Buffer, Error
     object(buffer)
 }
 fn make_frame(epoch: GraphEpoch, submission: u64, strength: f32) -> Result<ao::Frame, Error> {
+    make_frame_quality(epoch, submission, strength, ao::Quality::Balanced)
+}
+fn make_frame_quality(
+    epoch: GraphEpoch,
+    submission: u64,
+    strength: f32,
+    quality: ao::Quality,
+) -> Result<ao::Frame, Error> {
     let stamp = NonZeroU64::new(submission).ok_or(Error::Capacity)?;
     Ok(ao::Frame {
         stamp: ao::Stamp {
@@ -273,7 +282,7 @@ fn make_frame(epoch: GraphEpoch, submission: u64, strength: f32) -> Result<ao::F
             radius_m: RADIUS,
             angular_bias: BIAS,
             strength,
-            quality: ao::Quality::Balanced,
+            quality,
         },
     })
 }
@@ -656,10 +665,21 @@ impl Lab<'_> {
     }
     fn render(&mut self, frame: u64, preset: &Preset) -> Result<AoRoute, Error> {
         let route = owned_intent::ao(preset).map_err(Error::Intent)?;
+        self.render_quality(frame, route, ao::Quality::Balanced, true)
+    }
+    // Only the explicit standalone adaptive owner may select another typed
+    // kernel or defer its owner Flush until the aggregate End is issued.
+    fn render_quality(
+        &mut self,
+        frame: u64,
+        route: AoRoute,
+        quality: ao::Quality,
+        owner_flush: bool,
+    ) -> Result<AoRoute, Error> {
         let current = match route {
             AoRoute::Original => None,
             AoRoute::Active { strength } => Some(
-                make_frame(self.setup.epoch, frame, strength)?
+                make_frame_quality(self.setup.epoch, frame, strength, quality)?
                     .march_constants()
                     .map_err(|_| Error::Geometry)?,
             ),
@@ -670,9 +690,9 @@ impl Lab<'_> {
         self.poisoned = true;
         let before = self.counts();
         if let Some(wire) = current {
-            // Fixed independently authored camera/kernel, actual generated D32.
-            // Every active frame is deliberately COLD, with no stale strength
-            // history, no previous resources, and no inferred quality tier.
+            // Independently authored camera and explicitly selected kernel,
+            // actual generated D32. Every active frame is COLD, with no stale
+            // strength/quality history or previous resources.
             self.graph.invalidate_history()?;
             unsafe {
                 self.context.UpdateSubresource(
@@ -773,7 +793,7 @@ impl Lab<'_> {
                     &bindings[..count],
                 )
             }?;
-            consume(
+            consume_boundary(
                 &receipt,
                 Consumer {
                     device: &s.device,
@@ -789,6 +809,7 @@ impl Lab<'_> {
                     ambient: &s.ambient.texture,
                     format: DXGI_FORMAT_R32G32B32A32_FLOAT,
                 },
+                owner_flush,
             )?
         };
         let want = if bypass {
@@ -826,6 +847,13 @@ struct Consumer<'a> {
     format: DXGI_FORMAT,
 }
 fn consume(receipt: &NativeFrameReceipt<'_>, c: Consumer<'_>) -> Result<SessionTicket, Error> {
+    consume_boundary(receipt, c, true)
+}
+fn consume_boundary(
+    receipt: &NativeFrameReceipt<'_>,
+    c: Consumer<'_>,
+    owner_flush: bool,
+) -> Result<SessionTicket, Error> {
     let logical = receipt.logical();
     if (
         logical.epoch(),
@@ -888,7 +916,9 @@ fn consume(receipt: &NativeFrameReceipt<'_>, c: Consumer<'_>) -> Result<SessionT
     // Actual native submission; not readback, GPU completion or display ACK.
     unsafe {
         c.context.CopyResource(c.target, export.texture());
-        c.context.Flush();
+        if owner_flush {
+            c.context.Flush();
+        }
     }
     native(unsafe { c.device.GetDeviceRemovedReason() })?;
     Ok(logical.session())

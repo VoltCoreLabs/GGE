@@ -511,6 +511,148 @@ impl WavePlanner {
     }
 }
 
+/// Distinct current in-water single-scattering proxy. All three channels are
+/// explicit authored coefficients/source; never inferred from water colour.
+pub const MEDIUM_CONSTANT_BYTES: usize = 128;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediumSettings {
+    pub scattering: [f32; 3],
+    pub source: [f32; 3],
+}
+impl MediumSettings {
+    fn valid(self) -> bool {
+        let row = |v: [f32; 3], cap| {
+            v.into_iter().all(|x| {
+                x.is_finite()
+                    && (x.to_bits() >> 31 == 0 || raw_zero(x))
+                    && raw_normal_or_zero(x)
+                    && x <= cap
+            })
+        };
+        row(self.scattering, 2.) && row(self.source, 16.)
+    }
+    fn inactive(self) -> bool {
+        self.scattering.into_iter().all(raw_zero)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediumWork {
+    wave: WaveWork,
+    medium: MediumSettings,
+    resources: [std::num::NonZeroU64; 9],
+}
+impl MediumWork {
+    pub const fn wave(self) -> WaveWork {
+        self.wave
+    }
+    pub const fn inputs(self) -> [std::num::NonZeroU64; 9] {
+        self.resources
+    }
+    pub fn constants(self) -> [u8; MEDIUM_CONSTANT_BYTES] {
+        let mut bytes = [0; MEDIUM_CONSTANT_BYTES];
+        bytes[..CONSTANT_BYTES].copy_from_slice(&self.wave.constants());
+        let words = [
+            self.medium.scattering[0].to_bits(),
+            self.medium.scattering[1].to_bits(),
+            self.medium.scattering[2].to_bits(),
+            0,
+            self.medium.source[0].to_bits(),
+            self.medium.source[1].to_bits(),
+            self.medium.source[2].to_bits(),
+            0,
+        ];
+        for (out, word) in bytes[CONSTANT_BYTES..]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(words)
+        {
+            *out = word.to_le_bytes();
+        }
+        bytes
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MediumAction {
+    Original,
+    /// Explicit old v2 route: no additional medium pass or private 128B upload.
+    Base(WaveWork),
+    Apply(MediumWork),
+}
+/// A separate owner timeline retains the existing logically dry transition
+/// and never commits an unsubmitted active base or medium work.
+#[derive(Default)]
+pub struct MediumPlanner {
+    base: WavePlanner,
+    pending: Option<MediumAction>,
+    committed: Option<MediumAction>,
+}
+impl MediumPlanner {
+    pub fn committed(&self) -> Option<MediumAction> {
+        self.committed
+    }
+    pub fn plan(
+        &mut self,
+        enabled: bool,
+        frame: Frame,
+        inputs: Option<WaveInputs>,
+        medium: MediumSettings,
+    ) -> Result<MediumAction, Error> {
+        let action = self.base.plan(enabled, frame, inputs);
+        if action == Err(Error::Stale) {
+            return Err(Error::Stale);
+        }
+        self.pending = None;
+        self.committed = None;
+        let WaveAction::Apply(wave) = action? else {
+            return Ok(MediumAction::Original);
+        };
+        if !medium.valid() {
+            self.base.pending = None;
+            self.base.base.pending = None;
+            return Err(Error::InvalidSettings);
+        }
+        let action = if medium.inactive() || raw_zero(wave.water()) {
+            MediumAction::Base(wave)
+        } else {
+            let input = inputs.expect("active wave owns qualified input views");
+            let resources = [
+                input.base.original,
+                input.base.surface_depth,
+                input.base.surface_normal,
+                input.base.material,
+                input.base.diffuse,
+                input.base.background_depth,
+                input.base.background_normal,
+                input.base.background_color,
+                input.detail.expect("active wave detail"),
+            ]
+            .map(|p| p.view.resource);
+            MediumAction::Apply(MediumWork {
+                wave,
+                medium,
+                resources,
+            })
+        };
+        self.pending = Some(action);
+        Ok(action)
+    }
+    pub fn commit(&mut self, action: MediumAction) -> Result<(), Error> {
+        if self.pending != Some(action) {
+            return Err(Error::Uncommitted);
+        }
+        let wave = match action {
+            MediumAction::Original => return Err(Error::Uncommitted),
+            MediumAction::Base(w) => w,
+            MediumAction::Apply(w) => w.wave,
+        };
+        self.base.commit(wave)?;
+        self.pending = None;
+        self.committed = Some(action);
+        Ok(())
+    }
+}
+
 /// Authored detail for an explicitly owned horizontal analytic water plane.
 /// This is the gradient of two small traveling height waves, not displaced
 /// geometry, a solver or a known GTA source. The caller supplies real world

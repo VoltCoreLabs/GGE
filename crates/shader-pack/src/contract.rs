@@ -1338,6 +1338,127 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::WaterMediumOwnedLab => {
+            let baseline = "water_detail_foam_cs";
+            let medium = "water_medium_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, program: &str, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, program: &str, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, program: &str, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let mut inputs = vec![
+                resource("owned_original_linear", f, baseline, 0),
+                resource("actual_owned_surface_depth", d, baseline, 1),
+                resource("explicit_owned_surface_normal", f, baseline, 2),
+                resource("explicit_dry_wettable_water_material", f, baseline, 3),
+                resource("known_diffuse_component", f, baseline, 4),
+                resource("native_visible_background_depth", d, baseline, 5),
+                resource("native_visible_background_normal", f, baseline, 6),
+                resource("native_visible_background_radiance", f, baseline, 7),
+                resource(
+                    "explicit_owned_water_world_detail_normal_foam_coverage",
+                    f,
+                    baseline,
+                    8,
+                ),
+                resource("actual_current_baseline_color", f, medium, 0),
+                resource("actual_current_baseline_reflection_hit", f, medium, 1),
+                resource("actual_current_baseline_transmission_hit", f, medium, 2),
+                resource("actual_current_baseline_diagnostic", f, medium, 3),
+                resource("owned_original_linear", f, medium, 4),
+                resource("native_visible_background_depth", d, medium, 5),
+                resource("native_visible_background_radiance", f, medium, 6),
+                resource(
+                    "explicit_owned_water_world_detail_normal_foam_coverage",
+                    f,
+                    medium,
+                    7,
+                ),
+                resource("explicit_dry_wettable_water_material", f, medium, 8),
+            ];
+            for (name, format, offset) in [
+                ("metric_projection", "FLOAT4", 0),
+                ("trace_thickness_water_wetness", "FLOAT4", 16),
+                ("absorption_rgb_reserved", "FLOAT4", 32),
+                ("unit_sun_reserved", "FLOAT4", 48),
+                ("sun_radiance_reserved", "FLOAT4", 64),
+                ("extent_steps_refinement", "UINT4", 80),
+            ] {
+                inputs.push(field(name, format, baseline, offset));
+                inputs.push(field(name, format, medium, offset));
+            }
+            inputs.push(field(
+                "scattering_rgb_per_meter_reserved_zero",
+                "FLOAT4",
+                medium,
+                96,
+            ));
+            inputs.push(field(
+                "known_medium_source_radiance_reserved_zero",
+                "FLOAT4",
+                medium,
+                112,
+            ));
+            let outputs = vec![
+                uav("actual_current_baseline_color", baseline, 0),
+                uav("actual_current_baseline_reflection_hit", baseline, 1),
+                uav("actual_current_baseline_transmission_hit", baseline, 2),
+                uav("actual_current_baseline_diagnostic", baseline, 3),
+                uav("owned_water_medium_color_original_alpha", medium, 0),
+                uav("raw_actual_reflection_hit", medium, 1),
+                uav("raw_actual_transmission_hit", medium, 2),
+                uav("raw_actual_baseline_diagnostic", medium, 3),
+            ];
+            (
+                "gge.reference.owned-water-medium-lab",
+                inputs,
+                outputs,
+                vec![
+                    "actual_current_same_owned_nine_distinct_native_inputs_and_old_detail_foam_writer",
+                    "paired_private_96_128_b0_current_exact_prefix_and_actual_four_transient_baseline_outputs",
+                    "known_dual_hit_visible_background_d32_metric_concordance_no_retrace",
+                    "explicit_rgb_scattering_coefficient_and_known_effective_in_water_source",
+                    "stable_bounded_single_scattering_proxy_with_old_fresnel_foam_coverage_and_water_strength",
+                    "raw_zero_scatter_lane_full_foam_dry_wet_miss_invalid_baseline_and_original_alpha_preserved",
+                    "all_zero_scattering_uses_old_detail_foam_route_no_extra_dispatch",
+                    "8x8_compute_groups_at_most_262144_lab_pixels_no_game_inputs_or_physical_timing",
+                ],
+                "compute_no_viewport",
+                "native_depth_clear_is_not_known_background",
+                0,
+                0,
+            )
+        }
         Layout::FogReducedOwnedLab => {
             let seed = "fog_reduced_seed_cs";
             let resolve = "fog_reduced_resolve_cs";
@@ -3171,6 +3292,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::FogReducedOwnedLab
                     | Layout::WaterOwnedLab
                     | Layout::WaterDetailFoamOwnedLab
+                    | Layout::WaterMediumOwnedLab
                     | Layout::MaterialOwnedLab
                     | Layout::MaterialClearCoatOwnedLab
                     | Layout::CloudShadowLab

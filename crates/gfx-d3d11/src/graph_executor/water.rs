@@ -32,7 +32,7 @@ fn epoch_valid(epoch: GraphEpoch) -> bool {
 /// Both effective controls zero means original bypass, not ON. Mismatched
 /// dimensions can return before any UAV is initialized, hence proof before
 /// the graph admits even resource bindings.
-fn controls_valid(bytes: &[u8; WATER_CONSTANT_BYTES], extent: [u32; 2]) -> bool {
+pub(super) fn controls_valid(bytes: &[u8; WATER_CONSTANT_BYTES], extent: [u32; 2]) -> bool {
     let words: [u32; 24] = std::array::from_fn(|i| {
         u32::from_le_bytes(
             bytes[i * 4..(i + 1) * 4]

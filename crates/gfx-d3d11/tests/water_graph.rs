@@ -28,6 +28,7 @@ use windows::{
     },
     core::{IUnknown, Interface, s},
 };
+mod medium;
 const W: u32 = 32;
 const H: u32 = 24;
 const EXTENT: [u32; 2] = [W, H];
@@ -2141,6 +2142,15 @@ fn run_water_detail(old: &[Vec<[f32; 4]>; 4]) {
     assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (1, 0));
     exact(&read_color(&d, &c, &native_detail.texture), &detail[..]);
     src.verify(&d, &c);
+    medium::run(
+        &d,
+        &c,
+        &src,
+        &native_detail,
+        &detail_pixels,
+        &active,
+        &shader,
+    );
     // Fresh original-only owner submission; unlike the registered active
     // graph, this requires no new optional source texture or control upload.
     let mut off_frame = frame;

@@ -142,6 +142,7 @@ pub enum Layout {
     FogReducedOwnedLab,
     WaterOwnedLab,
     WaterDetailFoamOwnedLab,
+    WaterMediumOwnedLab,
     MaterialOwnedLab,
     MaterialClearCoatOwnedLab,
     CloudShadowLab,
@@ -187,6 +188,7 @@ impl Layout {
             Self::FogReducedOwnedLab => "gge.d3d11.fog-reduced-owned-lab.v1",
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::WaterDetailFoamOwnedLab => "gge.d3d11.water-detail-foam-owned-lab.v2",
+            Self::WaterMediumOwnedLab => "gge.d3d11.water-medium-owned-lab.v3",
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::MaterialClearCoatOwnedLab => "gge.d3d11.material-clear-coat-owned-lab.v2",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
@@ -403,6 +405,24 @@ impl Layout {
                 file: "water_detail_foam_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::WaterMediumOwnedLab => &[
+                ShaderSpec {
+                    id: "water_detail_foam_cs",
+                    source: "water_detail_foam_cs.hlsl",
+                    entry: "CSWaterDetailFoam",
+                    profile: "cs_5_0",
+                    file: "water_detail_foam_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "water_medium_cs",
+                    source: "water_medium_cs.hlsl",
+                    entry: "CSWaterMedium",
+                    profile: "cs_5_0",
+                    file: "water_medium_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::FogReducedOwnedLab => &[
                 ShaderSpec {
                     id: "fog_reduced_seed_cs",
@@ -1171,6 +1191,17 @@ pub fn verify_water_detail_foam_owned_bundle(
 ) -> Result<WaterDetailFoamOwnedPack, PackError> {
     let [water] = read_fixed(dir, Layout::WaterDetailFoamOwnedLab)?;
     Ok(WaterDetailFoamOwnedPack { water })
+}
+
+/// Exact distinct trusted-development G09 baseline and medium programs.
+#[derive(Debug)]
+pub struct WaterMediumOwnedPack {
+    pub baseline: Box<[u8]>,
+    pub medium: Box<[u8]>,
+}
+pub fn verify_water_medium_owned_bundle(dir: &Path) -> Result<WaterMediumOwnedPack, PackError> {
+    let [baseline, medium] = read_fixed(dir, Layout::WaterMediumOwnedLab)?;
+    Ok(WaterMediumOwnedPack { baseline, medium })
 }
 
 /// Integrity-verified fixed owned final-LDR development layout. This is not

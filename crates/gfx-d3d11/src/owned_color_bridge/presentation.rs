@@ -648,8 +648,8 @@ impl PreHudGeneration<'_, '_, '_> {
                 |world| {
                     consume(PreHudReceipt {
                         world,
-                        hud: *hud,
-                        hud_srv: *hud_srv,
+                        hud,
+                        hud_srv,
                     })
                 },
             )

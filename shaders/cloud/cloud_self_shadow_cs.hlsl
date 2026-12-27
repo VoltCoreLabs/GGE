@@ -277,7 +277,17 @@ void CSCloudSelfShadow(uint3 id : SV_DispatchThreadID)
     loss = clamp(loss,0.f,opacity);
     // Exact literal old result on zero loss (including zero direct illumination).
     // Only the direct-source integral is attenuated; ambient is untouched.
-    [branch] if (loss > 0.f) scatter = max(scatter - phase * SunRadiance.rgb * loss,0.f);
+    [branch] if (loss > 0.f)
+    {
+        // Keep the ambient term separate from the attenuated direct term.
+        // Subtracting from an already rounded, much brighter combined result
+        // can erase a tiny positive ambient when all direct light is blocked.
+        precise float3 ambientPart = opacity * Ambient.rgb;
+        precise float remaining = opacity - loss;
+        precise float3 attenuated = remaining * (phase * SunRadiance.rgb);
+        precise float3 separated = ambientPart + attenuated;
+        scatter = min(scatter,separated);
+    }
     Composite[id.xy] = float4(transmittance * source.rgb + scatter, source.a);
     ScatterT[id.xy] = float4(scatter, transmittance);
     SelfShadowDiagnostic[id.xy] = float4(float(primary),float(secondary),loss,opacity);

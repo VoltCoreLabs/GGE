@@ -370,8 +370,23 @@ pub(super) fn run(
         (1, self_shadow::LightQuality::High, true),
         (2, self_shadow::LightQuality::Low, true),
         (3, self_shadow::LightQuality::Low, false),
+        (4, self_shadow::LightQuality::High, true),
     ] {
         let mut params = params;
+        let opaque_shadow = submission == 4;
+        if opaque_shadow {
+            // Legitimate finite controls: the camera is inside a very dense
+            // volume. Its first full-ray midpoint is already optically thick;
+            // the actual forward light path is also opaque. Tiny positive
+            // ambient is smaller than one ULP of the old direct scatter.
+            params.cloud.box_min = [-100000.; 3];
+            params.cloud.box_max = [100000.; 3];
+            params.cloud.extinction_per_meter = 1.;
+            params.cloud.variation = 0.;
+            params.cloud.noise_scale = 1e-5;
+            params.cloud.sun_radiance = [1000.; 3];
+            params.cloud.ambient = [1e-8, 2e-8, 4e-8];
+        }
         if !direct {
             params.cloud.sun_radiance = [0.; 3];
         }
@@ -465,6 +480,7 @@ pub(super) fn run(
                 if k < 3 {
                     close(actual[1][i][k], want.sample.scatter[k], 3e-5);
                     assert!(actual[1][i][k] <= old[1][i][k]);
+                    assert!(actual[1][i][k] >= actual[2][i][3] * params.cloud.ambient[k]);
                 }
             }
             close(actual[1][i][3], want.sample.transmittance, 3e-5);
@@ -484,21 +500,32 @@ pub(super) fn run(
             if !direct {
                 assert_eq!(actual[2][i][1], 0.);
             }
+            if opaque_shadow && i >= 4 {
+                // A genuinely saturated current direct-loss sample retains the
+                // raw positive ambient even though it was below a direct ULP.
+                assert_eq!(actual[2][i], [32., light.steps() as f32, 1., 1.]);
+                assert_eq!(actual[1][i][3].to_bits(), 0f32.to_bits());
+                for k in 0..3 {
+                    assert!(old[1][i][k] > 1.);
+                    assert_eq!(actual[1][i][k].to_bits(), params.cloud.ambient[k].to_bits());
+                    assert_eq!(actual[0][i][k].to_bits(), params.cloud.ambient[k].to_bits());
+                }
+            }
         }
         assert_eq!(positive > 0, direct);
         assert_eq!(actual[2][0..3], [[0.; 4]; 3]);
         assert!(actual[2][3][0] > 0.);
         sentinel.verify(d, c);
     }
-    let off_rows = [binding(&base, 0, ep, 4)];
+    let off_rows = [binding(&base, 0, ep, 5)];
     let before = observed(d, c, &arena, set);
-    let receipt = unsafe { graph.execute_frame(OFF, ep, 4, None, &off_rows).unwrap() };
+    let receipt = unsafe { graph.execute_frame(OFF, ep, 5, None, &off_rows).unwrap() };
     assert!(receipt.logical().bypass());
     assert_eq!(
         identity(receipt.exports().next().unwrap().texture()),
         identity(&base.texture)
     );
-    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (3, 0));
+    assert_eq!((graph.issued_dispatches(), graph.issued_draws()), (4, 0));
     exact_outputs(&observed(d, c, &arena, set), &before);
     exact(&read_color(d, c, &base.texture), &source);
     exact(&read_color(d, c, &ray.texture), &rays);

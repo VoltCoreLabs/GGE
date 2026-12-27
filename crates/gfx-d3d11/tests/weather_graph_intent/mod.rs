@@ -11,6 +11,8 @@ use gge_shader_pack::{
     },
 };
 use std::io::Write;
+#[path = "../../../test-harness/examples/owned_weather_light/native.rs"]
+mod atmosphere_example;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Intent {
@@ -718,7 +720,7 @@ fn run_owned_atmosphere() {
     let old = observed(&d, &c, &arena, set);
     oracle(&source.values, &old, gains(daylight));
     drop(old_graph);
-    let shader = shader_for(&d, true);
+    let (shader, shader_bytes) = shader_for(&d, true);
     let controls = unsafe { AtmosphereConstants::new(&c, ep, EXTENT) }.unwrap();
     let recipe = PassRecipe::WeatherAtmosphere(AtmosphereRecipe {
         plan: ON,
@@ -977,4 +979,80 @@ fn run_owned_atmosphere() {
     assert_eq!(slot(), before);
     writeln!(std::io::stdout().lock(),"PASS owned G11 atmosphere WARP sky_witnesses={actual_sky_witnesses} day_sunset_night=actual zero_density_and_ray=original_component off_dispatch=0 old_profile=refused physical_GPU_timing=not_measured GTA=unverified").unwrap();
     std::io::stdout().lock().flush().unwrap();
+    drop(graph);
+    run_atmosphere_cli(&shader_bytes);
+}
+
+/// Reuse the exact already compiled and reflected private shader bytes. No
+/// extra compiler invocation, no public artifact and no external source.
+fn run_atmosphere_cli(shader_bytes: &[u8]) {
+    use std::{
+        ffi::OsString,
+        path::{Path, PathBuf},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            // Only our two exact fresh files; no recursive removal.
+            let _ = std::fs::remove_file(self.0.join("weather_atmosphere_cs.dxbc"));
+            let _ = std::fs::remove_file(self.0.join("manifest.json"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "gge-atmosphere-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&path).unwrap(); // refuses an existing path
+    let bundle = Scratch(path);
+    let write_new = |name: &str, data: &[u8]| {
+        std::fs::File::create_new(bundle.0.join(name))
+            .unwrap()
+            .write_all(data)
+            .unwrap()
+    };
+    write_new("weather_atmosphere_cs.dxbc", shader_bytes);
+    let manifest = gge_shader_pack::offline_manifest(
+        &bundle.0,
+        gge_shader_pack::Layout::WeatherAtmosphereOwnedLab,
+    )
+    .unwrap();
+    write_new("manifest.json", &manifest);
+    let verified = gge_shader_pack::verify_weather_atmosphere_owned_bundle(&bundle.0).unwrap();
+    assert_eq!(verified.color.as_ref(), shader_bytes);
+    assert!(gge_shader_pack::verify_weather_light_bundle(&bundle.0).is_err());
+    let json = |enabled| {
+        String::from_utf8(
+            preset(true, enabled, DayPhase::Day, WeatherKind::Clear)
+                .to_json()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let args = |enabled, path: &Path| {
+        vec![
+            OsString::from("--warp"),
+            "--from-preset-json".into(),
+            json(enabled).into(),
+            "--to-preset-json".into(),
+            json(false).into(),
+            "--seconds".into(),
+            "1".into(),
+            "--samples".into(),
+            "2".into(),
+            "--atmosphere-bundle".into(),
+            path.as_os_str().to_owned(),
+            "--inspect".into(),
+        ]
+    };
+    // The production example itself validates actual bundle/reflect, ordered
+    // current bindings, native source bytes, distinct consumer and OFF work.
+    atmosphere_example::run(args(true, &bundle.0).into_iter()).unwrap();
+    // In a separate all-OFF invocation the missing optional bundle is never opened.
+    atmosphere_example::run(args(false, &bundle.0.join("not-present")).into_iter()).unwrap();
 }

@@ -196,9 +196,9 @@ fn device() -> (ID3D11Device, ID3D11DeviceContext) {
     (d, c.unwrap())
 }
 fn shader(d: &ID3D11Device) -> ID3D11ComputeShader {
-    shader_for(d, false)
+    shader_for(d, false).0
 }
-fn shader_for(d: &ID3D11Device, atmosphere: bool) -> ID3D11ComputeShader {
+fn shader_for(d: &ID3D11Device, atmosphere: bool) -> (ID3D11ComputeShader, Vec<u8>) {
     let source = if atmosphere { ATMOSPHERE_HLSL } else { HLSL };
     let entry = if atmosphere {
         s!("CSWeatherAtmosphere")
@@ -351,7 +351,7 @@ fn shader_for(d: &ID3D11Device, atmosphere: bool) -> ID3D11ComputeShader {
         d.CreateComputeShader(bytes, None::<&ID3D11ClassLinkage>, Some(&mut s))
             .unwrap();
     }
-    s.unwrap()
+    (s.unwrap(), bytes.to_vec())
 }
 
 type Gains = [[f32; 3]; 3];

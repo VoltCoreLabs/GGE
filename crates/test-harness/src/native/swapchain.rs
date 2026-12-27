@@ -450,12 +450,8 @@ impl CloudPreviewSurface {
                 _ => {}
             }
         }
-        if self.window.extent()? != self.size
-            || (self.visible && !unsafe { IsWindowVisible(self.window.handle) }.as_bool())
-        {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(self.window.extent()? == self.size
+            && (!self.visible || unsafe { IsWindowVisible(self.window.handle) }.as_bool()))
     }
     /// Call the qualified draw/optional evidence callback on the actual
     /// current RGBA8 backbuffer, then drop every scoped buffer/view before

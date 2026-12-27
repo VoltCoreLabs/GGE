@@ -69,6 +69,7 @@ pub enum Role {
     OldAmbient,
     Skin,
     ClearCoat,
+    SkinRegion,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Proven {
@@ -347,6 +348,137 @@ impl CoatPlanner {
         self.base.commit(work.base)?;
         self.pending = None;
         self.committed = Some(work);
+        Ok(())
+    }
+}
+
+/// Distinct current spatial skin diffusion. The explicit region is never
+/// inferred from original color, material texture or geometry.
+pub const SKIN_DIFFUSION_BYTES: usize = 96;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SkinDiffusionInputs {
+    pub base: Inputs,
+    pub region: Option<Proven>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkinDiffusionWork {
+    base: Work,
+    radius: f32,
+    resources: [std::num::NonZeroU64; 9],
+}
+impl SkinDiffusionWork {
+    pub const fn frame(self) -> Frame {
+        self.base.frame()
+    }
+    pub const fn inputs(self) -> [std::num::NonZeroU64; 9] {
+        self.resources
+    }
+    pub fn constants(self) -> [u8; SKIN_DIFFUSION_BYTES] {
+        let mut bytes = [0; SKIN_DIFFUSION_BYTES];
+        bytes[..CONSTANT_BYTES].copy_from_slice(&self.base.constants());
+        bytes[CONSTANT_BYTES..CONSTANT_BYTES + 4]
+            .copy_from_slice(&self.radius.to_bits().to_le_bytes());
+        bytes
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SkinDiffusionAction {
+    Original,
+    /// Explicit unchanged v1 route; no optional region or 96-byte upload.
+    Base(Work),
+    Apply(SkinDiffusionWork),
+}
+#[derive(Default)]
+pub struct SkinDiffusionPlanner {
+    base: Planner,
+    pending: Option<SkinDiffusionAction>,
+    committed: Option<SkinDiffusionAction>,
+}
+impl SkinDiffusionPlanner {
+    pub fn committed(&self) -> Option<SkinDiffusionAction> {
+        self.committed
+    }
+    pub fn plan(
+        &mut self,
+        enabled: bool,
+        frame: Frame,
+        inputs: Option<SkinDiffusionInputs>,
+        radius_m: f32,
+    ) -> Result<SkinDiffusionAction, Error> {
+        let action = self.base.plan(enabled, frame, inputs.map(|i| i.base));
+        if action == Err(Error::Stale) {
+            return Err(Error::Stale);
+        }
+        self.pending = None;
+        self.committed = None;
+        let Action::Apply(base) = action? else {
+            return Ok(SkinDiffusionAction::Original);
+        };
+        let action = if radius_m.to_bits() & 0x7fff_ffff == 0 {
+            SkinDiffusionAction::Base(base)
+        } else {
+            if !(0.005..=0.5).contains(&radius_m) {
+                self.base.pending = None;
+                return Err(Error::InvalidSettings);
+            }
+            let input = inputs.expect("active base owns qualified source views");
+            let Some(region) = input.region else {
+                self.base.pending = None;
+                return Err(Error::MissingInputs);
+            };
+            let g = frame.geometry;
+            let source = [
+                input.base.original,
+                input.base.depth,
+                input.base.normal,
+                input.base.material,
+                input.base.albedo,
+                input.base.old_direct,
+                input.base.old_ambient,
+                input.base.skin,
+            ];
+            let error = if region.stamp != g.stamp || region.role != Role::SkinRegion {
+                Some(Error::StaleEvidence)
+            } else if !view_ok(region.view, Format::Float4, g.extent) {
+                Some(Error::InvalidViews)
+            } else if source
+                .iter()
+                .any(|a| a.view.resource == region.view.resource)
+            {
+                Some(Error::Aliased)
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                self.base.pending = None;
+                return Err(error);
+            }
+            let resources = [
+                source[0], source[1], source[2], source[3], source[4], source[5], source[6],
+                source[7], region,
+            ]
+            .map(|p| p.view.resource);
+            SkinDiffusionAction::Apply(SkinDiffusionWork {
+                base,
+                radius: radius_m,
+                resources,
+            })
+        };
+        self.pending = Some(action);
+        Ok(action)
+    }
+    pub fn commit(&mut self, action: SkinDiffusionAction) -> Result<(), Error> {
+        if self.pending != Some(action) {
+            return Err(Error::Uncommitted);
+        }
+        let base = match action {
+            SkinDiffusionAction::Original => return Err(Error::Uncommitted),
+            SkinDiffusionAction::Base(w) => w,
+            SkinDiffusionAction::Apply(w) => w.base,
+        };
+        self.base.commit(base)?;
+        self.pending = None;
+        self.committed = Some(action);
         Ok(())
     }
 }

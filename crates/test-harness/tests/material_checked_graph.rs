@@ -6,6 +6,8 @@
 mod material_example;
 #[path = "native_profile_support/mod.rs"]
 mod native_profile_support;
+#[path = "material_checked_graph/skin_diffusion.rs"]
+mod skin_diffusion;
 use gge_core::{execution_plan::*, frame_graph::*};
 use gge_gfx_d3d11::{graph_executor::*, resources::*};
 use std::num::NonZeroU64;
@@ -888,6 +890,7 @@ fn check_observations(actual: &[Image; 4], chart: &Chart, reverse: bool) {
 fn actual_owned_material_graph_stamped_controls_native_inputs_and_original_off() {
     let old = run_material_profile(false);
     run_clear_coat(&old);
+    skin_diffusion::run();
 }
 #[test]
 fn actual_profiled_material_graph_current_native_pixels_and_markers() {

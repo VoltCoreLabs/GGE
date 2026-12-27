@@ -116,3 +116,52 @@ paint claim. Existing finite component bounds and raw alpha/unowned residual
 preservation still apply. Fixed optional work: one 8×8 compute dispatch with
 one additional SRV and no history or sample loop. Physical visual/timing and
 GTA Legacy known-material authority remain separate acceptance.
+
+## Distinct owned spatial skin diffusion
+
+The optional `gge.d3d11.skin-diffusion-owned-lab.v1` is an explicit current
+two-pass engineering approximation, not an actual character mesh or multi-
+scattering solver. The actual unchanged compiled v1 material shader with
+private 80B b0 writes four distinct current-only transient baseline outputs.
+A separately reflected shader reads precisely those writer outputs and the
+same current Original, native D32, normal, class, albedo and thin-skin profile.
+One sealed same-current holder pins all eight original texture/SRV identities
+plus a distinct actual region view (Rgba32Float, native same extent). The
+private second 96B b0 has the exact 80B prefix and an additional float4
+metric radius [.005,.5] m, reserved zero. A signed raw zero radius selects
+unchanged v1 with no region or extra dispatch. OFF/zero material strength is
+the original resource without optional work.
+
+The actual owner supplies region x exactly integer 1–65535, y/z raw reserved
+zero, w exact 1. Zero/malformed region, unqualified original baseline or
+non-skin material cannot acquire optional diffusion. Only existing qualified
+class 3 thin profiles accept neighbors: exact region ID, profile and
+roughness, native metric D32 and actual old signed light/view diagnostics,
+same-facing normals with dot >=.98, both symmetric surface-plane distances
+<= min(.015m,.1radius), actual world endpoint distance <=radius. This is
+endpoint qualification, not an inferred intervening occluder. Exactly eight
+unique surrounding in-range endpoints are considered, no clamped duplicates;
+center weight 4, cardinal 2, diagonal 1, normalized across qualified taps.
+The shader recomputes only the known old direct thin-sheet share
+`kd*albedo/pi * .5*fraction*skinRGB*abs(NL)*DirectRadiance`,
+using the actual owner view/light, old Fresnel case and native baseline
+diagnostic. Each share is capped by its actual old direct contribution.
+The weighted share difference is convex and clamped to admitted per-channel
+min/max. Add this difference only to the actual old direct target (clamped
+[0,64]); apply the effective bounded direct difference at the original
+material strength to the old color, bounded [0,64]. No full RGB blur, no
+specular/ambient retag or feedback, no global energy-conservation claim.
+Equal/no-support/invalid/zero-profile channels, original alpha, and ambient
+and diagnostic outputs retain raw actual baseline data.
+
+Trusted offline development build/verify commands:
+`build-skin-diffusion-owned-lab`, `verify-skin-diffusion-owned-lab` with
+the same options as original G10. This bundle has the literal original and
+new shader, but manifest integrity is not publisher authentication. No
+clear-coat combination, old profiler marker or shipping game CLI. The
+existing named Windows material graph fixture extends its native owned
+D32 chart with explicit same-region bright/dark skin patches; actual old
+standalone baseline raw comparison, independent f64 thin-share spread,
+distinct region/profile/no-support and raw zero tint/non-skin, plus current
+alias/stale/OFF/old marker refusal. No new named test, hardware timing/FPS,
+GTA Legacy character or actual visual acceptance claim.

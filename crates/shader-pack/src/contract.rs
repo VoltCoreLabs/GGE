@@ -1172,6 +1172,121 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::SkinDiffusionOwnedLab => {
+            let baseline = "material_lighting_cs";
+            let diffusion = "skin_diffusion_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, program: &str, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, program: &str, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, program: &str, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let mut inputs = vec![
+                resource("owned_original_linear", f, baseline, 0),
+                resource("native_metric_d32_depth", d, baseline, 1),
+                resource("native_world_normal", f, baseline, 2),
+                resource("explicit_dielectric_metal_skin_mask", f, baseline, 3),
+                resource("known_linear_albedo", f, baseline, 4),
+                resource("known_owned_prior_direct", f, baseline, 5),
+                resource("known_owned_prior_ambient", f, baseline, 6),
+                resource("explicit_thin_skin_transmission_profile", f, baseline, 7),
+                resource("actual_current_baseline_color", f, diffusion, 0),
+                resource("actual_current_baseline_direct", f, diffusion, 1),
+                resource("actual_current_baseline_ambient", f, diffusion, 2),
+                resource("actual_current_baseline_diagnostic", f, diffusion, 3),
+                resource("owned_original_linear", f, diffusion, 4),
+                resource("native_metric_d32_depth", d, diffusion, 5),
+                resource("native_world_normal", f, diffusion, 6),
+                resource("explicit_dielectric_metal_skin_mask", f, diffusion, 7),
+                resource("known_linear_albedo", f, diffusion, 8),
+                resource("explicit_thin_skin_transmission_profile", f, diffusion, 9),
+                resource(
+                    "explicit_skin_region_integer_id_reserved_reserved_valid",
+                    f,
+                    diffusion,
+                    10,
+                ),
+            ];
+            for (name, format, offset) in [
+                ("metric_projection", "FLOAT4", 0),
+                ("unit_light_and_strength", "FLOAT4", 16),
+                ("direct_radiance_reserved", "FLOAT4", 32),
+                ("ambient_irradiance_reserved", "FLOAT4", 48),
+                ("extent_reserved", "UINT4", 64),
+            ] {
+                inputs.push(field(name, format, baseline, offset));
+                inputs.push(field(name, format, diffusion, offset));
+            }
+            inputs.push(field(
+                "metric_diffusion_radius_reserved_zero",
+                "FLOAT4",
+                diffusion,
+                80,
+            ));
+            let outputs = vec![
+                uav("actual_current_baseline_color", baseline, 0),
+                uav("actual_current_baseline_direct", baseline, 1),
+                uav("actual_current_baseline_ambient", baseline, 2),
+                uav("actual_current_baseline_diagnostic", baseline, 3),
+                uav("owned_skin_diffused_color_original_alpha", diffusion, 0),
+                uav(
+                    "bounded_owned_direct_target_diffused_skin_share_only",
+                    diffusion,
+                    1,
+                ),
+                uav("raw_actual_baseline_ambient", diffusion, 2),
+                uav("raw_actual_baseline_diagnostic", diffusion, 3),
+            ];
+            (
+                "gge.reference.owned-skin-diffusion-lab",
+                inputs,
+                outputs,
+                vec![
+                    "actual_current_same_owned_eight_material_inputs_and_explicit_region_native_d32",
+                    "paired_private_80_96_b0_current_exact_prefix_and_actual_four_transient_baseline_outputs",
+                    "explicit_bounded_integer_region_valid_same_class_profile_and_roughness",
+                    "eight_unique_in_bounds_metric_endpoints_same_region_symmetric_surface_plane_and_normal",
+                    "convex_bounded_known_thin_skin_direct_share_only_no_specular_ambient_blur",
+                    "effective_bounded_direct_target_delta_applied_to_actual_old_color_at_original_strength",
+                    "raw_no_support_zero_wrong_class_or_invalid_alpha_ambient_diagnostic_baseline_preserved",
+                    "zero_radius_uses_unchanged_material_v1_off_is_original_no_additional_dispatch",
+                    "8x8_compute_groups_at_most_262144_lab_pixels_no_game_occlusion_or_timing_claim",
+                ],
+                "compute_no_viewport",
+                "actual_native_forward_d32_geometry_only",
+                0,
+                0,
+            )
+        }
         Layout::WaterOwnedLab => {
             let program = "water_wetness_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -3173,6 +3288,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::WaterDetailFoamOwnedLab
                     | Layout::MaterialOwnedLab
                     | Layout::MaterialClearCoatOwnedLab
+                    | Layout::SkinDiffusionOwnedLab
                     | Layout::CloudShadowLab
                     | Layout::CloudSelfShadowOwnedLab
                     | Layout::ColorGradeOwnedLab

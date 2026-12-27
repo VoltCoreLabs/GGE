@@ -192,10 +192,17 @@ pub enum Domain {
     MaterialSkinProfile,
     /// Explicit owned lacquer weight/roughness/reserved/validity, never inferred.
     MaterialClearCoat,
+    /// Explicit current integer-region authority for isolated skin diffusion.
+    MaterialSkinRegion,
     /// Separate internal target direct/ambient contributions and diagnostic.
     MaterialDirectTarget,
     MaterialAmbientTarget,
     MaterialDiagnostic,
+    /// Internal actual unchanged material writer of the current diffusion pair.
+    SkinDiffusionBaselineColor,
+    SkinDiffusionBaselineDirect,
+    SkinDiffusionBaselineAmbient,
+    SkinDiffusionBaselineDiagnostic,
     /// Explicit separately authored direct sun contribution at current receiver.
     CloudShadowDirect,
     /// Exact actual same-frame forward D32 ground receiver depth.
@@ -378,9 +385,14 @@ impl Shape {
                 | Domain::MaterialOldAmbient
                 | Domain::MaterialSkinProfile
                 | Domain::MaterialClearCoat
+                | Domain::MaterialSkinRegion
                 | Domain::MaterialDirectTarget
                 | Domain::MaterialAmbientTarget
                 | Domain::MaterialDiagnostic
+                | Domain::SkinDiffusionBaselineColor
+                | Domain::SkinDiffusionBaselineDirect
+                | Domain::SkinDiffusionBaselineAmbient
+                | Domain::SkinDiffusionBaselineDiagnostic
         )
     }
     pub const fn is_cloud_shadow_domain(self) -> bool {
@@ -971,11 +983,18 @@ pub fn compile(
                 | Domain::MaterialOldDirect
                 | Domain::MaterialOldAmbient
                 | Domain::MaterialSkinProfile
-                | Domain::MaterialClearCoat => matches!(r.storage, Storage::Input { .. }),
+                | Domain::MaterialClearCoat
+                | Domain::MaterialSkinRegion => matches!(r.storage, Storage::Input { .. }),
                 Domain::MaterialDirectTarget
                 | Domain::MaterialAmbientTarget
                 | Domain::MaterialDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                Domain::SkinDiffusionBaselineColor
+                | Domain::SkinDiffusionBaselineDirect
+                | Domain::SkinDiffusionBaselineAmbient
+                | Domain::SkinDiffusionBaselineDiagnostic => {
+                    matches!(r.storage, Storage::Transient)
                 }
                 _ => false,
             };

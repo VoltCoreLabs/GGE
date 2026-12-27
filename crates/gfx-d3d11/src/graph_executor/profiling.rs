@@ -60,7 +60,7 @@ impl Kind {
             PassRecipe::WaterWetness(_) => key(9, 0),
             PassRecipe::WaterDetailFoam(_) => Self::Unattributed,
             PassRecipe::MaterialLighting(_) => key(10, 0),
-            PassRecipe::MaterialClearCoat(_) => Self::Unattributed,
+            PassRecipe::MaterialClearCoat(_) | PassRecipe::SkinDiffusionBaseline(_) | PassRecipe::SkinDiffusion(_) => Self::Unattributed,
             PassRecipe::WeatherLight(_) => key(11, 0),
             PassRecipe::WeatherAtmosphere(_) => Self::Unattributed,
             // The new explicit owned display-linear grade has no existing G01

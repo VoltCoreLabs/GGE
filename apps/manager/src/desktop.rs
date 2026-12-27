@@ -257,7 +257,8 @@ impl Desktop {
             advanced_open: self.show_advanced_diagnostics,
             release: (
                 self.show_release_preflight,
-                self.release.binding(self.release_receipt.read(cx).edit_generation()),
+                self.release
+                    .binding(self.release_receipt.read(cx).edit_generation()),
             ),
         }
     }

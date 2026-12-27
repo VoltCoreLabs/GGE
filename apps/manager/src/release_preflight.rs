@@ -277,7 +277,10 @@ impl Panel {
     }
 
     pub(crate) fn retire_edit(&mut self, editor: u64) {
-        if self.outcome.is_some_and(|(ticket, _)| ticket.editor != editor) {
+        if self
+            .outcome
+            .is_some_and(|(ticket, _)| ticket.editor != editor)
+        {
             self.outcome = None;
         }
     }

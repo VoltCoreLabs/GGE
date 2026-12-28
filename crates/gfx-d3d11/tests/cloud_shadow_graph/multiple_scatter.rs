@@ -42,17 +42,40 @@ fn compile_multiple(d: &ID3D11Device) -> ID3D11ComputeShader {
         std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
     };
     let layout = Layout::CloudMultipleScatterOwnedLab;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::File::create_new(dir.path().join(layout.specs()[0].file))
+    // Fresh test-owned directory, using the existing native fixture's
+    // exclusive path and exact two-file nonrecursive cleanup pattern.
+    struct Bundle(std::path::PathBuf, &'static str);
+    impl Drop for Bundle {
+        fn drop(&mut self) {
+            for name in [self.1, "manifest.json"] {
+                let _ = std::fs::remove_file(self.0.join(name));
+            }
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let [spec] = layout.specs() else {
+        panic!("exactly one program")
+    };
+    let path = std::env::temp_dir().join(format!(
+        "gge-cloud-multiple-scatter-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let bundle = Bundle(path, spec.file);
+    std::fs::File::create_new(bundle.0.join(spec.file))
         .unwrap()
         .write_all(bytes)
         .unwrap();
-    let manifest = offline_manifest(dir.path(), layout).unwrap();
-    std::fs::File::create_new(dir.path().join("manifest.json"))
+    let manifest = offline_manifest(&bundle.0, layout).unwrap();
+    std::fs::File::create_new(bundle.0.join("manifest.json"))
         .unwrap()
         .write_all(&manifest)
         .unwrap();
-    let checked = verify_cloud_multiple_scatter_owned_bundle(dir.path()).unwrap();
+    let checked = verify_cloud_multiple_scatter_owned_bundle(&bundle.0).unwrap();
     assert_eq!(&*checked, bytes);
     let mut raw = std::ptr::null_mut();
     unsafe {

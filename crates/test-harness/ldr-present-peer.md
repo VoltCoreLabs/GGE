@@ -19,31 +19,47 @@ control. The first actual accepted frame (default Master OFF) precedes
 endpoint publication.
 
 Master intent selects the local original/gain path; gain is fixed at startup.
-The source is a freshly fully uploaded owned chart with an authored UI panel
-already composed into display-encoded sRGB (not a pre-HUD image). ON can
-modify that UI; other effect requests are configuration intent, not demonstrated
-application. GGE game capability rows remain unavailable/unapplied.
+The owner freshly full-writes its authored chart directly into the actual
+current backbuffer, with UI already composed in display-encoded sRGB (not
+a pre-HUD image). There is no separate source texture, source RTV or
+mandatory owner copy. ON can modify that UI; other effect requests are
+configuration intent, not demonstrated application. GGE game capability
+rows remain unavailable/unapplied.
 
-Each callback prepares the exact current stage, validates and consumes the
-short native loan into the same actual current backbuffer using one owner
-copy, releases all temporary COM references, and invokes raw native Present
-once. The exact raw HRESULT is then notified to the bridge. Only an exact
-S_OK and matching healthy post-call receipt can let RuntimeOwner commit
-the frame/config ACK. OFF does zero optional GGE copies/draws; ON issues
-one normalization copy and one gain draw. Receipt counters count native
-issuance, not GPU completion, scanout, display FPS, or GTA. The live path
-performs no staging readback. A pre-call stop or qualification mismatch
-cancels the exact prepared stamp if present; failure, occlusion, other
-nonzero status, post-notification or protocol failure terminates the owner,
-without retry. If an actual Present happened before a failure, it is not
-rewritten as no call. A stop inside preparation may report a terminal
-failure rather than a clean finished run. The server stops before the
-native/event scope, chain or window is released. No resize/recreation in
-this fixed generation.
+Each typed RuntimeOwner callback qualifies the exact current native
+backbuffer and fully produces it, then calls GGE's direct backbuffer
+preparation backend. OFF leaves that actual buffer untouched (zero
+optional snapshot copies, draws or copybacks). ON issues one private
+snapshot copy, the existing checked gain draw, then one checked copyback
+to the exact same actual current buffer. The owner checks the scalar
+generation/submission/route and actual command deltas, reacquires the
+current buffer to verify the same identity, releases every temporary
+buffer reference and invokes raw native Present once. The owner observes
+actual post-call device health even if Present fails. Only exact S_OK and
+healthy post-call completion of this callback permit RuntimeOwner's
+existing frame/config ACK. The preparation receipt alone is not an ACK,
+GPU completion, scanout, display FPS or game result. The live path performs
+no staging readback.
+
+A pre-call stop or qualification error after preparation terminates the
+owner without a new Present/ACK; the buffer may already have been written.
+Failure, occlusion, other nonzero status, post-health or protocol failure
+terminates the owner without retry or a rollback claim. An actual native
+call is not rewritten as absent because of a later error. On final
+outcome the server stops before native host release. The live peer uses a
+fixed scoped generation and stops on an unexpected extent change; no
+new CLI or external loading path is introduced.
 
 The existing serial same-user WARP IPC test additionally exercises this
-route after its other peers stop: actual OFF→ON→OFF, native selected and
-backbuffer exact raw bytes plus independent f64 gain oracle, changed
-authored UI, exact frame/revision ACK and optional-work deltas. Only that
-test does staging readback. This is native laboratory evidence when the
-ordinary Windows CI passes, not physical GPU timing or GTA acceptance.
+route after its other peers stop: actual OFF→ON, complete checked private
+retirement, real same-chain same-size positive ResizeBuffers, new
+generation and stale-generation refusal, fresh actual ON then IPC OFF.
+The same RuntimeOwner/session/server survives this intentional resize
+with no submission or ACK in the resize boundary. Only that test reads
+the exact actual backbuffer before and after preparation with raw OFF
+equality, independent f64 gain RGB and alpha, changed authored UI, actual
+S_OK, exact frame/revision ACK, and separate snapshot/draw/copyback
+counts. The normal live CLI remains fixed-extent. This is native
+laboratory evidence when ordinary Windows CI passes, not physical GPU
+timing, protected HUD or GTA acceptance. The independent original
+separate-source event bridge and native fixture remain unchanged.

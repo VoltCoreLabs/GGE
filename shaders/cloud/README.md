@@ -383,3 +383,55 @@ The first pass writes actual original march color, premultiplied scatter/transmi
 The diagnostic records actual **second-pass** primary/secondary density evaluations, direct loss and independently integrated opacity. Worst case 64 original + 64 second-pass primary + 64×4 secondary = 384 total density evaluations per ray, at most 100,663,296 for the bounded 262,144-pixel lab. These are sample counts, not measured GPU time/FPS. The existing native sparse cloud fixture checks both actual first-pass outputs and their strict raw parity to the unchanged independent native march, exact inherited raw T/alpha/no-loss, active f64 and dense tiny-positive ambient; no new named test.
 
 Build/verify the separate trusted offline `build-cloud-self-shadow-owned-lab` / `verify-cloud-self-shadow-owned-lab` bundle from the owned shader source directory; the old markers and profiles do not authorize this distinct mode.
+
+
+### Distinct owned bounded isotropic cloud redistribution
+
+The optional current-only third pass uses the actual unchanged native
+`CSCloudTemporalMarch` and `CSCloudSelfShadow` first two passes in one
+closed current graph. One private holder wraps their exact 144/160-byte
+controls and canonical current native source/ray pins, and uploads an exact
+176-byte prefix extension with an explicitly authored redistribution
+fraction [0,0.5], normal-or-zero and reserved-zero lanes. A failed extra
+upload revokes the actual old proof; no independently callable old holder
+or retagged native reference exists. Zero fraction selects the literal
+old self-shadow route, while OFF or empty weather remains Original.
+
+The third pass consumes actual current unshadowed color/scatter/transmittance,
+geometry, exact current single-shadow color/scatter/transmittance and the
+second native diagnostic. The dimensionless actual lost direct weight and
+separately integrated opacity are not reconstructed from the old returned T.
+The third pass requires finite valid current geometry/ray, exact raw T/alpha
+agreement with the actual prior writers/source, nonnegative ordered native
+first and second RGB pairs (no arbitrary source-color cap on actual
+composites), exact integer primary/secondary counts and 0 < loss ≤ opacity ≤ 1.
+The explicit fraction bounds the approximate isotropic additional-interaction
+candidate `fraction * opacity * loss * incident_sun_rgb / (4*pi)`.
+This is a heuristic redistribution proxy, not physical multiple-scatter
+transport, conservation, a scene occluder or an inferred light source.
+
+Each lane starts from raw actual second-native color/scatter. The candidate
+can fill only actual native unshadowed-minus-single scatter headroom.
+The actual positive rounded scatter delta is applied to current single color
+and independently capped by actual unshadowed color. Unchanged channels,
+malformed data, no contribution, zero incident sun, no loss or room keep
+the actual raw second output, including alpha and transmittance. There is
+no claim of exact recomposed identity across independent binary32 rounding.
+
+The third pass uses no additional density evaluations; the two prior
+native passes retain their original upper bound of 384 evaluations per
+full ray. There is an additional arithmetic/read/write dispatch, not a
+timing/FPS or physical performance claim. Old weather/reduced/temporal
+and self-shadow packs, ABI, history and timing markers remain unchanged.
+
+Offline distinct additional trusted development program, independently
+verified old self-shadow pair required:
+```powershell
+cargo run --locked -p gge-shader-pack -- build-cloud-multiple-scatter-owned-lab --fxc 'C:\absolute\SDK\fxc.exe' --shaders shaders/cloud --out target/cloud-multiple-scatter-new
+cargo run --locked -p gge-shader-pack -- verify-cloud-multiple-scatter-owned-lab --bundle target/cloud-multiple-scatter-new
+```
+The existing named sparse native WARP fixture runs a sequential helper with
+actual first/second/third native outputs, independent f64 density and measured
+loss/opacity redistribution oracle, positive bounded fill, thick tiny ambient,
+zero-sun/no-room/raw/no-loss/malformed/OFF and exact current input refusal.
+No new named test, no GTA or physical acceptance inferred.

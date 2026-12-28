@@ -1,5 +1,6 @@
 //! Closed owned SSR optical Fresnel presentation. Original trace/resolve
 //! bytes use one private current pair, and composition reuses that trace b0.
+pub(super) mod environment;
 use super::*;
 use gge_core::execution_plan::SessionTicket;
 use gge_shader_pack::ssr::{Frame, RESOLVE_BYTES, TRACE_BYTES, Work};

@@ -44,6 +44,11 @@ pub use diffuse_hierarchy::{
     DiffuseHierarchyConstants, DiffuseHierarchyError, DiffuseHierarchyQuality,
     DiffuseHierarchyRecipe, DiffuseHierarchyWork,
 };
+pub use ssr_environment::{
+    SsrEnvironmentConstants, SsrEnvironmentControlError, SsrEnvironmentNativeInput,
+    SsrEnvironmentRecipe,
+};
+use ssr_fresnel::environment as ssr_environment;
 pub use ssr_fresnel::{SsrFresnelConstants, SsrFresnelControlError, SsrFresnelRecipe};
 pub use ssr_hierarchy::{
     SsrHierarchyConstants, SsrHierarchyError, SsrHierarchyQuality, SsrHierarchyRecipe,
@@ -89,9 +94,13 @@ pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe, FogR
 mod fog_local;
 pub use fog_local::{FogLocalConstants, FogLocalControlError, FogLocalNativeInput, FogLocalRecipe};
 mod weather;
+use weather::sun_disk as weather_solar_disk;
 pub use weather::{
     ATMOSPHERE_CONSTANT_BYTES, AtmosphereConstants, AtmosphereRecipe, WEATHER_CONSTANT_BYTES,
     WeatherConstants, WeatherControlError, WeatherRecipe,
+};
+pub use weather_solar_disk::{
+    SolarDiskConstants, SolarDiskControlError, SolarDiskNativeInput, SolarDiskRecipe,
 };
 mod water;
 pub use water::{
@@ -104,6 +113,8 @@ pub use water_medium::{
 mod color_lut;
 pub use color_lut::{ColorLutAtlas, ColorLutError, ColorLutRecipe};
 mod cloud_self_shadow;
+pub use cloud_multiple_scatter::{CloudMultipleScatterConstants, CloudMultipleScatterRecipe};
+use cloud_self_shadow::multiple_scatter as cloud_multiple_scatter;
 pub use cloud_self_shadow::{
     CloudSelfShadowConstants, CloudSelfShadowControlError, CloudSelfShadowNativeInputs,
     CloudSelfShadowRecipe,
@@ -172,6 +183,7 @@ pub enum GraphError {
     InvalidFogLocalControls(PlanId, PassId),
     /// Exact owned G11 controls were not uploaded for this submission.
     InvalidWeatherControls(PlanId, PassId),
+    InvalidSolarDiskControls(PlanId, PassId),
     StaleMaterialControls(PlanId),
     InvalidSkinDiffusionControls(PlanId, PassId),
     InvalidHemisphereAmbientControls(PlanId, PassId),
@@ -187,6 +199,7 @@ pub enum GraphError {
     StaleCloudTemporalControls(PlanId),
     InvalidCloudReducedControls(PlanId, PassId),
     InvalidSsrFresnelControls(PlanId),
+    InvalidSsrEnvironmentControls(PlanId, PassId),
     CombinedCloudMismatch(PlanId, PassId),
     ProfilingSchedule,
 }
@@ -312,6 +325,10 @@ pub enum PassRecipe<'a> {
     ReflectionFresnelTrace(SsrFresnelRecipe<'a>),
     ReflectionFresnelResolve(SsrFresnelRecipe<'a>),
     ReflectionFresnelComposite(SsrFresnelRecipe<'a>),
+    ReflectionEnvironmentTrace(SsrEnvironmentRecipe<'a>),
+    ReflectionEnvironmentResolve(SsrEnvironmentRecipe<'a>),
+    ReflectionEnvironmentReference(SsrEnvironmentRecipe<'a>),
+    ReflectionEnvironmentComposite(SsrEnvironmentRecipe<'a>),
     /// Same explicit original base/material and actual resolved reflection only.
     ReflectionComposite(ComputeRecipe<'a>),
     /// Existing SSR composite reading the exact same layered trace source,
@@ -355,6 +372,8 @@ pub enum PassRecipe<'a> {
     WeatherLight(WeatherRecipe<'a>),
     /// Explicit current owner sky boundary and ray, not old G11 marker.
     WeatherAtmosphere(AtmosphereRecipe<'a>),
+    WeatherSolarDiskBaseline(SolarDiskRecipe<'a>),
+    WeatherSolarDisk(SolarDiskRecipe<'a>),
     /// Exact owned water/wetness dual optical rays and known diffuse.
     WaterWetness(WaterRecipe<'a>),
     /// Distinct current native world detail/foam input, not the old water marker.
@@ -377,6 +396,9 @@ pub enum PassRecipe<'a> {
     /// Explicit current owned weather self-shadow proxy, no history.
     CloudSelfShadowBaseline(CloudSelfShadowRecipe<'a>),
     CloudSelfShadow(CloudSelfShadowRecipe<'a>),
+    CloudMultipleScatterBaseline(CloudMultipleScatterRecipe<'a>),
+    CloudMultipleScatterSingle(CloudMultipleScatterRecipe<'a>),
+    CloudMultipleScatter(CloudMultipleScatterRecipe<'a>),
     /// Explicit current owned display-linear and D32 depth defocus proxy.
     DepthOfField(DofRecipe<'a>),
     /// Conservative bounded owned display-linear local luma sharpening.
@@ -410,6 +432,10 @@ impl PassRecipe<'_> {
             Self::ReflectionFresnelTrace(r)
             | Self::ReflectionFresnelResolve(r)
             | Self::ReflectionFresnelComposite(r) => (r.plan, r.pass),
+            Self::ReflectionEnvironmentTrace(r)
+            | Self::ReflectionEnvironmentResolve(r)
+            | Self::ReflectionEnvironmentReference(r)
+            | Self::ReflectionEnvironmentComposite(r) => (r.plan, r.pass),
             Self::DiffuseHierarchyGather(r) => (r.plan, r.pass),
             Self::DiffuseSpatialGather(r)
             | Self::DiffuseSpatialResolve(r)
@@ -426,6 +452,9 @@ impl PassRecipe<'_> {
             }
             Self::DisplaySpatialAa(r) => (r.plan, r.pass),
             Self::CloudSelfShadowBaseline(r) | Self::CloudSelfShadow(r) => (r.plan, r.pass),
+            Self::CloudMultipleScatterBaseline(r)
+            | Self::CloudMultipleScatterSingle(r)
+            | Self::CloudMultipleScatter(r) => (r.plan, r.pass),
             Self::DepthOfField(r) => (r.plan, r.pass),
             Self::DisplaySharpen(r) => (r.plan, r.pass),
             Self::Bloom(r) => (r.plan, r.pass),
@@ -473,6 +502,7 @@ impl PassRecipe<'_> {
             Self::FogLocalBaseline(r) | Self::FogLocalEmission(r) => (r.plan, r.pass),
             Self::WeatherLight(r) => (r.plan, r.pass),
             Self::WeatherAtmosphere(r) => (r.plan, r.pass),
+            Self::WeatherSolarDiskBaseline(r) | Self::WeatherSolarDisk(r) => (r.plan, r.pass),
             Self::CloudShadow(r) => (r.plan, r.pass),
         }
     }
@@ -930,11 +960,13 @@ pub struct GraphExecutor<'a> {
     reduced_ao_controls: Vec<reduced_ao::Registration<'a>>,
     ssr_hierarchy_controls: Vec<ssr_hierarchy::Registration<'a>>,
     ssr_fresnel_controls: Vec<ssr_fresnel::Registration<'a>>,
+    ssr_environment_controls: Vec<ssr_environment::Registration<'a>>,
     diffuse_hierarchy_controls: Vec<diffuse_hierarchy::Registration<'a>>,
     diffuse_spatial_controls: Vec<diffuse_spatial::Registration<'a>>,
     // G11 exact current controls are checked before any active-frame admission.
     weather_controls: Vec<(PlanId, PassId, &'a WeatherConstants)>,
     atmosphere_controls: Vec<(PlanId, PassId, &'a AtmosphereConstants)>,
+    solar_disk_controls: Vec<weather_solar_disk::Registration<'a>>,
     water_controls: Vec<(PlanId, PassId, &'a WaterConstants)>,
     material_controls: Vec<(PlanId, &'a MaterialConstants)>,
     color_grade_controls: Vec<(PlanId, PassId, &'a ColorGradeConstants)>,
@@ -1334,7 +1366,8 @@ fn check_reflection_recipe(
     let (constant_bytes, tail) = match selected {
         PassRecipe::ReflectionTrace(_)
         | PassRecipe::LayeredReflectionTrace(_)
-        | PassRecipe::ReflectionFresnelTrace(_) => {
+        | PassRecipe::ReflectionFresnelTrace(_)
+        | PassRecipe::ReflectionEnvironmentTrace(_) => {
             let layered = matches!(selected, PassRecipe::LayeredReflectionTrace(_));
             let [depth, normal, material, base, fresh, hit] = p else {
                 return Err(error);
@@ -1380,8 +1413,11 @@ fn check_reflection_recipe(
             }
             (48, 0)
         }
-        PassRecipe::ReflectionResolve(_) | PassRecipe::ReflectionFresnelResolve(_) => {
+        PassRecipe::ReflectionResolve(_)
+        | PassRecipe::ReflectionFresnelResolve(_)
+        | PassRecipe::ReflectionEnvironmentResolve(_) => {
             let fresnel = matches!(selected, PassRecipe::ReflectionFresnelResolve(_));
+            let environment = matches!(selected, PassRecipe::ReflectionEnvironmentResolve(_));
             let (fresh, hit, depth, normal, material, motion, previous, resolved, diag, tail) =
                 match p {
                     [f, h, d, n, m, o, g] => (f, h, d, n, m, None, None, o, g, 6),
@@ -1412,6 +1448,11 @@ fn check_reflection_recipe(
                 matches!(
                     registered_for(trace.id()),
                     Some(PassRecipe::ReflectionFresnelTrace(_))
+                )
+            } else if environment {
+                matches!(
+                    registered_for(trace.id()),
+                    Some(PassRecipe::ReflectionEnvironmentTrace(_))
                 )
             } else {
                 matches!(
@@ -1704,11 +1745,13 @@ impl<'a> GraphExecutor<'a> {
         let mut reduced_ao_controls = Vec::new();
         let mut ssr_hierarchy_controls = Vec::new();
         let mut ssr_fresnel_controls = Vec::new();
+        let mut ssr_environment_controls = Vec::new();
         let mut diffuse_hierarchy_controls = Vec::new();
         let mut diffuse_spatial_controls = Vec::new();
         let mut contact_lineages = Vec::new();
         let mut weather_controls = Vec::new();
         let mut atmosphere_controls = Vec::new();
+        let mut solar_disk_controls = Vec::new();
         let mut water_controls = Vec::new();
         let mut material_controls = Vec::new();
         let mut color_grade_controls = Vec::new();
@@ -1777,6 +1820,10 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::ReflectionFresnelTrace(_)
                         | PassRecipe::ReflectionFresnelResolve(_)
                         | PassRecipe::ReflectionFresnelComposite(_)
+                        | PassRecipe::ReflectionEnvironmentTrace(_)
+                        | PassRecipe::ReflectionEnvironmentResolve(_)
+                        | PassRecipe::ReflectionEnvironmentReference(_)
+                        | PassRecipe::ReflectionEnvironmentComposite(_)
                         | PassRecipe::ReflectionComposite(_)
                         | PassRecipe::LayeredReflectionComposite(_)
                         | PassRecipe::DiffuseGather(_)
@@ -1798,6 +1845,8 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::FogLocalEmission(_)
                         | PassRecipe::WeatherLight(_)
                         | PassRecipe::WeatherAtmosphere(_)
+                        | PassRecipe::WeatherSolarDiskBaseline(_)
+                        | PassRecipe::WeatherSolarDisk(_)
                         | PassRecipe::WaterWetness(_)
                         | PassRecipe::WaterDetailFoam(_)
                         | PassRecipe::WaterMediumBaseline(_)
@@ -1812,6 +1861,9 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::DisplaySpatialAa(_)
                         | PassRecipe::CloudSelfShadowBaseline(_)
                         | PassRecipe::CloudSelfShadow(_)
+                        | PassRecipe::CloudMultipleScatterBaseline(_)
+                        | PassRecipe::CloudMultipleScatterSingle(_)
+                        | PassRecipe::CloudMultipleScatter(_)
                         | PassRecipe::DepthOfField(_)
                         | PassRecipe::DisplaySharpen(_)
                         | PassRecipe::Bloom(_)
@@ -2112,6 +2164,54 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::ReflectionEnvironmentTrace(r)
+                    | PassRecipe::ReflectionEnvironmentResolve(r) => {
+                        let resolve = matches!(recipe, PassRecipe::ReflectionEnvironmentResolve(_));
+                        let compute = ssr_environment::reference_recipe(
+                            context, &device, epoch, plan, pass, r, resolve,
+                        )?;
+                        let (groups, null_read_tail) = check_reflection_recipe(
+                            &device,
+                            plan,
+                            pass,
+                            recipe,
+                            compute,
+                            recipes,
+                            &mut reflection_lineages,
+                        )?;
+                        checked.push(Recipe::Compute {
+                            recipe: compute,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail,
+                        });
+                    }
+                    PassRecipe::ReflectionEnvironmentReference(r) => {
+                        let compute = ssr_environment::reference_recipe(
+                            context, &device, epoch, plan, pass, r, false,
+                        )?;
+                        let (groups, registration) =
+                            ssr_environment::check_reference(plan, pass, r, recipes)?;
+                        ssr_fresnel_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe: compute,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::ReflectionEnvironmentComposite(r) => {
+                        let (compute, groups, registration) = ssr_environment::check_final(
+                            context, &device, epoch, plan, pass, r, recipes,
+                        )?;
+                        ssr_environment_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe: compute,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::ReflectionTrace(r)
                     | PassRecipe::LayeredReflectionTrace(r)
                     | PassRecipe::ReflectionResolve(r)
@@ -2300,6 +2400,20 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail,
                         });
                     }
+                    PassRecipe::WeatherSolarDiskBaseline(r) | PassRecipe::WeatherSolarDisk(r) => {
+                        let (recipe, groups, registration) = weather_solar_disk::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            solar_disk_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::WeatherLight(r) => {
                         let (recipe, groups) =
                             weather::check_weather_recipe(context, &device, epoch, plan, pass, r)?;
@@ -2392,6 +2506,22 @@ impl<'a> GraphExecutor<'a> {
                         )?;
                         if let Some(registration) = registration {
                             water_medium_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::CloudMultipleScatterBaseline(r)
+                    | PassRecipe::CloudMultipleScatterSingle(r)
+                    | PassRecipe::CloudMultipleScatter(r) => {
+                        let (recipe, groups, registration) = cloud_multiple_scatter::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            cloud_self_shadow_controls.push(registration);
                         }
                         checked.push(Recipe::Compute {
                             recipe,
@@ -2724,6 +2854,7 @@ impl<'a> GraphExecutor<'a> {
             diffuse_spatial::check_plan(plan.id(), recipes)?;
             cloud_reduced::check_plan(plan.id(), recipes)?;
             ssr_fresnel::check_plan(plan.id(), recipes)?;
+            ssr_environment::check_plan(plan.id(), recipes)?;
             // Exactly one actual march feeds exactly one resolve in a cloud
             // plan; never allow orphan March work without the paired stamp.
             let marches = recipes
@@ -2773,7 +2904,10 @@ impl<'a> GraphExecutor<'a> {
         diffuse_spatial::check_family(recipes)?;
         cloud_reduced::check_family(recipes)?;
         cloud_self_shadow::check_family(recipes)?;
+        cloud_multiple_scatter::check_family(recipes)?;
+        weather_solar_disk::check_family(recipes)?;
         ssr_fresnel::check_family(recipes)?;
+        ssr_environment::check_family(recipes)?;
         dof::check_family(recipes)?;
         fog_local::check_family(recipes)?;
         skin_diffusion::check_family(recipes)?;
@@ -2822,7 +2956,11 @@ impl<'a> GraphExecutor<'a> {
                 .filter(|r| {
                     !matches!(
                         r,
-                        PassRecipe::CloudSelfShadowBaseline(_) | PassRecipe::CloudSelfShadow(_)
+                        PassRecipe::CloudSelfShadowBaseline(_)
+                            | PassRecipe::CloudSelfShadow(_)
+                            | PassRecipe::CloudMultipleScatterBaseline(_)
+                            | PassRecipe::CloudMultipleScatterSingle(_)
+                            | PassRecipe::CloudMultipleScatter(_)
                     )
                 })
                 // The separate depth-aware optical proxy has no old G01 marker.
@@ -2848,7 +2986,14 @@ impl<'a> GraphExecutor<'a> {
                     )
                 })
                 // The new atmosphere stage cannot be the original G11 marker.
-                .filter(|r| !matches!(r, PassRecipe::WeatherAtmosphere(_)))
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::WeatherAtmosphere(_)
+                            | PassRecipe::WeatherSolarDiskBaseline(_)
+                            | PassRecipe::WeatherSolarDisk(_)
+                    )
+                })
                 // The old closed G02 marker schedule does not include the new filter.
                 .filter(|r| !matches!(r, PassRecipe::AmbientOcclusionSpatial(_)))
                 // The old closed SSR marker schedule does not include this filter.
@@ -2860,6 +3005,10 @@ impl<'a> GraphExecutor<'a> {
                         PassRecipe::ReflectionFresnelTrace(_)
                             | PassRecipe::ReflectionFresnelResolve(_)
                             | PassRecipe::ReflectionFresnelComposite(_)
+                            | PassRecipe::ReflectionEnvironmentTrace(_)
+                            | PassRecipe::ReflectionEnvironmentResolve(_)
+                            | PassRecipe::ReflectionEnvironmentReference(_)
+                            | PassRecipe::ReflectionEnvironmentComposite(_)
                     )
                 })
                 // No existing one-stage G07 marker can describe this two-pass route.
@@ -2886,10 +3035,12 @@ impl<'a> GraphExecutor<'a> {
             reduced_ao_controls,
             ssr_hierarchy_controls,
             ssr_fresnel_controls,
+            ssr_environment_controls,
             diffuse_hierarchy_controls,
             diffuse_spatial_controls,
             weather_controls,
             atmosphere_controls,
+            solar_disk_controls,
             water_controls,
             material_controls,
             color_grade_controls,
@@ -3278,6 +3429,9 @@ impl<'a> GraphExecutor<'a> {
                 return Err(GraphError::InvalidWeatherControls(plan_id, pass_id));
             }
         }
+        for registration in &self.solar_disk_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         // A mismatched native water constant block can return before writing
         // every declared UAV. Check exact current epoch/submission upload
         // proof before graph resource/dispatch admission; OFF has no recipe.
@@ -3331,6 +3485,9 @@ impl<'a> GraphExecutor<'a> {
             if plan_id == id && !controls.is_current(epoch, submission) {
                 return Err(GraphError::InvalidCloudShadowControls(plan_id, pass_id));
             }
+        }
+        for registration in &self.ssr_environment_controls {
+            registration.check_current(id, epoch, submission, resources)?;
         }
         let fresnel_owner = self.session.ticket();
         let active_fresnel = self
@@ -3584,6 +3741,9 @@ impl<'a> GraphExecutor<'a> {
         for registration in &self.cloud_self_shadow_controls {
             registration.admit(id, submission);
         }
+        for registration in &self.ssr_environment_controls {
+            registration.admit(id, submission);
+        }
         let admitted_fresnel = active_fresnel
             .map(|r| {
                 r.controls
@@ -3603,6 +3763,9 @@ impl<'a> GraphExecutor<'a> {
             registration.admit(id, submission);
         }
         for registration in &self.water_medium_controls {
+            registration.admit(id, submission);
+        }
+        for registration in &self.solar_disk_controls {
             registration.admit(id, submission);
         }
         if self.arena_set.is_none() {

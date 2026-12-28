@@ -594,6 +594,11 @@ pub(super) fn run_ldr_smoke(options: crate::Options) -> Result<(), String> {
     ldr_smoke::run(options)
 }
 
+#[cfg(test)]
+pub(super) fn exercise_ldr_present_peer() {
+    ldr_smoke::exercise_present_peer();
+}
+
 pub(super) struct Receipt {
     pub(super) pixels: u32,
     pub(super) first_present: &'static str,

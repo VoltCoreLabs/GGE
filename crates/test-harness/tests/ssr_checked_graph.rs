@@ -2,6 +2,8 @@
 //! Actual owned WARP G05 checked graph: D32/normal/motion/material MRT,
 //! exact typed SSR trace/resolve/composite and paired native history backings.
 //! No game, physical GPU timings, released shader compiler or owner ACK claim.
+#[path = "ssr_checked_graph/environment.rs"]
+mod environment_fixture;
 #[path = "ssr_checked_graph/fresnel.rs"]
 mod fresnel_fixture;
 #[path = "ssr_checked_graph/intent.rs"]
@@ -1492,6 +1494,7 @@ fn run_ssr_profile(profiled: bool, intent_only: bool) {
         drop(graph);
         spatial::run(&d, &c, &base, &recipes);
         fresnel_fixture::run(&d, &c, &base, &recipes);
+        environment_fixture::run(&d, &c, &base, &recipes);
     }
 }
 

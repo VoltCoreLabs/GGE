@@ -3,6 +3,8 @@
 //! saved/runtime baseline. Neither applies, exports or writes anything.
 use crate::{
     parameter_controls::Scope,
+    preset_files::{CatalogBinding, PresetFiles, Status as FileStatus},
+    preset_store::ProfileRow,
     state::{DraftBase, ManagerState},
 };
 use gge_ipc::protocol::ConfigDocument;
@@ -421,6 +423,191 @@ impl DraftComparison {
                 .strip_prefix("preset-compare-")
                 .expect("fixed comparison field");
             (format!("{prefix}-{suffix}"), row.title(en))
+        })
+    }
+}
+
+/// One exact rendered, validated file and successful current catalogue
+/// receipt. The raw candidate and selected saved document are local-only;
+/// no path, draft, inactive profile content or inferred disk identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ImportBinding {
+    catalogue: CatalogBinding,
+    file: (u64, FileStatus, bool),
+    rows: Vec<ProfileRow>,
+    selected_saved: String,
+    candidate: String,
+}
+impl ImportBinding {
+    pub(crate) fn catalogue(&self) -> &CatalogBinding {
+        &self.catalogue
+    }
+    pub(crate) fn matches(&self, current: &Self) -> bool {
+        self.catalogue == current.catalogue
+            && self.file == current.file
+            && self.rows == current.rows
+            && self.selected_saved == current.selected_saved
+            && self.candidate == current.candidate
+    }
+}
+
+pub(crate) struct ImportComparison {
+    binding: ImportBinding,
+    selected_name: String,
+    selected_schema: u32,
+    file_name: String,
+    file_schema: u32,
+    name_matches: usize,
+    free_profiles: usize,
+    free_revisions: u16,
+    differences: Vec<Difference>,
+    absent_both: usize,
+}
+impl ImportComparison {
+    pub(crate) fn current(state: &ManagerState, files: &PresetFiles) -> Option<Self> {
+        if state.runtime_busy() || files.busy() {
+            return None;
+        }
+        let receipt = state.confirmed_saved_comparison_snapshot()?;
+        let catalogue = state.preset_file_binding()?;
+        if receipt.mode != "catalog"
+            || receipt.store_id != catalogue.store
+            || receipt.revision != catalogue.revision
+            || receipt.active_profile.as_ref() != Some(&catalogue.profile)
+        {
+            return None;
+        }
+        let row = receipt
+            .profiles
+            .iter()
+            .find(|row| row.id == catalogue.profile)?;
+        let current = receipt.current_json.as_deref()?;
+        let saved = decode_canonical(current)?;
+        if saved.name() != row.name || saved.schema_version() != row.schema_version {
+            return None;
+        }
+        let file = files.candidate(Some(&catalogue))?;
+        let preset = file.preset();
+        let (differences, absent_both) = compare_fields(&saved, preset);
+        let name_matches = receipt
+            .profiles
+            .iter()
+            .filter(|row| row.name == preset.name())
+            .count();
+        let custom_count = receipt.profiles.iter().filter(|row| !row.builtin).count();
+        let free_profiles = gge_presets::catalog::MAX_CUSTOM_PROFILES.saturating_sub(custom_count);
+        let free_revisions = gge_presets::storage::MAX_REVISIONS.saturating_sub(receipt.revision);
+        Some(Self {
+            binding: ImportBinding {
+                catalogue,
+                file: files.binding(),
+                rows: receipt.profiles.clone(),
+                selected_saved: current.to_owned(),
+                candidate: file.text().to_owned(),
+            },
+            selected_name: row.name.clone(),
+            selected_schema: saved.schema_version(),
+            file_name: preset.name().to_owned(),
+            file_schema: preset.schema_version(),
+            name_matches,
+            free_profiles,
+            free_revisions,
+            differences,
+            absent_both,
+        })
+    }
+
+    pub(crate) fn admission(&self) -> Option<&ImportBinding> {
+        (self.free_profiles > 0
+            && self.free_revisions > 0
+            && self
+                .binding
+                .catalogue
+                .request_sequence
+                .checked_add(1)
+                .is_some())
+        .then_some(&self.binding)
+    }
+
+    pub(crate) fn status(&self, en: bool) -> String {
+        let presence = self
+            .differences
+            .iter()
+            .filter(|row| row.availability_changed())
+            .count();
+        format!(
+            "{}: {} · {} {} v{} → {} {} v{} · {}: {} · {}: {presence} · {}: {}",
+            l(en, "Сохранённая ревизия", "Saved revision"),
+            self.binding.catalogue.revision,
+            l(en, "Выбранный", "Selected"),
+            self.selected_name,
+            self.selected_schema,
+            l(en, "Файл", "File"),
+            self.file_name,
+            self.file_schema,
+            l(en, "Различий полей", "Field differences"),
+            self.differences.len(),
+            l(en, "Изменения наличия поля", "Field presence changes"),
+            l(
+                en,
+                "Нет в обоих документах v1",
+                "Absent in both v1 documents"
+            ),
+            self.absent_both
+        )
+    }
+
+    pub(crate) fn schema_label(&self, en: bool) -> &'static str {
+        if self.file_schema == 1 {
+            l(
+                en,
+                "Файл v1: отсутствующие поля не означают выключенный эффект. Автоматической миграции нет.",
+                "File v1: absent fields do not mean effects are off. No automatic migration.",
+            )
+        } else {
+            l(
+                en,
+                "Файл v2: только заявленные настройки, не применённые эффекты.",
+                "File v2: requested settings only, not applied effects.",
+            )
+        }
+    }
+
+    pub(crate) fn name_label(&self, en: bool) -> String {
+        format!(
+            "{}: {}. {}",
+            l(
+                en,
+                "Точные совпадения имени (с учётом регистра)",
+                "Exact display-name matches (case-sensitive)"
+            ),
+            self.name_matches,
+            l(
+                en,
+                "Новый профиль получит отдельный ID; существующие не перезаписываются.",
+                "New profile receives a separate ID; no existing profile is overwritten."
+            )
+        )
+    }
+
+    pub(crate) fn capacity_label(&self, en: bool) -> String {
+        format!(
+            "{}: {} · {}: {}",
+            l(en, "Свободных мест для профилей", "Custom slots available"),
+            self.free_profiles,
+            l(en, "Осталось ревизий", "Revisions remaining"),
+            self.free_revisions
+        )
+    }
+
+    pub(crate) fn rows(&self, en: bool) -> impl Iterator<Item = (String, String)> + '_ {
+        self.differences.iter().map(move |row| {
+            let suffix = row
+                .field
+                .id()
+                .strip_prefix("preset-compare-")
+                .expect("fixed comparison field");
+            (format!("preset-file-compare-{suffix}"), row.title(en))
         })
     }
 }

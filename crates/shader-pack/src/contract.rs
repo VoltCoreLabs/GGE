@@ -2170,6 +2170,102 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::WeatherSolarDiskOwnedLab => {
+            let program = "weather_solar_disk_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.weather-solar-disk-owned-lab",
+                vec![
+                    resource(
+                        "explicit_owner_sunless_original_visible_sky_including_residual",
+                        f,
+                        0,
+                    ),
+                    resource("owned_direct_component", f, 1),
+                    resource("owned_ambient_component", f, 2),
+                    resource(
+                        "explicit_owner_sunless_unscattered_boundary_component",
+                        f,
+                        3,
+                    ),
+                    resource("explicit_geometry_sky_valid_mask", f, 4),
+                    resource("native_forward_d32_depth", d, 5),
+                    resource("owned_upper_hemisphere_sky_ray_coverage", f, 6),
+                    resource("actual_current_native_old_atmosphere_reference_color", f, 7),
+                    resource("actual_current_native_old_atmosphere_diagnostic", f, 8),
+                    field("direct_rgb_coefficient_reserved", "FLOAT4", 0),
+                    field("ambient_rgb_coefficient_reserved", "FLOAT4", 16),
+                    field("sky_rgb_coefficient_reserved", "FLOAT4", 32),
+                    field("extent_reserved", "UINT4", 48),
+                    field("sun_direction_rayleigh_density", "FLOAT4", 64),
+                    field("sun_irradiance_mie_density", "FLOAT4", 80),
+                    field("ambient_radiance_reserved", "FLOAT4", 96),
+                    field(
+                        "explicit_disk_boundary_radiance_rgb_reserved",
+                        "FLOAT4",
+                        112,
+                    ),
+                    field(
+                        "authored_inner_outer_squared_chord_support_reserved",
+                        "FLOAT4",
+                        128,
+                    ),
+                ],
+                vec![uav(
+                    "bounded_current_authored_solar_disk_linear_color_raw_alpha",
+                    0,
+                )],
+                vec![
+                    "explicit_current_owner_sunless_original_visible_sky_and_boundary_no_inferred_rgb",
+                    "sealed_same_current_actual_all_seven_native_input_pins_d32_capability",
+                    "private_exact_old112_new144_pair_and_actual_old_reference_writer",
+                    "raw_actual_native_sky_diagnostic_and_current_clear_depth_unit_positive_coverage",
+                    "explicit_separate_incident_boundary_radiance_not_old_directional_irradiance",
+                    "normalized_actual_ray_sun_squared_chord_stable_smooth_support",
+                    "same_old_finite_optical_column_and_horizon_visibility_sky_coefficient_once",
+                    "positive_representable_bounded_hdr_increase_only_raw_unchanged_alpha",
+                    "zero_disk_literal_old_atmosphere_off_original_no_old_markers_no_game_or_timing",
+                ],
+                "compute_no_viewport",
+                "native_depth_clear_requires_explicit_sky_mask",
+                0,
+                0,
+            )
+        }
         Layout::ContactOwnedLab => {
             let trace = "contact_trace_cs";
             let resolve = "contact_temporal_cs";
@@ -2804,6 +2900,91 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::SsrEnvironmentOwnedLab => {
+            let program = "ssr_environment_composite_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs: Vec<_> = [
+                ("current_owned_unreflected_linear_scene", f),
+                ("current_owned_roughness_legacy_blend_cap_valid_reserved", f),
+                (
+                    "actual_current_unweighted_resolved_reflection_rgb_confidence",
+                    f,
+                ),
+                ("current_exact_native_d32_receiver_and_hit", "R32_FLOAT"),
+                ("current_exact_world_normal_valid", f),
+                ("explicit_current_optical_f0_rgb_raw_valid1", f),
+                ("exact_current_nonself_hit_texel_xy_metric_z_valid", f),
+                ("actual_current_native_old_fresnel_reference_scratch", f),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (name, format))| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("same_current_trace_projection", "FLOAT4", 0),
+                ("same_current_trace_metric", "FLOAT4", 16),
+                ("same_current_trace_extent_steps", "UINT4", 32),
+                ("explicit_incident_positive_x_rgb_reserved", "FLOAT4", 48),
+                ("explicit_incident_negative_x_rgb_reserved", "FLOAT4", 64),
+                ("explicit_incident_positive_y_rgb_reserved", "FLOAT4", 80),
+                ("explicit_incident_negative_y_rgb_reserved", "FLOAT4", 96),
+                ("explicit_incident_positive_z_rgb_reserved", "FLOAT4", 112),
+                ("explicit_incident_negative_z_rgb_reserved", "FLOAT4", 128),
+                (
+                    "current_authored_environment_strength_reserved",
+                    "FLOAT4",
+                    144,
+                ),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = vec![port(
+                "current_environment_corrected_linear_composite_original_alpha",
+                f,
+                Binding::ProgramUav {
+                    program: program.into(),
+                    slot: 0,
+                },
+            )];
+            (
+                "gge.reference.ssr-environment-owned-lab",
+                inputs,
+                outputs,
+                vec![
+                    "same_actual_current_trace48_resolve64_environment160_holder_and_reference_writer",
+                    "actual_native_unweighted_ssr_history_and_same_current_explicit_f0",
+                    "explicit_fixed_axis_six_incident_radiance_rows_not_inferred_environment",
+                    "canonical_raw_zero_hit_and_signal_no_estimate_not_miss_reason",
+                    "remaining_old_trace_strength_roughness_ceiling_minus_actual_confidence",
+                    "bounded_directional_squared_weights_roughness_mean_and_convex_differential",
+                    "no_contribution_malformed_or_disabled_reference_raw_alpha",
+                    "environment_never_history_no_old_markers_no_game_authority",
+                ],
+                "compute_no_viewport",
+                "current_fixed_axis_six_directional_radiance_exact_hit_or_no_estimate",
+                0,
+                0,
+            )
+        }
         Layout::SsrSpatialOwnedLab => {
             let program = "ssr_spatial_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -3235,6 +3416,98 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 ],
                 "compute_no_viewport",
                 "actual_current_metric_ray_direct_sun_attenuation_only",
+                0,
+                0,
+            )
+        }
+        Layout::CloudMultipleScatterOwnedLab => {
+            let program = "cloud_multiple_scatter_cs";
+            let mut inputs: Vec<_> = [
+                "owned_scene_linear_rec709",
+                "actual_current_unit_world_ray_and_opaque_distance_m",
+                "actual_current_unshadowed_composite",
+                "actual_current_unshadowed_scatter_transmittance",
+                "actual_current_old_march_geometry",
+                "actual_current_native_single_shadow_composite",
+                "actual_current_native_single_shadow_scatter_transmittance",
+                "actual_current_native_primary_secondary_counts_loss_independent_opacity",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, name)| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("same_current_origin_time", "FLOAT4", 0),
+                ("same_current_box_min_extinction_per_meter", "FLOAT4", 16),
+                ("same_current_box_max_variation", "FLOAT4", 32),
+                ("same_current_wind_scale", "FLOAT4", 48),
+                ("same_current_sun_direction_g", "FLOAT4", 64),
+                ("same_current_sun_incident_radiance", "FLOAT4", 80),
+                ("same_current_ambient", "FLOAT4", 96),
+                ("same_current_extent_steps_seed", "UINT4", 112),
+                (
+                    "same_current_coverage_extinction_gain_feather_vertical_taper",
+                    "FLOAT4",
+                    128,
+                ),
+                ("same_current_light_steps_reserved", "UINT4", 144),
+                ("explicit_redistribution_fraction_reserved", "FLOAT4", 160),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = vec![
+                port(
+                    "current_bounded_redistribution_composite_raw_alpha",
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                ),
+                port(
+                    "current_bounded_redistribution_scatter_raw_transmittance",
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 1,
+                    },
+                ),
+            ];
+            (
+                "gge.reference.cloud-multiple-scatter-owned-lab",
+                inputs,
+                outputs,
+                vec![
+                    "actual_exact_current_native_old_march_and_single_shadow_writers",
+                    "sealed_same_current_source_metric_rays_private_144_160_176_prefix",
+                    "actual_counts_and_dimensionless_direct_loss_independent_opacity_never_one_minus_T",
+                    "explicit_nonnegative_bounded_isotropic_redistribution_fraction_half_max",
+                    "per_channel_actual_native_unshadowed_headroom_and_positive_rounded_scatter_delta",
+                    "raw_single_shadow_no_contribution_invalid_or_miss_preserves_T_alpha",
+                    "no_additional_density_evaluations_or_history_third_current_arithmetic_dispatch_only",
+                    "zero_fraction_literal_old_shadow_OFF_original_no_old_markers_no_game_or_timing",
+                ],
+                "compute_no_viewport",
+                "current_bounded_isotropic_cloud_redistribution_proxy",
                 0,
                 0,
             )
@@ -3754,6 +4027,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::SsrOwnedLab
                     | Layout::SsrSpatialOwnedLab
                     | Layout::SsrFresnelOwnedLab
+                    | Layout::SsrEnvironmentOwnedLab
                     | Layout::SsrHierarchyOwnedLab
                     | Layout::DiffuseOwnedLab
                     | Layout::DiffuseHierarchyOwnedLab
@@ -3763,6 +4037,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::ContactDiskOwnedLab
                     | Layout::WeatherLightLab
                     | Layout::WeatherAtmosphereOwnedLab
+                    | Layout::WeatherSolarDiskOwnedLab
                     | Layout::FogOwnedLab
                     | Layout::FogReducedOwnedLab
                     | Layout::FogLocalOwnedLab
@@ -3774,6 +4049,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::SkinDiffusionOwnedLab
                     | Layout::CloudShadowLab
                     | Layout::CloudSelfShadowOwnedLab
+                    | Layout::CloudMultipleScatterOwnedLab
                     | Layout::ColorGradeOwnedLab
                     | Layout::ColorLutOwnedLab
                     | Layout::SpatialAaOwnedLab

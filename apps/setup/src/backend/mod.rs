@@ -1285,6 +1285,7 @@ impl Session {
             // Exact old backups are removed only after new payload/registration verified;
             // never remove an unexplained object or recursively clean a directory.
             owned.exactly(roots, next_active.as_ref(), next_maintenance)?;
+            roots.cut("applied-backups");
             if manager_stage.is_some()
                 && let Some(old) = observed.manager
             {

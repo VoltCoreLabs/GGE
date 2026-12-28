@@ -84,3 +84,38 @@ A separate `FogLocalOwnedLab` bundle uses the exact unchanged native CSFogVolume
 The local pass uses the actual same registered first writer's raw color, metric far/front intervals and known coverage/validity. Closest-point ray-sphere intersection is clipped to actual opaque/known sky and full-front boundaries; invalid/tangent/no support preserves raw old color and alpha. Analytic clamped exponential height optical depth (stable positive slope formulation and base-plane split) attenuates camera-to-entry and local segments. Up to 16 local midpoint radial source samples plus one exact front split integrate bounded nonnegative radiance, blend convexly for separately authored partial front coverage, add only to the actual old baseline and cap RGB at 64. No light behind the applicable opaque endpoint is integrated. Diagnostics count actual local segments (not GPU time). No local light occlusion outside the visible ray, external weather or GTA compatibility is claimed.
 
 Offline `build-fog-local-owned-lab` / `verify-fog-local-owned-lab` use the separate trusted pair, not old G07 profiling markers. The existing native fog fixture checks actual old baseline raw parity, current identity and clipped emissive sphere against independent f64, including zero support and OFF.
+
+## Explicit owned local density medium
+
+A distinct `FogDensityOwnedLab` bundle and sealed same-current native owner
+keep the literal old 128-byte CSFogVolume and its three actual raw outputs.
+The separate 160-byte constant buffer appends an authored world-metre sphere
+centre/radius and peak extinction per metre (0–0.15, reserved lanes zero).
+Both depth inputs must actually support D32 binding. The six old source
+resources and SRVs, including known independent source/coverage, are the exact
+same canonical native current inputs in both passes; no imported old pixels,
+inferred game fog, inferred contributions from composited RGB or history. Global OFF or empty
+density remains Original, while zero local peak selects literal old volume.
+
+Local density is peak × max(1−r²/R²,0)². A closest-point ray/sphere clip in
+relative chord offsets limits its interval separately to the actual applicable
+opaque/known-sky or transparent-front endpoint. Three positive GL nodes
+integrate the degree-four radial polynomial in real arithmetic; finite bounded
+binary32 is the native approximation. No additional march through the global
+height field is needed. The local medium has exactly the old effective
+constant per-ray source L (existing tint × adjusted ambient and HG direct).
+With the old native layer transmittance Tg, the ideal same-source combination
+gives a signed layer delta (L−authored layer RGB) × Tg × stable(1−exp(−local τ)).
+The exact coverage endpoint or known convex front mix is applied once to the
+actual old raw color. This is a bounded rounded delta approximation rather than
+bit-identical recomposition of the old recurrence or a claim of conservation
+or physical atmospheric transport. No support/invalid/unchanged lanes retain
+raw old bits and alpha; active RGB is bounded [0,64].
+
+The separate diagnostic is actual local back/front optical depth (unused
+coverage endpoint is zero), old explicit coverage and valid-support flag.
+No history, external light/shadow source, local-only operation without global
+fog, game integration or GPU/FPS claim. Build/verify with
+`build-fog-density-owned-lab` / `verify-fog-density-owned-lab`; no old G07
+profiling marker. Existing sequential native G07 fixture uses the actual old
+writer and independent f64 polynomial antiderivative, not copied quadrature.

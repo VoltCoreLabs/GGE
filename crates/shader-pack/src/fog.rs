@@ -4,6 +4,7 @@ use crate::{
     ao::{Format, Projection, Stamp, View},
     weather_light::{self as wl, Weather},
 };
+pub mod density;
 pub mod local;
 
 pub const CONSTANT_BYTES: usize = 128;

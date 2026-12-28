@@ -3,6 +3,7 @@
 //! operation is preserved and blocks ordinary writes. Explicit recovery may
 //! finalize an already applied Update or resume its exact Manager backup cut.
 //! No fake rollback, unknown cleanup or P03.3/game/service installation claim.
+mod explorer;
 mod known;
 mod native;
 mod recovery;
@@ -205,6 +206,50 @@ impl Session {
             .map_err(|_| Error::Launch)?;
         pin.verify_identity()?;
         Ok(())
+    }
+    /// Explicit local Explorer selection of the exact verified installed Manager.
+    /// No executable launch, file mutation, arbitrary path or shell verb.
+    pub fn reveal_manager(&self, token: Token) -> Result<()> {
+        let roots = Roots::current()?;
+        self.reveal_manager_with(&roots, token, explorer::select)
+    }
+    fn reveal_manager_with(
+        &self,
+        roots: &Roots,
+        token: Token,
+        select: impl FnOnce(&Directory, &Pin, Seal, &dyn Fn() -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        let owned = roots.open()?.ok_or(Error::WrongAction)?;
+        let observed = owned.observe(roots)?;
+        let status = self.status(roots, Some((&owned, &observed)))?;
+        if status.token != token || !status.can_launch {
+            return Err(Error::Conflict);
+        }
+        let active = owned.receipt.active.as_ref().ok_or(Error::WrongAction)?;
+        let pin = owned
+            .manager
+            .open_file(MANAGER_EXE)?
+            .ok_or(Error::Modified)?;
+        if pin.seal(MAX_EXE_BYTES)? != active.manager {
+            return Err(Error::Modified);
+        }
+        // Keep the exact owner lock, roots and current executable pin alive.
+        // Reobserve the same complete owned state after the Shell item is
+        // resolved and immediately before the single selection request.
+        let recheck = || {
+            owned.verify_history(roots, &BTreeMap::new())?;
+            let observed = owned.observe(roots)?;
+            let current = self.status(roots, Some((&owned, &observed)))?;
+            if current.token != token || !current.can_launch {
+                return Err(Error::Conflict);
+            }
+            owned.manager.verify()?;
+            pin.verify_identity()?;
+            owned.verify_history(roots, &BTreeMap::new())
+        };
+        select(&owned.manager, &pin, active.manager, &recheck)?;
+        owned.manager.verify()?;
+        pin.verify_identity()
     }
     #[cfg(test)]
     fn fixture(bundle: Bundle<'static>, source: SelfSource) -> Self {

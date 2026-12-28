@@ -4,7 +4,8 @@
 //! borrowing an owned device/context/arena. All frame work stays on the owner thread.
 use crate::{
     device_session::{
-        DeviceEpoch, DeviceSession, Driver, Fault, NativeOutcome, Phase, StartError, StateError,
+        DeviceEpoch, DeviceQualification, DeviceQualificationError, DeviceSession, Driver, Fault,
+        NativeOutcome, Phase, StartError, StateError,
     },
     graph_executor::{
         GraphError, GraphExecutor, NativeBinding, NativeFrameReceipt, PassRecipe, Source,
@@ -124,6 +125,7 @@ pub enum LifecycleError {
     State(StateError),
     NativeCreation(i32),
     MissingInterfaces,
+    DeviceQualification(DeviceQualificationError),
     Arena(ArenaError),
     CheckedRetirement(CheckedRetireError),
     Graph(GraphError),
@@ -257,6 +259,7 @@ impl OwnedLifecycle {
                 StartError::State(e) => LifecycleError::State(e),
                 StartError::Native(hr) => LifecycleError::NativeCreation(hr.0),
                 StartError::MissingInterfaces => LifecycleError::MissingInterfaces,
+                StartError::Qualification(reason) => LifecycleError::DeviceQualification(reason),
                 StartError::Initialize(e) => LifecycleError::Arena(e),
             })?;
         let state = StateTicket {
@@ -290,6 +293,17 @@ impl OwnedLifecycle {
         self.current = Some(next);
         self.configured = None;
         Ok(next)
+    }
+
+    /// Actual startup qualification of the device in the exact current
+    /// state, including no-layout states. A stale layout ticket cannot
+    /// retrieve another generation's observation; this does not query health.
+    pub fn device_qualification(
+        &self,
+        expected: StateTicket,
+    ) -> Result<DeviceQualification, LifecycleError> {
+        self.exact(expected)?;
+        Ok(self.session.qualification(expected.device)?)
     }
 
     /// Explicit actual native health observation, not a synthetic loss code.

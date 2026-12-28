@@ -499,7 +499,19 @@ fn actual_owned_warp_master_off_resize_rebind_conservative_retire_and_cleanup() 
     let mut owner = OwnedLifecycle::new().unwrap();
     let initial = owner.start(Driver::Warp, budget()).unwrap();
     assert_eq!(owner.phase(), Phase::Active);
+    let startup = owner.device_qualification(initial).unwrap();
+    assert_eq!(startup.driver(), Driver::Warp);
+    assert!(startup.software_adapter());
+    assert_eq!(startup.epoch().generation(), initial.device_generation());
     let generation_a = owner.configure(initial, a, &[output_desc(a)]).unwrap();
+    assert_eq!(
+        owner.device_qualification(initial),
+        Err(LifecycleError::StaleState)
+    );
+    assert_eq!(
+        owner.device_qualification(generation_a.state()),
+        Ok(startup)
+    );
     assert!(matches!(
         owner.suspend_layout(initial),
         Err(LifecycleError::StaleState)
@@ -790,6 +802,10 @@ fn actual_owned_warp_master_off_resize_rebind_conservative_retire_and_cleanup() 
     );
     assert_eq!(owner.phase(), Phase::Faulted);
     assert!(owner.state().is_none());
+    assert_eq!(
+        owner.device_qualification(empty),
+        Err(LifecycleError::StaleState)
+    );
     assert!(matches!(
         owner.observe_dxgi(empty, S_OK),
         Err(LifecycleError::StaleState)
@@ -797,7 +813,21 @@ fn actual_owned_warp_master_off_resize_rebind_conservative_retire_and_cleanup() 
 
     let fresh = owner.start(Driver::Warp, budget()).unwrap();
     assert!(fresh.device_generation() > empty.device_generation());
+    let fresh_startup = owner.device_qualification(fresh).unwrap();
+    assert_eq!(
+        fresh_startup.epoch().generation(),
+        fresh.device_generation()
+    );
+    assert_ne!(fresh_startup.epoch(), startup.epoch());
+    assert_eq!(
+        owner.device_qualification(empty),
+        Err(LifecycleError::StaleState)
+    );
     let fresh_generation = owner.configure(fresh, a, &[output_desc(a)]).unwrap();
+    assert_eq!(
+        owner.device_qualification(fresh_generation.state()),
+        Ok(fresh_startup)
+    );
     let final_lease = owner
         .with_generation(fresh_generation, |lease| {
             graph(lease, |g| {

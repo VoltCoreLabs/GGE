@@ -68,6 +68,7 @@ mod fog;
 mod g01_display;
 mod g01_linear_display;
 mod hemisphere_ambient;
+mod horizon_ao;
 mod layered_color;
 mod profiling;
 mod reduced_ao;
@@ -79,6 +80,9 @@ pub use cloud_temporal::{
 pub use hemisphere_ambient::{
     HemisphereAmbientConstants, HemisphereAmbientControlError, HemisphereAmbientNativeInput,
     HemisphereAmbientRecipe,
+};
+pub use horizon_ao::{
+    HorizonAoConstants, HorizonAoControlError, HorizonAoNativeInput, HorizonAoRecipe,
 };
 pub use profiling::{
     GraphProfiler, JointDiffusePoll, JointDiffuseProfiler, JointDiffuseReceipt, JointDiffuseStage,
@@ -98,6 +102,10 @@ pub use diffuse_spatial::{
 pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe, FogReducedRecipe};
 mod fog_local;
 pub use fog_local::{FogLocalConstants, FogLocalControlError, FogLocalNativeInput, FogLocalRecipe};
+mod fog_density;
+pub use fog_density::{
+    FogDensityConstants, FogDensityControlError, FogDensityNativeInput, FogDensityRecipe,
+};
 mod weather;
 use weather::sun_disk as weather_solar_disk;
 pub use weather::{
@@ -196,6 +204,7 @@ pub enum GraphError {
     /// The exact owned G07 controls were not uploaded for this submission.
     InvalidFogControls(PlanId, PassId),
     InvalidFogLocalControls(PlanId, PassId),
+    InvalidFogDensityControls(PlanId, PassId),
     /// Exact owned G11 controls were not uploaded for this submission.
     InvalidWeatherControls(PlanId, PassId),
     InvalidSolarDiskControls(PlanId, PassId),
@@ -203,6 +212,7 @@ pub enum GraphError {
     InvalidSkinDiffusionControls(PlanId, PassId),
     InvalidHemisphereAmbientControls(PlanId, PassId),
     InvalidMaterialSpotlightControls(PlanId, PassId),
+    InvalidHorizonAoControls(PlanId, PassId),
     InvalidColorGradeControls(PlanId, PassId),
     InvalidColorLutAtlas(PlanId, PassId),
     InvalidSpatialAaControls(PlanId, PassId),
@@ -375,6 +385,8 @@ pub enum PassRecipe<'a> {
     /// Actual unchanged native current baseline + separate explicit local medium.
     FogLocalBaseline(FogLocalRecipe<'a>),
     FogLocalEmission(FogLocalRecipe<'a>),
+    FogDensityBaseline(FogDensityRecipe<'a>),
+    FogDensityApply(FogDensityRecipe<'a>),
     /// Exact owned receiver/caster D32/normal/motion/mask MRT geometry.
     ContactGeometry(GraphicsRecipe<'a>),
     ContactReliefGeometry(GraphicsRecipe<'a>),
@@ -408,6 +420,7 @@ pub enum PassRecipe<'a> {
     HemisphereAmbient(HemisphereAmbientRecipe<'a>),
     MaterialSpotlightBaseline(MaterialSpotlightRecipe<'a>),
     MaterialSpotlight(MaterialSpotlightRecipe<'a>),
+    HorizonAo(HorizonAoRecipe<'a>),
     /// Exact owned post-tone-map display-linear grade before any transfer.
     DisplayColorGrade(ColorGradeRecipe<'a>),
     /// Explicit immutable, owner-qualified display-linear 3D LUT atlas.
@@ -467,6 +480,7 @@ impl PassRecipe<'_> {
             Self::SkinDiffusionBaseline(r) | Self::SkinDiffusion(r) => (r.plan, r.pass),
             Self::HemisphereAmbient(r) => (r.plan, r.pass),
             Self::MaterialSpotlightBaseline(r) | Self::MaterialSpotlight(r) => (r.plan, r.pass),
+            Self::HorizonAo(r) => (r.plan, r.pass),
             Self::DisplayColorGrade(r) => (r.plan, r.pass),
             Self::DisplayColorLut(r) => (r.plan, r.pass),
             Self::DepthHierarchySeed(r) | Self::DepthHierarchyReduce(r) => (r.plan, r.pass),
@@ -526,6 +540,7 @@ impl PassRecipe<'_> {
             Self::ContactDiskTrace(r) => (r.plan, r.pass),
             Self::FogReducedSeed(r) | Self::FogReducedResolve(r) => (r.plan, r.pass),
             Self::FogLocalBaseline(r) | Self::FogLocalEmission(r) => (r.plan, r.pass),
+            Self::FogDensityBaseline(r) | Self::FogDensityApply(r) => (r.plan, r.pass),
             Self::WeatherLight(r) => (r.plan, r.pass),
             Self::WeatherAtmosphere(r) => (r.plan, r.pass),
             Self::WeatherSolarDiskBaseline(r) | Self::WeatherSolarDisk(r) => (r.plan, r.pass),
@@ -981,6 +996,7 @@ pub struct GraphExecutor<'a> {
     // G07 exact current controls are checked before any active-frame admission.
     fog_controls: Vec<(PlanId, PassId, &'a FogConstants)>,
     fog_local_controls: Vec<fog_local::Registration<'a>>,
+    fog_density_controls: Vec<fog_density::Registration<'a>>,
     contact_disk_controls: Vec<(PlanId, PassId, &'a ContactDiskConstants)>,
     contact_relief_controls: Vec<contact_relief::Registration<'a>>,
     depth_hierarchy_controls: Vec<depth_hierarchy::Registration<'a>>,
@@ -1005,6 +1021,7 @@ pub struct GraphExecutor<'a> {
     skin_diffusion_controls: Vec<skin_diffusion::Registration<'a>>,
     hemisphere_ambient_controls: Vec<hemisphere_ambient::Registration<'a>>,
     material_spotlight_controls: Vec<material_spotlight::Registration<'a>>,
+    horizon_ao_controls: Vec<horizon_ao::Registration<'a>>,
     water_medium_controls: Vec<water_medium::Registration<'a>>,
     sharpen_controls: Vec<(PlanId, PassId, &'a SharpenConstants)>,
     bloom_controls: Vec<bloom::Registration<'a>>,
@@ -1744,6 +1761,8 @@ impl<'a> GraphExecutor<'a> {
     /// distinct CSCloudSelfShadow. Native identity checks cannot attest DXBC.
     /// FogLocalBaseline/FogLocalEmission similarly require the actual verified
     /// unchanged CSFogVolume and distinct CSFogLocalEmission pair.
+    /// FogDensityBaseline/FogDensityApply similarly require the actual verified
+    /// unchanged CSFogVolume and distinct CSFogLocalDensity pair.
     pub unsafe fn attach_mixed(
         context: &'a ID3D11DeviceContext,
         epoch: GraphEpoch,
@@ -1768,6 +1787,7 @@ impl<'a> GraphExecutor<'a> {
         let mut diffuse_lineages = Vec::new();
         let mut fog_controls = Vec::new();
         let mut fog_local_controls = Vec::new();
+        let mut fog_density_controls = Vec::new();
         let mut contact_disk_controls = Vec::new();
         let mut contact_relief_controls = Vec::new();
         let mut fog_reduced_registrations = Vec::new();
@@ -1793,6 +1813,7 @@ impl<'a> GraphExecutor<'a> {
         let mut skin_diffusion_controls = Vec::new();
         let mut hemisphere_ambient_controls = Vec::new();
         let mut material_spotlight_controls = Vec::new();
+        let mut horizon_ao_controls = Vec::new();
         let mut water_medium_controls = Vec::new();
         let mut sharpen_controls = Vec::new();
         let mut bloom_controls = Vec::new();
@@ -1876,6 +1897,8 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::FogReducedResolve(_)
                         | PassRecipe::FogLocalBaseline(_)
                         | PassRecipe::FogLocalEmission(_)
+                        | PassRecipe::FogDensityBaseline(_)
+                        | PassRecipe::FogDensityApply(_)
                         | PassRecipe::WeatherLight(_)
                         | PassRecipe::WeatherAtmosphere(_)
                         | PassRecipe::WeatherSolarDiskBaseline(_)
@@ -1891,6 +1914,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::HemisphereAmbient(_)
                         | PassRecipe::MaterialSpotlightBaseline(_)
                         | PassRecipe::MaterialSpotlight(_)
+                        | PassRecipe::HorizonAo(_)
                         | PassRecipe::DisplayColorGrade(_)
                         | PassRecipe::DisplayColorLut(_)
                         | PassRecipe::DisplaySpatialAa(_)
@@ -1981,6 +2005,7 @@ impl<'a> GraphExecutor<'a> {
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
                                 || p.shape.is_hemisphere_ambient_domain()
+                                || p.shape.is_horizon_ao_domain()
                                 || p.shape.is_fog_domain()
                                 || p.shape.is_contact_domain()
                                 || p.shape.is_weather_domain()
@@ -2420,6 +2445,20 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::FogDensityBaseline(r) | PassRecipe::FogDensityApply(r) => {
+                        let (recipe, groups, registration) = fog_density::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            fog_density_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::FogVolume(r) => {
                         let (recipe, groups) =
                             fog::check_fog_recipe(context, &device, epoch, plan, pass, r)?;
@@ -2529,6 +2568,17 @@ impl<'a> GraphExecutor<'a> {
                             context, &device, epoch, plan, pass, r,
                         )?;
                         hemisphere_ambient_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::HorizonAo(r) => {
+                        let (recipe, groups, registration) =
+                            horizon_ao::check_recipe(context, &device, epoch, plan, pass, r)?;
+                        horizon_ao_controls.push(registration);
                         checked.push(Recipe::Compute {
                             recipe,
                             groups,
@@ -2893,6 +2943,7 @@ impl<'a> GraphExecutor<'a> {
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
                                 || p.shape.is_hemisphere_ambient_domain()
+                                || p.shape.is_horizon_ao_domain()
                                 || p.shape.is_fog_domain()
                                 || p.shape.is_contact_domain()
                                 || p.shape.is_weather_domain()
@@ -2990,9 +3041,11 @@ impl<'a> GraphExecutor<'a> {
         dof::check_family(recipes)?;
         lens_optics::check_family(recipes)?;
         fog_local::check_family(recipes)?;
+        fog_density::check_family(recipes)?;
         skin_diffusion::check_family(recipes)?;
         hemisphere_ambient::check_family(recipes)?;
         material_spotlight::check_family(recipes)?;
+        horizon_ao::check_family(recipes)?;
         water_medium::check_family(recipes)?;
         layered_color::check_family(&plans, recipes)?;
         if checked.len() != recipes.len() {
@@ -3059,6 +3112,7 @@ impl<'a> GraphExecutor<'a> {
                 })
                 // Distinct analytical hemisphere route is not the old joint sky marker.
                 .filter(|r| !matches!(r, PassRecipe::HemisphereAmbient(_)))
+                .filter(|r| !matches!(r, PassRecipe::HorizonAo(_)))
                 // The new coat route is not the old material profile marker.
                 .filter(|r| {
                     !matches!(
@@ -3104,6 +3158,8 @@ impl<'a> GraphExecutor<'a> {
                             | PassRecipe::FogReducedResolve(_)
                             | PassRecipe::FogLocalBaseline(_)
                             | PassRecipe::FogLocalEmission(_)
+                            | PassRecipe::FogDensityBaseline(_)
+                            | PassRecipe::FogDensityApply(_)
                     )
                 })
                 // The old closed directional G06 schedule cannot label the new disk route.
@@ -3122,6 +3178,7 @@ impl<'a> GraphExecutor<'a> {
                 .collect(),
             fog_controls,
             fog_local_controls,
+            fog_density_controls,
             contact_disk_controls,
             contact_relief_controls,
             depth_hierarchy_controls,
@@ -3145,6 +3202,7 @@ impl<'a> GraphExecutor<'a> {
             skin_diffusion_controls,
             hemisphere_ambient_controls,
             material_spotlight_controls,
+            horizon_ao_controls,
             water_medium_controls,
             sharpen_controls,
             bloom_controls,
@@ -3510,6 +3568,9 @@ impl<'a> GraphExecutor<'a> {
         for registration in &self.fog_local_controls {
             registration.check_current(id, epoch, submission, resources)?;
         }
+        for registration in &self.fog_density_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         for &(plan_id, pass_id, controls) in &self.fog_controls {
             if plan_id == id && !controls.is_current(epoch, submission) {
                 return Err(GraphError::InvalidFogControls(plan_id, pass_id));
@@ -3566,6 +3627,9 @@ impl<'a> GraphExecutor<'a> {
             registration.check_current(id, epoch, submission, resources)?;
         }
         for registration in &self.material_spotlight_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
+        for registration in &self.horizon_ao_controls {
             registration.check_current(id, epoch, submission, resources)?;
         }
         for registration in &self.water_medium_controls {
@@ -3863,6 +3927,9 @@ impl<'a> GraphExecutor<'a> {
         for registration in &self.fog_local_controls {
             registration.admit(id, submission);
         }
+        for registration in &self.fog_density_controls {
+            registration.admit(id, submission);
+        }
         for registration in &self.skin_diffusion_controls {
             registration.admit(id, submission);
         }
@@ -3870,6 +3937,9 @@ impl<'a> GraphExecutor<'a> {
             registration.admit(id, submission);
         }
         for registration in &self.material_spotlight_controls {
+            registration.admit(id, submission);
+        }
+        for registration in &self.horizon_ao_controls {
             registration.admit(id, submission);
         }
         for registration in &self.water_medium_controls {

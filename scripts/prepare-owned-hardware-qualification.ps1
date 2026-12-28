@@ -101,7 +101,16 @@ function Select-Artifact($Artifacts, $Package, [string]$Name, [string]$Kind, [bo
     $path = [IO.Path]::GetFullPath($candidate.executable)
     if (@($candidate.filenames | Where-Object { [IO.Path]::GetFullPath($_) -ieq $path }).Count -ne 1) { throw "Executable not listed exactly once by Cargo: $Name." }
     if ($TestProfile) {
-        if ([IO.Path]::GetDirectoryName($path) -ine (Join-Path $Release 'deps') -or [IO.Path]::GetFileName($path) -cnotmatch ('^' + [regex]::Escape($Name) + '-[0-9a-f]{16}\.exe$')) { throw "Unexpected test artifact path: $Name." }
+        # Cargo 1.100 organizes intermediate artifacts by package and build
+        # unit. Both the directory and hashed test executable identify that
+        # same unit. Admit only these two exact rooted layouts; never search.
+        $testFile = [regex]::Match([IO.Path]::GetFileName($path), ('\A' + [regex]::Escape($Name) + '-(?<unit>[0-9a-f]{16})\.exe\z'))
+        if (!$testFile.Success) { throw "Unexpected test artifact path: $Name." }
+        $unit = $testFile.Groups['unit'].Value
+        $legacy = [IO.Path]::GetFullPath((Join-Path $Release 'deps'))
+        $byUnit = [IO.Path]::GetFullPath((Join-Path $Release "build/$($Package.name)/$unit/out"))
+        $directory = [IO.Path]::GetDirectoryName($path)
+        if (-not ([string]::Equals($directory, $legacy, [StringComparison]::OrdinalIgnoreCase)) -and -not ([string]::Equals($directory, $byUnit, [StringComparison]::OrdinalIgnoreCase))) { throw "Unexpected test artifact path: $Name." }
     } elseif ($path -ine [IO.Path]::GetFullPath((Join-Path $Release "examples/$Name.exe"))) { throw "Unexpected example artifact path: $Name." }
     return (Assert-PE $path)
 }

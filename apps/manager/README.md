@@ -51,6 +51,15 @@ The historical P00.3 wireframes are design references, not shipped UI code.
   are retained and requalified; selection, other profile records, history,
   and the unsaved draft remain intact. Select another profile first to remove
   the selected one. No file deletion, runtime change or external remove command.
+  To rename an inactive custom saved profile, enter its new name in the
+  existing name editor and use that profile's separate **Rename inactive**
+  action; selection is not required. The exact current confirmed catalogue,
+  inactive row and name input qualify one existing local revision CAS. A
+  stale, failed, busy, built-in, already selected or unchanged-name target
+  cannot use this action. Only the target's saved display name changes;
+  original presets, all other saved content, active selection and dirty draft
+  remain unchanged (the draft retains its prior revision). No implicit
+  Save, Select, runtime application or physical-root continuity claim.
   Read-only recovery preserves last-good data, current/original export and
   explicit profile selection. JSON import/export remains bounded plain text
   (paste/copy) and the original local preset files/format are unchanged.
@@ -60,6 +69,15 @@ The historical P00.3 wireframes are design references, not shipped UI code.
   and Disconnect preserve epoch/request/revision/frame correlation. A local
   save uses the acknowledged runtime snapshot, not an editor draft; runtime
   ACK and durable local CAS receipt are separate. No automatic retry.
+- Replacing an unsaved local or owned-lab intent draft from the currently
+  confirmed saved profile, current runtime JSON, or saved local v2 profile
+  first opens a separate Review / Confirm / Cancel action. Review retains
+  even invalid and stale exact editor bytes; the proof binds current source,
+  draft origin, generations and operation leases. Any change retires it;
+  Cancel does not replace the draft. Only the exact Confirm can perform the
+  existing in-memory load, never Save, Send or a file/revision change. Clean
+  drafts retain the existing one-click load. The local v2→runtime load is
+  still unsent intent and must use the separate explicit Send.
 - Editor state retains dirty local store/revision/profile and runtime
   epoch/revision provenance even when selection, conflict, timeout or disconnect
   invalidates the current authority. New worker actions remain locked until
@@ -72,8 +90,22 @@ The historical P00.3 wireframes are design references, not shipped UI code.
 - Russian/English labels, native editable multiline JSON, bounded UTF-8/UTF-16
   text handling and clipboard, keyboard navigation, focus indication and
   AccessKit roles, stable AutomationIds, disabled/read-only properties and
-  actions. Wider screens include a side rail; narrow layouts use the same
-  scrollable content with an appropriate minimum window size.
+  actions. The native section navigation stays available in a wide side rail
+  or a compact wrapping row on narrow layouts. Home/game, GGE lab, Presets,
+  Diagnostics and Release artifact jump and focus the corresponding section
+  of the same scrollable workspace. Existing controls, pending receipts,
+  drafts and confirmations remain present; navigation is view-only and does
+  not connect, apply, open, save, install or start an operation.
+- Native text editors support the usual Ctrl+A/C/X/V/Z/Y and expanded
+  keyboard-only caret and selection navigation: Ctrl+Left/Right goes to the
+  beginning of a preceding/current or next word run; Shift adds selection.
+  Word runs are grapheme clusters containing a Unicode letter, number or
+  underscore (other clusters are separators, not a locale-specific word
+  algorithm). Shift+Home/End selects to the actual line boundary;
+  Ctrl+Home/End goes to the start/end of the document and
+  Ctrl+Shift+Home/End extends selection there. These additional shortcuts
+  act only in the current focused native editor, do not move an active IME
+  composition, and never edit, save, send or change draft authority.
 
 ## Verification
 
@@ -86,7 +118,10 @@ pwsh -File apps/manager/tests/native-smoke.ps1 -Exe target/x86_64-pc-windows-msv
 
 It verifies native PE product identity, same launched PID and HWND, a single
 GPUI workspace, exact version/disconnected/empty local store status and disabled
-game installation, then actual native language Invoke RU→EN→RU. It does not
+game installation, then actual native language Invoke RU→EN→RU and
+English Home→Diagnostics→Home section navigation, verifying the actual
+viewport transition, destination focus and unchanged disconnected receipt on
+the same window. It does not
 read, initialize or write local presets, and closes only its own launched child.
 The same hosted gate also exercises the explicit `-ExerciseConflicts` option:
 a fresh inert fixture folder, same owned native folder dialog, exact grouped

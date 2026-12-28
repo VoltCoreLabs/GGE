@@ -15,6 +15,7 @@ pub(super) enum Failure {
     RecoveryBackupsReview(Error),
     RecoveryBackupsFinalization(Error),
     Launch(Error),
+    RevealManager(Error),
 }
 impl Failure {
     pub(super) const fn error(self) -> Error {
@@ -28,7 +29,8 @@ impl Failure {
             | Self::RecoveryResume(error)
             | Self::RecoveryBackupsReview(error)
             | Self::RecoveryBackupsFinalization(error)
-            | Self::Launch(error) => error,
+            | Self::Launch(error)
+            | Self::RevealManager(error) => error,
         }
     }
     pub(super) const fn stage(self) -> &'static str {
@@ -46,6 +48,7 @@ impl Failure {
             Self::RecoveryBackupsReview(_) => "review_applied_backups",
             Self::RecoveryBackupsFinalization(_) => "finalize_applied_backups",
             Self::Launch(_) => "launch_manager",
+            Self::RevealManager(_) => "reveal_manager_in_explorer",
         }
     }
 }

@@ -25,6 +25,7 @@ mod dxbc;
 pub mod exposure;
 pub mod fog;
 pub mod hemisphere_ambient;
+pub mod horizon_ao;
 pub mod lens_optics;
 pub mod material;
 pub mod preview;
@@ -59,6 +60,12 @@ pub fn verify_diffuse_spatial_owned_bundle(dir: &Path) -> Result<Box<[u8]>, Pack
 pub fn verify_hemisphere_ambient_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
     let [ambient] = read_fixed(dir, Layout::HemisphereAmbientOwnedLab)?;
     Ok(ambient)
+}
+
+/// Distinct current horizon-inspired AO development program.
+pub fn verify_horizon_ao_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [ao] = read_fixed(dir, Layout::HorizonAoOwnedLab)?;
+    Ok(ao)
 }
 
 pub const SHADERS: [ShaderSpec; 2] = [
@@ -147,6 +154,7 @@ pub enum Layout {
     DiffuseHierarchyOwnedLab,
     DiffuseSpatialOwnedLab,
     HemisphereAmbientOwnedLab,
+    HorizonAoOwnedLab,
     ContactOwnedLab,
     ContactDiskOwnedLab,
     ContactReliefOwnedLab,
@@ -156,6 +164,7 @@ pub enum Layout {
     FogOwnedLab,
     FogReducedOwnedLab,
     FogLocalOwnedLab,
+    FogDensityOwnedLab,
     WaterOwnedLab,
     WaterDetailFoamOwnedLab,
     WaterMediumOwnedLab,
@@ -204,6 +213,7 @@ impl Layout {
             Self::DiffuseHierarchyOwnedLab => "gge.d3d11.diffuse-hierarchy-owned-lab.v1",
             Self::DiffuseSpatialOwnedLab => "gge.d3d11.diffuse-spatial-owned-lab.v1",
             Self::HemisphereAmbientOwnedLab => "gge.d3d11.hemisphere-ambient-owned-lab.v1",
+            Self::HorizonAoOwnedLab => "gge.d3d11.horizon-ao-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
             Self::ContactDiskOwnedLab => "gge.d3d11.contact-disk-owned-lab.v1",
             Self::ContactReliefOwnedLab => "gge.d3d11.contact-relief-owned-lab.v1",
@@ -213,6 +223,7 @@ impl Layout {
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
             Self::FogReducedOwnedLab => "gge.d3d11.fog-reduced-owned-lab.v1",
             Self::FogLocalOwnedLab => "gge.d3d11.fog-local-owned-lab.v1",
+            Self::FogDensityOwnedLab => "gge.d3d11.fog-density-owned-lab.v1",
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::WaterDetailFoamOwnedLab => "gge.d3d11.water-detail-foam-owned-lab.v2",
             Self::WaterMediumOwnedLab => "gge.d3d11.water-medium-owned-lab.v3",
@@ -551,6 +562,24 @@ impl Layout {
                     version: 0x0005_0050,
                 },
             ],
+            Self::FogDensityOwnedLab => &[
+                ShaderSpec {
+                    id: "fog_volume_cs",
+                    source: "fog_volume_cs.hlsl",
+                    entry: "CSFogVolume",
+                    profile: "cs_5_0",
+                    file: "fog_volume_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "fog_local_density_cs",
+                    source: "fog_local_density_cs.hlsl",
+                    entry: "CSFogLocalDensity",
+                    profile: "cs_5_0",
+                    file: "fog_local_density_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::FogOwnedLab => &[ShaderSpec {
                 id: "fog_volume_cs",
                 source: "fog_volume_cs.hlsl",
@@ -647,6 +676,14 @@ impl Layout {
                 entry: "CSHemisphereAmbient",
                 profile: "cs_5_0",
                 file: "hemisphere_ambient_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::HorizonAoOwnedLab => &[ShaderSpec {
+                id: "ao_horizon_cs",
+                source: "ao_horizon_cs.hlsl",
+                entry: "CSHorizonAo",
+                profile: "cs_5_0",
+                file: "ao_horizon_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::DiffuseOwnedLab => &[
@@ -1341,6 +1378,17 @@ pub struct FogLocalOwnedPack {
 pub fn verify_fog_local_owned_bundle(dir: &Path) -> Result<FogLocalOwnedPack, PackError> {
     let [baseline, local] = read_fixed(dir, Layout::FogLocalOwnedLab)?;
     Ok(FogLocalOwnedPack { baseline, local })
+}
+
+/// Separate exact old global fog + explicit local density native pair.
+#[derive(Debug)]
+pub struct FogDensityOwnedPack {
+    pub baseline: Box<[u8]>,
+    pub local: Box<[u8]>,
+}
+pub fn verify_fog_density_owned_bundle(dir: &Path) -> Result<FogDensityOwnedPack, PackError> {
+    let [baseline, local] = read_fixed(dir, Layout::FogDensityOwnedLab)?;
+    Ok(FogDensityOwnedPack { baseline, local })
 }
 
 #[derive(Debug)]

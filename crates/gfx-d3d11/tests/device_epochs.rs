@@ -8,8 +8,12 @@ use std::{
     rc::Rc,
 };
 use windows::{
-    Win32::Graphics::{Direct3D11::*, Dxgi::*},
-    core::{HRESULT, Interface},
+    Win32::Graphics::{
+        Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
+        Direct3D11::*,
+        Dxgi::*,
+    },
+    core::{HRESULT, IUnknown, Interface},
 };
 
 struct Renderer {
@@ -52,6 +56,56 @@ fn start(
             })
         })
         .unwrap()
+}
+// Independently observe the real native pair for each accepted startup
+// ticket. The cached qualification must agree with the actual owned COM
+// device/context and adapter, without publishing any native identity.
+fn verify_startup(
+    session: &mut DeviceSession<Renderer>,
+    ticket: DeviceEpoch,
+    driver: Driver,
+) -> DeviceQualification {
+    let q = session.qualification(ticket).unwrap();
+    assert_eq!(q.epoch(), ticket);
+    session
+        .with_current(ticket, |_, device, context| {
+            let level = match unsafe { device.GetFeatureLevel() } {
+                D3D_FEATURE_LEVEL_11_0 => DeviceFeatureLevel::L11_0,
+                D3D_FEATURE_LEVEL_11_1 => DeviceFeatureLevel::L11_1,
+                _ => panic!("unqualified actual startup feature level"),
+            };
+            assert_eq!(unsafe { context.GetType() }, D3D11_DEVICE_CONTEXT_IMMEDIATE);
+            let id = device.cast::<IUnknown>().unwrap();
+            assert_eq!(
+                unsafe { context.GetDevice() }
+                    .unwrap()
+                    .cast::<IUnknown>()
+                    .unwrap(),
+                id
+            );
+            assert_eq!(
+                unsafe { device.GetImmediateContext() }
+                    .unwrap()
+                    .cast::<IUnknown>()
+                    .unwrap(),
+                context.cast::<IUnknown>().unwrap()
+            );
+            let dxgi = device.cast::<IDXGIDevice>().unwrap();
+            let adapter = unsafe { dxgi.GetAdapter() }
+                .unwrap()
+                .cast::<IDXGIAdapter1>()
+                .unwrap();
+            let desc = unsafe { adapter.GetDesc1() }.unwrap();
+            let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+            assert_eq!(software, driver == Driver::Warp);
+            assert_eq!(
+                (q.driver(), q.feature_level(), q.software_adapter()),
+                (driver, level, software)
+            );
+            assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
+        })
+        .unwrap();
+    q
 }
 // Native post-write readback of *every* byte, not a texture-creation-only check.
 fn paint_and_read(
@@ -107,6 +161,7 @@ fn matrix(driver: Driver) {
     let mut session = DeviceSession::new().unwrap();
     assert_eq!(session.phase(), Phase::Uninitialized);
     let a = start(&mut session, driver, &drops);
+    let qualified_a = verify_startup(&mut session, a, driver);
     assert_eq!(session.phase(), Phase::Active);
     assert_eq!(
         session.check_health(a),
@@ -134,6 +189,7 @@ fn matrix(driver: Driver) {
     let other = DeviceSession::<()>::new().unwrap();
     let mut other = other;
     assert_eq!(other.suspend(a), Err(StateError::ForeignOwner));
+    assert_eq!(other.qualification(a), Err(StateError::ForeignOwner));
 
     // An ordinary DXGI call error or nonzero success status must not silently retire the session.
     for ordinary in [
@@ -157,6 +213,7 @@ fn matrix(driver: Driver) {
     );
     assert_eq!(session.phase(), Phase::Faulted);
     assert_eq!(session.last_fault(), Some(reported));
+    assert_eq!(session.qualification(a), Err(StateError::NotCurrent));
     assert_eq!(drops.get(), 1);
     assert_eq!(
         session.with_current(a, |_, _, _| panic!("stale callback ran")),
@@ -175,7 +232,10 @@ fn matrix(driver: Driver) {
     assert_eq!(failed, Err(StartError::Initialize("fixture refused")));
     assert_eq!(session.phase(), Phase::Faulted);
     assert_eq!(session.last_fault(), Some(Fault::Initialization));
+    assert_eq!(session.qualification(a), Err(StateError::NotCurrent));
     let b = start(&mut session, driver, &drops);
+    let qualified_b = verify_startup(&mut session, b, driver);
+    assert_eq!(session.qualification(a), Err(StateError::NotCurrent));
     assert!(b.generation() > a.generation());
     assert_eq!(session.last_fault(), None);
     let mut b_device = None;
@@ -205,7 +265,10 @@ fn matrix(driver: Driver) {
     session.suspend(b).unwrap();
     assert_eq!(drops.get(), 2);
     assert_eq!(session.phase(), Phase::Suspended);
+    assert_eq!(session.qualification(b), Err(StateError::NotCurrent));
     let c = start(&mut session, driver, &drops);
+    let qualified_c = verify_startup(&mut session, c, driver);
+    assert_eq!(session.qualification(b), Err(StateError::NotCurrent));
     checked_bytes += session
         .with_current(c, |r, d, ctx| {
             assert_ne!(Some(d.cast::<windows::core::IUnknown>().unwrap()), b_device);
@@ -220,12 +283,20 @@ fn matrix(driver: Driver) {
     assert_eq!(session.phase(), Phase::Shutdown);
     assert_eq!(drops.get(), 3);
     assert_eq!(session.check_health(c), Err(StateError::NotCurrent));
+    assert_eq!(session.qualification(c), Err(StateError::NotCurrent));
     assert!(matches!(
         session.start_with::<()>(driver, |_, _| panic!("shutdown reopened")),
         Err(StartError::State(StateError::ShutDown))
     ));
     println!(
         "{driver:?}: 3 generations, 924 native RGBA bytes, reported loss on healthy device, old callbacks refused"
+    );
+    println!(
+        "OWNED_DEVICE_START_READY driver={driver:?} feature_levels={:?}/{:?}/{:?} software_adapter={} exact_canonical_immediate=true stale_qualification=refused",
+        qualified_a.feature_level(),
+        qualified_b.feature_level(),
+        qualified_c.feature_level(),
+        qualified_c.software_adapter()
     );
 }
 

@@ -16,15 +16,17 @@ use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveT
 use crate::profile_removal::{self, Panel as RemovalPanel};
 use crate::release_preflight::{self, Outcome as ReleaseOutcome};
 use crate::runtime_live;
-use crate::state::{self, GpuObservation, ManagerState, RuntimeAction};
+use crate::state::{
+    self, DraftReplacement, DraftReplacementKind, GpuObservation, ManagerState, RuntimeAction,
+};
 use gge_installer::native::authenticode::ArtifactRole;
 use gge_ipc::protocol::{
     OwnedGpuAttemptOutcome, OwnedGpuBackend, OwnedGpuCaptureState, OwnedGpuFreshness, OwnedGpuRoute,
 };
 use gge_presets::parameter_edit::{Setting, Value};
 use gpui::{
-    AccessibleAction, App, Bounds, Context, Entity, FocusHandle, KeyBinding, Role, SharedString,
-    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
+    AccessibleAction, App, Bounds, Context, Entity, FocusHandle, KeyBinding, Role, ScrollHandle,
+    SharedString, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -68,6 +70,67 @@ fn known_folder(folder: &windows_sys::core::GUID) -> Result<PathBuf, LocalError>
 }
 
 actions!(manager, [TabNext, TabPrevious]);
+
+/// Stable children of the single scrolling workspace. Conditional controls
+/// stay inside their section, so a busy receipt cannot shift a destination.
+#[derive(Clone, Copy)]
+enum WorkspaceSection {
+    Home,
+    Lab,
+    Presets,
+    Diagnostics,
+    Release,
+}
+impl WorkspaceSection {
+    const ALL: [Self; 5] = [
+        Self::Home,
+        Self::Lab,
+        Self::Presets,
+        Self::Diagnostics,
+        Self::Release,
+    ];
+    const fn index(self) -> usize {
+        match self {
+            Self::Home => 0,
+            Self::Lab => 1,
+            Self::Presets => 2,
+            Self::Diagnostics => 3,
+            Self::Release => 4,
+        }
+    }
+    const fn nav_id(self) -> &'static str {
+        match self {
+            Self::Home => "nav-home",
+            Self::Lab => "nav-lab",
+            Self::Presets => "nav-presets",
+            Self::Diagnostics => "nav-diagnostics",
+            Self::Release => "nav-release",
+        }
+    }
+    const fn section_id(self) -> &'static str {
+        match self {
+            Self::Home => "workspace-home",
+            Self::Lab => "workspace-lab",
+            Self::Presets => "workspace-presets",
+            Self::Diagnostics => "workspace-diagnostics",
+            Self::Release => "workspace-release",
+        }
+    }
+    const fn label(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::Home, false) => "Главная / игра",
+            (Self::Home, true) => "Home / game",
+            (Self::Lab, false) => "Стенд GGE",
+            (Self::Lab, true) => "GGE lab",
+            (Self::Presets, false) => "Пресеты",
+            (Self::Presets, true) => "Presets",
+            (Self::Diagnostics, false) => "Диагностика",
+            (Self::Diagnostics, true) => "Diagnostics",
+            (Self::Release, false) => "Файл выпуска",
+            (Self::Release, true) => "Release artifact",
+        }
+    }
+}
 
 /// Uncommitted numeric input belongs to exactly one currently eligible JSON
 /// draft. Raw editor changes and every authoritative load retire the old input,
@@ -236,9 +299,21 @@ impl ProfileFilterBinding {
     }
 }
 
+/// Exact logical catalogue and new display-name editor for an inactive rename.
+/// The existing native CAS remains the authority for the actual saved profile.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InactiveRenameContext {
+    filter: ProfileFilterBinding,
+    catalogue: crate::preset_files::CatalogBinding,
+    name: String,
+    name_generation: u64,
+}
+
 struct Desktop {
     state: ManagerState,
     focus: FocusHandle,
+    workspace_scroll: ScrollHandle,
+    workspace_focus: [FocusHandle; WorkspaceSection::ALL.len()],
     english: bool,
     language_generation: u64,
     language_snapshot: Option<LanguageSnapshot>,
@@ -275,6 +350,8 @@ struct Desktop {
     support_file: SupportFile,
     support_preview: SupportPreview<SupportLease>,
     readonly_copy_request: Option<(u64, ReadonlyJsonSource)>,
+    draft_replacement_sequence: u64,
+    draft_replacement: Option<DraftReplacement>,
     stale_action: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -303,6 +380,7 @@ struct ButtonBinding {
     support_file: (u64, SupportFileStatus),
     support_preview: (u64, bool),
     readonly_copy_request: Option<(u64, ReadonlyJsonSource)>,
+    draft_replacement: (u64, Option<DraftReplacementKind>),
 }
 /// Exact completed observation and local authority captured at file selection.
 /// Internal only: no IDs, paths or Candidate enter the report bytes.
@@ -408,16 +486,21 @@ impl Desktop {
             let changed = this.state.edit_local_text(text);
             let history_retired = this.retire_history_preview(cx);
             let removal_retired = this.retire_removal_preview(cx);
-            if changed || history_retired || removal_retired {
+            let replacement_retired = this.retire_draft_replacement(cx);
+            if changed || history_retired || removal_retired || replacement_retired {
                 cx.notify();
             }
         })
         .detach();
         cx.observe(&runtime_editor, |this, editor, cx| {
             let text = &editor.read(cx).text;
-            if this.state.runtime.draft.text != *text {
+            let changed = this.state.runtime.draft.text != *text;
+            if changed {
                 this.state.runtime.draft.text = text.clone();
                 this.state.runtime.draft.dirty = true;
+            }
+            let replacement_retired = this.retire_draft_replacement(cx);
+            if changed || replacement_retired {
                 cx.notify();
             }
         })
@@ -450,6 +533,8 @@ impl Desktop {
         Self {
             state: ManagerState::default(),
             focus,
+            workspace_scroll: ScrollHandle::new(),
+            workspace_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(false)),
             english: false,
             language_generation: 0,
             language_snapshot: None,
@@ -486,6 +571,8 @@ impl Desktop {
             support_file: SupportFile::default(),
             support_preview: SupportPreview::default(),
             readonly_copy_request: None,
+            draft_replacement_sequence: 0,
+            draft_replacement: None,
             stale_action: false,
         }
     }
@@ -588,6 +675,7 @@ impl Desktop {
         self.retire_history_preview(cx);
         self.retire_removal_preview(cx);
         self.retire_support_preview();
+        self.retire_draft_replacement(cx);
         if self.safety_confirmation.as_ref().is_some_and(|pending| {
             self.state.preset_file_binding().as_ref() != Some(&pending.catalog)
                 || !self.can_create_safety_profile()
@@ -747,6 +835,10 @@ impl Desktop {
             support_file: self.support_file.binding(),
             support_preview: self.support_preview.binding(),
             readonly_copy_request: self.readonly_copy_request,
+            draft_replacement: (
+                self.draft_replacement_sequence,
+                self.draft_replacement.as_ref().map(DraftReplacement::kind),
+            ),
         }
     }
     fn copy_readonly_json(
@@ -1195,6 +1287,72 @@ impl Desktop {
             self.change_local(Operation::Rename { profile, name }, cx);
         }
     }
+    fn inactive_rename_context(&self, cx: &Context<Self>) -> Option<InactiveRenameContext> {
+        let filter = self.profile_filter_binding(cx);
+        if !filter.qualified()
+            || self.state.runtime_busy()
+            || self.preset_files.busy()
+            || self.history_preview.busy()
+            || self.removal.pending()
+            || self.safety_confirmation.is_some()
+        {
+            return None;
+        }
+        let snapshot = self.state.confirmed_saved_comparison_snapshot()?;
+        let catalogue = self.state.preset_file_binding()?;
+        if snapshot.revision >= gge_presets::storage::MAX_REVISIONS {
+            return None;
+        }
+        let editor = self.name.read(cx);
+        let name_generation = editor.edit_generation();
+        if name_generation == u64::MAX
+            || gge_presets::Preset::builtin(gge_presets::BuiltinProfile::Natural)
+                .and_then(|preset| preset.with_name(&editor.text))
+                .is_err()
+        {
+            return None;
+        }
+        // Only the name codec is reused. No inactive profile document was
+        // inferred from the built-in; native Rename uses the actual saved ID.
+        Some(InactiveRenameContext {
+            filter,
+            catalogue,
+            name: editor.text.clone(),
+            name_generation,
+        })
+    }
+
+    fn rename_inactive_saved(
+        &mut self,
+        binding: &InactiveRenameContext,
+        row: &preset_store::ProfileRow,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inactive_rename_context(cx).as_ref() != Some(binding)
+            || !binding.filter.qualified()
+            || !binding.filter.matches(row)
+            || row.builtin
+            || row.id == binding.catalogue.profile
+            || row.name == binding.name
+            || !self
+                .state
+                .confirmed_saved_comparison_snapshot()
+                .is_some_and(|snapshot| {
+                    snapshot.profiles.iter().find(|r| r.id == row.id) == Some(row)
+                })
+        {
+            self.stale_action = true;
+            return;
+        }
+        self.change_local(
+            Operation::Rename {
+                profile: row.id.clone(),
+                name: binding.name.clone(),
+            },
+            cx,
+        );
+    }
+
     fn reset_local(&mut self, cx: &mut Context<Self>) {
         if let Some(profile) = self.active_profile() {
             self.change_local(Operation::Reset { profile }, cx);
@@ -1790,15 +1948,154 @@ impl Desktop {
         }
         self.sync_editors(cx);
     }
+    fn replacement_editor(&self, kind: DraftReplacementKind) -> &Entity<Editor> {
+        if kind.is_local() {
+            &self.local_editor
+        } else {
+            &self.runtime_editor
+        }
+    }
+
+    fn replacement_dirty(&self, kind: DraftReplacementKind) -> bool {
+        if kind.is_local() {
+            self.state.local_draft.dirty
+        } else {
+            self.state.runtime.draft.dirty
+        }
+    }
+
+    /// The clean path keeps its existing one-click admission. Dirty input
+    /// requires the separate current-source and exact edit-generation proof.
+    fn can_replace_draft(&self, kind: DraftReplacementKind, cx: &Context<Self>) -> bool {
+        if !self.replacement_dirty(kind) {
+            return true;
+        }
+        let editor = self.replacement_editor(kind).read(cx);
+        self.draft_replacement_sequence != u64::MAX
+            && self
+                .state
+                .can_review_draft_replacement(kind, &editor.text, editor.edit_generation())
+    }
+
+    fn review_draft_replacement(&mut self, kind: DraftReplacementKind, cx: &mut Context<Self>) {
+        self.draft_replacement = None;
+        let editor = self.replacement_editor(kind).read(cx);
+        let review =
+            self.state
+                .review_draft_replacement(kind, &editor.text, editor.edit_generation());
+        if let (Some(review), Some(sequence)) =
+            (review, self.draft_replacement_sequence.checked_add(1))
+        {
+            self.draft_replacement_sequence = sequence;
+            self.draft_replacement = Some(review);
+        } else {
+            self.stale_action = true;
+        }
+    }
+
+    fn retire_draft_replacement(&mut self, cx: &Context<Self>) -> bool {
+        let stale = self.draft_replacement.as_ref().is_some_and(|review| {
+            let editor = self.replacement_editor(review.kind()).read(cx);
+            !self
+                .state
+                .matches_draft_replacement(review, &editor.text, editor.edit_generation())
+        });
+        if stale {
+            self.draft_replacement = None;
+        }
+        stale
+    }
+
+    fn confirm_draft_replacement(&mut self, cx: &mut Context<Self>) {
+        let Some(review) = self.draft_replacement.take() else {
+            self.stale_action = true;
+            return;
+        };
+        let editor = self.replacement_editor(review.kind()).clone();
+        let field = editor.read(cx);
+        if self
+            .state
+            .confirm_draft_replacement(review, &field.text, field.edit_generation())
+        {
+            self.sync_editors(cx);
+        } else {
+            self.stale_action = true;
+        }
+    }
+
+    fn cancel_draft_replacement(&mut self, _: &mut Context<Self>) {
+        self.draft_replacement = None;
+    }
+
+    fn draft_replacement_panel(&self, local: bool, cx: &Context<Self>) -> impl IntoElement {
+        let (review_id, confirm_id, cancel_id) = if local {
+            (
+                "preset-replace-draft-review",
+                "preset-replace-draft-confirm",
+                "preset-replace-draft-cancel",
+            )
+        } else {
+            (
+                "lab-replace-draft-review",
+                "lab-replace-draft-confirm",
+                "lab-replace-draft-cancel",
+            )
+        };
+        let message = match self.draft_replacement.as_ref().map(DraftReplacement::kind) {
+            Some(DraftReplacementKind::LocalSaved) => self.label(
+                "Заменить несохранённый черновик текущим сохранённым профилем? Изменения черновика будут потеряны. Файл не изменится.",
+                "Replace the unsaved draft with the currently saved profile? Draft changes will be lost. The file will not change.",
+            ),
+            Some(DraftReplacementKind::RuntimeCurrent) => self.label(
+                "Заменить несохранённое намерение текущим подтверждённым JSON стенда? Изменения черновика будут потеряны. Ничего не отправляется runtime.",
+                "Replace unsaved intent with the current confirmed lab JSON? Draft changes will be lost. Nothing is sent to runtime.",
+            ),
+            Some(DraftReplacementKind::RuntimeLocalSaved) => self.label(
+                "Заменить несохранённое намерение текущим сохранённым локальным профилем v2? Изменения черновика будут потеряны. Ничего не отправляется runtime.",
+                "Replace unsaved intent with the currently saved local v2 profile? Draft changes will be lost. Nothing is sent to runtime.",
+            ),
+            None => "",
+        };
+        panel().child(status(review_id, message)).child(
+            row()
+                .child(self.button(
+                    confirm_id,
+                    self.label("Заменить черновик", "Confirm replace draft"),
+                    true,
+                    Self::confirm_draft_replacement,
+                    cx,
+                ))
+                .child(self.button(
+                    cancel_id,
+                    self.label("Отмена · сохранить черновик", "Cancel · keep draft"),
+                    true,
+                    Self::cancel_draft_replacement,
+                    cx,
+                )),
+        )
+    }
+
     fn use_saved(&mut self, cx: &mut Context<Self>) {
+        if self.state.local_draft.dirty {
+            self.review_draft_replacement(DraftReplacementKind::LocalSaved, cx);
+            return;
+        }
         self.state.load_local_draft();
         self.sync_editors(cx);
     }
     fn use_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.state.runtime.draft.dirty {
+            self.review_draft_replacement(DraftReplacementKind::RuntimeCurrent, cx);
+            return;
+        }
         self.state.runtime.load_draft(None);
         self.sync_editors(cx);
     }
     fn use_local_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.state.runtime.draft.dirty {
+            self.review_draft_replacement(DraftReplacementKind::RuntimeLocalSaved, cx);
+            return;
+        }
         if let Some(text) = self
             .state
             .local_snapshot
@@ -3466,6 +3763,7 @@ impl Desktop {
             .state
             .confirmed_saved_comparison_snapshot()
             .and_then(|_| self.state.preset_file_binding());
+        let rename_context = self.inactive_rename_context(cx);
         let enabled = filter.qualified() && !self.state.local_busy();
         let count = format!(
             "{}: {matches} {} {} · {}",
@@ -3562,24 +3860,68 @@ impl Desktop {
                             );
                             let rendered = filter.clone();
                             let catalogue = binding.clone();
-                            self.button(
-                                format!("profile-{}", profile.id),
-                                label,
-                                enabled && matched && !selected && catalogue.is_some(),
-                                move |this, cx| {
-                                    if let Some(catalogue) = catalogue.as_ref() {
-                                        this.select_filtered_profile(
-                                            &rendered, catalogue, &profile, cx,
-                                        );
-                                    } else {
-                                        this.stale_action = true;
-                                    }
+                            let rename = rename_context.clone();
+                            let reviewed = profile.clone();
+                            let rename_id = format!("profile-rename-inactive-{}", profile.id);
+                            let rename_label = rename.as_ref().map_or_else(
+                                || {
+                                    format!(
+                                        "{} · {}",
+                                        self.label("Переименовать невыбранный", "Rename inactive"),
+                                        profile.name
+                                    )
                                 },
-                                cx,
-                            )
+                                |binding| {
+                                    format!(
+                                        "{} · {} → {}",
+                                        self.label("Переименовать невыбранный", "Rename inactive"),
+                                        profile.name,
+                                        binding.name
+                                    )
+                                },
+                            );
+                            let show_rename = !profile.builtin && !selected;
+                            let rename_enabled = enabled
+                                && matched
+                                && rename.as_ref().is_some_and(|binding| {
+                                    binding.name != profile.name
+                                        && binding.catalogue.profile != profile.id
+                                });
+                            row()
+                                .child(self.button(
+                                    format!("profile-{}", profile.id),
+                                    label,
+                                    enabled && matched && !selected && catalogue.is_some(),
+                                    move |this, cx| {
+                                        if let Some(catalogue) = catalogue.as_ref() {
+                                            this.select_filtered_profile(
+                                                &rendered, catalogue, &profile, cx,
+                                            );
+                                        } else {
+                                            this.stale_action = true;
+                                        }
+                                    },
+                                    cx,
+                                ))
+                                .when(show_rename, |el| {
+                                    el.child(self.button(
+                                        rename_id,
+                                        rename_label,
+                                        rename_enabled,
+                                        move |this, cx| {
+                                            if let Some(binding) = rename.as_ref() {
+                                                this.rename_inactive_saved(binding, &reviewed, cx);
+                                            } else {
+                                                this.stale_action = true;
+                                            }
+                                        },
+                                        cx,
+                                    ))
+                                })
                         }),
                 ),
             )
+            .child(self.label("Для переименования невыбранного профиля введите новое имя в поле ниже, затем нажмите его отдельную кнопку. Выбранный профиль и черновик не меняются.","To rename an inactive profile, enter a new name below and choose its separate action. The selected profile and draft do not change."))
     }
 
     fn preset_panel(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -3632,7 +3974,8 @@ impl Desktop {
                     .when(self.show_local_exports,|el|el.child(readonly_json(ReadonlyJsonSource::LocalCurrent,self.label("Сохранённый JSON (экспорт)","Saved JSON (export)"),s.current_json.as_deref().unwrap_or(""),self.english,cx,self))
                        .child(readonly_json(ReadonlyJsonSource::LocalOriginal,self.label("Исходный JSON (сравнение)","Original JSON (compare)"),s.original_json.as_deref().unwrap_or(""),self.english,cx,self))
                        .child(self.saved_comparison_panel())
-                       .child(self.button("preset-use-saved",self.label("Заменить черновик сохранённым JSON","Replace draft with saved JSON"),!busy&&s.current_json.is_some(),Self::use_saved,cx)))
+                       .child(self.button("preset-use-saved",if self.state.local_draft.dirty{self.label("Проверить замену черновика","Review replacing draft with saved JSON")}else{self.label("Заменить черновик сохранённым JSON","Replace draft with saved JSON")},!busy&&s.current_json.is_some()&&self.can_replace_draft(DraftReplacementKind::LocalSaved,cx),Self::use_saved,cx)))
+                    .when(self.draft_replacement.as_ref().is_some_and(|review|review.kind().is_local()),|el|el.child(self.draft_replacement_panel(true,cx)))
                     .child(field_label(if self.state.local_draft.dirty{self.label("JSON · Несохранённый черновик","JSON · Unsaved draft")}else{self.label("JSON для локального сохранения или импорта","JSON for local save or import")}))
                     .child(self.local_editor.clone())
                     .when(self.state.local_draft.dirty&&!self.state.can_save_local(),|el|el.child(status("preset-stale",self.label("Черновик относится к другому профилю или ревизии, либо JSON некорректен. Черновик сохранён.","Draft is stale or invalid. It remains in the editor."))))
@@ -4577,9 +4920,10 @@ impl Desktop {
                  .when(runtime.draft.dirty&&!runtime.can_apply(),|el|el.child(status("runtime-stale",self.label("Черновик относится к другой сессии или ревизии, либо JSON некорректен. Явно загрузите актуальный JSON.","Draft is stale or invalid. Explicitly load current JSON for a new request."))))
                  .child(self.draft_comparison_panel(Scope::Runtime,cx))
                  .child(row()
-                    .child(self.button("lab-use-runtime",self.label("Загрузить текущий JSON runtime","Load current runtime JSON"),available,Self::use_runtime,cx))
-                    .child(self.button("lab-use-local",self.label("Загрузить сохранённый локальный пресет v2","Load saved local v2 preset"),available&&!self.state.local_busy()&&local_v2,Self::use_local_runtime,cx))
+                    .child(self.button("lab-use-runtime",if runtime.draft.dirty{self.label("Проверить замену текущим JSON runtime","Review loading current runtime JSON")}else{self.label("Загрузить текущий JSON runtime","Load current runtime JSON")},available&&self.can_replace_draft(DraftReplacementKind::RuntimeCurrent,cx),Self::use_runtime,cx))
+                    .child(self.button("lab-use-local",if runtime.draft.dirty{self.label("Проверить замену локальным пресетом v2","Review loading saved local v2 preset")}else{self.label("Загрузить сохранённый локальный пресет v2","Load saved local v2 preset")},available&&!self.state.local_busy()&&local_v2&&self.can_replace_draft(DraftReplacementKind::RuntimeLocalSaved,cx),Self::use_local_runtime,cx))
                     .child(self.button("lab-apply",self.label("Отправить намерение","Send intent"),available&&runtime.can_apply(),Self::apply_runtime,cx)))
+                 .when(self.draft_replacement.as_ref().is_some_and(|review|!review.kind().is_local()),|el|el.child(self.draft_replacement_panel(false,cx)))
                  .child(self.effects("lab-effects",self.runtime_effect,available,true,cx))
                  .child(self.parameter_panel(Scope::Runtime,cx))
                  .child(self.button("lab-reset",self.label("Сбросить эффект на стенде","Reset effect in lab"),available,Self::reset_effect,cx))
@@ -4593,6 +4937,109 @@ impl Desktop {
             .when(current.is_none()&&runtime.draft.dirty,|el|el.child(field_label(self.label("Черновик (только чтение)","Draft (read only)"))).child(self.runtime_editor.clone()))
     }
 }
+impl Desktop {
+    fn navigate(&self, section: WorkspaceSection, window: &mut Window, cx: &mut Context<Self>) {
+        // Navigation changes only the view. Never invoke a bound product
+        // action, clear its receipt, change editor state or start a worker.
+        window.focus(&self.workspace_focus[section.index()], cx);
+        self.workspace_scroll.scroll_to_top_of_item(section.index());
+        cx.notify();
+    }
+
+    fn navigation_button(&self, section: WorkspaceSection, cx: &Context<Self>) -> impl IntoElement {
+        let id = section.nav_id();
+        let label = section.label(self.english);
+        let this = cx.entity().downgrade();
+        let element = div()
+            .id(id)
+            .accessibility_id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x355456))
+            .bg(rgb(0x244449))
+            .text_color(rgb(0xd4f3ea))
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(0x35646a)))
+            .focus(|style| style.border_color(rgb(0x81d8bd)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.navigate(section, window, cx);
+            }))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        this.navigate(section, window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| this.navigate(section, window, cx));
+            })
+            .child(label);
+        crate::semantics::Semantic::new(element, false, false)
+    }
+
+    fn workspace_navigation(&self, narrow: bool, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .id("workspace-navigation")
+            .accessibility_id("workspace-navigation")
+            .role(Role::Group)
+            .aria_label(self.label("Переход к разделу", "Jump to section"))
+            .flex()
+            .flex_shrink_0()
+            .bg(rgb(0x162429))
+            .gap_2()
+            .when(narrow, |el| el.flex_wrap().p_2())
+            .when(!narrow, |el| {
+                el.w(px(208.))
+                    .p_5()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_3xl()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(0x89e4c8))
+                            .child("GGE"),
+                    )
+                    .child(self.label("Менеджер графики", "Graphics manager"))
+                    .child(div().mt_4().text_color(rgb(0x93aeb0)).child("GTA V Legacy"))
+                    .child("Windows x64 / D3D11")
+            })
+            .children(
+                WorkspaceSection::ALL
+                    .into_iter()
+                    .map(|section| self.navigation_button(section, cx)),
+            )
+    }
+
+    fn workspace_section(
+        &self,
+        section: WorkspaceSection,
+        content: impl IntoElement,
+    ) -> impl IntoElement {
+        let id = section.section_id();
+        div()
+            .id(id)
+            .accessibility_id(id)
+            .role(Role::Group)
+            .aria_label(section.label(self.english))
+            .track_focus(&self.workspace_focus[section.index()])
+            .tab_stop(false)
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .focus(|style| style.bg(rgb(0x162429)))
+            .child(content)
+    }
+}
+
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.configure_editors(cx);
@@ -4601,11 +5048,10 @@ impl Render for Desktop {
             .on_action(cx.listener(|_,_:&TabNext,window,cx|window.focus_next(cx)))
             .on_action(cx.listener(|_,_:&TabPrevious,window,cx|window.focus_prev(cx)))
             .size_full().flex().bg(rgb(0x10191d)).text_color(rgb(0xf0f6f5))
-            .when(!narrow,|el|el.child(div().w(px(208.)).bg(rgb(0x162429)).flex().flex_col().p_5().gap_3()
-                .child(div().text_3xl().font_weight(gpui::FontWeight::BOLD).text_color(rgb(0x89e4c8)).child("GGE"))
-                .child(self.label("Менеджер графики","Graphics manager")).child(div().mt_4().text_color(rgb(0x93aeb0)).child("GTA V Legacy"))
-                .child("Windows x64 / D3D11")))
-            .child(div().id("main").accessibility_id("manager-main").role(Role::Document).aria_label(self.label("Рабочая область GGE","GGE workspace")).flex_1().overflow_y_scroll().flex().flex_col().p_5().gap_4()
+            .when(narrow, |el| el.flex_col())
+            .child(self.workspace_navigation(narrow, cx))
+            .child(div().id("main").accessibility_id("manager-main").role(Role::Document).aria_label(self.label("Рабочая область GGE","GGE workspace")).flex_1().overflow_y_scroll().track_scroll(&self.workspace_scroll).flex().flex_col().p_5().gap_4()
+                .child(self.workspace_section(WorkspaceSection::Home, div().flex().flex_col().gap_4()
                 .child(row().justify_between().child(heading("home-heading",self.label("Локальная копия игры","Local game installation")))
                     .child(self.button("language",self.label("Switch to English","Переключить на русский"),true,Self::toggle_language,cx)))
                 .child(div().flex().flex_col().gap_1()
@@ -4618,11 +5064,16 @@ impl Render for Desktop {
                 .child(status("engine-status",self.label("Движок не подключён","Engine disconnected")))
                 .when(self.stale_action,|el|el.child(status("stale-action",self.label("Состояние изменилось. Действие отклонено, сначала проверьте текущий выбор.","State changed. Action refused; review the current selection first."))))
                 .child(self.game_panel(cx))
-                .child(self.runtime_panel(cx)).child(self.preset_panel(cx)).child(self.advanced_panel(cx))
+                ))
+                .child(self.workspace_section(WorkspaceSection::Lab, self.runtime_panel(cx)))
+                .child(self.workspace_section(WorkspaceSection::Presets, self.preset_panel(cx)))
+                .child(self.workspace_section(WorkspaceSection::Diagnostics, self.advanced_panel(cx)))
+                .child(self.workspace_section(WorkspaceSection::Release, div().flex().flex_col().gap_4()
                 .child(self.button("release-preflight-toggle",self.label("Проверить файл выпуска","Check release artifact"),true,Self::toggle_release_preflight,cx))
                 .when(self.show_release_preflight,|el|el.child(self.release_preflight_panel(cx)))
                 .child(self.button("check-details",self.label("Что проверяет менеджер?","What does the manager check?"),true,|this,_|this.show_details = !this.show_details,cx))
-                .when(self.show_details,|el|el.child(self.label("Локальный статус менеджера не означает подключение к игре. Менеджер не меняет файлы игры. Отдельно можно явно подключиться к собственному стенду; это не подтверждает FPS или активные игровые эффекты.","Local Manager status does not mean a game connection. The Manager does not change game files. A separate owned lab connection can be requested explicitly; this does not establish game FPS or active game effects."))))
+                .when(self.show_details,|el|el.child(self.label("Локальный статус менеджера не означает подключение к игре. Менеджер не меняет файлы игры. Отдельно можно явно подключиться к собственному стенду; это не подтверждает FPS или активные игровые эффекты.","Local Manager status does not mean a game connection. The Manager does not change game files. A separate owned lab connection can be requested explicitly; this does not establish game FPS or active game effects.")))
+                )))
     }
 }
 pub(crate) fn run() -> std::process::ExitCode {

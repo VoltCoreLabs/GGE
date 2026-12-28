@@ -2056,6 +2056,128 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::FogDensityOwnedLab => {
+            let baseline = "fog_volume_cs";
+            let local = "fog_local_density_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, program: &str, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, program: &str, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, program: &str, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let mut inputs = vec![
+                resource("owned_composed_original", f, baseline, 0),
+                resource("owned_linear_background", f, baseline, 1),
+                resource("native_forward_d32_back_depth", d, baseline, 2),
+                resource("explicit_straight_front_coverage", f, baseline, 3),
+                resource("authored_native_front_depth", d, baseline, 4),
+                resource("explicit_geometry_sky_front_valid_mask", f, baseline, 5),
+                resource("actual_current_old_fog_color", f, local, 0),
+                resource(
+                    "actual_current_old_metric_distances_transmittances",
+                    f,
+                    local,
+                    1,
+                ),
+                resource(
+                    "actual_current_old_segments_front_coverage_valid",
+                    f,
+                    local,
+                    2,
+                ),
+                resource("same_current_composed_original", f, local, 3),
+                resource("same_current_linear_background", f, local, 4),
+                resource("same_current_straight_front_coverage", f, local, 5),
+            ];
+            for (name, format, offset) in [
+                ("metric_projection", "FLOAT4", 0),
+                ("camera_origin_max_distance", "FLOAT4", 16),
+                ("density_height_base_anisotropy", "FLOAT4", 32),
+                ("unit_sun_reserved", "FLOAT4", 48),
+                ("sun_radiance_reserved", "FLOAT4", 64),
+                ("ambient_radiance_reserved", "FLOAT4", 80),
+                ("medium_tint_reserved", "FLOAT4", 96),
+                ("extent_steps_reserved", "UINT4", 112),
+            ] {
+                inputs.push(field(name, format, baseline, offset));
+                inputs.push(field(name, format, local, offset));
+            }
+            inputs.push(field(
+                "owned_world_density_center_radius_metres",
+                "FLOAT4",
+                local,
+                128,
+            ));
+            inputs.push(field(
+                "bounded_local_peak_extinction_per_metre_reserved_zero",
+                "FLOAT4",
+                local,
+                144,
+            ));
+            (
+                "gge.reference.owned-fog-density-lab",
+                inputs,
+                vec![
+                    uav("actual_current_old_fog_color", baseline, 0),
+                    uav(
+                        "actual_current_old_metric_distances_transmittances",
+                        baseline,
+                        1,
+                    ),
+                    uav(
+                        "actual_current_old_segments_front_coverage_valid",
+                        baseline,
+                        2,
+                    ),
+                    uav("local_fog_density_composite_raw_old_alpha", local, 0),
+                    uav("actual_local_back_front_tau_coverage_valid", local, 1),
+                ],
+                vec![
+                    "explicit_owned_current_weather_camera_six_native_scene_roles_and_local_density",
+                    "actual_unchanged_old_native_fog_writer_three_current_only_outputs",
+                    "paired_private_b0_128_160_and_closed_same_holder_lineage",
+                    "bounded_actual_sphere_visible_interval_clipped_opaque_or_known_sky_front_depth",
+                    "positive_three_node_quadrature_of_squared_radial_density_relative_chord",
+                    "actual_native_transmittance_same_source_signed_layer_delta_stable_opacity",
+                    "explicit_endpoint_or_convex_front_coverage_no_support_raw_old_color_alpha",
+                    "zero_local_density_selects_literal_old_fog_fog_off_empty_original",
+                    "no_external_point_light_shadow_game_inputs_or_measured_timing",
+                ],
+                "compute_no_viewport",
+                "actual_current_clipped_visible_local_medium_only",
+                0,
+                0,
+            )
+        }
         Layout::FogOwnedLab => {
             let program = "fog_volume_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -2912,6 +3034,90 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     "off_or_zero_strength_original_no_optional_work_no_history_or_combined_old_sky_lane",
                     "compute_b0_80_bytes_t0_to_5_u0_to_2_8x8_at_most_262144_lab_pixels",
                     "no_inferred_game_offscreen_visibility_or_physical_timing_claim",
+                ],
+                "compute_no_viewport",
+                "native_clear_depth_is_not_a_receiver",
+                0,
+                0,
+            )
+        }
+        Layout::HorizonAoOwnedLab => {
+            let program = "ao_horizon_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs: Vec<_> = [
+                ("owned_original_linear_with_known_unoccluded_ambient", f),
+                ("actual_current_native_forward_d32", "R32_FLOAT"),
+                ("explicit_current_world_normal_valid", f),
+                (
+                    "actual_known_additive_unoccluded_diffuse_ambient_reserved_zero",
+                    f,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (name, format))| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("metric_projection_near_far_tan_xy", "FLOAT4", 0),
+                (
+                    "radius_metres_elevation_bias_strength_reserved_zero",
+                    "FLOAT4",
+                    16,
+                ),
+                ("extent_fixed_eight_directions_four_rings", "UINT4", 32),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = [
+                "owned_linear_color_only_known_diffuse_ambient_occluded_original_alpha",
+                "actual_visibility_positive_candidate_taps_positive_tangent_sectors_valid",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, name)| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            (
+                "gge.reference.owned-horizon-ao-lab",
+                inputs,
+                outputs,
+                vec![
+                    "exact_current_owned_four_distinct_native_inputs_and_known_unoccluded_diffuse_ambient_pair",
+                    "native_d32_front_receiver_fixed_axis_current_world_normal_no_sky_or_offscreen_inference",
+                    "bounded_metric_eight_screen_directions_four_rings",
+                    "actual_receiver_tangent_azimuth_eight_equal_sectors_max_not_sum_per_sector",
+                    "squared_biased_elevation_and_radial_falloff_fixed_sector_denominator",
+                    "bounded_known_diffuse_ambient_only_preserved_represented_residual_raw_alpha_no_double_ao",
+                    "off_or_zero_strength_original_no_optional_work_no_history_or_combined_old_ao",
+                    "compute_b0_48_bytes_t0_to_3_u0_to_1_8x8_at_most_262144_lab_pixels",
+                    "horizon_inspired_screen_space_proxy_not_full_gtao_or_physical_timing",
                 ],
                 "compute_no_viewport",
                 "native_clear_depth_is_not_a_receiver",
@@ -4318,6 +4524,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::DiffuseHierarchyOwnedLab
                     | Layout::DiffuseSpatialOwnedLab
                     | Layout::HemisphereAmbientOwnedLab
+                    | Layout::HorizonAoOwnedLab
                     | Layout::ContactOwnedLab
                     | Layout::ContactDiskOwnedLab
                     | Layout::ContactReliefOwnedLab
@@ -4327,6 +4534,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::FogOwnedLab
                     | Layout::FogReducedOwnedLab
                     | Layout::FogLocalOwnedLab
+                    | Layout::FogDensityOwnedLab
                     | Layout::WaterOwnedLab
                     | Layout::WaterDetailFoamOwnedLab
                     | Layout::WaterMediumOwnedLab
@@ -4544,6 +4752,12 @@ pub(super) fn expected(layout: Layout) -> Effect {
         } else if matches!(layout, Layout::FogLocalOwnedLab) {
             Quality {
                 applicability: "owned_lab_global_16_32_64_local_fixed_16_plus_front_split".into(),
+                levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
+            }
+        } else if matches!(layout, Layout::FogDensityOwnedLab) {
+            Quality {
+                applicability:
+                    "owned_lab_global_16_32_64_local_three_positive_nodes_per_visible_layer".into(),
                 levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
             }
         } else if matches!(layout, Layout::FogOwnedLab | Layout::FogReducedOwnedLab) {

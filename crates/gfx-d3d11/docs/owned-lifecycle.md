@@ -8,10 +8,25 @@ Legacy integration. No physical loss/TDR, FPS, VRAM or hardware claim.
 
 ## Owner protocol
 
-1. Start an explicitly owned actual hardware or WARP device; no fallback. The
-   empty state ticket is unique to this owner/device. Every layout operation
-   requires the exact current state ticket (including no-layout states), never
-   a bare extent or callback's stale device generation.
+1. Start an explicitly owned actual hardware or WARP device; no fallback.
+   Before renderer initialization the session qualifies the real D3D11
+   FL11.0/11.1, immediate context type, canonical IUnknown equality of its
+   actual device and of the device's actual immediate context, and the actual
+   device's DXGI adapter SOFTWARE bit against the explicitly selected driver.
+   No enumeration, adapter name, native pointer or persistent adapter ID is
+   exposed. Actual GetDeviceRemovedReason is checked before and after the
+   startup qualification and again after the initialization callback, even
+   when it ordinarily refuses. A native removal is a separately typed actual
+   DeviceReported fault; an unqualified pair/adapter/feature level is a typed
+   startup qualification failure, not an invented HRESULT or native reset.
+   Only a successfully initialized and healthy actual device is published.
+   The empty state ticket is unique to this owner/device. Every layout
+   operation requires the exact current state ticket (including no-layout
+   states), never a bare extent or callback's stale device generation.
+   The immutable startup qualification is accessible only through the exact
+   current epoch/state ticket, not a later live health observation; no new
+   per-frame getter is added. Healthy initialization refusal/unwind and
+   renderer-before-context/device drop order retain their existing contract.
 2. On setup/resize, configure an ordinary finite color layout and optional
    effect descriptors in one bounded resource arena. The **first** resource is
    the private original color texture, RTV and SRV; other slots are separate
@@ -73,8 +88,16 @@ Legacy integration. No physical loss/TDR, FPS, VRAM or hardware claim.
 ## Native evidence
 
 ```powershell
-cargo test --locked -p gge-gfx-d3d11 --test owned_lifecycle
+cargo test --locked -p gge-gfx-d3d11 --test device_epochs --test owned_lifecycle
 ```
+
+The existing native three-device epoch matrix independently checks the
+actual feature level, SOFTWARE adapter flag, canonical own immediate/device
+identities and health against each immutable published startup observation.
+Stale, foreign, suspended, failed and shut-down observations refuse. The owned
+lifecycle matrix also exercises exact state revision qualification across
+layout and fresh device changes. No real GPU removal is induced and the old
+explicit physical-driver matrix remains ignored by ordinary CI.
 
 The ordinary Windows x64 tests create actual WARP devices and a hidden owned
 DXGI swapchain. They verify real original red/blue RGBA8 bytes and a trusted

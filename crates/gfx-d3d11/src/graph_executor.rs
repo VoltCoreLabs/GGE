@@ -51,8 +51,13 @@ pub use ssr_hierarchy::{
 };
 mod contact;
 mod contact_disk;
+mod contact_relief;
 pub use contact_disk::{
     CONTACT_DISK_CONSTANT_BYTES, ContactDiskConstants, ContactDiskControlError, ContactDiskRecipe,
+};
+pub use contact_relief::{
+    ContactReliefConstants, ContactReliefControlError, ContactReliefNativeInput,
+    ContactReliefRecipe,
 };
 mod fog;
 mod g01_display;
@@ -147,6 +152,7 @@ pub enum GraphError {
     InvalidWaterControls(PlanId, PassId),
     InvalidWaterMediumControls(PlanId, PassId),
     InvalidContactDiskControls(PlanId, PassId),
+    InvalidContactReliefControls(PlanId, PassId),
     InvalidDepthHierarchyControls(PlanId, PassId),
     InvalidReducedAoControls(PlanId, PassId),
     InvalidDiffuseSpatialControls(PlanId, PassId),
@@ -337,6 +343,8 @@ pub enum PassRecipe<'a> {
     FogLocalEmission(FogLocalRecipe<'a>),
     /// Exact owned receiver/caster D32/normal/motion/mask MRT geometry.
     ContactGeometry(GraphicsRecipe<'a>),
+    ContactReliefGeometry(GraphicsRecipe<'a>),
+    ContactRelief(ContactReliefRecipe<'a>),
     /// Exact directional contact shadow trace using known direct component.
     ContactTrace(ComputeRecipe<'a>),
     /// Cold finite angular light disk with private current eighty-byte controls.
@@ -458,7 +466,9 @@ impl PassRecipe<'_> {
             | Self::SharedSurfaceGeometry(r)
             | Self::ReflectionGeometry(r)
             | Self::DiffuseGeometry(r)
-            | Self::ContactGeometry(r) => (r.plan, r.pass),
+            | Self::ContactGeometry(r)
+            | Self::ContactReliefGeometry(r) => (r.plan, r.pass),
+            Self::ContactRelief(r) => (r.plan, r.pass),
             Self::FogVolume(r) => (r.plan, r.pass),
             Self::ContactDiskTrace(r) => (r.plan, r.pass),
             Self::FogReducedSeed(r) | Self::FogReducedResolve(r) => (r.plan, r.pass),
@@ -918,6 +928,7 @@ pub struct GraphExecutor<'a> {
     fog_controls: Vec<(PlanId, PassId, &'a FogConstants)>,
     fog_local_controls: Vec<fog_local::Registration<'a>>,
     contact_disk_controls: Vec<(PlanId, PassId, &'a ContactDiskConstants)>,
+    contact_relief_controls: Vec<contact_relief::Registration<'a>>,
     depth_hierarchy_controls: Vec<depth_hierarchy::Registration<'a>>,
     reduced_ao_controls: Vec<reduced_ao::Registration<'a>>,
     ssr_hierarchy_controls: Vec<ssr_hierarchy::Registration<'a>>,
@@ -1690,6 +1701,7 @@ impl<'a> GraphExecutor<'a> {
         let mut fog_controls = Vec::new();
         let mut fog_local_controls = Vec::new();
         let mut contact_disk_controls = Vec::new();
+        let mut contact_relief_controls = Vec::new();
         let mut fog_reduced_registrations = Vec::new();
         let mut depth_hierarchy_controls = Vec::new();
         let mut reduced_ao_controls = Vec::new();
@@ -1782,6 +1794,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::ContactComposite(_)
                         | PassRecipe::FogVolume(_)
                         | PassRecipe::ContactDiskTrace(_)
+                        | PassRecipe::ContactRelief(_)
                         | PassRecipe::FogReducedSeed(_)
                         | PassRecipe::FogReducedResolve(_)
                         | PassRecipe::FogLocalBaseline(_)
@@ -1820,6 +1833,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::ReflectionGeometry(_)
                         | PassRecipe::DiffuseGeometry(_)
                         | PassRecipe::ContactGeometry(_)
+                        | PassRecipe::ContactReliefGeometry(_)
                             if port.shape.format == Format::R32DepthFamily =>
                         {
                             if depth_write {
@@ -1838,7 +1852,8 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::SharedSurfaceGeometry(_)
                         | PassRecipe::ReflectionGeometry(_)
                         | PassRecipe::DiffuseGeometry(_)
-                        | PassRecipe::ContactGeometry(_) => {
+                        | PassRecipe::ContactGeometry(_)
+                        | PassRecipe::ContactReliefGeometry(_) => {
                             if depth_write {
                                 return Err(err);
                             } // optional D32 must be last
@@ -2232,6 +2247,18 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::ContactRelief(r) => {
+                        let (recipe, groups, registration) = contact_relief::check_recipe(
+                            context, &device, epoch, plan, pass, r, recipes,
+                        )?;
+                        contact_relief_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::ContactDiskTrace(r) => {
                         let (recipe, groups) = contact_disk::check_recipe(
                             context, &device, epoch, plan, pass, r, recipes,
@@ -2580,7 +2607,8 @@ impl<'a> GraphExecutor<'a> {
                     | PassRecipe::SharedSurfaceGeometry(r)
                     | PassRecipe::ReflectionGeometry(r)
                     | PassRecipe::DiffuseGeometry(r)
-                    | PassRecipe::ContactGeometry(r) => {
+                    | PassRecipe::ContactGeometry(r)
+                    | PassRecipe::ContactReliefGeometry(r) => {
                         let reflection_geometry =
                             matches!(recipe, PassRecipe::ReflectionGeometry(_));
                         if matches!(
@@ -2645,6 +2673,8 @@ impl<'a> GraphExecutor<'a> {
                             }
                         } else if matches!(recipe, PassRecipe::DiffuseGeometry(_)) {
                             gi::check_geometry(plan, pass, r, extent)?;
+                        } else if matches!(recipe, PassRecipe::ContactReliefGeometry(_)) {
+                            contact_relief::check_geometry(plan, pass, r, extent)?;
                         } else if matches!(recipe, PassRecipe::ContactGeometry(_)) {
                             contact::check_geometry(plan, pass, r, extent)?;
                         } else if pass.ports().iter().any(|p| {
@@ -2748,6 +2778,7 @@ impl<'a> GraphExecutor<'a> {
         diffuse_spatial::check_family(recipes)?;
         cloud_reduced::check_family(recipes)?;
         cloud_self_shadow::check_family(recipes)?;
+        contact_relief::check_family(recipes)?;
         ssr_fresnel::check_family(recipes)?;
         dof::check_family(recipes)?;
         fog_local::check_family(recipes)?;
@@ -2845,7 +2876,14 @@ impl<'a> GraphExecutor<'a> {
                     )
                 })
                 // The old closed directional G06 schedule cannot label the new disk route.
-                .filter(|r| !matches!(r, PassRecipe::ContactDiskTrace(_)))
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::ContactDiskTrace(_)
+                            | PassRecipe::ContactReliefGeometry(_)
+                            | PassRecipe::ContactRelief(_)
+                    )
+                })
                 .map(|r| {
                     let (plan, pass) = r.key();
                     (plan, pass, profiling::Kind::for_recipe(*r))
@@ -2854,6 +2892,7 @@ impl<'a> GraphExecutor<'a> {
             fog_controls,
             fog_local_controls,
             contact_disk_controls,
+            contact_relief_controls,
             depth_hierarchy_controls,
             reduced_ao_controls,
             ssr_hierarchy_controls,
@@ -3224,6 +3263,9 @@ impl<'a> GraphExecutor<'a> {
         // admitted current submission, and is checked before any bindings or
         // graph frame are admitted. OFF has no registered fog recipe.
         // A current exact disk control upload is mandatory before any binding or frame admission.
+        for registration in &self.contact_relief_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         for &(plan_id, pass_id, controls) in &self.contact_disk_controls {
             if plan_id == id && !controls.is_current(epoch, submission) {
                 return Err(GraphError::InvalidContactDiskControls(plan_id, pass_id));
@@ -3568,6 +3610,9 @@ impl<'a> GraphExecutor<'a> {
             registration.admit(id, submission);
         }
         for registration in &self.water_medium_controls {
+            registration.admit(id, submission);
+        }
+        for registration in &self.contact_relief_controls {
             registration.admit(id, submission);
         }
         if self.arena_set.is_none() {

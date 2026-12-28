@@ -50,6 +50,7 @@ impl Kind {
             PassRecipe::ContactTrace(_) => key(6, 0),
             // New finite disk route is excluded from old directional profile registration.
             PassRecipe::ContactDiskTrace(_) => Self::Unattributed,
+            PassRecipe::ContactRelief(_)|PassRecipe::ContactReliefGeometry(_)=>Self::Unattributed,
             PassRecipe::ContactResolve(_) => key(6, 1),
             PassRecipe::ContactComposite(_) => key(6, 2),
             PassRecipe::FogVolume(_) => key(7, 0),

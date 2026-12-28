@@ -150,6 +150,17 @@ pub enum Domain {
     ContactDiskSignal,
     /// Actual bounded disk-ray coarse/refined/accepted/attempted counts.
     ContactDiskDiagnostic,
+    /// Actual current native material-chart geometry outputs for local relief.
+    ContactReliefDepth,
+    ContactReliefNormal,
+    ContactReliefReceiver,
+    ContactReliefTangent,
+    ContactReliefCoordinate,
+    /// Explicit unshadowed direct component and separate opaque heightfield chart.
+    ContactReliefDirect,
+    ContactReliefAtlas,
+    /// Actual bounded chart cells, confirmed hit and local visibility.
+    ContactReliefDiagnostic,
     /// Discrete blocker texel XY, metric depth and validity.
     ContactBlocker,
     /// Actual coarse/refinement counts and blocker witness.
@@ -358,6 +369,14 @@ impl Shape {
                 | Domain::ContactShadowSignal
                 | Domain::ContactDiskSignal
                 | Domain::ContactDiskDiagnostic
+                | Domain::ContactReliefDepth
+                | Domain::ContactReliefNormal
+                | Domain::ContactReliefReceiver
+                | Domain::ContactReliefTangent
+                | Domain::ContactReliefCoordinate
+                | Domain::ContactReliefDirect
+                | Domain::ContactReliefAtlas
+                | Domain::ContactReliefDiagnostic
                 | Domain::ContactBlocker
                 | Domain::ContactTraceDiagnostic
                 | Domain::ContactTemporalDiagnostic
@@ -577,6 +596,22 @@ impl Shape {
                     .width
                     .checked_mul(self.height)
                     .is_some_and(|n| n <= 262144);
+        }
+        if self.domain == Domain::ContactReliefDepth {
+            return self.samples == 1
+                && self.format == Format::R32DepthFamily
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 262144);
+        }
+        if self.domain == Domain::ContactReliefAtlas {
+            return self.samples == 1
+                && self.format == Format::Rgba32Float
+                && (2..=256).contains(&self.width)
+                && (2..=256).contains(&self.height);
         }
         if self.is_layered_color()
             || self.is_ao_domain()
@@ -937,7 +972,9 @@ pub fn compile(
         }
         if r.shape.is_contact_domain() {
             let allowed = match r.shape.domain {
-                Domain::ContactDirectComponent => matches!(r.storage, Storage::Input { .. }),
+                Domain::ContactDirectComponent
+                | Domain::ContactReliefDirect
+                | Domain::ContactReliefAtlas => matches!(r.storage, Storage::Input { .. }),
                 Domain::ContactMask | Domain::ContactBlocker => matches!(
                     r.storage,
                     Storage::PreviousHistory { .. } | Storage::NextHistory
@@ -952,7 +989,13 @@ pub fn compile(
                 Domain::ContactTraceDiagnostic
                 | Domain::ContactTemporalDiagnostic
                 | Domain::ContactDiskSignal
-                | Domain::ContactDiskDiagnostic => {
+                | Domain::ContactDiskDiagnostic
+                | Domain::ContactReliefDepth
+                | Domain::ContactReliefNormal
+                | Domain::ContactReliefReceiver
+                | Domain::ContactReliefTangent
+                | Domain::ContactReliefCoordinate
+                | Domain::ContactReliefDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

@@ -2090,6 +2090,92 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::ContactReliefOwnedLab => {
+            let program = "contact_relief_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                )
+            };
+            let output = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-contact-material-relief",
+                vec![
+                    resource("owned_current_pre_relief_linear_base", f, 0),
+                    resource("explicit_owned_known_unshadowed_direct_component", f, 1),
+                    resource("actual_current_native_d32_receiver", "R32_FLOAT", 2),
+                    resource("actual_current_world_normal_valid", f, 3),
+                    resource("actual_owned_authorized_relief_receiver_mask", f, 4),
+                    resource("actual_current_right_handed_chart_tangent_valid", f, 5),
+                    resource(
+                        "actual_current_continuous_chart_coord_integer_region_valid",
+                        f,
+                        6,
+                    ),
+                    resource(
+                        "separate_owner_opaque_height_atlas_raw_height_region_valid_reserved",
+                        f,
+                        7,
+                    ),
+                    field("near_far_tan_half_fov_xy", "FLOAT4", 0),
+                    field("known_toward_light_unit_xyz_strength", "FLOAT4", 16),
+                    field("metric_reach_height_scale_cell_u_v_metres", "FLOAT4", 32),
+                    field("metric_bias_reserved_zero", "FLOAT4", 48),
+                    field("current_extent_separate_atlas_extent", "UINT4", 64),
+                ],
+                vec![
+                    output("current_relief_direct_only_bounded_composite_raw_alpha", 0),
+                    output(
+                        "actual_traversed_positive_width_cells_hit_t_visibility_accepted",
+                        1,
+                    ),
+                ],
+                vec![
+                    "actual_same_current_native_raster_d32_normal_receiver_tangent_chart_writer",
+                    "explicit_owner_opaque_heightfield_not_inferred_normal_map_or_displaced_geometry",
+                    "exact_current_canonical_base_direct_atlas_pins_private_80_byte_controls",
+                    "qualified_right_handed_local_chart_and_metric_direct_light",
+                    "bounded_16_positive_width_dda_cells_exact_ties_actual_interior_probe",
+                    "unknown_malformed_or_other_region_before_real_hit_aborts_unshadowed",
+                    "known_direct_only_preserve_represented_residual_raw_other_lighting_alpha",
+                    "off_or_zero_strength_height_original_no_optional_work_no_old_marker",
+                    "8x8_compute_groups_at_most_262144_lab_pixels_separate_atlas_at_most_256_square",
+                    "no_game_inputs_or_physical_displacement_or_performance_claim",
+                ],
+                "compute_no_viewport",
+                "actual_current_metric_material_chart_receiver",
+                0,
+                0,
+            )
+        }
         Layout::WeatherAtmosphereOwnedLab => {
             let program = "weather_atmosphere_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -3664,6 +3750,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::DiffuseSpatialOwnedLab
                     | Layout::ContactOwnedLab
                     | Layout::ContactDiskOwnedLab
+                    | Layout::ContactReliefOwnedLab
                     | Layout::WeatherLightLab
                     | Layout::WeatherAtmosphereOwnedLab
                     | Layout::FogOwnedLab

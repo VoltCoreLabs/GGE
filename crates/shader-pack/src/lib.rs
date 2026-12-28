@@ -17,6 +17,7 @@ pub mod color_grade;
 pub mod color_lut;
 pub mod contact;
 pub mod contact_disk;
+pub mod contact_relief;
 mod contract;
 pub mod diffuse;
 pub mod dof;
@@ -138,6 +139,7 @@ pub enum Layout {
     DiffuseSpatialOwnedLab,
     ContactOwnedLab,
     ContactDiskOwnedLab,
+    ContactReliefOwnedLab,
     WeatherLightLab,
     WeatherAtmosphereOwnedLab,
     FogOwnedLab,
@@ -188,6 +190,7 @@ impl Layout {
             Self::DiffuseSpatialOwnedLab => "gge.d3d11.diffuse-spatial-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
             Self::ContactDiskOwnedLab => "gge.d3d11.contact-disk-owned-lab.v1",
+            Self::ContactReliefOwnedLab => "gge.d3d11.contact-relief-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
             Self::WeatherAtmosphereOwnedLab => "gge.d3d11.weather-atmosphere-owned-lab.v2",
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
@@ -516,6 +519,14 @@ impl Layout {
                 entry: "CSContactDisk",
                 profile: "cs_5_0",
                 file: "contact_disk_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::ContactReliefOwnedLab => &[ShaderSpec {
+                id: "contact_relief_cs",
+                source: "contact_relief_cs.hlsl",
+                entry: "CSContactRelief",
+                profile: "cs_5_0",
+                file: "contact_relief_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::WeatherAtmosphereOwnedLab => &[ShaderSpec {
@@ -1191,6 +1202,12 @@ pub fn verify_contact_owned_bundle(dir: &Path) -> Result<ContactOwnedPack, PackE
 pub fn verify_contact_disk_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
     let [disk] = read_fixed(dir, Layout::ContactDiskOwnedLab)?;
     Ok(disk)
+}
+
+/// Separate current authored material heightfield micro-shadow program.
+pub fn verify_contact_relief_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [relief] = read_fixed(dir, Layout::ContactReliefOwnedLab)?;
+    Ok(relief)
 }
 
 /// Exact checked development program for explicit owned weather lighting.

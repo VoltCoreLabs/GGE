@@ -1440,7 +1440,10 @@ fn collect_joint(
 fn actual_owned_diffuse_graph_joint_geometry_independent_lanes_and_original_off() {
     run_joint_diffuse(false, false);
     spatial::run();
+    hemisphere::run();
 }
+#[path = "diffuse_checked_graph/hemisphere.rs"]
+mod hemisphere;
 #[path = "diffuse_checked_graph/spatial.rs"]
 mod spatial;
 #[test]

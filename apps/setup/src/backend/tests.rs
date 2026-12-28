@@ -189,10 +189,59 @@ fn actual_owned_install_repair_update_uninstall_and_reinstall_preserves_user_byt
         session.apply_with(&f.roots, Action::Install, absent.token),
         Err(Error::Conflict)
     ));
+    // Only the exact installed native item may reach the selection callback.
+    // This fixture never calls Explorer, executes the data-only file or mutates it.
+    assert!(matches!(
+        session.reveal_manager_with(&f.roots, absent.token, |_, _, _, _| panic!("stale")),
+        Err(Error::Conflict)
+    ));
+    let mut selected = false;
+    session
+        .reveal_manager_with(&f.roots, installed.token, |parent, pin, seal, recheck| {
+            assert!(!selected);
+            assert_eq!(pin.path(), installed.install_path);
+            assert_eq!(parent.path(), installed.install_path.parent().unwrap());
+            assert_eq!(pin.seal(MAX_EXE_BYTES).unwrap(), seal);
+            let reopened = Root::open(parent.path()).unwrap();
+            assert_eq!(reopened.dir.id(), parent.id());
+            let again = reopened.dir.open_file(MANAGER_EXE).unwrap().unwrap();
+            assert_eq!(again.id(), pin.id());
+            recheck()?;
+            selected = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(selected);
+    assert_eq!(f.inspect().token, installed.token);
+    // Simulate a noncooperating foreign control entry appearing during Shell
+    // resolution while the Setup lock remains held. The real recheck must
+    // refuse before the fake selector would dispatch anything.
+    let extra = installed
+        .install_path
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(CONTROL)
+        .join("foreign-reveal.json");
+    assert!(!extra.exists());
+    let refused = session.reveal_manager_with(&f.roots, installed.token, |_, _, _, recheck| {
+        fs::write(&extra, b"private fixture foreign entry").unwrap();
+        recheck()?;
+        panic!("foreign journal was admitted");
+    });
+    assert_eq!(refused, Err(Error::Incomplete));
+    assert_eq!(fs::read(&extra).unwrap(), b"private fixture foreign entry");
+    fs::remove_file(&extra).unwrap(); // Remove only this test's explicit injection.
+    assert_eq!(f.inspect().token, installed.token);
     fs::remove_file(&installed.install_path).unwrap();
     let missing = f.inspect();
     assert!(missing.repair_needed && missing.can_repair && !missing.can_launch);
     assert_eq!(missing.update_readiness(), UpdateReadiness::RepairRequired);
+    assert!(matches!(
+        session.reveal_manager_with(&f.roots, missing.token, |_, _, _, _| panic!("missing")),
+        Err(Error::Conflict)
+    ));
     let repaired = session
         .apply_with(&f.roots, Action::Repair, missing.token)
         .unwrap();
@@ -307,6 +356,13 @@ fn modified_or_same_bytes_different_identity_and_hardlink_refuse() {
     fs::rename(&installed.install_path, &saved).unwrap();
     fs::copy(&saved, &installed.install_path).unwrap();
     let raw = fs::read(&installed.install_path).unwrap();
+    assert!(matches!(
+        f.session
+            .reveal_manager_with(&f.roots, installed.token, |_, _, _, _| panic!(
+                "foreign identity"
+            )),
+        Err(Error::Modified)
+    ));
     assert!(matches!(
         f.session
             .apply_with(&f.roots, Action::Uninstall, installed.token),

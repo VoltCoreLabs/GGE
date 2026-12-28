@@ -88,6 +88,7 @@ enum Notice {
     RecoveryBackupsFinalized,
     RecoveryCanceled,
     Launched,
+    ManagerRevealRequested,
 }
 /// A confirmation binds the exact observed ownership/revision token and
 /// selected action. It never implicitly retargets the current status.
@@ -535,6 +536,45 @@ impl Setup {
         })
         .detach();
     }
+    fn can_reveal_manager(&self) -> bool {
+        !self.busy
+            && self.error.is_none()
+            && self.confirmation.is_none()
+            && self.recovery.is_none()
+            && self.session.is_some()
+            && self.status.as_ref().is_some_and(|status| status.can_launch)
+    }
+    fn reveal_manager(&mut self, cx: &mut Context<Self>) {
+        if !self.can_reveal_manager() {
+            return;
+        }
+        let (Some(status), Some(session)) = (self.status.as_ref(), self.session.clone()) else {
+            return;
+        };
+        let token = status.token;
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        let work = cx
+            .background_executor()
+            .spawn(async move { session.reveal_manager(token) });
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.busy = false;
+                this.advance_generation();
+                match result {
+                    Ok(()) => this.notice = Some(Notice::ManagerRevealRequested),
+                    Err(error) => {
+                        this.error = Some(Failure::RevealManager(error));
+                        this.status = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn error_text(&self, error: Error) -> &'static str {
         match error{
             Error::Locked=>self.text("Файл или установщик занят. Закройте менеджер и обновите состояние.","A file or Setup is in use. Close the Manager and refresh."),
@@ -571,6 +611,12 @@ impl Setup {
             };
         }
         if let Some(error) = self.error {
+            if matches!(error, Failure::RevealManager(Error::Unavailable)) {
+                return self.text(
+                    "Запрос показа в Проводнике не подтверждён. Проверьте состояние.",
+                    "Explorer selection request was not confirmed. Refresh status.",
+                );
+            }
             return self.error_text(error.error());
         }
         let Some(status) = self.status.as_ref() else {
@@ -601,6 +647,7 @@ impl Setup {
             Some(Notice::RecoveryBackupsFinalized)=>self.text("Проверенные старые копии удалены, квитанция обновления записана и проверена. Новые файлы и регистрация не изменялись.","Verified old backups removed, Update receipt committed and verified. New files and registration were not changed."),
             Some(Notice::RecoveryCanceled)=>self.text("Восстановление отменено. Ничего не записано.","Recovery canceled. Nothing written."),
             Some(Notice::Launched)=>self.text("Запрошен запуск проверенного менеджера.","Verified Manager launch requested."),
+            Some(Notice::ManagerRevealRequested)=>self.text("Запрошен показ проверенного менеджера в Проводнике.","Verified Manager selection requested in Explorer."),
             None=>"",
         }
     }
@@ -747,6 +794,7 @@ impl Render for Setup {
                     .child(self.button("setup-update",self.text("Обновить","Update"),ready&&status.is_some_and(|s|s.can_update),Self::update,cx))
                     .child(self.button("setup-uninstall",self.text("Удалить","Uninstall"),ready&&status.is_some_and(|s|s.can_uninstall),Self::uninstall,cx))
                     .child(self.button("setup-launch",self.text("Запустить менеджер","Launch Manager"),ready&&status.is_some_and(|s|s.can_launch),Self::launch,cx))
+                    .child(self.button("setup-reveal-manager",self.text("Показать менеджер в Проводнике","Show Manager in Explorer"),self.can_reveal_manager(),Self::reveal_manager,cx))
                     .child(self.button("setup-refresh",self.text("Проверить состояние","Refresh status"),ready,Self::refresh,cx)))
                 .when(self.stale_action,|el|el.child(line("setup-stale",self.text("Состояние изменилось. Действие отклонено; проверьте текущее состояние.","State changed. Action refused; review the current status."))))
                 .when_some(self.confirmation,|el,pending|el.child(div().p_4().rounded_lg().border_1().border_color(rgb(0x8c7041)).bg(rgb(0x2a2923)).flex().flex_col().gap_3()

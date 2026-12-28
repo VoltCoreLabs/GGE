@@ -107,8 +107,12 @@ pub use water::{
     WATER_CONSTANT_BYTES, WaterConstants, WaterControlError, WaterDetailFoamRecipe, WaterRecipe,
 };
 mod water_medium;
+mod water_puddle;
 pub use water_medium::{
     WaterMediumConstants, WaterMediumControlError, WaterMediumNativeInput, WaterMediumRecipe,
+};
+pub use water_puddle::{
+    WaterPuddleConstants, WaterPuddleControlError, WaterPuddleNativeInput, WaterPuddleRecipe,
 };
 mod color_lut;
 pub use color_lut::{ColorLutAtlas, ColorLutError, ColorLutRecipe};
@@ -162,6 +166,7 @@ pub enum GraphError {
     InvalidRecipe(PlanId, PassId),
     InvalidWaterControls(PlanId, PassId),
     InvalidWaterMediumControls(PlanId, PassId),
+    InvalidWaterPuddleControls(PlanId, PassId),
     InvalidContactDiskControls(PlanId, PassId),
     InvalidDepthHierarchyControls(PlanId, PassId),
     InvalidReducedAoControls(PlanId, PassId),
@@ -380,6 +385,9 @@ pub enum PassRecipe<'a> {
     WaterDetailFoam(WaterDetailFoamRecipe<'a>),
     WaterMediumBaseline(WaterMediumRecipe<'a>),
     WaterMedium(WaterMediumRecipe<'a>),
+    WaterPuddleBaseline(WaterPuddleRecipe<'a>),
+    WaterPuddleTrace(WaterPuddleRecipe<'a>),
+    WaterPuddle(WaterPuddleRecipe<'a>),
     /// Exact material lighting with private validated native b0 per submission.
     MaterialLighting(MaterialRecipe<'a>),
     /// Distinct current owner coat source, no old G10 marker retagging.
@@ -485,6 +493,9 @@ impl PassRecipe<'_> {
             Self::WaterWetness(r) => (r.plan, r.pass),
             Self::WaterDetailFoam(r) => (r.plan, r.pass),
             Self::WaterMediumBaseline(r) | Self::WaterMedium(r) => (r.plan, r.pass),
+            Self::WaterPuddleBaseline(r) | Self::WaterPuddleTrace(r) | Self::WaterPuddle(r) => {
+                (r.plan, r.pass)
+            }
             Self::Fullscreen(r)
             | Self::ExposurePreview(r)
             | Self::HudComposite(r)
@@ -977,6 +988,7 @@ pub struct GraphExecutor<'a> {
     skin_diffusion_controls: Vec<skin_diffusion::Registration<'a>>,
     hemisphere_ambient_controls: Vec<hemisphere_ambient::Registration<'a>>,
     water_medium_controls: Vec<water_medium::Registration<'a>>,
+    water_puddle_controls: Vec<water_puddle::Registration<'a>>,
     sharpen_controls: Vec<(PlanId, PassId, &'a SharpenConstants)>,
     bloom_controls: Vec<bloom::Registration<'a>>,
     // G08 closed sparse recipe and exact dual-CB upload proof.
@@ -1762,6 +1774,7 @@ impl<'a> GraphExecutor<'a> {
         let mut skin_diffusion_controls = Vec::new();
         let mut hemisphere_ambient_controls = Vec::new();
         let mut water_medium_controls = Vec::new();
+        let mut water_puddle_controls = Vec::new();
         let mut sharpen_controls = Vec::new();
         let mut bloom_controls = Vec::new();
         let mut cloud_shadow_controls = Vec::new();
@@ -1851,6 +1864,9 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::WaterDetailFoam(_)
                         | PassRecipe::WaterMediumBaseline(_)
                         | PassRecipe::WaterMedium(_)
+                        | PassRecipe::WaterPuddleBaseline(_)
+                        | PassRecipe::WaterPuddleTrace(_)
+                        | PassRecipe::WaterPuddle(_)
                         | PassRecipe::MaterialLighting(_)
                         | PassRecipe::MaterialClearCoat(_)
                         | PassRecipe::SkinDiffusionBaseline(_)
@@ -2514,6 +2530,22 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::WaterPuddleBaseline(r)
+                    | PassRecipe::WaterPuddleTrace(r)
+                    | PassRecipe::WaterPuddle(r) => {
+                        let (recipe, groups, registration) = water_puddle::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            water_puddle_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::CloudMultipleScatterBaseline(r)
                     | PassRecipe::CloudMultipleScatterSingle(r)
                     | PassRecipe::CloudMultipleScatter(r) => {
@@ -2913,6 +2945,7 @@ impl<'a> GraphExecutor<'a> {
         skin_diffusion::check_family(recipes)?;
         hemisphere_ambient::check_family(recipes)?;
         water_medium::check_family(recipes)?;
+        water_puddle::check_family(recipes)?;
         layered_color::check_family(&plans, recipes)?;
         if checked.len() != recipes.len() {
             return Err(GraphError::RecipeCount);
@@ -2972,6 +3005,9 @@ impl<'a> GraphExecutor<'a> {
                         PassRecipe::WaterDetailFoam(_)
                             | PassRecipe::WaterMediumBaseline(_)
                             | PassRecipe::WaterMedium(_)
+                            | PassRecipe::WaterPuddleBaseline(_)
+                            | PassRecipe::WaterPuddleTrace(_)
+                            | PassRecipe::WaterPuddle(_)
                     )
                 })
                 // Distinct analytical hemisphere route is not the old joint sky marker.
@@ -3051,6 +3087,7 @@ impl<'a> GraphExecutor<'a> {
             skin_diffusion_controls,
             hemisphere_ambient_controls,
             water_medium_controls,
+            water_puddle_controls,
             sharpen_controls,
             bloom_controls,
             cloud_shadow_controls,
@@ -3467,6 +3504,9 @@ impl<'a> GraphExecutor<'a> {
         for registration in &self.water_medium_controls {
             registration.check_current(id, epoch, submission, resources)?;
         }
+        for registration in &self.water_puddle_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         for &(plan_id, pass_id, controls) in &self.spatial_aa_controls {
             if plan_id == id && !controls.is_current(epoch, submission) {
                 return Err(GraphError::InvalidSpatialAaControls(plan_id, pass_id));
@@ -3763,6 +3803,9 @@ impl<'a> GraphExecutor<'a> {
             registration.admit(id, submission);
         }
         for registration in &self.water_medium_controls {
+            registration.admit(id, submission);
+        }
+        for registration in &self.water_puddle_controls {
             registration.admit(id, submission);
         }
         for registration in &self.solar_disk_controls {

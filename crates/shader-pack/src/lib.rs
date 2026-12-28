@@ -156,6 +156,7 @@ pub enum Layout {
     WaterOwnedLab,
     WaterDetailFoamOwnedLab,
     WaterMediumOwnedLab,
+    WaterPuddleOwnedLab,
     MaterialOwnedLab,
     MaterialClearCoatOwnedLab,
     SkinDiffusionOwnedLab,
@@ -210,6 +211,7 @@ impl Layout {
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::WaterDetailFoamOwnedLab => "gge.d3d11.water-detail-foam-owned-lab.v2",
             Self::WaterMediumOwnedLab => "gge.d3d11.water-medium-owned-lab.v3",
+            Self::WaterPuddleOwnedLab => "gge.d3d11.water-puddle-owned-lab.v1",
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::MaterialClearCoatOwnedLab => "gge.d3d11.material-clear-coat-owned-lab.v2",
             Self::SkinDiffusionOwnedLab => "gge.d3d11.skin-diffusion-owned-lab.v1",
@@ -478,6 +480,32 @@ impl Layout {
                     entry: "CSWaterMedium",
                     profile: "cs_5_0",
                     file: "water_medium_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
+            Self::WaterPuddleOwnedLab => &[
+                ShaderSpec {
+                    id: "water_detail_foam_cs",
+                    source: "water/water_detail_foam_cs.hlsl",
+                    entry: "CSWaterDetailFoam",
+                    profile: "cs_5_0",
+                    file: "water_detail_foam_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "ssr_trace_cs",
+                    source: "ssr/ssr_trace_cs.hlsl",
+                    entry: "CSSsrTrace",
+                    profile: "cs_5_0",
+                    file: "ssr_trace_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "water_puddle_cs",
+                    source: "water/water_puddle_cs.hlsl",
+                    entry: "CSWaterPuddle",
+                    profile: "cs_5_0",
+                    file: "water_puddle_cs.dxbc",
                     version: 0x0005_0050,
                 },
             ],
@@ -1339,6 +1367,23 @@ pub struct WaterMediumOwnedPack {
 pub fn verify_water_medium_owned_bundle(dir: &Path) -> Result<WaterMediumOwnedPack, PackError> {
     let [baseline, medium] = read_fixed(dir, Layout::WaterMediumOwnedLab)?;
     Ok(WaterMediumOwnedPack { baseline, medium })
+}
+
+/// Exact unchanged G09 baseline, current native G05 trace and distinct
+/// owned puddle composition development programs.
+#[derive(Debug)]
+pub struct WaterPuddleOwnedPack {
+    pub baseline: Box<[u8]>,
+    pub trace: Box<[u8]>,
+    pub compose: Box<[u8]>,
+}
+pub fn verify_water_puddle_owned_bundle(dir: &Path) -> Result<WaterPuddleOwnedPack, PackError> {
+    let [baseline, trace, compose] = read_fixed(dir, Layout::WaterPuddleOwnedLab)?;
+    Ok(WaterPuddleOwnedPack {
+        baseline,
+        trace,
+        compose,
+    })
 }
 
 /// Integrity-verified fixed owned final-LDR development layout. This is not

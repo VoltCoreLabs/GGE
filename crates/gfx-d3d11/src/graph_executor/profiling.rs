@@ -63,6 +63,7 @@ impl Kind {
             PassRecipe::CloudShadow(_) => key(8, 2),
             PassRecipe::WaterWetness(_) => key(9, 0),
             PassRecipe::WaterDetailFoam(_) | PassRecipe::WaterMediumBaseline(_) | PassRecipe::WaterMedium(_) => Self::Unattributed,
+            PassRecipe::WaterPuddleBaseline(_) | PassRecipe::WaterPuddleTrace(_) | PassRecipe::WaterPuddle(_) => Self::Unattributed,
             PassRecipe::MaterialLighting(_) => key(10, 0),
             PassRecipe::MaterialClearCoat(_) | PassRecipe::SkinDiffusionBaseline(_) | PassRecipe::SkinDiffusion(_) => Self::Unattributed,
             PassRecipe::HemisphereAmbient(_) => Self::Unattributed,

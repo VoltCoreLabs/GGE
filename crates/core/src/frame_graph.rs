@@ -208,6 +208,16 @@ pub enum Domain {
     WaterMediumBaselineReflection,
     WaterMediumBaselineTransmission,
     WaterMediumBaselineDiagnostic,
+    /// Explicit current owned film authority and actual current native G05 material.
+    WaterPuddleReflectionMaterial,
+    WaterPuddleFilm,
+    /// Internal exact baseline/trace writers, never history.
+    WaterPuddleBaselineColor,
+    WaterPuddleBaselineReflection,
+    WaterPuddleBaselineTransmission,
+    WaterPuddleBaselineDiagnostic,
+    WaterPuddleFreshReflection,
+    WaterPuddleHit,
     /// Explicit owned material receiver forward depth, never inferred.
     MaterialDeviceDepth,
     /// Explicit qualified native normal of the same material receiver.
@@ -431,6 +441,14 @@ impl Shape {
                 | Domain::WaterMediumBaselineReflection
                 | Domain::WaterMediumBaselineTransmission
                 | Domain::WaterMediumBaselineDiagnostic
+                | Domain::WaterPuddleReflectionMaterial
+                | Domain::WaterPuddleFilm
+                | Domain::WaterPuddleBaselineColor
+                | Domain::WaterPuddleBaselineReflection
+                | Domain::WaterPuddleBaselineTransmission
+                | Domain::WaterPuddleBaselineDiagnostic
+                | Domain::WaterPuddleFreshReflection
+                | Domain::WaterPuddleHit
         )
     }
     pub const fn is_material_domain(self) -> bool {
@@ -1066,6 +1084,9 @@ pub fn compile(
                 | Domain::WaterBackgroundNormal
                 | Domain::WaterBackgroundColor
                 | Domain::WaterDetailFoam => matches!(r.storage, Storage::Input { .. }),
+                Domain::WaterPuddleReflectionMaterial | Domain::WaterPuddleFilm => {
+                    matches!(r.storage, Storage::Input { .. })
+                }
                 Domain::WaterReflectionHit
                 | Domain::WaterTransmissionHit
                 | Domain::WaterDiagnostic => {
@@ -1075,6 +1096,12 @@ pub fn compile(
                 | Domain::WaterMediumBaselineReflection
                 | Domain::WaterMediumBaselineTransmission
                 | Domain::WaterMediumBaselineDiagnostic => matches!(r.storage, Storage::Transient),
+                Domain::WaterPuddleBaselineColor
+                | Domain::WaterPuddleBaselineReflection
+                | Domain::WaterPuddleBaselineTransmission
+                | Domain::WaterPuddleBaselineDiagnostic
+                | Domain::WaterPuddleFreshReflection
+                | Domain::WaterPuddleHit => matches!(r.storage, Storage::Transient),
                 _ => false,
             };
             if !allowed {

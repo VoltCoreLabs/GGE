@@ -1019,7 +1019,14 @@ pub fn offline_manifest(dir: &Path, layout: Layout) -> Result<Vec<u8>, PackError
             .map(|&spec| artifact(dir, spec))
             .collect::<Result<_, _>>()?,
     };
-    let mut bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| PackError(e.to_string()))?;
+    // The full three-program puddle contract fits the same fixed bound
+    // without indentation. Preserve the canonical bytes of every old layout.
+    let mut bytes = if matches!(layout, Layout::WaterPuddleOwnedLab) {
+        serde_json::to_vec(&manifest)
+    } else {
+        serde_json::to_vec_pretty(&manifest)
+    }
+    .map_err(|e| PackError(e.to_string()))?;
     bytes.push(b'\n');
     Ok(bytes)
 }

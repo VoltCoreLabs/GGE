@@ -400,6 +400,142 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
     let mut manager = crate::state::ManagerState::default();
     let local = manager.begin_local().unwrap();
     manager.finish_local(local, Ok(selected_import.clone()), false);
+    // Inactive Renamed is read from the actual current catalogue, not the
+    // selected migrated Imported or dirty editor. Its original name differs.
+    assert!(manager.edit_parameter(
+        crate::parameter_controls::Scope::Local,
+        gge_presets::parameter_edit::Setting::AoIntensity,
+        Some(gge_presets::parameter_edit::Value::Fraction(0.25))
+    ));
+    let dirty = manager.local_draft.text.clone();
+    let draft_origin = manager.local_draft.origin.clone();
+    let row = selected_import
+        .profiles
+        .iter()
+        .find(|r| r.id == custom)
+        .unwrap()
+        .clone();
+    let review = preview_inactive_saved_local(p, &selected_import, &row).unwrap();
+    let binding = preset_files::InactiveBinding {
+        catalogue: manager.preset_file_binding().unwrap(),
+        row: row.clone(),
+        rows: selected_import.profiles.clone(),
+        active_current: selected_import.current_json.clone().unwrap(),
+        active_original: selected_import.original_json.clone().unwrap(),
+    };
+    assert!(review.matches_binding(&binding));
+    assert_eq!(
+        review.file(preset_files::SavedSource::Current).text(),
+        reset.current_json.as_deref().unwrap()
+    );
+    assert_eq!(
+        review.file(preset_files::SavedSource::Original).text(),
+        reset.original_json.as_deref().unwrap()
+    );
+    assert_ne!(
+        review.file(preset_files::SavedSource::Current).bytes(),
+        review.file(preset_files::SavedSource::Original).bytes()
+    );
+    let mut wrong_row = row.clone();
+    wrong_row.name.push('!');
+    assert!(preview_inactive_saved_local(p, &selected_import, &wrong_row).is_err());
+    let selected_row = selected_import
+        .profiles
+        .iter()
+        .find(|r| Some(&r.id) == selected_import.active_profile.as_ref())
+        .unwrap();
+    assert!(preview_inactive_saved_local(p, &selected_import, selected_row).is_err());
+    assert!(preview_inactive_saved_local(p, &reset, &row).is_err());
+
+    // Pure same-version simulation of a changed unrelated canonical field:
+    // do not tamper with the actual native store or rely on typed float Eq.
+    let mut changed = preview_inactive_saved_local(p, &selected_import, &row).unwrap();
+    let unrelated = changed
+        .canonical
+        .iter_mut()
+        .find(|r| r.row.id == "builtin:natural")
+        .unwrap();
+    let preset = Preset::from_json(unrelated.current.as_bytes()).unwrap();
+    let changed_zero = preset
+        .with_setting(
+            gge_presets::parameter_edit::Setting::AoIntensity,
+            gge_presets::parameter_edit::Value::Fraction(-0.0),
+        )
+        .unwrap();
+    let changed_raw = super::json(&changed_zero).unwrap();
+    assert_ne!(unrelated.current, changed_raw);
+    unrelated.current = changed_raw;
+    assert!(!review.same_source(&changed));
+
+    let mut files = PresetFiles::default();
+    let ticket = files.begin_inactive(binding.clone()).unwrap();
+    assert!(files.busy() && files.begin_import(binding.catalogue.clone()).is_none());
+    let mut later = binding.clone();
+    later.catalogue.request_sequence += 1;
+    files.retire_inactive_if_stale(Some(&later));
+    assert!(files.busy());
+    files.finish_inactive(ticket, Some(&later), Ok(review));
+    assert_eq!(files.status(), Status::Stale);
+    assert!(files.inactive_candidate(Some(&binding)).is_none());
+    let ticket = files.begin_inactive(binding.clone()).unwrap();
+    assert!(files.cancel_inactive() && files.busy());
+    files.finish_inactive(
+        ticket,
+        Some(&binding),
+        preview_inactive_saved_local(p, &selected_import, &row),
+    );
+    assert_eq!(files.status(), Status::Canceled);
+    assert!(!files.busy() && files.inactive_candidate(Some(&binding)).is_none());
+    let ticket = files.begin_inactive(binding.clone()).unwrap();
+    files.finish_inactive(
+        ticket,
+        Some(&binding),
+        preview_inactive_saved_local(p, &selected_import, &row),
+    );
+    let reviewed = files.inactive_candidate(Some(&binding)).unwrap().clone();
+    let export = files
+        .begin_inactive_export(&binding, preset_files::SavedSource::Original, &reviewed)
+        .unwrap();
+    assert!(!files.admit_write(export, Some(&binding.catalogue)));
+    assert!(!files.admit_inactive_write(
+        export,
+        Some(&binding),
+        preset_files::SavedSource::Current,
+        &reviewed
+    ));
+    assert!(files.admit_inactive_write(
+        export,
+        Some(&binding),
+        preset_files::SavedSource::Original,
+        &reviewed
+    ));
+    assert!(files.inactive_candidate(Some(&binding)).is_none());
+    assert!(!files.admit_inactive_write(
+        export,
+        Some(&binding),
+        preset_files::SavedSource::Original,
+        &reviewed
+    ));
+    requalify_inactive_saved_local(p, &selected_import, &reviewed).unwrap();
+    let inactive_output = documents.join("inactive-original.json");
+    let file = reviewed.file(preset_files::SavedSource::Original);
+    let outcome = write_preset_new(&inactive_output, &documents, None, file);
+    assert_eq!(outcome, ReportStatus::Saved);
+    files.finish_export(export, Some(&binding.catalogue), outcome);
+    assert_eq!(files.status(), Status::Saved);
+    assert_eq!(fs::read(&inactive_output).unwrap(), file.bytes());
+    assert_eq!(
+        write_preset_new(&inactive_output, &documents, None, file),
+        ReportStatus::Refused
+    );
+    assert!(files.inactive_candidate(Some(&binding)).is_none());
+    let after = open_local(p).unwrap();
+    assert!(same_preview_receipt(&selected_import, &after));
+    assert_eq!(manager.local_draft.text, dirty);
+    assert_eq!(manager.local_draft.origin, draft_origin);
+    assert!(manager.local_draft.dirty);
+    manager.load_local_draft(); // resume the unchanged prior history fixture
+
     let bound = manager
         .history_preview_binding(selected.revision, [1; 5])
         .unwrap();

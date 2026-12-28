@@ -654,6 +654,159 @@ fn same_preview_receipt(expected: &LocalSnapshot, actual: &LocalSnapshot) -> boo
         && expected.current_json == actual.current_json
         && expected.original_json == actual.original_json
 }
+/// Internal byte-exact full catalogue receipt. Keeping both canonical
+/// documents for the ordered bounded rows avoids typed float equality
+/// (notably signed zero) and logical Version alone collapsing a change.
+#[derive(Eq, PartialEq)]
+struct CanonicalSavedRow {
+    row: ProfileRow,
+    current: String,
+    original: String,
+}
+pub(crate) struct InactiveSavedPreview {
+    store: String,
+    revision: u16,
+    active: String,
+    pub(crate) row: ProfileRow,
+    canonical: Vec<CanonicalSavedRow>,
+    current: crate::preset_files::PresetFile,
+    original: crate::preset_files::PresetFile,
+}
+impl InactiveSavedPreview {
+    pub(crate) fn file(
+        &self,
+        source: crate::preset_files::SavedSource,
+    ) -> &crate::preset_files::PresetFile {
+        match source {
+            crate::preset_files::SavedSource::Current => &self.current,
+            crate::preset_files::SavedSource::Original => &self.original,
+        }
+    }
+
+    pub(crate) fn matches_binding(&self, binding: &crate::preset_files::InactiveBinding) -> bool {
+        self.store == binding.catalogue.store
+            && self.revision == binding.catalogue.revision
+            && self.active == binding.catalogue.profile
+            && self.row == binding.row
+            && self
+                .canonical
+                .iter()
+                .map(|r| &r.row)
+                .eq(binding.rows.iter())
+            && self
+                .canonical
+                .iter()
+                .find(|r| r.row.id == self.active)
+                .is_some_and(|active| {
+                    active.current == binding.active_current
+                        && active.original == binding.active_original
+                })
+    }
+
+    fn same_source(&self, fresh: &Self) -> bool {
+        self.store == fresh.store
+            && self.revision == fresh.revision
+            && self.active == fresh.active
+            && self.row == fresh.row
+            && self.canonical == fresh.canonical
+            && self.current.bytes() == fresh.current.bytes()
+            && self.original.bytes() == fresh.original.bytes()
+    }
+}
+
+/// Read an existing healthy logical store only. The full actual current
+/// catalogue is qualified against the displayed active receipt. Only the
+/// requested inactive row's canonical pair is exposed to the UI/writer.
+fn read_inactive_saved_once(
+    root: &Path,
+    expected: &LocalSnapshot,
+    row: &ProfileRow,
+) -> Result<InactiveSavedPreview, LocalError> {
+    let active = expected
+        .active_profile
+        .as_ref()
+        .ok_or(LocalError::Invalid)?;
+    if expected.mode != "catalog"
+        || active == &row.id
+        || expected.profiles.iter().find(|r| r.id == row.id) != Some(row)
+    {
+        return Err(LocalError::Conflict);
+    }
+    let store = Store::reopen_managed_in_app_data(root).map_err(storage_error)?;
+    if token(&store) != expected.store_id {
+        return Err(LocalError::Conflict);
+    }
+    let snapshot = store.catalog_snapshot().map_err(storage_error)?;
+    if snapshot.version.revision() != expected.revision {
+        return Err(LocalError::Conflict);
+    }
+    let CatalogState::Catalog(catalog) = &snapshot.state else {
+        return Err(LocalError::Conflict);
+    };
+    let mut canonical = Vec::new();
+    for profile in catalog.profiles() {
+        let observed = ProfileRow {
+            id: profile.id.as_token(),
+            name: profile.current.name().to_owned(),
+            schema_version: profile.current.schema_version(),
+            builtin: matches!(profile.id, ProfileId::Builtin(_)),
+        };
+        let current = text_bytes(catalog.export(profile.id).map_err(catalog_error)?)?;
+        let original = json(profile.original)?;
+        canonical.push(CanonicalSavedRow {
+            row: observed,
+            current,
+            original,
+        });
+    }
+    let actual = local_snapshot(&store, snapshot, "loaded", None)?;
+    if !same_preview_receipt(expected, &actual) {
+        return Err(LocalError::Conflict);
+    }
+    let target = canonical
+        .iter()
+        .find(|r| r.row == *row)
+        .ok_or(LocalError::Conflict)?;
+    let current = crate::preset_files::PresetFile::from_saved(&target.current)
+        .ok_or(LocalError::Unavailable)?;
+    let original = crate::preset_files::PresetFile::from_saved(&target.original)
+        .ok_or(LocalError::Unavailable)?;
+    Ok(InactiveSavedPreview {
+        store: actual.store_id,
+        revision: actual.revision,
+        active: active.clone(),
+        row: row.clone(),
+        canonical,
+        current,
+        original,
+    })
+}
+
+pub(crate) fn preview_inactive_saved_local(
+    root: &Path,
+    expected: &LocalSnapshot,
+    row: &ProfileRow,
+) -> Result<InactiveSavedPreview, LocalError> {
+    let reviewed = read_inactive_saved_once(root, expected, row)?;
+    requalify_inactive_saved_local(root, expected, &reviewed)?;
+    Ok(reviewed)
+}
+
+/// Fresh actual existing-only reopen immediately before the existing
+/// guarded Documents writer. It verifies logical canonical identity, not
+/// physical store continuity or an atomic latest-at-write guarantee.
+pub(crate) fn requalify_inactive_saved_local(
+    root: &Path,
+    expected: &LocalSnapshot,
+    reviewed: &InactiveSavedPreview,
+) -> Result<(), LocalError> {
+    let fresh = read_inactive_saved_once(root, expected, &reviewed.row)?;
+    if !reviewed.same_source(&fresh) {
+        return Err(LocalError::Conflict);
+    }
+    Ok(())
+}
+
 /// A healthy, existing managed store is required. Recheck the retained store
 /// version and exact displayed current receipt against the actual store, then
 /// read one earlier validated record. Reopen current managed identity after

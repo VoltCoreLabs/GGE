@@ -1,7 +1,11 @@
-//! Read-only comparison of one successful saved local receipt with its
-//! immutable original. Never takes an editor draft or runtime configuration,
-//! migrates a document, applies values, exports data or writes storage.
-use crate::state::ManagerState;
+//! Read-only typed comparisons. Immutable original→saved uses only the
+//! confirmed local receipt; a separate draft preview uses an exact bound
+//! saved/runtime baseline. Neither applies, exports or writes anything.
+use crate::{
+    parameter_controls::Scope,
+    state::{DraftBase, ManagerState},
+};
+use gge_ipc::protocol::ConfigDocument;
 use gge_presets::{
     BudgetMode, DayPhase, EffectId, EffectQuality, Look, Preset, QualityTier, ToneMapping,
     WeatherKind,
@@ -283,21 +287,7 @@ impl Comparison {
         Some(Self::pair(receipt.revision, &original, &saved))
     }
     fn pair(revision: u16, original: &Preset, saved: &Preset) -> Self {
-        let mut differences = Vec::new();
-        let mut absent_both = 0;
-        for field in fields() {
-            let before = field.value(original);
-            let after = field.value(saved);
-            if before.is_none() && after.is_none() {
-                absent_both += 1;
-            } else if before != after {
-                differences.push(Difference {
-                    field,
-                    original: before,
-                    saved: after,
-                });
-            }
-        }
+        let (differences, absent_both) = compare_fields(original, saved);
         Self {
             revision,
             differences,
@@ -334,6 +324,104 @@ impl Comparison {
         self.differences
             .iter()
             .map(move |row| (row.field.id(), row.title(en)))
+    }
+}
+
+fn compare_fields(baseline: &Preset, candidate: &Preset) -> (Vec<Difference>, usize) {
+    let mut differences = Vec::new();
+    let mut absent_both = 0;
+    for field in fields() {
+        let before = field.value(baseline);
+        let after = field.value(candidate);
+        if before.is_none() && after.is_none() {
+            absent_both += 1;
+        } else if before != after {
+            differences.push(Difference {
+                field,
+                original: before,
+                saved: after,
+            });
+        }
+    }
+    (differences, absent_both)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DraftComparison {
+    base: DraftBase,
+    differences: Vec<Difference>,
+    absent_both: usize,
+}
+impl DraftComparison {
+    pub(crate) fn current(state: &ManagerState, scope: Scope) -> Option<Self> {
+        let source = state.draft_comparison_source(scope)?;
+        let (differences, absent_both) = match &source.base {
+            DraftBase::Local(_) => {
+                let baseline = decode_canonical(source.baseline)?;
+                let draft = Preset::from_json(source.draft.as_bytes()).ok()?;
+                compare_fields(&baseline, &draft)
+            }
+            DraftBase::RuntimeSnapshot(_) | DraftBase::RuntimeAck(_) => {
+                let baseline = ConfigDocument::from_json(source.baseline.as_bytes()).ok()?;
+                let draft = ConfigDocument::from_json(source.draft.as_bytes()).ok()?;
+                compare_fields(baseline.preset(), draft.preset())
+            }
+        };
+        Some(Self {
+            base: source.base,
+            differences,
+            absent_both,
+        })
+    }
+    pub(crate) fn status(&self, en: bool) -> String {
+        let baseline = match &self.base {
+            DraftBase::Local(rev) => {
+                format!("{}: {rev}", l(en, "Сохранённая ревизия", "Saved revision"))
+            }
+            DraftBase::RuntimeSnapshot(rev) => format!(
+                "{}: {rev}",
+                l(
+                    en,
+                    "Прочитанная ревизия стенда",
+                    "Runtime snapshot revision"
+                )
+            ),
+            DraftBase::RuntimeAck(rev) => format!(
+                "{}: {rev}",
+                l(en, "Ревизия подтверждения стенда", "Runtime ACK revision")
+            ),
+        };
+        let presence = self
+            .differences
+            .iter()
+            .filter(|row| row.availability_changed())
+            .count();
+        format!(
+            "{baseline} · {}: {} · {}: {presence} · {}: {}",
+            l(en, "Различий полей черновика", "Draft field differences"),
+            self.differences.len(),
+            l(en, "Изменения наличия поля", "Field presence changes"),
+            l(
+                en,
+                "Нет в обоих документах v1",
+                "Absent in both v1 documents"
+            ),
+            self.absent_both
+        )
+    }
+    pub(crate) fn rows(&self, en: bool) -> impl Iterator<Item = (String, String)> + '_ {
+        let prefix = match &self.base {
+            DraftBase::Local(_) => "preset-draft",
+            DraftBase::RuntimeSnapshot(_) | DraftBase::RuntimeAck(_) => "runtime-draft",
+        };
+        self.differences.iter().map(move |row| {
+            let suffix = row
+                .field
+                .id()
+                .strip_prefix("preset-compare-")
+                .expect("fixed comparison field");
+            (format!("{prefix}-{suffix}"), row.title(en))
+        })
     }
 }
 

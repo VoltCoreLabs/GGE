@@ -189,14 +189,34 @@ fn valid_local_receipt_is_exact_bound_and_never_applied() {
     let mut manager = with_local(ManagerState::default());
     let confirmed = crate::preset_compare::Comparison::current(&manager).unwrap();
     assert!(confirmed.rows(true).next().is_none());
+    use crate::preset_compare::DraftComparison;
+    let initial = DraftComparison::current(&manager, Scope::Local).unwrap();
+    assert!(initial.rows(true).next().is_none());
+    manager.local_draft.text = json(&doc("Proposed"));
+    manager.local_draft.dirty = true;
+    let preview = DraftComparison::current(&manager, Scope::Local).unwrap();
+    assert_eq!(
+        preview.rows(true).collect::<Vec<_>>(),
+        vec![(
+            "preset-draft-name".to_owned(),
+            "Preset name: Custom → Proposed".to_owned()
+        )]
+    );
+    assert!(preview.status(true).contains("Saved revision: 7"));
+    assert_eq!(
+        manager.local_snapshot.as_ref().unwrap().current_json,
+        s.current_json
+    );
     manager.local_draft.text = "{invalid unsaved draft".into();
     manager.local_draft.dirty = true;
+    assert!(DraftComparison::current(&manager, Scope::Local).is_none());
     assert_eq!(
         crate::preset_compare::Comparison::current(&manager),
         Some(confirmed.clone())
     );
     let ticket = manager.begin_local().unwrap();
     assert!(crate::preset_compare::Comparison::current(&manager).is_none());
+    assert!(DraftComparison::current(&manager, Scope::Local).is_none());
     manager.finish_local(ticket, Err(LocalError::Invalid), false);
     assert!(manager.local_snapshot.is_some());
     assert!(crate::preset_compare::Comparison::current(&manager).is_none());
@@ -418,6 +438,7 @@ fn capture_partial_local_failure_keeps_actual_ack_and_clears_cas_target() {
         }),
     );
     assert!(s.runtime.last_ack.is_some() && s.local_snapshot.is_none() && !s.local_busy());
+    assert!(crate::preset_compare::DraftComparison::current(&s, Scope::Runtime).is_none());
     assert!(
         s.runtime_status(true)
             .contains("local save was not confirmed")
@@ -468,9 +489,13 @@ fn apply_reset_capture_correlate_target_and_draft_without_fabricated_metrics() {
     let target = s.runtime.target().unwrap();
     assert!(s.runtime.can_apply());
     let t = s.begin_runtime(RuntimeAction::Apply).unwrap();
+    assert!(crate::preset_compare::DraftComparison::current(&s, Scope::Runtime).is_none());
     s.finish_ack(t, &target, Ok(ack(RuntimeAction::Apply)));
     assert_eq!(s.runtime.current.as_ref().unwrap().revision, "1");
     assert!(s.runtime.snapshot.is_none() && s.runtime.last_ack.is_some());
+    let preview = crate::preset_compare::DraftComparison::current(&s, Scope::Runtime).unwrap();
+    assert!(preview.status(true).contains("Runtime ACK revision: 1"));
+    assert!(preview.rows(true).next().is_none());
 }
 #[test]
 fn mutation_timeout_and_conflict_reconcile_without_retry() {
@@ -516,6 +541,7 @@ fn dirty_runtime_draft_and_metrics_remain_stale_after_ack_or_disconnect() {
     s.finish_ack(t, &target, Ok(ack(RuntimeAction::Reset(EffectId::G01))));
     assert_eq!(s.runtime.draft.origin, origin);
     assert!(!s.runtime.can_apply() && s.runtime.snapshot.is_none());
+    assert!(crate::preset_compare::DraftComparison::current(&s, Scope::Runtime).is_none());
     let text = s.runtime.draft.text.clone();
     s.disconnect();
     assert_eq!(s.runtime.draft.text, text);
@@ -769,6 +795,7 @@ fn explicit_same_byte_local_rebind_increments_authority_but_dirty_retention_does
     assert_eq!(state.local_draft.generation, old_generation);
     assert_eq!(state.local_draft.text, same_bytes);
     assert!(!state.can_save_local());
+    assert!(crate::preset_compare::DraftComparison::current(&state, Scope::Local).is_none());
     let old_binding = state.action_binding();
     state.load_local_draft();
     assert_eq!(state.local_draft.text, same_bytes);
@@ -788,6 +815,12 @@ fn explicit_same_byte_local_rebind_increments_authority_but_dirty_retention_does
     assert_eq!(state.local_draft.origin, target);
     assert_eq!(state.local_draft.generation, before + 1);
     assert!(state.local_draft.dirty && state.can_save_local());
+    assert!(
+        crate::preset_compare::DraftComparison::current(&state, Scope::Local)
+            .unwrap()
+            .rows(true)
+            .any(|(id, label)| id == "preset-draft-G02-intensity" && label.ends_with("0 → 0.25"))
+    );
     assert_eq!(state.local_snapshot.as_ref().unwrap().current_json, saved);
     assert_eq!(
         state
@@ -850,11 +883,24 @@ fn dirty_runtime_origin_survives_actual_new_epoch_then_same_byte_explicit_load_r
     assert_eq!(state.runtime.draft.origin, target);
     assert_eq!(state.runtime.current.as_ref().unwrap().config, current);
     assert!(state.runtime.last_ack.is_none() && !state.runtime_busy());
+    let preview = crate::preset_compare::DraftComparison::current(&state, Scope::Runtime).unwrap();
+    assert!(
+        preview
+            .status(true)
+            .contains("Runtime snapshot revision: 0")
+    );
+    assert!(
+        preview
+            .rows(true)
+            .any(|(id, label)| id == "runtime-draft-G08-coverage" && label.ends_with("0 → 0.75"))
+    );
+    assert!(state.runtime.last_ack.is_none());
     assert!(state.edit_parameter(Scope::Runtime, setting, None));
     assert_eq!(state.runtime.draft.text, current);
     state.runtime.draft.text = "{".to_owned();
     assert!(!state.edit_parameter(Scope::Runtime, setting, Some(Value::Fraction(0.5))));
     assert_eq!(state.runtime.draft.text, "{");
+    assert!(crate::preset_compare::DraftComparison::current(&state, Scope::Runtime).is_none());
 }
 
 #[test]

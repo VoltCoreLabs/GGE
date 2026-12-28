@@ -14,6 +14,20 @@ use gge_presets::{
     parameter_edit::{Setting, Value},
 };
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DraftBase {
+    Local(u16),
+    RuntimeSnapshot(String),
+    RuntimeAck(String),
+}
+/// A read-only pair qualified against the current successful receipt and
+/// exact editor origin. It confers no Save/Send permission.
+pub(crate) struct DraftComparisonSource<'a> {
+    pub base: DraftBase,
+    pub baseline: &'a str,
+    pub draft: &'a str,
+}
+
 pub(crate) struct ParameterView {
     pub preset: Preset,
     pub baseline: Option<Preset>,
@@ -411,6 +425,90 @@ impl ManagerState {
         let snapshot = self.local_snapshot.as_ref()?;
         (snapshot.revision > 0 && valid_local(snapshot)).then_some(snapshot)
     }
+    /// Current authoritative baseline only. A stale/invalid draft, failed
+    /// receipt or any unsettled local/runtime operation cannot be previewed.
+    pub(crate) fn draft_comparison_source(
+        &self,
+        scope: Scope,
+    ) -> Option<DraftComparisonSource<'_>> {
+        if self.local_busy() || self.runtime_busy() {
+            return None;
+        }
+        match scope {
+            Scope::Local => {
+                let receipt = self.confirmed_saved_comparison_snapshot()?;
+                let origin = self.local_origin()?;
+                if self.local_draft.origin.as_ref() != Some(&origin) {
+                    return None;
+                }
+                Some(DraftComparisonSource {
+                    base: DraftBase::Local(receipt.revision),
+                    baseline: receipt.current_json.as_deref()?,
+                    draft: &self.local_draft.text,
+                })
+            }
+            Scope::Runtime => {
+                let target = self.runtime.target()?;
+                if self.runtime.draft.origin.as_ref() != Some(&target) {
+                    return None;
+                }
+                let current = self.runtime.current.as_ref()?;
+                let base = match self.runtime_message {
+                    RuntimeMessage::Connected => {
+                        let snapshot = self.runtime.snapshot.as_ref()?;
+                        if !valid_runtime(snapshot)
+                            || snapshot.session_id != target.session
+                            || snapshot.runtime_revision != target.revision
+                            || snapshot.config_json != current.config
+                        {
+                            return None;
+                        }
+                        DraftBase::RuntimeSnapshot(target.revision)
+                    }
+                    RuntimeMessage::Acknowledged
+                    | RuntimeMessage::Captured
+                    | RuntimeMessage::CapturedUnchanged => {
+                        let ack = self.runtime.last_ack.as_ref()?;
+                        if self.runtime.snapshot.is_some()
+                            || ack.session_id != target.session
+                            || ack.runtime_revision != target.revision
+                            || ack.config_json != current.config
+                        {
+                            return None;
+                        }
+                        let action = match (self.runtime_message, ack.operation) {
+                            (RuntimeMessage::Acknowledged, "apply_config") => RuntimeAction::Apply,
+                            (RuntimeMessage::Acknowledged, "reset_effect") => RuntimeAction::Reset(
+                                EffectId::ALL
+                                    .into_iter()
+                                    .find(|e| Some(e.as_str()) == ack.effect)?,
+                            ),
+                            (
+                                RuntimeMessage::Captured | RuntimeMessage::CapturedUnchanged,
+                                "save_preset",
+                            ) => RuntimeAction::Capture,
+                            _ => return None,
+                        };
+                        let prior = Target {
+                            session: target.session,
+                            revision: ack.expected_revision.clone(),
+                        };
+                        if !matches_ack(ack, &prior, action) {
+                            return None;
+                        }
+                        DraftBase::RuntimeAck(target.revision)
+                    }
+                    _ => return None,
+                };
+                Some(DraftComparisonSource {
+                    base,
+                    baseline: &current.config,
+                    draft: &self.runtime.draft.text,
+                })
+            }
+        }
+    }
+
     /// Read-only current receipt for the explicitly offline support projection.
     /// No recovery guess, stale worker or confirmed lab connection is used.
     pub(crate) fn offline_support_snapshot(&self) -> Option<&LocalSnapshot> {

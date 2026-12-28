@@ -92,6 +92,10 @@ mod water;
 pub use water::{
     WATER_CONSTANT_BYTES, WaterConstants, WaterControlError, WaterDetailFoamRecipe, WaterRecipe,
 };
+mod water_medium;
+pub use water_medium::{
+    WaterMediumConstants, WaterMediumControlError, WaterMediumNativeInput, WaterMediumRecipe,
+};
 mod color_lut;
 pub use color_lut::{ColorLutAtlas, ColorLutError, ColorLutRecipe};
 mod cloud_self_shadow;
@@ -118,6 +122,11 @@ pub use material::{
     MATERIAL_CONSTANT_BYTES, MaterialClearCoatRecipe, MaterialConstants, MaterialControlError,
     MaterialRecipe,
 };
+mod skin_diffusion;
+pub use skin_diffusion::{
+    SkinDiffusionConstants, SkinDiffusionControlError, SkinDiffusionNativeInput,
+    SkinDiffusionRecipe,
+};
 mod cloud_shadow;
 pub use cloud_shadow::{
     CLOUD_SHADOW_RECEIVER_BYTES, CLOUD_SHADOW_VOLUME_BYTES, CloudShadowConstants,
@@ -136,6 +145,7 @@ pub enum GraphError {
     Native(i32),
     InvalidRecipe(PlanId, PassId),
     InvalidWaterControls(PlanId, PassId),
+    InvalidWaterMediumControls(PlanId, PassId),
     InvalidContactDiskControls(PlanId, PassId),
     InvalidDepthHierarchyControls(PlanId, PassId),
     InvalidReducedAoControls(PlanId, PassId),
@@ -158,6 +168,7 @@ pub enum GraphError {
     /// Exact owned G11 controls were not uploaded for this submission.
     InvalidWeatherControls(PlanId, PassId),
     StaleMaterialControls(PlanId),
+    InvalidSkinDiffusionControls(PlanId, PassId),
     InvalidColorGradeControls(PlanId, PassId),
     InvalidColorLutAtlas(PlanId, PassId),
     InvalidSpatialAaControls(PlanId, PassId),
@@ -342,10 +353,14 @@ pub enum PassRecipe<'a> {
     WaterWetness(WaterRecipe<'a>),
     /// Distinct current native world detail/foam input, not the old water marker.
     WaterDetailFoam(WaterDetailFoamRecipe<'a>),
+    WaterMediumBaseline(WaterMediumRecipe<'a>),
+    WaterMedium(WaterMediumRecipe<'a>),
     /// Exact material lighting with private validated native b0 per submission.
     MaterialLighting(MaterialRecipe<'a>),
     /// Distinct current owner coat source, no old G10 marker retagging.
     MaterialClearCoat(MaterialClearCoatRecipe<'a>),
+    SkinDiffusionBaseline(SkinDiffusionRecipe<'a>),
+    SkinDiffusion(SkinDiffusionRecipe<'a>),
     /// Exact owned post-tone-map display-linear grade before any transfer.
     DisplayColorGrade(ColorGradeRecipe<'a>),
     /// Explicit immutable, owner-qualified display-linear 3D LUT atlas.
@@ -394,6 +409,7 @@ impl PassRecipe<'_> {
             | Self::DiffuseSpatialFilter(r) => (r.plan, r.pass),
             Self::MaterialLighting(r) => (r.plan, r.pass),
             Self::MaterialClearCoat(r) => (r.plan, r.pass),
+            Self::SkinDiffusionBaseline(r) | Self::SkinDiffusion(r) => (r.plan, r.pass),
             Self::DisplayColorGrade(r) => (r.plan, r.pass),
             Self::DisplayColorLut(r) => (r.plan, r.pass),
             Self::DepthHierarchySeed(r) | Self::DepthHierarchyReduce(r) => (r.plan, r.pass),
@@ -431,6 +447,7 @@ impl PassRecipe<'_> {
             | Self::ContactComposite(r) => (r.plan, r.pass),
             Self::WaterWetness(r) => (r.plan, r.pass),
             Self::WaterDetailFoam(r) => (r.plan, r.pass),
+            Self::WaterMediumBaseline(r) | Self::WaterMedium(r) => (r.plan, r.pass),
             Self::Fullscreen(r)
             | Self::ExposurePreview(r)
             | Self::HudComposite(r)
@@ -917,6 +934,8 @@ pub struct GraphExecutor<'a> {
     spatial_aa_controls: Vec<(PlanId, PassId, &'a SpatialAaConstants)>,
     cloud_self_shadow_controls: Vec<cloud_self_shadow::Registration<'a>>,
     dof_controls: Vec<dof::Registration<'a>>,
+    skin_diffusion_controls: Vec<skin_diffusion::Registration<'a>>,
+    water_medium_controls: Vec<water_medium::Registration<'a>>,
     sharpen_controls: Vec<(PlanId, PassId, &'a SharpenConstants)>,
     bloom_controls: Vec<bloom::Registration<'a>>,
     // G08 closed sparse recipe and exact dual-CB upload proof.
@@ -1688,6 +1707,8 @@ impl<'a> GraphExecutor<'a> {
         let mut spatial_aa_controls = Vec::new();
         let mut cloud_self_shadow_controls = Vec::new();
         let mut dof_controls = Vec::new();
+        let mut skin_diffusion_controls = Vec::new();
+        let mut water_medium_controls = Vec::new();
         let mut sharpen_controls = Vec::new();
         let mut bloom_controls = Vec::new();
         let mut cloud_shadow_controls = Vec::new();
@@ -1769,8 +1790,12 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::WeatherAtmosphere(_)
                         | PassRecipe::WaterWetness(_)
                         | PassRecipe::WaterDetailFoam(_)
+                        | PassRecipe::WaterMediumBaseline(_)
+                        | PassRecipe::WaterMedium(_)
                         | PassRecipe::MaterialLighting(_)
                         | PassRecipe::MaterialClearCoat(_)
+                        | PassRecipe::SkinDiffusionBaseline(_)
+                        | PassRecipe::SkinDiffusion(_)
                         | PassRecipe::DisplayColorGrade(_)
                         | PassRecipe::DisplayColorLut(_)
                         | PassRecipe::DisplaySpatialAa(_)
@@ -2323,6 +2348,34 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::SkinDiffusionBaseline(r) | PassRecipe::SkinDiffusion(r) => {
+                        let (recipe, groups, registration) = skin_diffusion::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            skin_diffusion_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::WaterMediumBaseline(r) | PassRecipe::WaterMedium(r) => {
+                        let (recipe, groups, registration) = water_medium::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            water_medium_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::CloudSelfShadowBaseline(r) | PassRecipe::CloudSelfShadow(r) => {
                         let (recipe, groups, registration) = cloud_self_shadow::check_recipe(
                             context, &device, epoch, plan, pass, recipe, r, recipes,
@@ -2698,6 +2751,8 @@ impl<'a> GraphExecutor<'a> {
         ssr_fresnel::check_family(recipes)?;
         dof::check_family(recipes)?;
         fog_local::check_family(recipes)?;
+        skin_diffusion::check_family(recipes)?;
+        water_medium::check_family(recipes)?;
         layered_color::check_family(&plans, recipes)?;
         if checked.len() != recipes.len() {
             return Err(GraphError::RecipeCount);
@@ -2747,9 +2802,23 @@ impl<'a> GraphExecutor<'a> {
                 // The separate depth-aware optical proxy has no old G01 marker.
                 .filter(|r| !matches!(r, PassRecipe::DepthOfField(_)))
                 // The detail/foam route is not the old per-effect G09 marker.
-                .filter(|r| !matches!(r, PassRecipe::WaterDetailFoam(_)))
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::WaterDetailFoam(_)
+                            | PassRecipe::WaterMediumBaseline(_)
+                            | PassRecipe::WaterMedium(_)
+                    )
+                })
                 // The new coat route is not the old material profile marker.
-                .filter(|r| !matches!(r, PassRecipe::MaterialClearCoat(_)))
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::MaterialClearCoat(_)
+                            | PassRecipe::SkinDiffusionBaseline(_)
+                            | PassRecipe::SkinDiffusion(_)
+                    )
+                })
                 // The new atmosphere stage cannot be the original G11 marker.
                 .filter(|r| !matches!(r, PassRecipe::WeatherAtmosphere(_)))
                 // The old closed G02 marker schedule does not include the new filter.
@@ -2800,6 +2869,8 @@ impl<'a> GraphExecutor<'a> {
             spatial_aa_controls,
             cloud_self_shadow_controls,
             dof_controls,
+            skin_diffusion_controls,
+            water_medium_controls,
             sharpen_controls,
             bloom_controls,
             cloud_shadow_controls,
@@ -3204,6 +3275,12 @@ impl<'a> GraphExecutor<'a> {
         for registration in &self.dof_controls {
             registration.check_current(id, epoch, submission, resources)?;
         }
+        for registration in &self.skin_diffusion_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
+        for registration in &self.water_medium_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         for &(plan_id, pass_id, controls) in &self.spatial_aa_controls {
             if plan_id == id && !controls.is_current(epoch, submission) {
                 return Err(GraphError::InvalidSpatialAaControls(plan_id, pass_id));
@@ -3485,6 +3562,12 @@ impl<'a> GraphExecutor<'a> {
             registration.admit(id, submission);
         }
         for registration in &self.fog_local_controls {
+            registration.admit(id, submission);
+        }
+        for registration in &self.skin_diffusion_controls {
+            registration.admit(id, submission);
+        }
+        for registration in &self.water_medium_controls {
             registration.admit(id, submission);
         }
         if self.arena_set.is_none() {

@@ -78,7 +78,7 @@ impl<'a> Peer<'a> {
         let scene = cycle.scene()?;
         let mut admitted = None;
         owner
-            .submit_frame(|preset| {
+            .submit_frame(|preset| -> Result<(), String> {
                 let requested = match owned_intent::clouds(preset)
                     .map_err(|why| format!("owned cloud Manager request: {why:?}"))?
                 {
@@ -357,14 +357,16 @@ fn step(
 }
 
 fn config(enabled: bool, coverage: f64) -> Result<gge_ipc::protocol::ConfigDocument, String> {
-    let base = Preset::builtin(BuiltinProfile::Natural).map_err(|e| format!("{e:?}"))?;
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&base.to_json().map_err(|e| format!("{e:?}"))?)
-            .map_err(|e| e.to_string())?;
-    json["master_enabled"] = serde_json::json!(true);
-    json["effects"]["clouds"]["enabled"] = serde_json::json!(enabled);
-    json["effects"]["clouds"]["coverage"] = serde_json::json!(coverage);
-    let wire = serde_json::to_vec(&json).map_err(|e| e.to_string())?;
+    use gge_presets::{
+        EffectId,
+        parameter_edit::{Setting, Value},
+    };
+    let preset = Preset::builtin(BuiltinProfile::Natural)
+        .and_then(|p| p.with_setting(Setting::Master, Value::Bool(true)))
+        .and_then(|p| p.with_setting(Setting::Enabled(EffectId::G08), Value::Bool(enabled)))
+        .and_then(|p| p.with_setting(Setting::CloudCoverage, Value::Fraction(coverage)))
+        .map_err(|e| format!("{e:?}"))?;
+    let wire = preset.to_json().map_err(|e| format!("{e:?}"))?;
     gge_ipc::protocol::ConfigDocument::from_json(&wire).map_err(|e| e.to_string())
 }
 

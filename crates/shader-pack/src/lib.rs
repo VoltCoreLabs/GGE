@@ -151,6 +151,7 @@ pub enum Layout {
     FogOwnedLab,
     FogReducedOwnedLab,
     FogLocalOwnedLab,
+    FogDensityOwnedLab,
     WaterOwnedLab,
     WaterDetailFoamOwnedLab,
     WaterMediumOwnedLab,
@@ -202,6 +203,7 @@ impl Layout {
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
             Self::FogReducedOwnedLab => "gge.d3d11.fog-reduced-owned-lab.v1",
             Self::FogLocalOwnedLab => "gge.d3d11.fog-local-owned-lab.v1",
+            Self::FogDensityOwnedLab => "gge.d3d11.fog-density-owned-lab.v1",
             Self::WaterOwnedLab => "gge.d3d11.water-owned-lab.v1",
             Self::WaterDetailFoamOwnedLab => "gge.d3d11.water-detail-foam-owned-lab.v2",
             Self::WaterMediumOwnedLab => "gge.d3d11.water-medium-owned-lab.v3",
@@ -500,6 +502,24 @@ impl Layout {
                     entry: "CSFogLocalEmission",
                     profile: "cs_5_0",
                     file: "fog_local_emission_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
+            Self::FogDensityOwnedLab => &[
+                ShaderSpec {
+                    id: "fog_volume_cs",
+                    source: "fog_volume_cs.hlsl",
+                    entry: "CSFogVolume",
+                    profile: "cs_5_0",
+                    file: "fog_volume_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "fog_local_density_cs",
+                    source: "fog_local_density_cs.hlsl",
+                    entry: "CSFogLocalDensity",
+                    profile: "cs_5_0",
+                    file: "fog_local_density_cs.dxbc",
                     version: 0x0005_0050,
                 },
             ],
@@ -1251,6 +1271,17 @@ pub struct FogLocalOwnedPack {
 pub fn verify_fog_local_owned_bundle(dir: &Path) -> Result<FogLocalOwnedPack, PackError> {
     let [baseline, local] = read_fixed(dir, Layout::FogLocalOwnedLab)?;
     Ok(FogLocalOwnedPack { baseline, local })
+}
+
+/// Separate exact old global fog + explicit local density native pair.
+#[derive(Debug)]
+pub struct FogDensityOwnedPack {
+    pub baseline: Box<[u8]>,
+    pub local: Box<[u8]>,
+}
+pub fn verify_fog_density_owned_bundle(dir: &Path) -> Result<FogDensityOwnedPack, PackError> {
+    let [baseline, local] = read_fixed(dir, Layout::FogDensityOwnedLab)?;
+    Ok(FogDensityOwnedPack { baseline, local })
 }
 
 #[derive(Debug)]

@@ -148,6 +148,10 @@ pub enum Domain {
     FogLocalBaselineSamples,
     /// Actual clipped local emission interval, segment count and front coverage.
     FogLocalDiagnostic,
+    FogDensityBaselineColor,
+    FogDensityBaselineOptical,
+    FogDensityBaselineSamples,
+    FogDensityDiagnostic,
     /// Explicit nonnegative direct component of the same original, W=0.
     ContactDirectComponent,
     /// Owned receiver/caster bits, validity and reserved zero.
@@ -368,6 +372,10 @@ impl Shape {
                 | Domain::FogLocalBaselineOptical
                 | Domain::FogLocalBaselineSamples
                 | Domain::FogLocalDiagnostic
+                | Domain::FogDensityBaselineColor
+                | Domain::FogDensityBaselineOptical
+                | Domain::FogDensityBaselineSamples
+                | Domain::FogDensityDiagnostic
         )
     }
     pub const fn is_contact_domain(self) -> bool {
@@ -977,7 +985,11 @@ pub fn compile(
                 | Domain::FogLocalBaselineColor
                 | Domain::FogLocalBaselineOptical
                 | Domain::FogLocalBaselineSamples
-                | Domain::FogLocalDiagnostic => {
+                | Domain::FogLocalDiagnostic
+                | Domain::FogDensityBaselineColor
+                | Domain::FogDensityBaselineOptical
+                | Domain::FogDensityBaselineSamples
+                | Domain::FogDensityDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

@@ -201,6 +201,93 @@ fn expect_offer(
         (route, ao, g01)
     );
 }
+fn profile_witness(lab: &mut Lab<'_>, first: Submission) {
+    use gge_ipc::diagnostics::{Backend, ImportedLabReport, RawGpuOutcome};
+    use std::io::Write;
+    let report = lab.finish_combined_profile().unwrap();
+    let progress = report.progress();
+    assert!(progress.target_reached() && progress.excluded_ao > 0);
+    assert_eq!(report.rows().len(), 2);
+    assert_eq!(report.rows()[0].submission(), first);
+    let warm = report.rows()[1].submission();
+    assert_eq!(
+        (warm.frame(), warm.revision()),
+        (first.frame() + 1, first.revision())
+    );
+    assert_eq!(
+        warm.route(),
+        Route::AoAuto {
+            strength: 0.25,
+            meter: MeterMode::Warm
+        }
+    );
+    let wire = report.json().unwrap();
+    let imported = ImportedLabReport::parse_stdout(&wire).unwrap();
+    assert_eq!(imported.adapter().unwrap().backend, Backend::Warp);
+    assert_eq!(imported.samples().len(), 12);
+    let mut valid = 0;
+    for (i, row) in report.rows().iter().copied().enumerate() {
+        let lanes = row.passes();
+        match row.aggregate() {
+            RawGpuOutcome::Interval {
+                start_tick,
+                end_tick,
+                frequency_hz,
+            } => {
+                valid += 1;
+                assert!(start_tick <= end_tick && frequency_hz > 0);
+                let mut last = start_tick;
+                for lane in lanes {
+                    let RawGpuOutcome::Interval {
+                        start_tick: a,
+                        end_tick: b,
+                        frequency_hz: hz,
+                    } = lane
+                    else {
+                        panic!("calibrated actual combined aggregate without all native markers")
+                    };
+                    assert!(last <= a && a <= b && b <= end_tick && hz == frequency_hz);
+                    last = b;
+                }
+            }
+            other => assert_eq!(lanes, [other; 6]),
+        }
+        // Independent canonical Manager import order vs actual native order.
+        for (effect, native, offset) in [(EffectId::G01, 3, 0), (EffectId::G02, 0, 6)] {
+            for (pass, &outcome) in lanes[native..native + 3].iter().enumerate() {
+                let sample = imported.samples()[offset + i * 3 + pass];
+                assert_eq!(
+                    (
+                        sample.raw.effect,
+                        sample.raw.frame_index,
+                        sample.raw.pass_index,
+                        sample.raw.outcome
+                    ),
+                    (effect, row.submission().frame(), pass as u8, outcome)
+                );
+                let elapsed = match sample.raw.outcome {
+                    RawGpuOutcome::Interval {
+                        start_tick,
+                        end_tick,
+                        frequency_hz,
+                    } => Some(
+                        u128::from(end_tick - start_tick) * 1_000_000_000
+                            / u128::from(frequency_hz),
+                    ),
+                    _ => None,
+                };
+                assert_eq!(sample.elapsed_ns, elapsed);
+            }
+        }
+    }
+    let mut out = std::io::stdout().lock();
+    report.write_aggregates(&mut out).unwrap();
+    writeln!(out,"OWNED_COMBINED_PROFILE_NATIVE captured=2 validated_intervals={valid} imported_passes=12 actual_consumer_ack=true exact_same_owner_cold_warm=true").unwrap();
+    out.write_all(b"OWNED_COMBINED_PROFILE_JSON ").unwrap();
+    out.write_all(&wire).unwrap();
+    out.write_all(b"\n").unwrap();
+    out.flush().unwrap();
+}
 pub(super) fn exercise(options: &Options) {
     with_combined(options,|lab|{
         let (mut owner,handle)=RuntimeOwner::new().unwrap();
@@ -209,6 +296,7 @@ pub(super) fn exercise(options: &Options) {
         assert_eq!((storage.allocations,storage.logical_bytes),(15,101112));
         let mut proof=Proof::default();proof.step(lab,&mut owner);
         assert_eq!(proof.first[0].unwrap().route(),Route::Original);
+        lab.start_combined_profile(gge_ipc::diagnostics::Backend::Warp, 2).unwrap();
         let server=OwnedServer::start(handle).unwrap();
         let cases=[
             (post_config(true,true,0.25,false,"neutral"),Route::Ao{strength:0.25}),
@@ -271,6 +359,8 @@ pub(super) fn exercise(options: &Options) {
         assert_eq!(owner.revision(),7);
         assert_eq!(lab.arena_stats(),storage);
         server.stop().unwrap();
+        profile_witness(lab, proof.first[2].unwrap());
+        assert_eq!(lab.arena_stats(),storage);
         use std::io::Write;
         writeln!(std::io::stdout().lock(),"OWNED_IPC_AO_AUTO_OK rev={} submitted={} warm_original={} warm_ao={} shifted_hist={} adapted={} refused={} dispatches={} draws={} effects_applied=0",owner.revision(),owner.submitted_frames(),proof.warm[0],proof.warm[1],proof.shifted,proof.adapted,proof.refused,lab.counts().0,lab.counts().1).unwrap();
         Ok(())

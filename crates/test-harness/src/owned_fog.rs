@@ -856,7 +856,12 @@ impl Lab<'_> {
             return Err(Error::Receipt);
         }
         let mut pixels = [[0.; 4]; COUNT];
-        for (y, row) in pixels.chunks_exact_mut(W as usize).enumerate() {
+        for (y, row) in pixels
+            .as_chunks_mut::<{ W as usize }>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             let offset = y
                 .checked_mul(data.RowPitch as usize)
                 .ok_or(Error::Capacity)?;

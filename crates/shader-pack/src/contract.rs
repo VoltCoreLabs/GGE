@@ -4178,6 +4178,62 @@ pub(super) fn expected(layout: Layout) -> Effect {
             40,
             144,
         ),
+        Layout::SharedSurfaceOwnedLab => (
+            "gge.reference.shared-surface-owned-lab",
+            vec![
+                port(
+                    "vertex_id",
+                    "UINT32",
+                    Binding::SystemValue {
+                        stage: "vertex".into(),
+                        semantic: "SV_VertexID".into(),
+                    },
+                ),
+                port(
+                    "owned_geometry_extent_variant",
+                    "UINT4",
+                    Binding::ProgramConstantField {
+                        stage: "pixel".into(),
+                        slot: 0,
+                        program: "shared_surface_geometry_ps".into(),
+                        offset_bytes: 0,
+                    },
+                ),
+            ],
+            vec![
+                port(
+                    "world_normal_xyz_valid",
+                    "R32G32B32A32_FLOAT",
+                    Binding::RenderTarget { slot: 0 },
+                ),
+                port(
+                    "previous_minus_current_uv_valid_reason",
+                    "R32G32B32A32_FLOAT",
+                    Binding::RenderTarget { slot: 1 },
+                ),
+                port(
+                    "reflection_material",
+                    "R32G32B32A32_FLOAT",
+                    Binding::RenderTarget { slot: 2 },
+                ),
+                port(
+                    "diffuse_albedo",
+                    "R32G32B32A32_FLOAT",
+                    Binding::RenderTarget { slot: 3 },
+                ),
+                port("current_depth", "D32_FLOAT", Binding::DepthStencil {}),
+            ],
+            vec![
+                "owned_explicit_stationary_floor_wall_sky_chart",
+                "analytic_geometry_ps_b0_16_bytes_extent_33_25_variant_0_or_1_reserved_zero",
+                "four_ordered_float_mrts_and_writable_depth",
+                "no_pixel_shader_resources_uavs_or_samplers",
+            ],
+            "origin_zero_fixed_33_by_25_extent",
+            "less_write_clip_zero_to_one",
+            0,
+            0,
+        ),
         Layout::SurfaceMotion | Layout::LitWater => {
             let lit = matches!(layout, Layout::LitWater);
             let ps = if lit {
@@ -4370,6 +4426,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
             Layout::PreviewSdr
             | Layout::AutoExposure
             | Layout::LinearG01OwnedLab
+            | Layout::SharedSurfaceOwnedLab
             | Layout::LdrGainOwnedLab => {
                 vec!["gge.d3d11.copy.v1:fullscreen_vs".into()]
             }

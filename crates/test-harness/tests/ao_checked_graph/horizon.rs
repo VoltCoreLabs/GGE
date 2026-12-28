@@ -618,12 +618,7 @@ pub(super) fn run() {
         let expected = expected_horizon(&scene, i);
         close(factors[i], expected.factor, 0.00008);
         if expected.factor[3] == 0. || expected.factor[0] == 1. {
-            let original = if i == BAD_SOURCE {
-                [0.; 4]
-            } else {
-                scene.base[i]
-            };
-            assert_eq!(color[i].map(f32::to_bits), original.map(f32::to_bits));
+            assert_eq!(color[i].map(f32::to_bits), scene.base[i].map(f32::to_bits));
             continue;
         }
         let mut expected_color = scene.base[i].map(f64::from);

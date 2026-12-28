@@ -72,7 +72,7 @@ void CSHorizonAo(uint3 id:SV_DispatchThreadID)
     Composite.GetDimensions(w,h);if(any(uint2(w,h)!=size))return;
     HorizonFactor.GetDimensions(w,h);if(any(uint2(w,h)!=size))return;
     float4 original=Original.Load(int3(id.xy,0));uint4 raw=asuint(original);
-    Composite[id.xy]=sourceValid(original)?asfloat(raw):0.f;HorizonFactor[id.xy]=float4(1,0,0,0);
+    Composite[id.xy]=asfloat(raw);HorizonFactor[id.xy]=float4(1,0,0,0);
     if(!sourceValid(original)||!controlsValid())return;
     float d=DeviceDepth.Load(int3(id.xy,0));
     float4 normal=WorldNormal.Load(int3(id.xy,0)),ambient=UnoccludedAmbient.Load(int3(id.xy,0));

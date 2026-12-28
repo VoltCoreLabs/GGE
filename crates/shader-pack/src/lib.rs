@@ -24,6 +24,7 @@ mod dxbc;
 pub mod exposure;
 pub mod fog;
 pub mod hemisphere_ambient;
+pub mod lens_optics;
 pub mod material;
 pub mod preview;
 pub mod sharpen;
@@ -164,6 +165,7 @@ pub enum Layout {
     SpatialAaOwnedLab,
     SharpenOwnedLab,
     DofOwnedLab,
+    LensOpticsOwnedLab,
     BloomOwnedLab,
     LinearG01OwnedLab,
     LdrGainOwnedLab,
@@ -215,6 +217,7 @@ impl Layout {
             Self::SpatialAaOwnedLab => "gge.d3d11.spatial-aa-owned-lab.v1",
             Self::SharpenOwnedLab => "gge.d3d11.sharpen-owned-lab.v1",
             Self::DofOwnedLab => "gge.d3d11.dof-owned-lab.v1",
+            Self::LensOpticsOwnedLab => "gge.d3d11.lens-optics-owned-lab.v1",
             Self::BloomOwnedLab => "gge.d3d11.bloom-owned-lab.v1",
             Self::LinearG01OwnedLab => "gge.d3d11.linear-g01-owned-lab.v1",
             Self::LdrGainOwnedLab => "gge.d3d11.ldr-gain-owned-lab.v1",
@@ -313,6 +316,14 @@ impl Layout {
                 entry: "CSDepthOfField",
                 profile: "cs_5_0",
                 file: "owned_dof_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::LensOpticsOwnedLab => &[ShaderSpec {
+                id: "owned_lens_optics_cs",
+                source: "owned_lens_optics_cs.hlsl",
+                entry: "CSOwnedLensOptics",
+                profile: "cs_5_0",
+                file: "owned_lens_optics_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::SharpenOwnedLab => &[ShaderSpec {
@@ -1350,6 +1361,11 @@ pub fn verify_spatial_aa_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError
 pub fn verify_dof_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
     let [dof] = read_fixed(dir, Layout::DofOwnedLab)?;
     Ok(dof)
+}
+
+pub fn verify_lens_optics_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [lens] = read_fixed(dir, Layout::LensOpticsOwnedLab)?;
+    Ok(lens)
 }
 
 /// Exact first-party owned display-linear sharpen program, not publisher authentication.

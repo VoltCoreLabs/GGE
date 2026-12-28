@@ -875,6 +875,63 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::LensOpticsOwnedLab => {
+            let program = "owned_lens_optics_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs = vec![port(
+                "explicit_current_owned_post_tone_display_linear_pretransfer_prehud",
+                f,
+                Binding::ProgramResource {
+                    stage: "compute".into(),
+                    program: program.into(),
+                    slot: 0,
+                },
+            )];
+            for (name, format, offset_bytes) in [
+                (
+                    "vignette_strength_lateral_dispersion_pixels_reserved_zero",
+                    "FLOAT4",
+                    0,
+                ),
+                ("extent_reserved_zero", "UINT4", 16),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            (
+                "gge.reference.lens-optics-owned-lab",
+                inputs,
+                vec![port(
+                    "current_display_linear_lens_finish_original_alpha",
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )],
+                vec![
+                    "explicit_current_owned_display_linear_canonical_native_source_identity",
+                    "aspect_correct_pixel_center_sensor_diagonal_cos_fourth_bounded_gain",
+                    "paired_lateral_red_blue_bounded_displacement_green_unshifted",
+                    "positive_weight_current_bilinear_footprints_in_bounds_valid_same_raw_alpha",
+                    "reject_entire_aberration_pair_on_missing_tap_no_edge_clamping",
+                    "raw_no_change_tiny_original_alpha_and_zero_off_preservation",
+                    "no_transfer_history_old_marker_calibrated_lens_game_or_measured_timing",
+                ],
+                "compute_no_viewport",
+                "current_owned_display_linear_lens_finish",
+                0,
+                0,
+            )
+        }
         Layout::SharpenOwnedLab => {
             let program = "owned_sharpen_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -3779,6 +3836,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::SpatialAaOwnedLab
                     | Layout::SharpenOwnedLab
                     | Layout::DofOwnedLab
+                    | Layout::LensOpticsOwnedLab
                     | Layout::BloomOwnedLab
             ) {
                 "compute_only"

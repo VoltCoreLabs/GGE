@@ -10,6 +10,8 @@ use gge_shader_pack::{
     verify_color_grade_owned_bundle,
 };
 use std::{ffi::CStr, fs, io::Write as _, path::PathBuf};
+#[path = "lens_optics.rs"]
+mod lens_optics_fixture;
 
 const GRADE: PlanId = PlanId(17);
 const PASS: PassId = PassId(17);
@@ -531,4 +533,5 @@ fn actual_owned_grade_verified_graph_raw_identity_and_gamut() {
     assert!(changed > 15);
     assert!(exact(&read(&d, &c, &original.texture), &chart));
     unsafe { d.GetDeviceRemovedReason().unwrap() };
+    lens_optics_fixture::exercise();
 }

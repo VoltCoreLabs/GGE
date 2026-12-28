@@ -87,6 +87,7 @@ impl Kind {
             | PassRecipe::CloudSelfShadowBaseline(_)
             | PassRecipe::CloudSelfShadow(_)
             | PassRecipe::DepthOfField(_)
+            | PassRecipe::DisplayLensOptics(_)
             | PassRecipe::DisplaySharpen(_)
             | PassRecipe::Bloom(_)
             // Excluded from profile_keys during graph attachment, so

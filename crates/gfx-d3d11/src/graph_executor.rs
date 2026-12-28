@@ -110,6 +110,10 @@ pub use cloud_self_shadow::{
 };
 mod dof;
 pub use dof::{DofConstants, DofControlError, DofNativeInputs, DofRecipe};
+mod lens_optics;
+pub use lens_optics::{
+    LensOpticsConstants, LensOpticsControlError, LensOpticsNativeInput, LensOpticsRecipe,
+};
 mod spatial_aa;
 pub use spatial_aa::{
     SPATIAL_AA_CONSTANT_BYTES, SpatialAaConstants, SpatialAaControlError, SpatialAaRecipe,
@@ -180,6 +184,7 @@ pub enum GraphError {
     InvalidSpatialAaControls(PlanId, PassId),
     InvalidCloudSelfShadowControls(PlanId, PassId),
     InvalidDofControls(PlanId, PassId),
+    InvalidLensOpticsControls(PlanId, PassId),
     InvalidSharpenControls(PlanId, PassId),
     InvalidBloomControls(PlanId, PassId),
     /// Exact owned G08 volume and receiver controls not uploaded for this submission.
@@ -379,6 +384,7 @@ pub enum PassRecipe<'a> {
     CloudSelfShadow(CloudSelfShadowRecipe<'a>),
     /// Explicit current owned display-linear and D32 depth defocus proxy.
     DepthOfField(DofRecipe<'a>),
+    DisplayLensOptics(LensOpticsRecipe<'a>),
     /// Conservative bounded owned display-linear local luma sharpening.
     DisplaySharpen(SharpenRecipe<'a>),
     /// Four closed current owned HDR bloom stages with exact shared lineage.
@@ -427,6 +433,7 @@ impl PassRecipe<'_> {
             Self::DisplaySpatialAa(r) => (r.plan, r.pass),
             Self::CloudSelfShadowBaseline(r) | Self::CloudSelfShadow(r) => (r.plan, r.pass),
             Self::DepthOfField(r) => (r.plan, r.pass),
+            Self::DisplayLensOptics(r) => (r.plan, r.pass),
             Self::DisplaySharpen(r) => (r.plan, r.pass),
             Self::Bloom(r) => (r.plan, r.pass),
             Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
@@ -942,6 +949,7 @@ pub struct GraphExecutor<'a> {
     spatial_aa_controls: Vec<(PlanId, PassId, &'a SpatialAaConstants)>,
     cloud_self_shadow_controls: Vec<cloud_self_shadow::Registration<'a>>,
     dof_controls: Vec<dof::Registration<'a>>,
+    lens_optics_controls: Vec<lens_optics::Registration<'a>>,
     skin_diffusion_controls: Vec<skin_diffusion::Registration<'a>>,
     hemisphere_ambient_controls: Vec<hemisphere_ambient::Registration<'a>>,
     water_medium_controls: Vec<water_medium::Registration<'a>>,
@@ -1716,6 +1724,7 @@ impl<'a> GraphExecutor<'a> {
         let mut spatial_aa_controls = Vec::new();
         let mut cloud_self_shadow_controls = Vec::new();
         let mut dof_controls = Vec::new();
+        let mut lens_optics_controls = Vec::new();
         let mut skin_diffusion_controls = Vec::new();
         let mut hemisphere_ambient_controls = Vec::new();
         let mut water_medium_controls = Vec::new();
@@ -1813,6 +1822,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::CloudSelfShadowBaseline(_)
                         | PassRecipe::CloudSelfShadow(_)
                         | PassRecipe::DepthOfField(_)
+                        | PassRecipe::DisplayLensOptics(_)
                         | PassRecipe::DisplaySharpen(_)
                         | PassRecipe::Bloom(_)
                         | PassRecipe::CloudShadow(_)
@@ -2425,6 +2435,17 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::DisplayLensOptics(r) => {
+                        let (recipe, groups, registration) =
+                            lens_optics::check_recipe(context, &device, epoch, plan, pass, r)?;
+                        lens_optics_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::DisplaySpatialAa(r) => {
                         let (recipe, groups) =
                             spatial_aa::check_recipe(context, &device, epoch, plan, pass, r)?;
@@ -2775,6 +2796,7 @@ impl<'a> GraphExecutor<'a> {
         cloud_self_shadow::check_family(recipes)?;
         ssr_fresnel::check_family(recipes)?;
         dof::check_family(recipes)?;
+        lens_optics::check_family(recipes)?;
         fog_local::check_family(recipes)?;
         skin_diffusion::check_family(recipes)?;
         hemisphere_ambient::check_family(recipes)?;
@@ -2827,6 +2849,8 @@ impl<'a> GraphExecutor<'a> {
                 })
                 // The separate depth-aware optical proxy has no old G01 marker.
                 .filter(|r| !matches!(r, PassRecipe::DepthOfField(_)))
+                // The separate optional lens finish is not an old G01 marker.
+                .filter(|r| !matches!(r, PassRecipe::DisplayLensOptics(_)))
                 // The detail/foam route is not the old per-effect G09 marker.
                 .filter(|r| {
                     !matches!(
@@ -2897,6 +2921,7 @@ impl<'a> GraphExecutor<'a> {
             spatial_aa_controls,
             cloud_self_shadow_controls,
             dof_controls,
+            lens_optics_controls,
             skin_diffusion_controls,
             hemisphere_ambient_controls,
             water_medium_controls,
@@ -3304,6 +3329,9 @@ impl<'a> GraphExecutor<'a> {
         for registration in &self.dof_controls {
             registration.check_current(id, epoch, submission, resources)?;
         }
+        for registration in &self.lens_optics_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         for registration in &self.skin_diffusion_controls {
             registration.check_current(id, epoch, submission, resources)?;
         }
@@ -3591,6 +3619,9 @@ impl<'a> GraphExecutor<'a> {
             })
             .transpose()?;
         for registration in &self.dof_controls {
+            registration.admit(id, submission);
+        }
+        for registration in &self.lens_optics_controls {
             registration.admit(id, submission);
         }
         for registration in &self.fog_local_controls {

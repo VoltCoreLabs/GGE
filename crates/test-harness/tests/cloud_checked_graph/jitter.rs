@@ -451,14 +451,15 @@ pub(super) fn run() {
     assert_eq!(phases.len(), 8);
     assert!(observed.len() > 1 && blended > 0);
     let off = bindings(graph.plan(OFF).unwrap(), epoch, 9, [&base, &ray_tex], ts, 0);
-    let receipt = unsafe { graph.execute_frame(OFF, epoch, 9, Some(&arena), &off) }.unwrap();
-    assert!(receipt.logical().bypass());
-    assert_eq!(
-        id(receipt.exports().next().unwrap().texture()),
-        id(&base.texture)
-    );
+    {
+        let receipt = unsafe { graph.execute_frame(OFF, epoch, 9, Some(&arena), &off) }.unwrap();
+        assert!(receipt.logical().bypass());
+        assert_eq!(
+            id(receipt.exports().next().unwrap().texture()),
+            id(&base.texture)
+        );
+    }
     assert_eq!(graph.issued_dispatches(), 16);
-    let _ = receipt;
     assert!(matches!(
         temporal::select_covered(false, history.unwrap(), history),
         Ok(temporal::CoveredAction::Original)

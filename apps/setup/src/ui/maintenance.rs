@@ -12,6 +12,8 @@ pub(super) enum Failure {
     RecoveryFinalization(Error),
     RecoveryResumeReview(Error),
     RecoveryResume(Error),
+    RecoveryBackupsReview(Error),
+    RecoveryBackupsFinalization(Error),
     Launch(Error),
 }
 impl Failure {
@@ -24,6 +26,8 @@ impl Failure {
             | Self::RecoveryFinalization(error)
             | Self::RecoveryResumeReview(error)
             | Self::RecoveryResume(error)
+            | Self::RecoveryBackupsReview(error)
+            | Self::RecoveryBackupsFinalization(error)
             | Self::Launch(error) => error,
         }
     }
@@ -39,6 +43,8 @@ impl Failure {
             Self::RecoveryFinalization(_) => "finalize_update_receipt",
             Self::RecoveryResumeReview(_) => "review_backup_cut",
             Self::RecoveryResume(_) => "resume_backup_cut",
+            Self::RecoveryBackupsReview(_) => "review_applied_backups",
+            Self::RecoveryBackupsFinalization(_) => "finalize_applied_backups",
             Self::Launch(_) => "launch_manager",
         }
     }

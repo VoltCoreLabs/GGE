@@ -203,7 +203,7 @@ fn create_device(
 }
 
 pub(super) fn run(options: Options) -> Result<(), String> {
-    if options.owned_ldr_smoke {
+    if options.owned_ldr_smoke || options.owned_ldr_present_peer.is_some() {
         return swapchain::run_ldr_smoke(options);
     }
     if options.cloud_lab {

@@ -19,12 +19,13 @@ mod surface_model;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "gge-test-harness [--warp] [--debug-layer] [--offscreen-only] [--export-scene <NEW_ABSOLUTE_DIRECTORY>]\ngge-test-harness --owned-ldr-smoke --ldr-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--gain 0.5..2 (nonidentity)] [--warp] [--visible]\nLDR smoke: own synthetic color chart, OFF/gain/OFF, default gain 1.5, optional bounded visible window; no game or screenshots.\ngge-test-harness --ipc-owned [--warp]\ngge-test-harness --ipc-owned-exposure [--warp] [--profile-active 1..32]\ngge-test-harness --ipc-owned-ao --ao-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--warp] [--with-auto-exposure]\n--ipc-owned-ao: standalone owned analytic D32/MRT AO, current cold frames only; no game/display; Ctrl+C stops.\n--ipc-owned-exposure: standalone owned synthetic HDR Auto exposure, no HUD/game/display; Ctrl+C stops.\n--ipc-owned: explicit standalone owned offscreen D3D11 submission peer, no GTA access; Ctrl+C stops.\nOpt-in: write three RGBA8/sRGB PNGs under a trusted local parent with no concurrent changes. Requires a new directory; existing files are not overwritten.\ngge-test-harness --cloud-lab --cloud-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--warp] [--debug-layer] [--cloud-quality low|balanced|high] [--cloud-coverage <0..1> | --export-cloud <NEW_ABSOLUTE_DIRECTORY> | --export-cloud-light-cycle <NEW_ABSOLUTE_DIRECTORY> | --cloud-adaptive <adaptive|manual|off> <target-ns> <owned-limit-MiB> <frames> | --preview-cloud-light-cycle]\nCloud lab: explicit synthetic sky/opaque rays. --cloud-adaptive is a bounded standalone aggregate budget experiment (1..512 frames, no game or FPS). --cloud-coverage scales the known weather mask in a separate short non-export run; export writes 1800 captured 256x144 raw linear frames + PNG at scripted 30 Hz (about 1.1 GB raw); light-cycle is the separately tagged authored solar/weather tour with true clear-weather bypass; no GTA. --preview-cloud-light-cycle opens only the owned visible tour (left click ON, right click OFF, close to stop; no files or FPS measurement).\nDefault: Windows x64 hardware D3D11. --warp explicitly selects software. No silent fallback. Default also exercises a hidden owned HWND; --offscreen-only runs no window test.";
+const USAGE: &str = "gge-test-harness [--warp] [--debug-layer] [--offscreen-only] [--export-scene <NEW_ABSOLUTE_DIRECTORY>]\ngge-test-harness --owned-ldr-smoke --ldr-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--gain 0.5..2 (nonidentity)] [--warp] [--visible]\nLDR smoke: own synthetic color chart, OFF/gain/OFF, default gain 1.5, optional bounded visible window; no game or screenshots.\ngge-test-harness --owned-ldr-present-peer <1..1800> --ldr-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--gain 0.5..2 (nonidentity)] [--warp] [--visible]\nLDR Present peer: bounded own post-UI synthetic chart, Master selects local gain, actual Present S_OK before owned config ACK; no game, capture or display FPS.\ngge-test-harness --ipc-owned [--warp]\ngge-test-harness --ipc-owned-exposure [--warp] [--profile-active 1..32]\ngge-test-harness --ipc-owned-ao --ao-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--warp] [--with-auto-exposure]\n--ipc-owned-ao: standalone owned analytic D32/MRT AO, current cold frames only; no game/display; Ctrl+C stops.\n--ipc-owned-exposure: standalone owned synthetic HDR Auto exposure, no HUD/game/display; Ctrl+C stops.\n--ipc-owned: explicit standalone owned offscreen D3D11 submission peer, no GTA access; Ctrl+C stops.\nOpt-in: write three RGBA8/sRGB PNGs under a trusted local parent with no concurrent changes. Requires a new directory; existing files are not overwritten.\ngge-test-harness --cloud-lab --cloud-bundle <TRUSTED_DEVELOPMENT_BUNDLE> [--warp] [--debug-layer] [--cloud-quality low|balanced|high] [--cloud-coverage <0..1> | --export-cloud <NEW_ABSOLUTE_DIRECTORY> | --export-cloud-light-cycle <NEW_ABSOLUTE_DIRECTORY> | --cloud-adaptive <adaptive|manual|off> <target-ns> <owned-limit-MiB> <frames> | --preview-cloud-light-cycle]\nCloud lab: explicit synthetic sky/opaque rays. --cloud-adaptive is a bounded standalone aggregate budget experiment (1..512 frames, no game or FPS). --cloud-coverage scales the known weather mask in a separate short non-export run; export writes 1800 captured 256x144 raw linear frames + PNG at scripted 30 Hz (about 1.1 GB raw); light-cycle is the separately tagged authored solar/weather tour with true clear-weather bypass; no GTA. --preview-cloud-light-cycle opens only the owned visible tour (left click ON, right click OFF, close to stop; no files or FPS measurement).\nDefault: Windows x64 hardware D3D11. --warp explicitly selects software. No silent fallback. Default also exercises a hidden owned HWND; --offscreen-only runs no window test.";
 
 #[derive(Default)]
 struct Options {
     warp: bool,
     owned_ldr_smoke: bool,
+    owned_ldr_present_peer: Option<u32>,
     ldr_bundle: Option<std::path::PathBuf>,
     ldr_gain: Option<f32>,
     ldr_visible: bool,
@@ -110,6 +111,21 @@ fn entry() -> Result<(), String> {
         match arg.to_str() {
             Some("--warp") if !options.warp => options.warp = true,
             Some("--owned-ldr-smoke") if !options.owned_ldr_smoke => options.owned_ldr_smoke = true,
+            Some("--owned-ldr-present-peer") if options.owned_ldr_present_peer.is_none() => {
+                let raw = args
+                    .next()
+                    .ok_or("--owned-ldr-present-peer requires 1..1800")?;
+                let token = raw
+                    .to_str()
+                    .ok_or("--owned-ldr-present-peer requires 1..1800")?;
+                let frames = token
+                    .parse::<u32>()
+                    .map_err(|_| "--owned-ldr-present-peer requires 1..1800")?;
+                if !(1..=1800).contains(&frames) || frames.to_string() != token {
+                    return Err("--owned-ldr-present-peer requires 1..1800".into());
+                }
+                options.owned_ldr_present_peer = Some(frames);
+            }
             Some("--ldr-bundle") if options.ldr_bundle.is_none() => {
                 options.ldr_bundle = Some(
                     args.next()
@@ -219,7 +235,30 @@ fn entry() -> Result<(), String> {
             _ => return Err(format!("unknown or duplicate argument: {arg:?}\n{USAGE}")),
         }
     }
-    if options.owned_ldr_smoke {
+    if options.owned_ldr_present_peer.is_some() {
+        if options.owned_ldr_smoke
+            || options.ldr_bundle.is_none()
+            || options.ipc_owned
+            || options.ipc_owned_exposure
+            || options.ipc_owned_ao
+            || options.with_auto_exposure
+            || options.ao_bundle.is_some()
+            || options.profile_active.is_some()
+            || options.cloud_lab
+            || options.cloud_bundle.is_some()
+            || options.export_cloud.is_some()
+            || options.export_cloud_light_cycle.is_some()
+            || options.preview_cloud_light_cycle
+            || options.cloud_quality.is_some()
+            || options.cloud_coverage.is_some()
+            || options.cloud_adaptive.is_some()
+            || options.debug
+            || options.offscreen_only
+            || options.export_scene.is_some()
+        {
+            return Err("--owned-ldr-present-peer requires --ldr-bundle and may be combined only with --gain, --warp and --visible".into());
+        }
+    } else if options.owned_ldr_smoke {
         if options.ldr_bundle.is_none()
             || options.ipc_owned
             || options.ipc_owned_exposure

@@ -74,6 +74,16 @@ The historical P00.3 wireframes are design references, not shipped UI code.
   AccessKit roles, stable AutomationIds, disabled/read-only properties and
   actions. Wider screens include a side rail; narrow layouts use the same
   scrollable content with an appropriate minimum window size.
+- Native text editors support the usual Ctrl+A/C/X/V/Z/Y and expanded
+  keyboard-only caret and selection navigation: Ctrl+Left/Right goes to the
+  beginning of a preceding/current or next word run; Shift adds selection.
+  Word runs are grapheme clusters containing a Unicode letter, number or
+  underscore (other clusters are separators, not a locale-specific word
+  algorithm). Shift+Home/End selects to the actual line boundary;
+  Ctrl+Home/End goes to the start/end of the document and
+  Ctrl+Shift+Home/End extends selection there. These additional shortcuts
+  act only in the current focused native editor, do not move an active IME
+  composition, and never edit, save, send or change draft authority.
 
 ## Verification
 

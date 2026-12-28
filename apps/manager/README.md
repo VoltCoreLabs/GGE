@@ -350,3 +350,5 @@ retry. At capacity, old records remain intact. This is a flushed and observed
 local namespace publication, not a power-loss durability guarantee. No paths or
 owner identifiers are displayed or exported, and no profile, game, runtime,
 network or system language setting is changed.
+
+A validated preset-file preview can compare the selected saved profile (not the editor) to the exact bound file using the same 26 typed fields. V1 field absence is not an OFF state, and import never migrates automatically. The exact case-sensitive display-name match count is informational: names may repeat; the existing Import CAS creates a separate ID and never overwrites or selects a profile. Known custom-profile/revision capacity is shown before import. Without the same confirmed current catalogue receipt, or when capacity is exhausted, Import is unavailable; a refused admission does not consume the read-only preview. File bytes are not reread or interpreted as game compatibility or measured performance.

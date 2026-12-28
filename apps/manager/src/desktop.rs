@@ -856,6 +856,16 @@ impl Desktop {
         let Some(ticket) = self.state.begin_local() else {
             return;
         };
+        self.start_local_change(ticket, request, explicit, cx);
+    }
+
+    fn start_local_change(
+        &mut self,
+        ticket: state::Ticket,
+        request: EditRequest,
+        explicit: bool,
+        cx: &mut Context<Self>,
+    ) {
         let work = cx.background_executor().spawn(async move {
             local_data_root().and_then(|root| preset_store::edit_local(&root, request))
         });
@@ -1229,14 +1239,45 @@ impl Desktop {
         })
         .detach();
     }
-    fn import_preset_file(&mut self, cx: &mut Context<Self>) {
-        let binding = self.state.preset_file_binding();
-        let Some(json) = self.preset_files.take_import(binding.as_ref()) else {
+    fn import_comparison(&self) -> Option<crate::preset_compare::ImportComparison> {
+        crate::preset_compare::ImportComparison::current(&self.state, &self.preset_files)
+    }
+
+    fn import_preset_file(
+        &mut self,
+        rendered: &crate::preset_compare::ImportBinding,
+        cx: &mut Context<Self>,
+    ) {
+        if self.local_editor.read(cx).text != self.state.local_draft.text
+            || !self
+                .import_comparison()
+                .as_ref()
+                .and_then(|review| review.admission())
+                .is_some_and(|current| rendered.matches(current))
+        {
+            self.stale_action = true;
+            return; // A refusal before a local lease never consumes the Ready file.
+        }
+        let Some(snapshot) = self.state.confirmed_saved_comparison_snapshot().cloned() else {
+            self.stale_action = true;
             return;
         };
-        // Same native catalogue CAS as the existing raw Import as new, never
-        // Save/rename/select or load into the active profile's editor.
-        self.change_local(Operation::Import { json }, cx);
+        // Admit the actual one local lease before consuming the exact already
+        // qualified candidate. No asynchronous work or UI event has intervened.
+        let Some(ticket) = self.state.begin_local() else {
+            self.stale_action = true;
+            return;
+        };
+        let Some(json) = self.preset_files.take_import(Some(rendered.catalogue())) else {
+            self.state
+                .finish_local(ticket, Err(LocalError::Invalid), false);
+            self.stale_action = true;
+            return;
+        };
+        let request = EditRequest::for_snapshot(&snapshot, Operation::Import { json });
+        // Same native catalogue CAS as raw Import as new, never Save/rename/
+        // select or load into the active profile's editor.
+        self.start_local_change(ticket, request, false, cx);
         if !self.state.local_busy() {
             self.preset_files.refuse_request();
         }
@@ -2701,9 +2742,34 @@ impl Desktop {
                 .child(self.button("preset-file-save-original",self.label("Сохранить исходный JSON в новый файл","Save original JSON to new file"),!file_busy&&self.saved_preset_file(SavedSource::Original).is_some(),|this,cx|this.save_preset_file(SavedSource::Original,cx),cx)))
             .when_some(self.preset_files.candidate(binding.as_ref()),|el,file|{
                 let preset = file.preset();
+                let comparison = self.import_comparison();
+                let admissible = comparison.as_ref().and_then(|review| review.admission()).cloned();
+                let unavailable = comparison.is_none();
                 el.child(status("preset-file-preview",format!("{} · v{} · {}",preset.name(),preset.schema_version(),self.label("Только локальный запрос","Local intent only"))))
                 .child(readonly_json(ReadonlyJsonSource::PresetFile,self.label("Проверенный JSON файла (предпросмотр)","Validated file JSON (preview)"),file.text(),self.english,cx,self))
-                .child(self.button("preset-file-import",self.label("Импортировать файл как новый профиль","Import file as new profile"),!file_busy,Self::import_preset_file,cx))
+                .child(div().id("preset-file-compare-panel").accessibility_id("preset-file-compare-panel").role(Role::Group)
+                    .aria_label(self.label("Сравнение перед импортом","Compare before importing"))
+                    .flex().flex_col().gap_1()
+                    .child(field_label(self.label("Сохранённый выбранный профиль → файл","Selected saved profile → file")))
+                    .child(self.label("Только различия заявленных полей. Черновик, игра, замеры и совместимость с игрой не проверяются. Импорт отдельным профилем не меняет выбранный и его черновик.","Typed requested-field changes only. No draft, game, measurements or game compatibility check. Import as new does not change the selected profile or its draft."))
+                    .when_some(comparison, |el, review| el
+                        .child(status("preset-file-compare-status", review.status(self.english)))
+                        .child(status("preset-file-compare-schema-note", review.schema_label(self.english)))
+                        .child(status("preset-file-compare-name-note", review.name_label(self.english)))
+                        .child(status("preset-file-compare-capacity", review.capacity_label(self.english)))
+                        .when(review.admission().is_none(), |el| el.child(status("preset-file-import-unavailable",self.label("Импорт сейчас недоступен. Предпросмотр остаётся только для чтения.","Import is unavailable now. The preview remains read only."))))
+                        .children(review.rows(self.english).map(|(id,label)| {
+                            let id=SharedString::from(id);
+                            div().id(id.clone()).accessibility_id(id).role(Role::Status).aria_label(label.clone()).text_color(rgb(0xbacdcb)).child(label)
+                        })))
+                    .when(unavailable, |el| el.child(status("preset-file-compare-status",self.label("Сравнение и импорт недоступны: нужна текущая подтверждённая квитанция каталога и тот же файл.","Comparison and import unavailable: a current confirmed catalogue receipt and the same file are required.")))))
+                .child(self.button("preset-file-import",self.label("Импортировать файл как новый профиль","Import file as new profile"),!file_busy&&admissible.is_some(),move|this,cx| {
+                    if let Some(binding)=admissible.as_ref() {
+                        this.import_preset_file(binding,cx);
+                    } else {
+                        this.stale_action=true;
+                    }
+                },cx))
             })
     }
     fn saved_comparison_panel(&self) -> impl IntoElement {

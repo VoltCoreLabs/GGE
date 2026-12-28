@@ -179,6 +179,7 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
     use crate::{
         advanced_diagnostics::ReportStatus,
         diagnostic_export::write_preset_new,
+        preset_compare::ImportComparison,
         preset_files::{self, PresetFile, PresetFiles, Status},
         state::ManagerState,
     };
@@ -221,6 +222,33 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
     assert_eq!(
         preset_files::read_selected(&output).unwrap().bytes(),
         exported.bytes()
+    );
+    // The real selected, guarded saved file compares exactly to the current
+    // selected saved receipt. Same display name is informational, not identity.
+    let same = files.begin_import(binding.clone()).unwrap();
+    assert!(files.admit_read(same, Some(&binding)));
+    files.finish_import(
+        same,
+        Some(&binding),
+        Some(preset_files::read_selected(&output)),
+    );
+    let compare = ImportComparison::current(&manager, &files).unwrap();
+    assert_eq!(compare.rows(true).count(), 0);
+    assert!(
+        compare
+            .name_label(true)
+            .starts_with("Exact display-name matches (case-sensitive): 1.")
+    );
+    assert!(compare.admission().is_some());
+    let saved_binding = compare.admission().unwrap().clone();
+    assert_eq!(
+        files.candidate(Some(&binding)).unwrap().bytes(),
+        exported.bytes()
+    );
+    assert_eq!(open_local(p).unwrap().revision, duplicate.revision);
+    assert_eq!(
+        manager.local_draft.text,
+        duplicate.current_json.clone().unwrap()
     );
     assert_eq!(
         write_preset_new(&output, &documents, None, &exported),
@@ -275,6 +303,7 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
     assert!(!uncertain.exists());
 
     let stale = files.begin_import(binding.clone()).unwrap();
+    assert!(ImportComparison::current(&manager, &files).is_none());
     assert!(files.admit_read(stale, Some(&binding)));
     let read = preset_files::read_selected(&input).unwrap();
     let refresh = manager.begin_local().unwrap();
@@ -285,10 +314,12 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
     assert_ne!(current, binding);
     files.finish_import(stale, Some(&current), Some(Ok(read)));
     assert_eq!(files.status(), Status::Stale);
+    assert!(ImportComparison::current(&manager, &files).is_none());
     assert!(files.take_import(Some(&current)).is_none());
     let canceled = files.begin_import(current.clone()).unwrap();
     files.finish_import(canceled, Some(&current), None);
     assert_eq!(files.status(), Status::Canceled);
+    assert!(ImportComparison::current(&manager, &files).is_none());
 
     let preview = files.begin_import(current.clone()).unwrap();
     assert!(files.admit_read(preview, Some(&current)));
@@ -298,6 +329,99 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
         Some(preset_files::read_selected(&input)),
     );
     assert_eq!(files.candidate(Some(&current)).unwrap().text(), V1);
+    let compare = ImportComparison::current(&manager, &files).unwrap();
+    assert!(
+        compare
+            .schema_label(true)
+            .starts_with("File v1: absent fields")
+    );
+    assert!(
+        compare
+            .name_label(true)
+            .starts_with("Exact display-name matches (case-sensitive): 0.")
+    );
+    assert!(compare.status(true).contains("Field presence changes: 18"));
+    assert!(
+        compare
+            .rows(true)
+            .any(|(id, label)| id == "preset-file-compare-G01-requested"
+                && label.ends_with("Not present in v1"))
+    );
+    assert!(
+        compare
+            .admission()
+            .is_some_and(|binding| !saved_binding.matches(binding))
+    );
+
+    // A retained failed observation can still furnish the old logical file
+    // binding, but cannot authorize a comparison or consume a Ready file.
+    let mut failed = ManagerState::default();
+    let ticket = failed.begin_local().unwrap();
+    failed.finish_local(ticket, Ok(duplicate.clone()), false);
+    let ticket = failed.begin_local().unwrap();
+    failed.finish_local(ticket, Err(LocalError::Invalid), false);
+    let failed_binding = failed.preset_file_binding().unwrap();
+    let mut failed_files = PresetFiles::default();
+    let ticket = failed_files.begin_import(failed_binding.clone()).unwrap();
+    assert!(failed_files.admit_read(ticket, Some(&failed_binding)));
+    failed_files.finish_import(
+        ticket,
+        Some(&failed_binding),
+        Some(preset_files::read_selected(&input)),
+    );
+    assert!(ImportComparison::current(&failed, &failed_files).is_none());
+    assert_eq!(
+        failed_files
+            .candidate(Some(&failed_binding))
+            .unwrap()
+            .text(),
+        V1
+    );
+
+    // Pure capacity-policy projections of the same selected source: these
+    // are not actual full-store writes or a claim of native UIA.
+    for full_profiles in [false, true] {
+        let mut receipt = duplicate.clone();
+        if full_profiles {
+            let count = receipt.profiles.iter().filter(|row| !row.builtin).count();
+            for index in count..gge_presets::catalog::MAX_CUSTOM_PROFILES {
+                let id = format!("custom:00000000000040008000{index:012x}");
+                assert!(receipt.profiles.iter().all(|row| row.id != id));
+                receipt.profiles.push(ProfileRow {
+                    id,
+                    name: "Capacity fixture".to_owned(),
+                    schema_version: 2,
+                    builtin: false,
+                });
+            }
+        } else {
+            receipt.revision = gge_presets::storage::MAX_REVISIONS;
+        }
+        let mut full = ManagerState::default();
+        let ticket = full.begin_local().unwrap();
+        full.finish_local(ticket, Ok(receipt), false);
+        let full_binding = full.preset_file_binding().unwrap();
+        let mut full_files = PresetFiles::default();
+        let ticket = full_files.begin_import(full_binding.clone()).unwrap();
+        assert!(full_files.admit_read(ticket, Some(&full_binding)));
+        full_files.finish_import(
+            ticket,
+            Some(&full_binding),
+            Some(preset_files::read_selected(&input)),
+        );
+        let review = ImportComparison::current(&full, &full_files).unwrap();
+        let capacity = review.capacity_label(true);
+        assert!(if full_profiles {
+            capacity.contains("Custom slots available: 0")
+        } else {
+            capacity.contains("Revisions remaining: 0")
+        });
+        assert!(review.admission().is_none());
+        assert_eq!(
+            full_files.candidate(Some(&full_binding)).unwrap().text(),
+            V1
+        );
+    }
     assert_eq!(open_local(p).unwrap().revision, duplicate.revision);
     assert_eq!(
         manager.local_draft.text,

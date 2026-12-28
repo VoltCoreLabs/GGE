@@ -56,8 +56,13 @@ pub use ssr_hierarchy::{
 };
 mod contact;
 mod contact_disk;
+mod contact_relief;
 pub use contact_disk::{
     CONTACT_DISK_CONSTANT_BYTES, ContactDiskConstants, ContactDiskControlError, ContactDiskRecipe,
+};
+pub use contact_relief::{
+    ContactReliefConstants, ContactReliefControlError, ContactReliefNativeInput,
+    ContactReliefRecipe,
 };
 mod fog;
 mod g01_display;
@@ -121,6 +126,10 @@ pub use cloud_self_shadow::{
 };
 mod dof;
 pub use dof::{DofConstants, DofControlError, DofNativeInputs, DofRecipe};
+mod lens_optics;
+pub use lens_optics::{
+    LensOpticsConstants, LensOpticsControlError, LensOpticsNativeInput, LensOpticsRecipe,
+};
 mod spatial_aa;
 pub use spatial_aa::{
     SPATIAL_AA_CONSTANT_BYTES, SpatialAaConstants, SpatialAaControlError, SpatialAaRecipe,
@@ -143,6 +152,11 @@ pub use skin_diffusion::{
     SkinDiffusionConstants, SkinDiffusionControlError, SkinDiffusionNativeInput,
     SkinDiffusionRecipe,
 };
+mod material_spotlight;
+pub use material_spotlight::{
+    MaterialSpotlightConstants, MaterialSpotlightControlError, MaterialSpotlightNativeInput,
+    MaterialSpotlightRecipe,
+};
 mod cloud_shadow;
 pub use cloud_shadow::{
     CLOUD_SHADOW_RECEIVER_BYTES, CLOUD_SHADOW_VOLUME_BYTES, CloudShadowConstants,
@@ -163,6 +177,7 @@ pub enum GraphError {
     InvalidWaterControls(PlanId, PassId),
     InvalidWaterMediumControls(PlanId, PassId),
     InvalidContactDiskControls(PlanId, PassId),
+    InvalidContactReliefControls(PlanId, PassId),
     InvalidDepthHierarchyControls(PlanId, PassId),
     InvalidReducedAoControls(PlanId, PassId),
     InvalidDiffuseSpatialControls(PlanId, PassId),
@@ -187,11 +202,13 @@ pub enum GraphError {
     StaleMaterialControls(PlanId),
     InvalidSkinDiffusionControls(PlanId, PassId),
     InvalidHemisphereAmbientControls(PlanId, PassId),
+    InvalidMaterialSpotlightControls(PlanId, PassId),
     InvalidColorGradeControls(PlanId, PassId),
     InvalidColorLutAtlas(PlanId, PassId),
     InvalidSpatialAaControls(PlanId, PassId),
     InvalidCloudSelfShadowControls(PlanId, PassId),
     InvalidDofControls(PlanId, PassId),
+    InvalidLensOpticsControls(PlanId, PassId),
     InvalidSharpenControls(PlanId, PassId),
     InvalidBloomControls(PlanId, PassId),
     /// Exact owned G08 volume and receiver controls not uploaded for this submission.
@@ -360,6 +377,8 @@ pub enum PassRecipe<'a> {
     FogLocalEmission(FogLocalRecipe<'a>),
     /// Exact owned receiver/caster D32/normal/motion/mask MRT geometry.
     ContactGeometry(GraphicsRecipe<'a>),
+    ContactReliefGeometry(GraphicsRecipe<'a>),
+    ContactRelief(ContactReliefRecipe<'a>),
     /// Exact directional contact shadow trace using known direct component.
     ContactTrace(ComputeRecipe<'a>),
     /// Cold finite angular light disk with private current eighty-byte controls.
@@ -387,6 +406,8 @@ pub enum PassRecipe<'a> {
     SkinDiffusionBaseline(SkinDiffusionRecipe<'a>),
     SkinDiffusion(SkinDiffusionRecipe<'a>),
     HemisphereAmbient(HemisphereAmbientRecipe<'a>),
+    MaterialSpotlightBaseline(MaterialSpotlightRecipe<'a>),
+    MaterialSpotlight(MaterialSpotlightRecipe<'a>),
     /// Exact owned post-tone-map display-linear grade before any transfer.
     DisplayColorGrade(ColorGradeRecipe<'a>),
     /// Explicit immutable, owner-qualified display-linear 3D LUT atlas.
@@ -401,6 +422,7 @@ pub enum PassRecipe<'a> {
     CloudMultipleScatter(CloudMultipleScatterRecipe<'a>),
     /// Explicit current owned display-linear and D32 depth defocus proxy.
     DepthOfField(DofRecipe<'a>),
+    DisplayLensOptics(LensOpticsRecipe<'a>),
     /// Conservative bounded owned display-linear local luma sharpening.
     DisplaySharpen(SharpenRecipe<'a>),
     /// Four closed current owned HDR bloom stages with exact shared lineage.
@@ -444,6 +466,7 @@ impl PassRecipe<'_> {
             Self::MaterialClearCoat(r) => (r.plan, r.pass),
             Self::SkinDiffusionBaseline(r) | Self::SkinDiffusion(r) => (r.plan, r.pass),
             Self::HemisphereAmbient(r) => (r.plan, r.pass),
+            Self::MaterialSpotlightBaseline(r) | Self::MaterialSpotlight(r) => (r.plan, r.pass),
             Self::DisplayColorGrade(r) => (r.plan, r.pass),
             Self::DisplayColorLut(r) => (r.plan, r.pass),
             Self::DepthHierarchySeed(r) | Self::DepthHierarchyReduce(r) => (r.plan, r.pass),
@@ -456,6 +479,7 @@ impl PassRecipe<'_> {
             | Self::CloudMultipleScatterSingle(r)
             | Self::CloudMultipleScatter(r) => (r.plan, r.pass),
             Self::DepthOfField(r) => (r.plan, r.pass),
+            Self::DisplayLensOptics(r) => (r.plan, r.pass),
             Self::DisplaySharpen(r) => (r.plan, r.pass),
             Self::Bloom(r) => (r.plan, r.pass),
             Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
@@ -495,7 +519,9 @@ impl PassRecipe<'_> {
             | Self::SharedSurfaceGeometry(r)
             | Self::ReflectionGeometry(r)
             | Self::DiffuseGeometry(r)
-            | Self::ContactGeometry(r) => (r.plan, r.pass),
+            | Self::ContactGeometry(r)
+            | Self::ContactReliefGeometry(r) => (r.plan, r.pass),
+            Self::ContactRelief(r) => (r.plan, r.pass),
             Self::FogVolume(r) => (r.plan, r.pass),
             Self::ContactDiskTrace(r) => (r.plan, r.pass),
             Self::FogReducedSeed(r) | Self::FogReducedResolve(r) => (r.plan, r.pass),
@@ -956,6 +982,7 @@ pub struct GraphExecutor<'a> {
     fog_controls: Vec<(PlanId, PassId, &'a FogConstants)>,
     fog_local_controls: Vec<fog_local::Registration<'a>>,
     contact_disk_controls: Vec<(PlanId, PassId, &'a ContactDiskConstants)>,
+    contact_relief_controls: Vec<contact_relief::Registration<'a>>,
     depth_hierarchy_controls: Vec<depth_hierarchy::Registration<'a>>,
     reduced_ao_controls: Vec<reduced_ao::Registration<'a>>,
     ssr_hierarchy_controls: Vec<ssr_hierarchy::Registration<'a>>,
@@ -974,8 +1001,10 @@ pub struct GraphExecutor<'a> {
     spatial_aa_controls: Vec<(PlanId, PassId, &'a SpatialAaConstants)>,
     cloud_self_shadow_controls: Vec<cloud_self_shadow::Registration<'a>>,
     dof_controls: Vec<dof::Registration<'a>>,
+    lens_optics_controls: Vec<lens_optics::Registration<'a>>,
     skin_diffusion_controls: Vec<skin_diffusion::Registration<'a>>,
     hemisphere_ambient_controls: Vec<hemisphere_ambient::Registration<'a>>,
+    material_spotlight_controls: Vec<material_spotlight::Registration<'a>>,
     water_medium_controls: Vec<water_medium::Registration<'a>>,
     sharpen_controls: Vec<(PlanId, PassId, &'a SharpenConstants)>,
     bloom_controls: Vec<bloom::Registration<'a>>,
@@ -1740,6 +1769,7 @@ impl<'a> GraphExecutor<'a> {
         let mut fog_controls = Vec::new();
         let mut fog_local_controls = Vec::new();
         let mut contact_disk_controls = Vec::new();
+        let mut contact_relief_controls = Vec::new();
         let mut fog_reduced_registrations = Vec::new();
         let mut depth_hierarchy_controls = Vec::new();
         let mut reduced_ao_controls = Vec::new();
@@ -1759,8 +1789,10 @@ impl<'a> GraphExecutor<'a> {
         let mut spatial_aa_controls = Vec::new();
         let mut cloud_self_shadow_controls = Vec::new();
         let mut dof_controls = Vec::new();
+        let mut lens_optics_controls = Vec::new();
         let mut skin_diffusion_controls = Vec::new();
         let mut hemisphere_ambient_controls = Vec::new();
+        let mut material_spotlight_controls = Vec::new();
         let mut water_medium_controls = Vec::new();
         let mut sharpen_controls = Vec::new();
         let mut bloom_controls = Vec::new();
@@ -1839,6 +1871,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::ContactComposite(_)
                         | PassRecipe::FogVolume(_)
                         | PassRecipe::ContactDiskTrace(_)
+                        | PassRecipe::ContactRelief(_)
                         | PassRecipe::FogReducedSeed(_)
                         | PassRecipe::FogReducedResolve(_)
                         | PassRecipe::FogLocalBaseline(_)
@@ -1856,6 +1889,8 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::SkinDiffusionBaseline(_)
                         | PassRecipe::SkinDiffusion(_)
                         | PassRecipe::HemisphereAmbient(_)
+                        | PassRecipe::MaterialSpotlightBaseline(_)
+                        | PassRecipe::MaterialSpotlight(_)
                         | PassRecipe::DisplayColorGrade(_)
                         | PassRecipe::DisplayColorLut(_)
                         | PassRecipe::DisplaySpatialAa(_)
@@ -1865,6 +1900,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::CloudMultipleScatterSingle(_)
                         | PassRecipe::CloudMultipleScatter(_)
                         | PassRecipe::DepthOfField(_)
+                        | PassRecipe::DisplayLensOptics(_)
                         | PassRecipe::DisplaySharpen(_)
                         | PassRecipe::Bloom(_)
                         | PassRecipe::CloudShadow(_)
@@ -1883,6 +1919,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::ReflectionGeometry(_)
                         | PassRecipe::DiffuseGeometry(_)
                         | PassRecipe::ContactGeometry(_)
+                        | PassRecipe::ContactReliefGeometry(_)
                             if port.shape.format == Format::R32DepthFamily =>
                         {
                             if depth_write {
@@ -1901,7 +1938,8 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::SharedSurfaceGeometry(_)
                         | PassRecipe::ReflectionGeometry(_)
                         | PassRecipe::DiffuseGeometry(_)
-                        | PassRecipe::ContactGeometry(_) => {
+                        | PassRecipe::ContactGeometry(_)
+                        | PassRecipe::ContactReliefGeometry(_) => {
                             if depth_write {
                                 return Err(err);
                             } // optional D32 must be last
@@ -2344,6 +2382,18 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::ContactRelief(r) => {
+                        let (recipe, groups, registration) = contact_relief::check_recipe(
+                            context, &device, epoch, plan, pass, r, recipes,
+                        )?;
+                        contact_relief_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::ContactDiskTrace(r) => {
                         let (recipe, groups) = contact_disk::check_recipe(
                             context, &device, epoch, plan, pass, r, recipes,
@@ -2500,6 +2550,20 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::MaterialSpotlightBaseline(r) | PassRecipe::MaterialSpotlight(r) => {
+                        let (recipe, groups, registration) = material_spotlight::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            material_spotlight_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::WaterMediumBaseline(r) | PassRecipe::WaterMedium(r) => {
                         let (recipe, groups, registration) = water_medium::check_recipe(
                             context, &device, epoch, plan, pass, recipe, r, recipes,
@@ -2548,6 +2612,17 @@ impl<'a> GraphExecutor<'a> {
                         let (recipe, groups, registration) =
                             dof::check_recipe(context, &device, epoch, plan, pass, r)?;
                         dof_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::DisplayLensOptics(r) => {
+                        let (recipe, groups, registration) =
+                            lens_optics::check_recipe(context, &device, epoch, plan, pass, r)?;
+                        lens_optics_controls.push(registration);
                         checked.push(Recipe::Compute {
                             recipe,
                             groups,
@@ -2734,7 +2809,8 @@ impl<'a> GraphExecutor<'a> {
                     | PassRecipe::SharedSurfaceGeometry(r)
                     | PassRecipe::ReflectionGeometry(r)
                     | PassRecipe::DiffuseGeometry(r)
-                    | PassRecipe::ContactGeometry(r) => {
+                    | PassRecipe::ContactGeometry(r)
+                    | PassRecipe::ContactReliefGeometry(r) => {
                         let reflection_geometry =
                             matches!(recipe, PassRecipe::ReflectionGeometry(_));
                         if matches!(
@@ -2799,6 +2875,8 @@ impl<'a> GraphExecutor<'a> {
                             }
                         } else if matches!(recipe, PassRecipe::DiffuseGeometry(_)) {
                             gi::check_geometry(plan, pass, r, extent)?;
+                        } else if matches!(recipe, PassRecipe::ContactReliefGeometry(_)) {
+                            contact_relief::check_geometry(plan, pass, r, extent)?;
                         } else if matches!(recipe, PassRecipe::ContactGeometry(_)) {
                             contact::check_geometry(plan, pass, r, extent)?;
                         } else if pass.ports().iter().any(|p| {
@@ -2906,12 +2984,15 @@ impl<'a> GraphExecutor<'a> {
         cloud_self_shadow::check_family(recipes)?;
         cloud_multiple_scatter::check_family(recipes)?;
         weather_solar_disk::check_family(recipes)?;
+        contact_relief::check_family(recipes)?;
         ssr_fresnel::check_family(recipes)?;
         ssr_environment::check_family(recipes)?;
         dof::check_family(recipes)?;
+        lens_optics::check_family(recipes)?;
         fog_local::check_family(recipes)?;
         skin_diffusion::check_family(recipes)?;
         hemisphere_ambient::check_family(recipes)?;
+        material_spotlight::check_family(recipes)?;
         water_medium::check_family(recipes)?;
         layered_color::check_family(&plans, recipes)?;
         if checked.len() != recipes.len() {
@@ -2965,6 +3046,8 @@ impl<'a> GraphExecutor<'a> {
                 })
                 // The separate depth-aware optical proxy has no old G01 marker.
                 .filter(|r| !matches!(r, PassRecipe::DepthOfField(_)))
+                // The separate optional lens finish is not an old G01 marker.
+                .filter(|r| !matches!(r, PassRecipe::DisplayLensOptics(_)))
                 // The detail/foam route is not the old per-effect G09 marker.
                 .filter(|r| {
                     !matches!(
@@ -2983,6 +3066,8 @@ impl<'a> GraphExecutor<'a> {
                         PassRecipe::MaterialClearCoat(_)
                             | PassRecipe::SkinDiffusionBaseline(_)
                             | PassRecipe::SkinDiffusion(_)
+                            | PassRecipe::MaterialSpotlightBaseline(_)
+                            | PassRecipe::MaterialSpotlight(_)
                     )
                 })
                 // The new atmosphere stage cannot be the original G11 marker.
@@ -3022,7 +3107,14 @@ impl<'a> GraphExecutor<'a> {
                     )
                 })
                 // The old closed directional G06 schedule cannot label the new disk route.
-                .filter(|r| !matches!(r, PassRecipe::ContactDiskTrace(_)))
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::ContactDiskTrace(_)
+                            | PassRecipe::ContactReliefGeometry(_)
+                            | PassRecipe::ContactRelief(_)
+                    )
+                })
                 .map(|r| {
                     let (plan, pass) = r.key();
                     (plan, pass, profiling::Kind::for_recipe(*r))
@@ -3031,6 +3123,7 @@ impl<'a> GraphExecutor<'a> {
             fog_controls,
             fog_local_controls,
             contact_disk_controls,
+            contact_relief_controls,
             depth_hierarchy_controls,
             reduced_ao_controls,
             ssr_hierarchy_controls,
@@ -3048,8 +3141,10 @@ impl<'a> GraphExecutor<'a> {
             spatial_aa_controls,
             cloud_self_shadow_controls,
             dof_controls,
+            lens_optics_controls,
             skin_diffusion_controls,
             hemisphere_ambient_controls,
+            material_spotlight_controls,
             water_medium_controls,
             sharpen_controls,
             bloom_controls,
@@ -3404,6 +3499,9 @@ impl<'a> GraphExecutor<'a> {
         // admitted current submission, and is checked before any bindings or
         // graph frame are admitted. OFF has no registered fog recipe.
         // A current exact disk control upload is mandatory before any binding or frame admission.
+        for registration in &self.contact_relief_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         for &(plan_id, pass_id, controls) in &self.contact_disk_controls {
             if plan_id == id && !controls.is_current(epoch, submission) {
                 return Err(GraphError::InvalidContactDiskControls(plan_id, pass_id));
@@ -3458,10 +3556,16 @@ impl<'a> GraphExecutor<'a> {
         for registration in &self.dof_controls {
             registration.check_current(id, epoch, submission, resources)?;
         }
+        for registration in &self.lens_optics_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         for registration in &self.skin_diffusion_controls {
             registration.check_current(id, epoch, submission, resources)?;
         }
         for registration in &self.hemisphere_ambient_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
+        for registration in &self.material_spotlight_controls {
             registration.check_current(id, epoch, submission, resources)?;
         }
         for registration in &self.water_medium_controls {
@@ -3753,6 +3857,9 @@ impl<'a> GraphExecutor<'a> {
         for registration in &self.dof_controls {
             registration.admit(id, submission);
         }
+        for registration in &self.lens_optics_controls {
+            registration.admit(id, submission);
+        }
         for registration in &self.fog_local_controls {
             registration.admit(id, submission);
         }
@@ -3762,10 +3869,16 @@ impl<'a> GraphExecutor<'a> {
         for registration in &self.hemisphere_ambient_controls {
             registration.admit(id, submission);
         }
+        for registration in &self.material_spotlight_controls {
+            registration.admit(id, submission);
+        }
         for registration in &self.water_medium_controls {
             registration.admit(id, submission);
         }
         for registration in &self.solar_disk_controls {
+            registration.admit(id, submission);
+        }
+        for registration in &self.contact_relief_controls {
             registration.admit(id, submission);
         }
         if self.arena_set.is_none() {

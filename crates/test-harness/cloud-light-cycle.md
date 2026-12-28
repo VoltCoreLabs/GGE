@@ -75,3 +75,57 @@ or retargets the cached view. On teardown its RTV and backing drop before
 the swapchain, HWND and window class. The same hidden two-Present fixture
 also requires one actual setup RTV creation and zero further creations
 during submissions. This is not a measured performance or FPS result.
+
+## Optional Manager-controlled owned preview
+
+```powershell
+cargo run --locked -p gge-test-harness -- --cloud-lab --cloud-bundle <TRUSTED_DEVELOPMENT_BUNDLE> --preview-cloud-manager --cloud-quality balanced
+```
+
+This separate mode opens the same fixed owned window using the existing
+verified temporal shader pair. After a successful initial **Original**
+(Safe Natural v2, revision 0) native submission and exact `Present` S_OK,
+it starts the exclusive current-user/session local Manager endpoint. In
+the existing native Manager connect to that owned peer, edit the master
+and Clouds enable/coverage fields, and use the explicit Send/Apply action.
+No automatic send, game integration, or non-Cloud effect authority is added.
+The preview window caption identifies the Manager-controlled mode; local
+left/right clicks do not change its requested configuration. Close the
+window or press Ctrl+C in its console to stop. If another owned runtime
+already owns the endpoint, startup refuses instead of connecting to it.
+
+Only the typed v2 master/enabled/normalized coverage request is consumed;
+quality is fixed by the explicit CLI tier (balanced by default), and the
+other preset fields do not alter this authored scene. Coverage scales the
+existing independently authored weather mask; zero, precision-empty,
+clear-weather or master/effect OFF submits the exact Original and retires
+its previous active history with zero optional cloud dispatches. Positive
+qualified weather executes the real march and temporal resolve, with the
+existing exact geometry, clock and effective weather/coverage history rules.
+Each native frame requires one actual neutral SDR copy/draw, current fixed
+cached backbuffer witness and exact raw S_OK plus post-Present device health
+before the same owner accepts its frame/config revision. A pre-Present
+close/cancel yields no native Present/ACK, even if private work was attempted;
+occlusion, failure or mismatch terminates without retry or private history
+reuse. An ACK concerns the requested config and owned native submission,
+not physical scanout or game application. All eleven game capabilities
+remain unavailable/unapplied. There is no capture, readback or GPU timing in
+this route. The fixed 1800 authored ticks are paced without catch-up bursts
+with a cooperative 300-second owner deadline; no hard native-call timeout or
+measured FPS is claimed. The endpoint stops before releasing the own surface.
+The original mouse-driven preview and all export/capture/adaptive modes are
+unchanged and mutually exclusive with this mode.
+
+The existing named balanced WARP CLI fixture explicitly adds
+`--check-cloud-manager` (requires `--cloud-lab --warp --cloud-quality balanced`,
+no other cloud mode). It is a hidden native engineering check only: the
+ordinary CLI without this flag never starts the new endpoint. After the old
+six-tick/two-Present light-cycle evidence, it opens a separate hidden owned
+peer, sends real exact correlated local requests at a fixed authored
+Overcast tick and checks the first actual ACK-boundary full/partial/OFF
+route, current original/rays, independent f64 volume and exact-alpha
+neutral backbuffer pixels, distinct positive SDR output, Weather history
+retirement on the coverage change, no optional work and raw Original on
+OFF. It also checks all game capability rows remain unavailable/unapplied.
+The old fixture markers and capture data remain unchanged; ordinary Windows
+native CI (not physical GPU or GTA) is the authoritative acceptance.

@@ -18,7 +18,9 @@ The actual native UIA invokes the owned PID/HWND/Document and exact stable contr
 IDs, including native ValuePattern edits and actual Copy JSON clipboard actions.
 Every displayed revision/status is correlated with the independent strict store
 observer and immutable SHA-256 snapshots of all named raw records. The original
-13-revision sequence exercises explicit initialize, create, select, rename, a disabled
+13-revision sequence exercises explicit initialize, create, select, rename, read-only
+r4 name/category selection filtering (case-insensitive name, true zero matches,
+active pinned, clear restores all with the same exact draft/raw/clipboard), a disabled
 invalid save/import (no new record), save changed local-only parameters, copy
 current vs original, reset G02 only, reset profile, duplicate, select, v1 import,
 select, explicit migration to v2 and rollback. Rollback appends byte-identical

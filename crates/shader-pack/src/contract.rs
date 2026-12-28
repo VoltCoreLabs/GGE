@@ -875,6 +875,63 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::LensOpticsOwnedLab => {
+            let program = "owned_lens_optics_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs = vec![port(
+                "explicit_current_owned_post_tone_display_linear_pretransfer_prehud",
+                f,
+                Binding::ProgramResource {
+                    stage: "compute".into(),
+                    program: program.into(),
+                    slot: 0,
+                },
+            )];
+            for (name, format, offset_bytes) in [
+                (
+                    "vignette_strength_lateral_dispersion_pixels_reserved_zero",
+                    "FLOAT4",
+                    0,
+                ),
+                ("extent_reserved_zero", "UINT4", 16),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            (
+                "gge.reference.lens-optics-owned-lab",
+                inputs,
+                vec![port(
+                    "current_display_linear_lens_finish_original_alpha",
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                )],
+                vec![
+                    "explicit_current_owned_display_linear_canonical_native_source_identity",
+                    "aspect_correct_pixel_center_sensor_diagonal_cos_fourth_bounded_gain",
+                    "paired_lateral_red_blue_bounded_displacement_green_unshifted",
+                    "positive_weight_current_bilinear_footprints_in_bounds_valid_same_raw_alpha",
+                    "reject_entire_aberration_pair_on_missing_tap_no_edge_clamping",
+                    "raw_no_change_tiny_original_alpha_and_zero_off_preservation",
+                    "no_transfer_history_old_marker_calibrated_lens_game_or_measured_timing",
+                ],
+                "compute_no_viewport",
+                "current_owned_display_linear_lens_finish",
+                0,
+                0,
+            )
+        }
         Layout::SharpenOwnedLab => {
             let program = "owned_sharpen_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -1350,6 +1407,148 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     "effective_bounded_direct_target_delta_applied_to_actual_old_color_at_original_strength",
                     "raw_no_support_zero_wrong_class_or_invalid_alpha_ambient_diagnostic_baseline_preserved",
                     "zero_radius_uses_unchanged_material_v1_off_is_original_no_additional_dispatch",
+                    "8x8_compute_groups_at_most_262144_lab_pixels_no_game_occlusion_or_timing_claim",
+                ],
+                "compute_no_viewport",
+                "actual_native_forward_d32_geometry_only",
+                0,
+                0,
+            )
+        }
+        Layout::MaterialSpotlightOwnedLab => {
+            let baseline = "material_lighting_cs";
+            let spotlight = "material_spotlight_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, program: &str, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, program: &str, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, program: &str, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let mut inputs = vec![
+                resource(
+                    "owned_original_linear_excluding_keyed_light",
+                    f,
+                    baseline,
+                    0,
+                ),
+                resource("native_metric_d32_depth", d, baseline, 1),
+                resource("native_world_normal", f, baseline, 2),
+                resource("explicit_dielectric_metal_skin_mask", f, baseline, 3),
+                resource("known_linear_albedo", f, baseline, 4),
+                resource(
+                    "known_owned_prior_direct_excluding_keyed_light",
+                    f,
+                    baseline,
+                    5,
+                ),
+                resource(
+                    "known_owned_prior_ambient_excluding_keyed_light",
+                    f,
+                    baseline,
+                    6,
+                ),
+                resource("explicit_thin_skin_transmission_profile", f, baseline, 7),
+                resource("actual_current_baseline_color", f, spotlight, 0),
+                resource("actual_current_baseline_direct", f, spotlight, 1),
+                resource("actual_current_baseline_ambient", f, spotlight, 2),
+                resource("actual_current_baseline_diagnostic", f, spotlight, 3),
+                resource(
+                    "owned_original_linear_excluding_keyed_light",
+                    f,
+                    spotlight,
+                    4,
+                ),
+                resource("native_metric_d32_depth", d, spotlight, 5),
+                resource("native_world_normal", f, spotlight, 6),
+                resource("explicit_dielectric_metal_skin_mask", f, spotlight, 7),
+                resource("known_linear_albedo", f, spotlight, 8),
+                resource("explicit_thin_skin_transmission_profile", f, spotlight, 9),
+                resource(
+                    "explicit_same_keyed_light_receiver_visibility_reserved_reserved_valid",
+                    f,
+                    spotlight,
+                    10,
+                ),
+            ];
+            for (name, format, offset) in [
+                ("metric_projection", "FLOAT4", 0),
+                ("unit_light_and_strength", "FLOAT4", 16),
+                ("direct_radiance_reserved", "FLOAT4", 32),
+                ("ambient_irradiance_reserved", "FLOAT4", 48),
+                ("extent_reserved", "UINT4", 64),
+            ] {
+                inputs.push(field(name, format, baseline, offset));
+                inputs.push(field(name, format, spotlight, offset));
+            }
+            inputs.push(field(
+                "camera_relative_world_spot_position_range_metres",
+                "FLOAT4",
+                spotlight,
+                80,
+            ));
+            inputs.push(field("unit_forward_outer_cosine", "FLOAT4", spotlight, 96));
+            inputs.push(field(
+                "bounded_incident_scale_inner_cosine",
+                "FLOAT4",
+                spotlight,
+                112,
+            ));
+            let outputs = vec![
+                uav("actual_current_baseline_color", baseline, 0),
+                uav("actual_current_baseline_direct", baseline, 1),
+                uav("actual_current_baseline_ambient", baseline, 2),
+                uav("actual_current_baseline_diagnostic", baseline, 3),
+                uav("owned_spotlight_color_original_alpha", spotlight, 0),
+                uav(
+                    "bounded_owned_direct_target_keyed_light_added_once",
+                    spotlight,
+                    1,
+                ),
+                uav("raw_actual_baseline_ambient", spotlight, 2),
+                uav("raw_actual_baseline_diagnostic", spotlight, 3),
+            ];
+            (
+                "gge.reference.owned-material-spotlight-lab",
+                inputs,
+                outputs,
+                vec![
+                    "explicit_same_keyed_light_excluded_from_entire_original_and_both_old_components",
+                    "actual_current_same_owned_eight_material_inputs_and_explicit_keyed_visibility_native_d32",
+                    "paired_private_80_128_b0_current_exact_prefix_and_actual_four_transient_baseline_outputs",
+                    "bounded_camera_relative_spot_cone_near_range_and_inverse_square_incident_scale",
+                    "qualified_current_dielectric_conductor_direct_ggx_only_no_skin_clearcoat_or_ambient_readd",
+                    "effective_rounded_positive_direct_target_delta_applied_to_actual_old_color_at_original_strength",
+                    "raw_no_support_zero_wrong_class_or_invalid_alpha_ambient_diagnostic_baseline_preserved",
+                    "zero_intensity_uses_unchanged_material_v1_off_is_original_no_additional_dispatch",
                     "8x8_compute_groups_at_most_262144_lab_pixels_no_game_occlusion_or_timing_claim",
                 ],
                 "compute_no_viewport",
@@ -2086,6 +2285,92 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 ],
                 "compute_no_viewport",
                 "actual_metric_forward_receiver_caster",
+                0,
+                0,
+            )
+        }
+        Layout::ContactReliefOwnedLab => {
+            let program = "contact_relief_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                )
+            };
+            let output = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.owned-contact-material-relief",
+                vec![
+                    resource("owned_current_pre_relief_linear_base", f, 0),
+                    resource("explicit_owned_known_unshadowed_direct_component", f, 1),
+                    resource("actual_current_native_d32_receiver", "R32_FLOAT", 2),
+                    resource("actual_current_world_normal_valid", f, 3),
+                    resource("actual_owned_authorized_relief_receiver_mask", f, 4),
+                    resource("actual_current_right_handed_chart_tangent_valid", f, 5),
+                    resource(
+                        "actual_current_continuous_chart_coord_integer_region_valid",
+                        f,
+                        6,
+                    ),
+                    resource(
+                        "separate_owner_opaque_height_atlas_raw_height_region_valid_reserved",
+                        f,
+                        7,
+                    ),
+                    field("near_far_tan_half_fov_xy", "FLOAT4", 0),
+                    field("known_toward_light_unit_xyz_strength", "FLOAT4", 16),
+                    field("metric_reach_height_scale_cell_u_v_metres", "FLOAT4", 32),
+                    field("metric_bias_reserved_zero", "FLOAT4", 48),
+                    field("current_extent_separate_atlas_extent", "UINT4", 64),
+                ],
+                vec![
+                    output("current_relief_direct_only_bounded_composite_raw_alpha", 0),
+                    output(
+                        "actual_traversed_positive_width_cells_hit_t_visibility_accepted",
+                        1,
+                    ),
+                ],
+                vec![
+                    "actual_same_current_native_raster_d32_normal_receiver_tangent_chart_writer",
+                    "explicit_owner_opaque_heightfield_not_inferred_normal_map_or_displaced_geometry",
+                    "exact_current_canonical_base_direct_atlas_pins_private_80_byte_controls",
+                    "qualified_right_handed_local_chart_and_metric_direct_light",
+                    "bounded_16_positive_width_dda_cells_exact_ties_actual_interior_probe",
+                    "unknown_malformed_or_other_region_before_real_hit_aborts_unshadowed",
+                    "known_direct_only_preserve_represented_residual_raw_other_lighting_alpha",
+                    "off_or_zero_strength_height_original_no_optional_work_no_old_marker",
+                    "8x8_compute_groups_at_most_262144_lab_pixels_separate_atlas_at_most_256_square",
+                    "no_game_inputs_or_physical_displacement_or_performance_claim",
+                ],
+                "compute_no_viewport",
+                "actual_current_metric_material_chart_receiver",
                 0,
                 0,
             )
@@ -4035,6 +4320,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::HemisphereAmbientOwnedLab
                     | Layout::ContactOwnedLab
                     | Layout::ContactDiskOwnedLab
+                    | Layout::ContactReliefOwnedLab
                     | Layout::WeatherLightLab
                     | Layout::WeatherAtmosphereOwnedLab
                     | Layout::WeatherSolarDiskOwnedLab
@@ -4047,6 +4333,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::MaterialOwnedLab
                     | Layout::MaterialClearCoatOwnedLab
                     | Layout::SkinDiffusionOwnedLab
+                    | Layout::MaterialSpotlightOwnedLab
                     | Layout::CloudShadowLab
                     | Layout::CloudSelfShadowOwnedLab
                     | Layout::CloudMultipleScatterOwnedLab
@@ -4055,6 +4342,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::SpatialAaOwnedLab
                     | Layout::SharpenOwnedLab
                     | Layout::DofOwnedLab
+                    | Layout::LensOpticsOwnedLab
                     | Layout::BloomOwnedLab
             ) {
                 "compute_only"

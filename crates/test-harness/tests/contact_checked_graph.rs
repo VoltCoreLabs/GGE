@@ -6,6 +6,8 @@
 mod disk;
 #[path = "native_profile_support/mod.rs"]
 mod native_profile_support;
+#[path = "contact_checked_graph/relief.rs"]
+mod relief;
 use gge_core::{execution_plan::*, frame_graph::*};
 use gge_gfx_d3d11::{graph_executor::*, resources::*};
 use std::num::NonZeroU64;
@@ -1565,5 +1567,6 @@ fn run_contact_profile(profiled: bool) {
         drop(profile);
         drop(graph);
         disk::run(&d, &c, inputs, &recipes);
+        relief::run(&d, &c, &recipes);
     }
 }

@@ -9,7 +9,9 @@ use crate::offline_support::{
     self, FileStatus as SupportFileStatus, SupportBytes, SupportFile, SupportPreview,
 };
 use crate::parameter_controls::{self, Reason, Scope};
-use crate::preset_files::{self, PresetFile, PresetFiles, SavedSource, Status as PresetFileStatus};
+use crate::preset_files::{
+    self, InactiveBinding, PresetFile, PresetFiles, SavedSource, Status as PresetFileStatus,
+};
 use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveTarget};
 use crate::profile_removal::{self, Panel as RemovalPanel};
 use crate::release_preflight::{self, Outcome as ReleaseOutcome};
@@ -174,6 +176,66 @@ struct InactiveDuplicateContext {
     name_generation: u64,
 }
 
+/// Exact reviewed logical source retained only across this explicit file
+/// chooser/write. The worker reopens the existing store before the old writer.
+struct InactivePresetExport {
+    binding: InactiveBinding,
+    reviewed: std::sync::Arc<preset_store::InactiveSavedPreview>,
+    expected: preset_store::LocalSnapshot,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ProfileFilterKind {
+    #[default]
+    All,
+    Builtin,
+    Custom,
+    V1,
+    V2,
+}
+impl ProfileFilterKind {
+    const ALL: [Self; 5] = [Self::All, Self::Builtin, Self::Custom, Self::V1, Self::V2];
+    fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Builtin => "builtin",
+            Self::Custom => "custom",
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+        }
+    }
+    fn matches(self, row: &preset_store::ProfileRow) -> bool {
+        match self {
+            Self::All => true,
+            Self::Builtin => row.builtin,
+            Self::Custom => !row.builtin,
+            Self::V1 => row.schema_version == 1,
+            Self::V2 => row.schema_version == 2,
+        }
+    }
+}
+/// View-only binding: a delayed selection cannot survive a query or mode
+/// change and return to an identical spelling. Saturated generations refuse.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProfileFilterBinding {
+    query: String,
+    edit_generation: u64,
+    kind: ProfileFilterKind,
+    generation: u64,
+}
+impl ProfileFilterBinding {
+    fn qualified(&self) -> bool {
+        self.query.len() <= gge_presets::MAX_NAME_BYTES
+            && self.edit_generation < u64::MAX
+            && self.generation < u64::MAX
+    }
+    fn matches(&self, row: &preset_store::ProfileRow) -> bool {
+        self.query.len() <= gge_presets::MAX_NAME_BYTES
+            && self.kind.matches(row)
+            && row.name.to_lowercase().contains(&self.query.to_lowercase())
+    }
+}
+
 struct Desktop {
     state: ManagerState,
     focus: FocusHandle,
@@ -184,6 +246,9 @@ struct Desktop {
     language_loading: bool,
     language_saving: bool,
     name: Entity<Editor>,
+    profile_filter: Entity<Editor>,
+    profile_filter_kind: ProfileFilterKind,
+    profile_filter_generation: u64,
     rollback: Entity<Editor>,
     local_editor: Entity<Editor>,
     runtime_editor: Entity<Editor>,
@@ -218,6 +283,7 @@ struct ButtonBinding {
     local_effect: gge_presets::EffectId,
     runtime_effect: gge_presets::EffectId,
     editors: [u64; 8],
+    profile_filter: ProfileFilterBinding,
     diagnostics: (u64, bool, Option<usize>),
     advanced_open: bool,
     imported_lab: (u64, LabStatus),
@@ -268,6 +334,16 @@ impl Desktop {
                 cx,
             )
         });
+        let profile_filter = cx.new(|cx| {
+            Editor::new(
+                "preset-filter-query",
+                "Имя для поиска профиля",
+                false,
+                gge_presets::MAX_NAME_BYTES,
+                cx,
+            )
+        });
+        cx.observe(&profile_filter, |_, _, cx| cx.notify()).detach();
         let rollback =
             cx.new(|cx| Editor::new("preset-revision", "Версия для восстановления", false, 3, cx));
         let local_editor = cx.new(|cx| {
@@ -381,6 +457,9 @@ impl Desktop {
             language_loading: true,
             language_saving: false,
             name,
+            profile_filter,
+            profile_filter_kind: ProfileFilterKind::All,
+            profile_filter_generation: 0,
             rollback,
             local_editor,
             runtime_editor,
@@ -444,6 +523,15 @@ impl Desktop {
                 cx,
             )
         });
+        let filter_editable =
+            self.state.local_editor_enabled() && self.profile_filter_binding(cx).qualified();
+        self.profile_filter.update(cx, |field, cx| {
+            field.configure(
+                self.label("Имя для поиска профиля", "Search profile name"),
+                filter_editable,
+                cx,
+            )
+        });
         self.rollback.update(cx, |field, cx| {
             field.configure(
                 self.label("Версия для восстановления", "Revision to restore"),
@@ -494,6 +582,9 @@ impl Desktop {
         self.runtime_numeric.sync(runtime, self.english, cx);
         self.preset_files
             .retire_if_stale(self.state.preset_file_binding().as_ref());
+        let inactive = self.current_inactive_saved_binding();
+        self.preset_files
+            .retire_inactive_if_stale(inactive.as_ref());
         self.retire_history_preview(cx);
         self.retire_removal_preview(cx);
         self.retire_support_preview();
@@ -550,6 +641,77 @@ impl Desktop {
             Scope::Runtime => &self.runtime_numeric,
         }
     }
+    fn profile_filter_binding(&self, cx: &Context<Self>) -> ProfileFilterBinding {
+        let editor = self.profile_filter.read(cx);
+        ProfileFilterBinding {
+            query: editor.text.clone(),
+            edit_generation: editor.edit_generation(),
+            kind: self.profile_filter_kind,
+            generation: self.profile_filter_generation,
+        }
+    }
+
+    fn set_profile_filter(&mut self, kind: ProfileFilterKind, cx: &mut Context<Self>) {
+        if !self.profile_filter_binding(cx).qualified() || self.profile_filter_kind == kind {
+            self.stale_action = true;
+            return;
+        }
+        let Some(next) = self.profile_filter_generation.checked_add(1) else {
+            self.stale_action = true;
+            return;
+        };
+        self.profile_filter_kind = kind;
+        self.profile_filter_generation = next;
+    }
+
+    fn clear_profile_filter(&mut self, cx: &mut Context<Self>) {
+        let binding = self.profile_filter_binding(cx);
+        if !binding.qualified()
+            || (binding.query.is_empty() && binding.kind == ProfileFilterKind::All)
+        {
+            self.stale_action = true;
+            return;
+        }
+        let Some(next) = self.profile_filter_generation.checked_add(1) else {
+            self.stale_action = true;
+            return;
+        };
+        self.profile_filter_kind = ProfileFilterKind::All;
+        self.profile_filter_generation = next;
+        self.profile_filter
+            .update(cx, |editor, cx| editor.load("", next, cx));
+    }
+
+    fn select_filtered_profile(
+        &mut self,
+        filter: &ProfileFilterBinding,
+        catalogue: &crate::preset_files::CatalogBinding,
+        row: &preset_store::ProfileRow,
+        cx: &mut Context<Self>,
+    ) {
+        if !filter.qualified()
+            || &self.profile_filter_binding(cx) != filter
+            || !filter.matches(row)
+            || self.state.preset_file_binding().as_ref() != Some(catalogue)
+            || row.id == catalogue.profile
+            || !self
+                .state
+                .confirmed_saved_comparison_snapshot()
+                .is_some_and(|receipt| {
+                    receipt.profiles.iter().find(|r| r.id == row.id) == Some(row)
+                })
+        {
+            self.stale_action = true;
+            return;
+        }
+        self.change_local(
+            Operation::Select {
+                profile: row.id.clone(),
+            },
+            cx,
+        );
+    }
+
     fn button_binding(&self, cx: &Context<Self>) -> ButtonBinding {
         ButtonBinding {
             authority: self.state.action_binding(),
@@ -565,6 +727,7 @@ impl Desktop {
                 self.runtime_numeric.fields[0].read(cx).edit_generation(),
                 self.runtime_numeric.fields[1].read(cx).edit_generation(),
             ],
+            profile_filter: self.profile_filter_binding(cx),
             diagnostics: self.diagnostics.binding(),
             advanced_open: self.show_advanced_diagnostics,
             imported_lab: self.lab_diagnostics.binding(),
@@ -1351,6 +1514,114 @@ impl Desktop {
             self.preset_files.refuse_request();
         }
     }
+    fn inactive_saved_binding(&self, row: &preset_store::ProfileRow) -> Option<InactiveBinding> {
+        if self.state.runtime_busy()
+            || self.history_preview.busy()
+            || self.removal.pending()
+            || self.safety_confirmation.is_some()
+        {
+            return None;
+        }
+        let receipt = self.state.confirmed_saved_comparison_snapshot()?;
+        let catalogue = self.state.preset_file_binding()?;
+        if receipt.mode != "catalog"
+            || row.id == catalogue.profile
+            || receipt.profiles.iter().find(|r| r.id == row.id) != Some(row)
+        {
+            return None;
+        }
+        Some(InactiveBinding {
+            catalogue,
+            row: row.clone(),
+            rows: receipt.profiles.clone(),
+            active_current: receipt.current_json.clone()?,
+            active_original: receipt.original_json.clone()?,
+        })
+    }
+
+    fn current_inactive_saved_binding(&self) -> Option<InactiveBinding> {
+        self.preset_files
+            .inactive_bound()
+            .and_then(|bound| self.inactive_saved_binding(&bound.row))
+    }
+
+    fn review_inactive_saved(&mut self, rendered: &InactiveBinding, cx: &mut Context<Self>) {
+        if self.inactive_saved_binding(&rendered.row).as_ref() != Some(rendered) {
+            self.stale_action = true;
+            return;
+        }
+        let Some(expected) = self.state.confirmed_saved_comparison_snapshot().cloned() else {
+            self.stale_action = true;
+            return;
+        };
+        let row = rendered.row.clone();
+        let Some(ticket) = self.preset_files.begin_inactive(rendered.clone()) else {
+            self.stale_action = true;
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            local_data_root()
+                .and_then(|root| preset_store::preview_inactive_saved_local(&root, &expected, &row))
+        });
+        cx.spawn(async move |entity, cx| {
+            let result = work.await;
+            let _ = entity.update(cx, |this, cx| {
+                let current = this.current_inactive_saved_binding();
+                this.preset_files
+                    .finish_inactive(ticket, current.as_ref(), result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_inactive_saved(&mut self, _: &mut Context<Self>) {
+        if !self.preset_files.cancel_inactive() {
+            self.stale_action = true;
+        }
+    }
+
+    fn save_inactive_preset_file(
+        &mut self,
+        rendered: &InactiveBinding,
+        reviewed: &std::sync::Arc<preset_store::InactiveSavedPreview>,
+        source: SavedSource,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inactive_saved_binding(&rendered.row).as_ref() != Some(rendered)
+            || !reviewed.matches_binding(rendered)
+        {
+            self.stale_action = true;
+            return;
+        }
+        let Some(expected) = self.state.confirmed_saved_comparison_snapshot().cloned() else {
+            self.stale_action = true;
+            return;
+        };
+        let Some(file) = PresetFile::from_saved(reviewed.file(source).text()) else {
+            self.stale_action = true;
+            return;
+        };
+        let Some(ticket) = self
+            .preset_files
+            .begin_inactive_export(rendered, source, reviewed)
+        else {
+            self.stale_action = true;
+            return;
+        };
+        self.prompt_preset_export(
+            ticket,
+            file,
+            source,
+            Some(InactivePresetExport {
+                binding: rendered.clone(),
+                reviewed: reviewed.clone(),
+                expected,
+            }),
+            cx,
+        );
+    }
+
     fn saved_preset_file(&self, source: SavedSource) -> Option<PresetFile> {
         self.state.preset_file_binding()?;
         let snapshot = self.state.local_snapshot.as_ref()?;
@@ -1383,6 +1654,17 @@ impl Desktop {
         let Some(ticket) = self.preset_files.begin_export(binding) else {
             return;
         };
+        self.prompt_preset_export(ticket, file, source, None, cx);
+    }
+
+    fn prompt_preset_export(
+        &mut self,
+        ticket: preset_files::Ticket,
+        file: PresetFile,
+        source: SavedSource,
+        inactive: Option<InactivePresetExport>,
+        cx: &mut Context<Self>,
+    ) {
         let game_binding = self.diagnostics.binding();
         let Ok(game_root) = self.preset_export_game_root() else {
             self.preset_files.finish_export(
@@ -1400,9 +1682,11 @@ impl Desktop {
             );
             return;
         };
-        let filename = match source {
-            SavedSource::Current => "gge-preset.json",
-            SavedSource::Original => "gge-preset-original.json",
+        let filename = match (inactive.is_some(), source) {
+            (false, SavedSource::Current) => "gge-preset.json",
+            (false, SavedSource::Original) => "gge-preset-original.json",
+            (true, SavedSource::Current) => "gge-inactive-preset.json",
+            (true, SavedSource::Original) => "gge-inactive-preset-original.json",
         };
         let prompt = cx.prompt_for_new_path(&directory, Some(filename));
         let executor = cx.background_executor().clone();
@@ -1419,15 +1703,29 @@ impl Desktop {
                                     }
                                     _ => false,
                                 };
-                            let exact = this.diagnostics.binding() == game_binding
-                                && same_game
-                                && this
-                                    .saved_preset_file(source)
-                                    .is_some_and(|current| current.bytes() == file.bytes());
-                            let allowed = exact
-                                && this
-                                    .preset_files
-                                    .admit_write(ticket, this.state.preset_file_binding().as_ref());
+                            let exact_game =
+                                this.diagnostics.binding() == game_binding && same_game;
+                            let allowed = exact_game
+                                && if let Some(inactive) = inactive.as_ref() {
+                                    let current =
+                                        this.inactive_saved_binding(&inactive.binding.row);
+                                    current.as_ref() == Some(&inactive.binding)
+                                        && inactive.reviewed.matches_binding(&inactive.binding)
+                                        && file.bytes() == inactive.reviewed.file(source).bytes()
+                                        && this.preset_files.admit_inactive_write(
+                                            ticket,
+                                            current.as_ref(),
+                                            source,
+                                            &inactive.reviewed,
+                                        )
+                                } else {
+                                    this.saved_preset_file(source)
+                                        .is_some_and(|current| current.bytes() == file.bytes())
+                                        && this.preset_files.admit_write(
+                                            ticket,
+                                            this.state.preset_file_binding().as_ref(),
+                                        )
+                                };
                             cx.notify();
                             allowed
                         })
@@ -1435,6 +1733,21 @@ impl Desktop {
                     if allowed {
                         executor
                             .spawn(async move {
+                                // A fresh existing-only read of the exact full
+                                // canonical logical source before the old writer.
+                                if let Some(inactive) = inactive
+                                    && local_data_root()
+                                        .and_then(|root| {
+                                            preset_store::requalify_inactive_saved_local(
+                                                &root,
+                                                &inactive.expected,
+                                                &inactive.reviewed,
+                                            )
+                                        })
+                                        .is_err()
+                                {
+                                    return ReportStatus::Refused;
+                                }
                                 // Re-observe the actual Known Folder immediately
                                 // before creation, then the anchored writer pins it.
                                 if known_folder(&FOLDERID_Documents).ok().as_ref()
@@ -2863,6 +3176,44 @@ impl Desktop {
                     .child(self.button("preset-remove-confirm",self.label("Подтвердить удаление из каталога","Confirm removal from catalogue"),true,Self::confirm_remove_local,cx))
                     .child(self.button("preset-remove-cancel",self.label("Отмена","Cancel"),true,Self::cancel_remove_local,cx))))
     }
+    fn inactive_saved_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let current = self.current_inactive_saved_binding();
+        let review = self
+            .preset_files
+            .inactive_candidate(current.as_ref())
+            .cloned();
+        let busy = self.preset_files.busy();
+        let snapshot = self.state.local_snapshot.as_ref();
+        div().id("preset-file-inactive-panel").accessibility_id("preset-file-inactive-panel")
+            .role(Role::Group).aria_label(self.label("Сохранённые копии другого профиля","Saved copies of another profile"))
+            .flex().flex_col().gap_1()
+            .child(field_label(self.label("Экспорт другого сохранённого профиля","Export another saved profile")))
+            .child(self.label("Сначала проверка точной сохранённой ревизии без выбора/записи. Затем явное сохранение новой копии в Документах. Исходная копия может иметь другое имя или версию схемы.","First review the exact saved revision without selecting or writing. Then explicitly save a new copy in Documents. Original copy may have a different name or schema."))
+            .child(row().children(snapshot.into_iter().flat_map(|s| s.profiles.iter().filter(move |r| Some(&r.id) != s.active_profile.as_ref())).map(|profile| {
+                let bound = self.inactive_saved_binding(profile);
+                let label = format!("{}: {} · v{}", self.label("Проверить сохранённый JSON","Review saved JSON"), profile.name, profile.schema_version);
+                self.button(format!("preset-file-inactive-review-{}",profile.id), label, !busy && bound.is_some(), move |this,cx| {
+                    if let Some(binding) = bound.as_ref() {
+                        this.review_inactive_saved(binding,cx);
+                    } else { this.stale_action=true; }
+                },cx)
+            })))
+            .when(matches!(self.preset_files.status(),PresetFileStatus::ReadingInactive | PresetFileStatus::InactiveReady), |el| el
+                .child(self.button("preset-file-inactive-cancel", self.label("Отменить предпросмотр","Cancel saved preview"),true,Self::cancel_inactive_saved,cx)))
+            .when_some(current.zip(review), |el,(binding,reviewed)| {
+                let current_file = reviewed.file(SavedSource::Current);
+                let original_file = reviewed.file(SavedSource::Original);
+                let current_binding = binding.clone();
+                let current_review = reviewed.clone();
+                el.child(status("preset-file-inactive-status",format!("{}: {} · {} · v{}",self.label("Проверенная сохранённая ревизия","Reviewed saved revision"),binding.catalogue.revision,reviewed.row.name,reviewed.row.schema_version)))
+                    .child(history_json_view("preset-file-inactive-current",self.label("Сохранённый JSON другого профиля (только чтение)","Other profile saved JSON (read only)"),current_file.text()))
+                    .child(history_json_view("preset-file-inactive-original",self.label("Исходный JSON другого профиля (только чтение)","Other profile original JSON (read only)"),original_file.text()))
+                    .child(row()
+                        .child(self.button("preset-file-inactive-save-current",self.label("Сохранить проверенный текущий JSON","Save reviewed current JSON"),!busy,move|this,cx|this.save_inactive_preset_file(&current_binding,&current_review,SavedSource::Current,cx),cx))
+                        .child(self.button("preset-file-inactive-save-original",self.label("Сохранить проверенный исходный JSON","Save reviewed original JSON"),!busy,move|this,cx|this.save_inactive_preset_file(&binding,&reviewed,SavedSource::Original,cx),cx)))
+            })
+    }
+
     fn preset_file_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let binding = self.state.preset_file_binding();
         let file_busy = self.preset_files.busy();
@@ -3096,6 +3447,141 @@ impl Desktop {
             })))
     }
 
+    fn profile_selection_panel(
+        &self,
+        snapshot: &preset_store::LocalSnapshot,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let filter = self.profile_filter_binding(cx);
+        let matches = snapshot
+            .profiles
+            .iter()
+            .filter(|row| filter.matches(row))
+            .count();
+        let outside = snapshot
+            .profiles
+            .iter()
+            .any(|row| Some(&row.id) == snapshot.active_profile.as_ref() && !filter.matches(row));
+        let binding = self
+            .state
+            .confirmed_saved_comparison_snapshot()
+            .and_then(|_| self.state.preset_file_binding());
+        let enabled = filter.qualified() && !self.state.local_busy();
+        let count = format!(
+            "{}: {matches} {} {} · {}",
+            self.label("Совпадений", "Matches"),
+            self.label("из", "of"),
+            snapshot.profiles.len(),
+            if outside {
+                self.label(
+                    "Выбранный профиль вне фильтра: показан",
+                    "Selected profile outside filter: shown",
+                )
+            } else {
+                self.label(
+                    "Выбранный профиль соответствует фильтру",
+                    "Selected profile matches filter",
+                )
+            }
+        );
+        div()
+            .id("preset-filter-panel")
+            .accessibility_id("preset-filter-panel")
+            .role(Role::Group)
+            .aria_label(self.label("Выбор профиля и поиск", "Profile selection and search"))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(field_label(
+                self.label("Выбранный профиль", "Selected profile"),
+            ))
+            .child(self.profile_filter.clone())
+            .child(
+                row().children(ProfileFilterKind::ALL.into_iter().map(|kind| {
+                    let name = match kind {
+                        ProfileFilterKind::All => self.label("Все", "All"),
+                        ProfileFilterKind::Builtin => self.label("Встроенные", "Built-in"),
+                        ProfileFilterKind::Custom => self.label("Пользовательские", "Custom"),
+                        ProfileFilterKind::V1 => "v1",
+                        ProfileFilterKind::V2 => "v2",
+                    };
+                    self.button(
+                        format!("preset-filter-{}", kind.id()),
+                        name,
+                        enabled && kind != filter.kind,
+                        move |this, cx| this.set_profile_filter(kind, cx),
+                        cx,
+                    )
+                })),
+            )
+            .child(self.button(
+                "preset-filter-clear",
+                self.label("Очистить имя и категорию", "Clear name and category"),
+                enabled && (!filter.query.is_empty() || filter.kind != ProfileFilterKind::All),
+                Self::clear_profile_filter,
+                cx,
+            ))
+            .child(status("preset-filter-status", count))
+            .when(!filter.qualified(), |el| {
+                el.child(status(
+                    "preset-filter-unavailable",
+                    self.label(
+                        "Действия фильтра недоступны.",
+                        "Filter actions unavailable.",
+                    ),
+                ))
+            })
+            .child(
+                row().children(
+                    snapshot
+                        .profiles
+                        .iter()
+                        .filter(|profile| {
+                            filter.matches(profile)
+                                || Some(&profile.id) == snapshot.active_profile.as_ref()
+                        })
+                        .map(|profile| {
+                            let profile = profile.clone();
+                            let selected = Some(&profile.id) == snapshot.active_profile.as_ref();
+                            let matched = filter.matches(&profile);
+                            let label = format!(
+                                "{} · v{}{} · {}{}",
+                                profile.name,
+                                profile.schema_version,
+                                if selected { " ✓" } else { "" },
+                                if profile.builtin {
+                                    self.label("встроенный", "built-in").to_owned()
+                                } else {
+                                    profile.id[profile.id.len().saturating_sub(8)..].to_owned()
+                                },
+                                if selected && !matched {
+                                    self.label(" · вне фильтра", " · outside filter")
+                                } else {
+                                    ""
+                                }
+                            );
+                            let rendered = filter.clone();
+                            let catalogue = binding.clone();
+                            self.button(
+                                format!("profile-{}", profile.id),
+                                label,
+                                enabled && matched && !selected && catalogue.is_some(),
+                                move |this, cx| {
+                                    if let Some(catalogue) = catalogue.as_ref() {
+                                        this.select_filtered_profile(
+                                            &rendered, catalogue, &profile, cx,
+                                        );
+                                    } else {
+                                        this.stale_action = true;
+                                    }
+                                },
+                                cx,
+                            )
+                        }),
+                ),
+            )
+    }
+
     fn preset_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.state.local_busy();
         let snapshot = self.state.local_snapshot.as_ref();
@@ -3123,12 +3609,7 @@ impl Desktop {
                 let mut el=el.child(status("preset-local-receipt",format!("{}: {} · {}: {}",self.label("Ревизия","Revision"),s.revision,self.label("Локальная квитанция","Local receipt"),match s.durability{Some("file_synced_and_visible")=>self.label("Файл синхронизирован, публикация видима","File synced and publication visible"),Some("file_and_directory_synced")=>self.label("Файл и каталог синхронизированы","File and directory synced"),_=>"—"})));
                 if s.mode=="legacy"{el=el.child(self.label("Старый одиночный пресет. Миграция только по вашему запросу.","Legacy single preset. Migration only on your request."))
                     .child(self.button("preset-init-catalog",self.label("Мигрировать в каталог","Migrate to catalogue"),!busy,|this,cx|this.change_local(Operation::InitializeCatalog,cx),cx));}
-                if catalog{el=el.child(field_label(self.label("Выбранный профиль","Selected profile")))
-                    .child(row().children(s.profiles.iter().map(|profile|{
-                        let id=profile.id.clone();let selected=Some(&id)==s.active_profile.as_ref();
-                        let label=format!("{} · v{}{} · {}",profile.name,profile.schema_version,if selected{" ✓"}else{""},if profile.builtin{self.label("встроенный","built-in").to_owned()}else{id[id.len().saturating_sub(8)..].to_owned()});
-                        self.button(format!("profile-{id}"),label,!busy&&!selected,move|this,cx|this.change_local(Operation::Select{profile:id.clone()},cx),cx)
-                    })))
+                if catalog{el=el.child(self.profile_selection_panel(s,cx))
                     .child(self.safety_profile_panel(cx))
                     .child(self.removal_panel(cx))
                     .child(field_label(self.label("Имя нового / выбранного пресета","Name for a new / selected preset"))).child(self.name.clone())
@@ -3142,7 +3623,8 @@ impl Desktop {
                     .child(self.effects("preset-effects",self.local_effect,can_inspect_v2,false,cx))
                     .child(self.parameter_panel(Scope::Local,cx))
                     .child(self.button("preset-reset-effect",self.label("Сбросить эффект","Reset effect"),v2,Self::reset_local_effect,cx))
-                    .child(self.preset_file_panel(cx));
+                    .child(self.preset_file_panel(cx))
+                    .child(self.inactive_saved_panel(cx));
                 }
                 el.child(field_label(self.label("Версия для восстановления","Revision to restore"))).child(self.rollback.clone())
                     .child(self.history_preview_panel(cx))

@@ -15,8 +15,8 @@ cargo run --release --locked -p gge-test-harness --example owned_runtime_graph -
 cargo run --release --locked -p gge-test-harness --example owned_runtime_graph -- --hardware
 ```
 
-The example requires exactly one backend argument, with the separate
-explicit layout-cycle mode below as the only optional modifier. No user-supplied path,
+The example requires exactly one backend argument, with either of the two
+separate explicit cycle modes below as mutually exclusive optional modifiers. No user-supplied path,
 arbitrary endpoint, game location, global input, file writes, cloud service or
 network listener. It starts the existing fixed local named pipe only after its
 first genuine own frame submission, refuses an already occupied endpoint,
@@ -58,6 +58,58 @@ GPU performance or GTA integration. The existing named native fixture
 reuses these checked handoff/suspension helpers and verifies same-extent
 recreation, the odd extent, old stale generations, real pixel/ACK lineage
 and no-layout request expiry without a new test suite.
+
+## Explicit bounded owned device cycle (P02.2)
+
+```powershell
+cargo run --release --locked -p gge-test-harness --example owned_runtime_graph -- --warp --device-cycle 120
+```
+
+The separate optional --device-cycle <frames-per-device> accepts 1–240 actual
+native submissions per device. It creates three actual private D3D11 devices
+on the same render thread: 64×48, fresh device at the same 64×48, then a fresh
+device at odd 83×41. There are two authored three-second **no-device** pauses.
+The selected explicit driver never changes and native creation never falls
+back or retries. The default and --layout-cycle entries are unchanged.
+
+Each completed graph scope returns only scalar receipts. The exact old layout
+must pass actual getter-only checked retirement, giving the current next state,
+no configured generation and zero tracked owner allocations/references/bytes.
+The old actual native device must then report healthy before the explicit
+planned suspend_device. There is no live owned device/state/generation in either
+pause. A later explicit fresh D3D11CreateDevice must create the next device
+generation of that same lifecycle owner. State revisions reset to 1 at fresh
+start, and resource generation can restart in a fresh arena; the composite
+GraphEpoch fences the native work. Old state/generation requests refuse.
+Production keeps no old COM clone across replacement and does not compare
+freed pointer addresses to infer uniqueness or claim physical object destruction.
+
+The one RuntimeOwner session, server, submitted-frame counter and authoritative
+configuration revision persist across the devices. The server starts only
+after the first actual native consumer. No real frame, GPU producer, owner
+pump or ACK occurs during the no-device pause. A known expired/cancelled
+candidate cannot be adopted on the new device. A request arriving late in a
+pause may still legitimately be adopted on the next actual successful native
+consumer frame; no guarantee that every pause request expires. The actual
+original/ON copy demo, CopyResource, Flush, native health and exact RuntimeOwner
+ACK contract below are unchanged. Ctrl+C cancels remaining phases, and any
+actual native/owner/retirement/start failure stops the endpoint without retry
+or automatic recovery. Intermediate healthy suspension intentionally keeps the
+server idle; terminal/cancel shutdown stops the endpoint before explicit
+device shutdown. A 60-second cooperative boundary deadline and the fixed
+submission/pause counts bound the scripted run, not the duration of a blocked
+native API. No timer/virtual frame, DXGI Present, induced removal/TDR, physical
+GPU speed, FPS, driver-wide COM destruction or GTA integration claim.
+
+The existing named WARP fixture additionally uses these same healthy
+replacement helpers after its prior 100 actual config transitions. It
+preserves the exact final config/revision, synchronously observes no-device
+Timeout/Uncertain with no adoption, proves distinct live native device
+identities using an independent old test-only IUnknown reference (released
+before new frame work), refuses old state/generation, and observes exact new
+native ON and then OFF consumer pixels/state/ACK on the same RuntimeOwner.
+The existing fresh-RuntimeOwner session mismatch verification remains
+separate. No extra named test or wire/effect capability changes.
 
 ## Owned frame/intent contract
 

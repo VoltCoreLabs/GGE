@@ -1,5 +1,10 @@
 //! One checked, owned G02 -> G01 graph and one RuntimeOwner ACK. No borrowed
 //! game data, no HUD, no separate effect peer or intermediate consumer ACK.
+mod profile;
+pub use profile::{
+    CombinedProfileProgress, CombinedProfileReport, CombinedProfileRow, MAX_COMBINED_PROFILE_FRAMES,
+};
+
 use super::*;
 use crate::owned_exposure::ExposureProgram;
 use gge_gfx_d3d11::{
@@ -767,6 +772,8 @@ impl Setup {
         Ok(Lab {
             setup: self,
             context,
+            profile: None,
+            profile_started: false,
             graph,
             last: None,
             session: None,
@@ -804,6 +811,8 @@ impl Submission {
 pub struct Lab<'a> {
     setup: &'a Setup,
     context: &'a ID3D11DeviceContext,
+    profile: Option<profile::Capture<'a>>,
+    profile_started: bool,
     graph: GraphExecutor<'a>,
     last: Option<Submission>,
     session: Option<SessionTicket>,
@@ -811,7 +820,7 @@ pub struct Lab<'a> {
     previous: Option<PreviousMeter>,
     poisoned: bool,
 }
-impl Lab<'_> {
+impl<'a> Lab<'a> {
     pub fn counts(&self) -> (u64, u64) {
         (self.graph.issued_dispatches(), self.graph.issued_draws())
     }
@@ -824,6 +833,50 @@ impl Lab<'_> {
     pub fn bundle_manifest_sha256(&self) -> &str {
         &self.setup.ao.manifest_sha256
     }
+    /// One explicit finite graph-only capture on the actual same owner,
+    /// after its first accepted Original. No ordinary peer opens queries.
+    pub fn start_combined_profile(
+        &mut self,
+        backend: gge_ipc::diagnostics::Backend,
+        target: u8,
+    ) -> Result<(), Error> {
+        if self.poisoned
+            || self.profile_started
+            || self.runtime_session.is_none()
+            || !self.last.is_some_and(|r| {
+                r.frame() == 1 && r.revision() == 0 && r.route() == Route::Original
+            })
+        {
+            return Err(Error::ProfileCapture);
+        }
+        self.setup.require_current_generation()?;
+        native(unsafe { self.setup.device.GetDeviceRemovedReason() })?;
+        // SAFETY: this exact exclusive Lab lease already owns the graph
+        // and serialized immediate context, with no overlapping bracket.
+        let capture =
+            unsafe { profile::Capture::new(&self.graph, &self.setup.device, backend, target) }?;
+        native(unsafe { self.setup.device.GetDeviceRemovedReason() })?;
+        self.profile = Some(capture);
+        self.profile_started = true;
+        Ok(())
+    }
+
+    pub fn combined_profile_progress(&self) -> Option<CombinedProfileProgress> {
+        self.profile.as_ref().map(profile::Capture::progress)
+    }
+
+    /// Explicit shutdown-side bounded collection, after the peer owner loop
+    /// and endpoint stopped. No additional submitted frames, Flush or Map.
+    pub fn finish_combined_profile(&mut self) -> Result<CombinedProfileReport, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        native(unsafe { self.setup.device.GetDeviceRemovedReason() })?;
+        let report = self.profile.take().ok_or(Error::ProfileCapture)?.finish()?;
+        native(unsafe { self.setup.device.GetDeviceRemovedReason() })?;
+        Ok(report)
+    }
+
     pub fn submit_frame(&mut self, runtime: &mut RuntimeOwner) -> Result<Submission, Error> {
         self.submit_frame_with_owned_offer(runtime, OwnedFrameOffer::Complete)
     }
@@ -851,6 +904,9 @@ impl Lab<'_> {
             .submitted_frames()
             .checked_add(1)
             .ok_or(Error::Capacity)?;
+        if let Some(capture) = &mut self.profile {
+            capture.poll();
+        }
         let mut submitted = None;
         if let Err(why) = runtime.submit_frame(|p| {
             submitted = Some(self.render(frame, p, offer)?);
@@ -863,11 +919,17 @@ impl Lab<'_> {
             };
             if !error.is_request_refusal() {
                 self.poisoned = true;
+                if let Some(capture) = &mut self.profile {
+                    capture.reject_current();
+                }
             }
             return Err(error);
         }
         if runtime.submitted_frames() != frame || submitted.is_none() {
             self.poisoned = true;
+            if let Some(capture) = &mut self.profile {
+                capture.reject_current();
+            }
             return Err(Error::Receipt);
         }
         let (selection, previous) = submitted.expect("actual checked callback and consumer");
@@ -883,6 +945,12 @@ impl Lab<'_> {
         // Only after this exact owner callback, actual distinct consumer and
         // RuntimeOwner acceptance may a meter become the next warm authority.
         self.previous = previous;
+        if let Some(capture) = &mut self.profile
+            && let Err(error) = capture.settle(receipt)
+        {
+            self.poisoned = true;
+            return Err(error);
+        }
         Ok(receipt)
     }
     fn render(
@@ -1074,8 +1142,10 @@ impl Lab<'_> {
         };
         let owner = {
             let receipt = unsafe {
-                self.graph.execute_frame(
-                    which,
+                profile::execute(
+                    self.profile.as_mut(),
+                    &mut self.graph,
+                    route,
                     s.epoch,
                     frame,
                     (which != OFF).then_some(s.arena.arena()),
@@ -1083,7 +1153,7 @@ impl Lab<'_> {
                 )
             }?;
             consume(
-                &receipt,
+                receipt.native(),
                 Consumer {
                     device: &s.device,
                     context: self.context,

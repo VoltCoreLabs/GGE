@@ -35,6 +35,20 @@ its exact request/session/revision/frame and actual peer consumer receipt;
 G01 requested/effective capability on the owned Auto path still remains
 `unavailable`/`applied=false` for production. The fixed source is synthetic.
 
+The same mandatory fixture additionally decodes signed client coordinates
+from actual locally posted primary down/up/move/leave messages sent only
+to its own top-level HOST HWND (not the small focus-sink child). Fresh
+native extent/DPI, actual renderer Submitted and exact S_OK Presented,
+shared scaled row bounds and genuine held input routes authorize a focused
+Master mouse activation into the existing real same-user G01 configuration
+ACK. A stale presented view, gap/outside coordinates, drag away and back,
+duplicate down, local leave, focus away/back ABA, or pending state produces
+no mutation. Unfocused Close first selects focus; only a new genuinely
+Presented close view allows the exact owned native focus restoration, even
+with the runtime unavailable. Existing keyboard paths and actual pixel,
+alpha and state witnesses are retained; no global mouse capture/hook,
+unobserved out-of-window motion guarantee or real game integration.
+
 The independent native negative sequence covers superseded displayed action
 (no command), a real competing CAS revision (Conflict, no optimistic view),
 real owner-paused pipe settlement (timeout/uncertain, next actual query proves

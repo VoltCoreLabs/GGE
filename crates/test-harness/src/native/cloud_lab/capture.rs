@@ -345,7 +345,7 @@ pub(super) fn run(
 /// Extend the same named native CLI witness, without files or a 60s fake.
 /// Existing native fixture only: actual hidden backbuffer after the neutral
 /// display draw, before Present. No such CPU readback exists in the visible loop.
-fn verify_preview_pixels(
+pub(super) fn verify_preview_pixels(
     ctx: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     staging: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     back: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,

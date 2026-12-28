@@ -10,6 +10,8 @@ use gge_shader_pack::{
     verify_color_grade_owned_bundle,
 };
 use std::{ffi::CStr, fs, io::Write as _, path::PathBuf};
+#[path = "lens_optics.rs"]
+mod lens_optics_fixture;
 
 const GRADE: PlanId = PlanId(17);
 const PASS: PassId = PassId(17);
@@ -311,6 +313,12 @@ pub(super) fn chart() -> [[f32; 4]; (W * H) as usize] {
 }
 #[test]
 fn actual_owned_grade_verified_graph_raw_identity_and_gamut() {
+    run_owned_grade();
+    lens_optics_fixture::exercise();
+}
+
+#[inline(never)]
+fn run_owned_grade() {
     // The test-only x64 caller's DAZ/FTZ mode must not change raw control
     // admission. Keep the shader-pack's forbid(unsafe_code) intact. FXSAVE
     // reports the CPU's writable MXCSR mask; never set unsupported bits.

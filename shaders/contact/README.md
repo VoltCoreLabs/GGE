@@ -120,3 +120,69 @@ the owner's retained history; the checked graph still requires actual qualified
 resources, ordered native geometry/trace/resolve/composite and a successful
 submission before the next frame may use that predecessor. A toggle is not
 a game effect or application acknowledgement.
+
+
+## Owned tangent-plane material heightfield micro-shadow
+
+This separate current lab uses an actual current native material-chart
+geometry draw with a real forward D32 DSV and distinct normal, receiver,
+right-handed tangent U and continuous chart coordinate/exact region
+outputs. The explicit current owner maps its actual receiving point to
+a separately authored, ordinary bounded (2..256 per axis) native height
+atlas. Chart V is cross(N,T), no inferred or mirrored normal-map height.
+Each atlas texel explicitly describes an opaque piecewise-constant column
+top height [0,1], integer same material region [1,65535], raw validity1 and
+reserved0. The virtual micro-relief top does not displace actual D32
+geometry. No unknown scene/caster, inferred game material or physical
+displacement claim.
+
+The exact private current 80-byte b0 carries the actual fixed-axis
+projection, explicit unit toward-light and strength, metric reach
+[.005,.2]m, relief height [.001,.05]m, physical chart U/V cell metres
+[.001,.05], bias [.0001,.005]m smaller than relief height, and exact
+screen/atlas extents. Explicit current base and known unshadowed direct
+component for this one light and local chart, together with the actual
+atlas texture/SRV, are canonical native pinned current inputs. The closed
+geometry/compute pair uses the same actual current writer, never history.
+It cannot coexist with an old contact/AO correction on the same direct
+lane, or be labelled with the old contact profiler marker.
+
+The receiver must face the actual camera and light (NoL>.05) with an
+explicit valid geometry/tangent/chart/receiver. Actual continuous cell
+coordinates and the explicitly authored right-handed frame determine a
+bounded metric two-dimensional DDA toward the known light from the
+actual current virtual column top plus bias. Compare metre distance
+against relevant finite reach before axis division; irrelevant axes use
+a finite reach-plus-one sentinel. Strictly advancing crossings, exact
+ties advancing both axes, at most 16 actual positive-width traversed-cell
+loads (the initial receiver atlas load is separate). Even tiny positive
+intervals validate actual same-region cells; no clipped texel clamp, wrap,
+unknown-region borrowing or inferred off-chart occlusion. Unknown,
+malformed or out-of-chart cell before a confirmed blocker returns the
+actual current original; bounded exhaustion is conservative unshadowed.
+A blocker must be a nonself same-region actual opaque column and a
+strictly interior probe (interval width≥1e−5m, entry≥.0001m, probe
+entry+min(width/2,1e−5m)) strictly below the actual column top by the
+bounded height guard.
+
+Only the actual known direct component receives bounded squared radial
+attenuation with local hit distance. The represented other-light residual
+is retained, the output bounded between that residual and original,
+unchanged/nonrepresentable lanes preserve original raw bits and alpha.
+A malformed base retains the old finite diagnostic convention. OFF or
+explicit zero strength/height returns actual Original without optional
+work. Diagnostic [actual traversed-cell count, confirmed interior hit
+metres, visibility, accepted] is work/qualification only, not GPU timing.
+
+Separate trusted developer shader pack:
+```powershell
+cargo run --locked -p gge-shader-pack -- build-contact-relief-owned-lab --fxc 'C:\absolute\SDK\fxc.exe' --shaders shaders/contact --out target/contact-relief-new
+cargo run --locked -p gge-shader-pack -- verify-contact-relief-owned-lab --bundle target/contact-relief-new
+```
+The existing named real WARP contact fixture adds one sequential owned
+raster material chart/atlas and compares actual output and work against
+an independent f64 geometric cell-slab interval oracle (not duplicated
+DDA rounding), including real positive local shadows, stronger bias,
+invalid region/boundary/unknown, backface, raw unchanged direct/alpha,
+current canonical refusal and OFF. No new named test, physical timing,
+world shadow, screen/game visual or GTA acceptance inferred.

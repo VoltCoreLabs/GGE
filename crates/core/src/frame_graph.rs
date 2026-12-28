@@ -160,6 +160,17 @@ pub enum Domain {
     ContactDiskSignal,
     /// Actual bounded disk-ray coarse/refined/accepted/attempted counts.
     ContactDiskDiagnostic,
+    /// Actual current native material-chart geometry outputs for local relief.
+    ContactReliefDepth,
+    ContactReliefNormal,
+    ContactReliefReceiver,
+    ContactReliefTangent,
+    ContactReliefCoordinate,
+    /// Explicit unshadowed direct component and separate opaque heightfield chart.
+    ContactReliefDirect,
+    ContactReliefAtlas,
+    /// Actual bounded chart cells, confirmed hit and local visibility.
+    ContactReliefDiagnostic,
     /// Discrete blocker texel XY, metric depth and validity.
     ContactBlocker,
     /// Actual coarse/refinement counts and blocker witness.
@@ -231,6 +242,15 @@ pub enum Domain {
     SkinDiffusionBaselineDirect,
     SkinDiffusionBaselineAmbient,
     SkinDiffusionBaselineDiagnostic,
+    /// Explicit entire base and separated components exclude the keyed local light.
+    MaterialSpotlightFreeOriginal,
+    MaterialSpotlightFreeDirect,
+    MaterialSpotlightFreeAmbient,
+    MaterialSpotlightVisibility,
+    MaterialSpotlightBaselineColor,
+    MaterialSpotlightBaselineDirect,
+    MaterialSpotlightBaselineAmbient,
+    MaterialSpotlightBaselineDiagnostic,
     /// Explicit separately authored direct sun contribution at current receiver.
     CloudShadowDirect,
     /// Exact actual same-frame forward D32 ground receiver depth.
@@ -392,6 +412,14 @@ impl Shape {
                 | Domain::ContactShadowSignal
                 | Domain::ContactDiskSignal
                 | Domain::ContactDiskDiagnostic
+                | Domain::ContactReliefDepth
+                | Domain::ContactReliefNormal
+                | Domain::ContactReliefReceiver
+                | Domain::ContactReliefTangent
+                | Domain::ContactReliefCoordinate
+                | Domain::ContactReliefDirect
+                | Domain::ContactReliefAtlas
+                | Domain::ContactReliefDiagnostic
                 | Domain::ContactBlocker
                 | Domain::ContactTraceDiagnostic
                 | Domain::ContactTemporalDiagnostic
@@ -452,6 +480,14 @@ impl Shape {
                 | Domain::SkinDiffusionBaselineDirect
                 | Domain::SkinDiffusionBaselineAmbient
                 | Domain::SkinDiffusionBaselineDiagnostic
+                | Domain::MaterialSpotlightFreeOriginal
+                | Domain::MaterialSpotlightFreeDirect
+                | Domain::MaterialSpotlightFreeAmbient
+                | Domain::MaterialSpotlightVisibility
+                | Domain::MaterialSpotlightBaselineColor
+                | Domain::MaterialSpotlightBaselineDirect
+                | Domain::MaterialSpotlightBaselineAmbient
+                | Domain::MaterialSpotlightBaselineDiagnostic
         )
     }
     pub const fn is_cloud_shadow_domain(self) -> bool {
@@ -633,6 +669,22 @@ impl Shape {
                     .width
                     .checked_mul(self.height)
                     .is_some_and(|n| n <= 262144);
+        }
+        if self.domain == Domain::ContactReliefDepth {
+            return self.samples == 1
+                && self.format == Format::R32DepthFamily
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 262144);
+        }
+        if self.domain == Domain::ContactReliefAtlas {
+            return self.samples == 1
+                && self.format == Format::Rgba32Float
+                && (2..=256).contains(&self.width)
+                && (2..=256).contains(&self.height);
         }
         if self.is_layered_color()
             || self.is_ao_domain()
@@ -1010,7 +1062,9 @@ pub fn compile(
         }
         if r.shape.is_contact_domain() {
             let allowed = match r.shape.domain {
-                Domain::ContactDirectComponent => matches!(r.storage, Storage::Input { .. }),
+                Domain::ContactDirectComponent
+                | Domain::ContactReliefDirect
+                | Domain::ContactReliefAtlas => matches!(r.storage, Storage::Input { .. }),
                 Domain::ContactMask | Domain::ContactBlocker => matches!(
                     r.storage,
                     Storage::PreviousHistory { .. } | Storage::NextHistory
@@ -1025,7 +1079,13 @@ pub fn compile(
                 Domain::ContactTraceDiagnostic
                 | Domain::ContactTemporalDiagnostic
                 | Domain::ContactDiskSignal
-                | Domain::ContactDiskDiagnostic => {
+                | Domain::ContactDiskDiagnostic
+                | Domain::ContactReliefDepth
+                | Domain::ContactReliefNormal
+                | Domain::ContactReliefReceiver
+                | Domain::ContactReliefTangent
+                | Domain::ContactReliefCoordinate
+                | Domain::ContactReliefDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,
@@ -1091,7 +1151,11 @@ pub fn compile(
                 | Domain::MaterialOldAmbient
                 | Domain::MaterialSkinProfile
                 | Domain::MaterialClearCoat
-                | Domain::MaterialSkinRegion => matches!(r.storage, Storage::Input { .. }),
+                | Domain::MaterialSkinRegion
+                | Domain::MaterialSpotlightFreeOriginal
+                | Domain::MaterialSpotlightFreeDirect
+                | Domain::MaterialSpotlightFreeAmbient
+                | Domain::MaterialSpotlightVisibility => matches!(r.storage, Storage::Input { .. }),
                 Domain::MaterialDirectTarget
                 | Domain::MaterialAmbientTarget
                 | Domain::MaterialDiagnostic => {
@@ -1100,7 +1164,11 @@ pub fn compile(
                 Domain::SkinDiffusionBaselineColor
                 | Domain::SkinDiffusionBaselineDirect
                 | Domain::SkinDiffusionBaselineAmbient
-                | Domain::SkinDiffusionBaselineDiagnostic => {
+                | Domain::SkinDiffusionBaselineDiagnostic
+                | Domain::MaterialSpotlightBaselineColor
+                | Domain::MaterialSpotlightBaselineDirect
+                | Domain::MaterialSpotlightBaselineAmbient
+                | Domain::MaterialSpotlightBaselineDiagnostic => {
                     matches!(r.storage, Storage::Transient)
                 }
                 _ => false,

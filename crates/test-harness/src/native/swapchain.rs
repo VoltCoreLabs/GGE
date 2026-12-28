@@ -552,6 +552,53 @@ impl CloudPreviewSurface {
         Ok(self.window.extent()? == self.size
             && (!self.visible || unsafe { IsWindowVisible(self.window.handle) }.as_bool()))
     }
+    /// Separate Manager-only caption; the original mouse tour is unchanged.
+    pub(super) fn title_manager(&self, requested: bool, active: bool) -> Result<(), String> {
+        if !self.visible {
+            return Ok(());
+        }
+        let title = match (requested, active) {
+            (false, false) => w!("GGE clouds OFF | Manager"),
+            (true, false) => w!("GGE Original (coverage/weather) | Manager"),
+            (true, true) => w!("GGE clouds ON | Manager"),
+            (false, true) => return Err("unrequested actual cloud Manager route".into()),
+        };
+        checked("owned cloud Manager preview title", unsafe {
+            SetWindowTextW(self.window.handle, title)
+        })
+    }
+
+    /// The Manager peer alone owns the requested configuration. Ignore
+    /// clicks, service only this HWND, and refuse a possibly unprocessed
+    /// close/cancel when the bounded message batch is exhausted.
+    pub(super) fn poll_manager(&self) -> Result<bool, String> {
+        if !unsafe { IsWindow(Some(self.window.handle)) }.as_bool() {
+            return Ok(false);
+        }
+        let mut msg = MSG::default();
+        for _ in 0..64 {
+            if !unsafe { PeekMessageW(&mut msg, Some(self.window.handle), 0, 0, PM_REMOVE) }
+                .as_bool()
+            {
+                return Ok(self.window.extent()? == self.size
+                    && (!self.visible
+                        || unsafe { IsWindowVisible(self.window.handle) }.as_bool()));
+            }
+            if msg.message == WM_CLOSE
+                || msg.message == WM_QUIT
+                || msg.message == CLOUD_CANCEL
+                || (msg.message == WM_SYSCOMMAND && (msg.wParam.0 & 0xFFF0) == SC_CLOSE as usize)
+                || (msg.message == WM_NCLBUTTONDOWN && msg.wParam.0 == HTCLOSE as usize)
+            {
+                return Ok(false);
+            }
+            if msg.message == WM_PAINT {
+                unsafe { DispatchMessageW(&msg) };
+            }
+        }
+        Err("owned cloud Manager message batch exhausted".into())
+    }
+
     pub(super) const fn rtv_creations(&self) -> u32 {
         self.target.successful_creations
     }

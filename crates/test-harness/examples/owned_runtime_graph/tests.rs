@@ -305,7 +305,7 @@ fn stress_config_transitions(
     state: &NativeState,
     epoch: SessionId,
     initial: &ConfigDocument,
-) -> u64 {
+) -> (u64, ConfigDocument) {
     assert_eq!(runtime.session(), epoch);
     let initial_revision = runtime.revision();
     let mut revision = initial_revision;
@@ -492,7 +492,7 @@ fn stress_config_transitions(
     let mut out = std::io::stdout().lock();
     writeln!(out,"Q04_RUNTIME_STRESS scope=owned_warp_reference_copy accepted_on={accepted_on} accepted_off={accepted_off} revision_before={initial_revision} revision_after={revision} replay_refused={replay_count} conflict_refused={conflict_count} config_reads={read_count} capability_reads=1 actual_submitted_frames={actual_frames} applied_effects=0").unwrap();
     out.flush().unwrap();
-    revision
+    (revision, current_config)
 }
 
 #[test]
@@ -866,16 +866,176 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
                     other => panic!("actual resized graph ACK expected: {other:?}"),
                 }
                 assert_eq!(runtime.revision(), 4);
-                stress_config_transitions(&mut runtime, graph, demo, &state, epoch, &on)
+                let (revision, config) =
+                    stress_config_transitions(&mut runtime, graph, demo, &state, epoch, &on);
+                // Independent test-only identity witness, not a retained
+                // arena/renderer reference. Drop it before new device work.
+                (revision, config, identity(graph.device()).unwrap())
             })
             .unwrap()
         })
         .unwrap();
     assert_eq!(second.retired_arena.native_refs, 0);
-    let state = checked_next(&second).unwrap();
-    let prior_revision = second.value;
+    let state = planned_device_next(&lifecycle, generation_b, &second).unwrap();
+    let (prior_revision, prior_config, previous_device) = second.value;
     assert_eq!(prior_revision, 104);
     assert_eq!(runtime.revision(), prior_revision);
+    assert!(prior_config.preset().master_requested());
+    let before_replacement = runtime.submitted_frames();
+
+    // Explicit healthy planned replacement of the actual owned D3D11
+    // device, while the same authoritative RuntimeOwner/server is idle.
+    // The test separately holds only the old device's canonical identity.
+    planned_suspend_device(&mut lifecycle, state).unwrap();
+    assert_eq!(lifecycle.phase(), Phase::Suspended);
+    assert!(lifecycle.state().is_none() && lifecycle.generation().is_none());
+    assert!(lifecycle.last_fault().is_none());
+    assert!(server.is_running());
+    assert!(matches!(
+        lifecycle.check_health(state),
+        Err(LifecycleError::StaleState)
+    ));
+    assert!(matches!(
+        lifecycle.with_generation_checked::<()>(generation_b, |_| panic!(
+            "retired device graph resumed"
+        )),
+        Err(LifecycleError::StaleGeneration)
+    ));
+
+    // Synchronously observe the real no-device request deadline before
+    // any next native creation. No owner pump, no successful ACK or adoption.
+    let no_device = transport::request(
+        &Request::new(
+            17,
+            Some(epoch),
+            Command::ApplyConfig {
+                expected_revision: prior_revision,
+                config: off.clone(),
+            },
+        )
+        .unwrap(),
+    );
+    match no_device {
+        Ok(response) => {
+            assert_eq!(
+                (
+                    response.request_id(),
+                    response.session(),
+                    response.runtime_revision()
+                ),
+                (17, epoch, prior_revision)
+            );
+            assert!(matches!(
+                response.reply(),
+                Reply::Error {
+                    code: ErrorCode::Timeout | ErrorCode::Uncertain
+                }
+            ));
+        }
+        Err(error) => assert!(matches!(
+            error,
+            TransportError::Timeout | TransportError::Uncertain
+        )),
+    }
+    assert_eq!(
+        (
+            runtime.session(),
+            runtime.revision(),
+            runtime.submitted_frames()
+        ),
+        (epoch, prior_revision, before_replacement)
+    );
+    require_no_device(&lifecycle).unwrap();
+
+    let new_state = start_planned_device(&mut lifecycle, Driver::Warp, Some(state)).unwrap();
+    assert_eq!(new_state.revision(), 1);
+    assert_eq!(new_state.device_generation(), state.device_generation() + 1);
+    let replacement_generation =
+        configure_planned_device(&mut lifecycle, new_state, b, Some((state, generation_b)))
+            .unwrap();
+    assert_eq!(replacement_generation.layout(), generation_b.layout());
+    assert_eq!(
+        replacement_generation.epoch().device_owner,
+        generation_b.epoch().device_owner
+    );
+    assert_eq!(
+        replacement_generation.epoch().device_generation,
+        generation_b.epoch().device_generation + 1
+    );
+    assert_ne!(replacement_generation.epoch(), generation_b.epoch());
+    let replacement = lifecycle
+        .with_generation_checked(replacement_generation, |lease| {
+            with_demo(lease, |graph, demo| {
+                // Both actual objects are live only for this fixture identity
+                // comparison; no inference from a recycled raw COM address.
+                assert_ne!(identity(graph.device()).unwrap(), previous_device);
+                drop(previous_device);
+                let state = sentinel(graph);
+                let frame =
+                    checked_step(&mut runtime, graph, demo, &state, SubmitMode::Actual).unwrap();
+                assert_eq!(
+                    (frame.session, frame.revision, frame.frame, frame.epoch),
+                    (
+                        epoch,
+                        prior_revision,
+                        before_replacement + 1,
+                        replacement_generation.epoch()
+                    )
+                );
+                assert!(frame.master_requested && frame.demo_drawn && !frame.original_selected);
+                let current_after_replacement = pump(
+                    &mut runtime,
+                    graph,
+                    demo,
+                    &state,
+                    (18, Some(epoch), Command::GetConfig),
+                    SubmitMode::Actual,
+                );
+                assert_eq!(
+                    current_after_replacement.response.runtime_revision(),
+                    prior_revision
+                );
+                assert_eq!(current(&current_after_replacement), prior_config);
+
+                // Same live IPC session adopts a new exact OFF config only
+                // at an actual native original consumer frame on the new device.
+                let off_ack = pump(
+                    &mut runtime,
+                    graph,
+                    demo,
+                    &state,
+                    (
+                        19,
+                        Some(epoch),
+                        Command::ApplyConfig {
+                            expected_revision: prior_revision,
+                            config: off.clone(),
+                        },
+                    ),
+                    SubmitMode::Actual,
+                );
+                match off_ack.response.reply() {
+                    Reply::AppliedConfig { frame_id, config } if config == &off => {
+                        assert_frame(&off_ack, *frame_id, prior_revision + 1, false, graph);
+                    }
+                    other => panic!("actual new-device OFF ACK expected: {other:?}"),
+                }
+                assert_eq!(runtime.revision(), prior_revision + 1);
+                runtime.revision()
+            })
+            .unwrap()
+        })
+        .unwrap();
+    let state = planned_device_next(&lifecycle, replacement_generation, &replacement).unwrap();
+    let prior_revision = replacement.value;
+    assert_eq!(prior_revision, 105);
+    assert!(server.is_running());
+    use std::io::Write;
+    writeln!(
+        std::io::stdout().lock(),
+        "OWNED_GRAPH_PLANNED_DEVICE_OK old_device_generation={} new_device_generation={} same_runtime=true paused_submissions=0 prior_revision=104 current_revision={prior_revision} different_live_native_identity=true stale_state_generation_refused=true actual_on_off_pixels_state_ack=true scope=owned_warp_reference_copy",
+        generation_b.epoch().device_generation, replacement_generation.epoch().device_generation
+    ).unwrap();
     server.stop().unwrap();
     assert!(matches!(
         transport::request(&Request::new(15, None, Command::GetStatus).unwrap()),
@@ -887,8 +1047,13 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
     // this new authoritative baseline. Native graph generation is also new.
     let (mut fresh, handle) = RuntimeOwner::new().unwrap();
     assert_ne!(fresh.session(), epoch);
-    let generation_c =
-        configure_demo_generation(&mut lifecycle, state, a, Some(generation_b.epoch())).unwrap();
+    let generation_c = configure_demo_generation(
+        &mut lifecycle,
+        state,
+        a,
+        Some(replacement_generation.epoch()),
+    )
+    .unwrap();
     let third = lifecycle
         .with_generation_checked(generation_c, |lease| {
             with_demo(lease, |graph, demo| {

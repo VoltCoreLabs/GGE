@@ -1,6 +1,7 @@
 //! Owned G10 bounded material lighting reference. Only explicit qualified
 //! lab material classes, native geometry, known direct/ambient components and light.
 use crate::ao::{Format, Projection, Stamp, View};
+pub mod spotlight;
 pub const CONSTANT_BYTES: usize = 80;
 pub const MAX_COLOR: f32 = 64.;
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +71,10 @@ pub enum Role {
     Skin,
     ClearCoat,
     SkinRegion,
+    SpotlightFreeOriginal,
+    SpotlightFreeDirect,
+    SpotlightFreeAmbient,
+    SpotlightVisibility,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Proven {

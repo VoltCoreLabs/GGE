@@ -3143,6 +3143,98 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::CloudMultipleScatterOwnedLab => {
+            let program = "cloud_multiple_scatter_cs";
+            let mut inputs: Vec<_> = [
+                "owned_scene_linear_rec709",
+                "actual_current_unit_world_ray_and_opaque_distance_m",
+                "actual_current_unshadowed_composite",
+                "actual_current_unshadowed_scatter_transmittance",
+                "actual_current_old_march_geometry",
+                "actual_current_native_single_shadow_composite",
+                "actual_current_native_single_shadow_scatter_transmittance",
+                "actual_current_native_primary_secondary_counts_loss_independent_opacity",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, name)| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("same_current_origin_time", "FLOAT4", 0),
+                ("same_current_box_min_extinction_per_meter", "FLOAT4", 16),
+                ("same_current_box_max_variation", "FLOAT4", 32),
+                ("same_current_wind_scale", "FLOAT4", 48),
+                ("same_current_sun_direction_g", "FLOAT4", 64),
+                ("same_current_sun_incident_radiance", "FLOAT4", 80),
+                ("same_current_ambient", "FLOAT4", 96),
+                ("same_current_extent_steps_seed", "UINT4", 112),
+                (
+                    "same_current_coverage_extinction_gain_feather_vertical_taper",
+                    "FLOAT4",
+                    128,
+                ),
+                ("same_current_light_steps_reserved", "UINT4", 144),
+                ("explicit_redistribution_fraction_reserved", "FLOAT4", 160),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = vec![
+                port(
+                    "current_bounded_redistribution_composite_raw_alpha",
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 0,
+                    },
+                ),
+                port(
+                    "current_bounded_redistribution_scatter_raw_transmittance",
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: 1,
+                    },
+                ),
+            ];
+            (
+                "gge.reference.cloud-multiple-scatter-owned-lab",
+                inputs,
+                outputs,
+                vec![
+                    "actual_exact_current_native_old_march_and_single_shadow_writers",
+                    "sealed_same_current_source_metric_rays_private_144_160_176_prefix",
+                    "actual_counts_and_dimensionless_direct_loss_independent_opacity_never_one_minus_T",
+                    "explicit_nonnegative_bounded_isotropic_redistribution_fraction_half_max",
+                    "per_channel_actual_native_unshadowed_headroom_and_positive_rounded_scatter_delta",
+                    "raw_single_shadow_no_contribution_invalid_or_miss_preserves_T_alpha",
+                    "no_additional_density_evaluations_or_history_third_current_arithmetic_dispatch_only",
+                    "zero_fraction_literal_old_shadow_OFF_original_no_old_markers_no_game_or_timing",
+                ],
+                "compute_no_viewport",
+                "current_bounded_isotropic_cloud_redistribution_proxy",
+                0,
+                0,
+            )
+        }
         Layout::CloudTemporalLab => {
             let march = "cloud_temporal_march_cs";
             let resolve = "cloud_temporal_resolve_cs";
@@ -3677,6 +3769,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::SkinDiffusionOwnedLab
                     | Layout::CloudShadowLab
                     | Layout::CloudSelfShadowOwnedLab
+                    | Layout::CloudMultipleScatterOwnedLab
                     | Layout::ColorGradeOwnedLab
                     | Layout::ColorLutOwnedLab
                     | Layout::SpatialAaOwnedLab

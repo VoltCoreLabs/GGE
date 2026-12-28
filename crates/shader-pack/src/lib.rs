@@ -151,6 +151,7 @@ pub enum Layout {
     SkinDiffusionOwnedLab,
     CloudShadowLab,
     CloudSelfShadowOwnedLab,
+    CloudMultipleScatterOwnedLab,
     ColorGradeOwnedLab,
     ColorLutOwnedLab,
     SpatialAaOwnedLab,
@@ -201,6 +202,7 @@ impl Layout {
             Self::SkinDiffusionOwnedLab => "gge.d3d11.skin-diffusion-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::CloudSelfShadowOwnedLab => "gge.d3d11.cloud-self-shadow-owned-lab.v1",
+            Self::CloudMultipleScatterOwnedLab => "gge.d3d11.cloud-multiple-scatter-owned-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
             Self::ColorLutOwnedLab => "gge.d3d11.color-lut-owned-lab.v1",
             Self::SpatialAaOwnedLab => "gge.d3d11.spatial-aa-owned-lab.v1",
@@ -266,6 +268,14 @@ impl Layout {
                     version: 0x0005_0050,
                 },
             ],
+            Self::CloudMultipleScatterOwnedLab => &[ShaderSpec {
+                id: "cloud_multiple_scatter_cs",
+                source: "cloud_multiple_scatter_cs.hlsl",
+                entry: "CSCloudMultipleScatter",
+                profile: "cs_5_0",
+                file: "cloud_multiple_scatter_cs.dxbc",
+                version: 0x0005_0050,
+            }],
             Self::CloudShadowLab => &[ShaderSpec {
                 id: "cloud_shadow_cs",
                 source: "cloud_shadow_cs.hlsl",
@@ -1418,6 +1428,11 @@ pub struct CloudSelfShadowPack {
 pub fn verify_cloud_self_shadow_owned_bundle(dir: &Path) -> Result<CloudSelfShadowPack, PackError> {
     let [baseline, shadow] = read_fixed(dir, Layout::CloudSelfShadowOwnedLab)?;
     Ok(CloudSelfShadowPack { baseline, shadow })
+}
+/// Distinct current-only arithmetic redistribution program; independently verified old self-shadow pair required.
+pub fn verify_cloud_multiple_scatter_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [composite] = read_fixed(dir, Layout::CloudMultipleScatterOwnedLab)?;
+    Ok(composite)
 }
 pub fn verify_cloud_shadow_bundle(dir: &Path) -> Result<CloudShadowPack, PackError> {
     let [shadow] = read_fixed(dir, Layout::CloudShadowLab)?;

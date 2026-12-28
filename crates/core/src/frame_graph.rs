@@ -250,6 +250,12 @@ pub enum Domain {
     CloudSelfShadowScatterT,
     /// Actual current primary/secondary samples and bounded direct optical loss.
     CloudSelfShadowDiagnostic,
+    /// Actual current native single-shadow outputs for the separate redistribution pass.
+    CloudMultipleScatterSingleColor,
+    CloudMultipleScatterSingleScatterT,
+    CloudMultipleScatterSingleDiagnostic,
+    /// Final current-only scatter/transmittance, never history.
+    CloudMultipleScatterScatterT,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Shape {
@@ -443,6 +449,10 @@ impl Shape {
                 | Domain::CloudSelfShadowBaselineGeometry
                 | Domain::CloudSelfShadowScatterT
                 | Domain::CloudSelfShadowDiagnostic
+                | Domain::CloudMultipleScatterSingleColor
+                | Domain::CloudMultipleScatterSingleScatterT
+                | Domain::CloudMultipleScatterSingleDiagnostic
+                | Domain::CloudMultipleScatterScatterT
         )
     }
     pub const fn is_depth_hierarchy(self) -> bool {
@@ -1071,7 +1081,11 @@ pub fn compile(
                 | Domain::CloudSelfShadowBaselineScatterT
                 | Domain::CloudSelfShadowBaselineGeometry
                 | Domain::CloudSelfShadowScatterT
-                | Domain::CloudSelfShadowDiagnostic => {
+                | Domain::CloudSelfShadowDiagnostic
+                | Domain::CloudMultipleScatterSingleColor
+                | Domain::CloudMultipleScatterSingleScatterT
+                | Domain::CloudMultipleScatterSingleDiagnostic
+                | Domain::CloudMultipleScatterScatterT => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

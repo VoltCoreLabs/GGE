@@ -99,6 +99,8 @@ pub use water_medium::{
 mod color_lut;
 pub use color_lut::{ColorLutAtlas, ColorLutError, ColorLutRecipe};
 mod cloud_self_shadow;
+pub use cloud_multiple_scatter::{CloudMultipleScatterConstants, CloudMultipleScatterRecipe};
+use cloud_self_shadow::multiple_scatter as cloud_multiple_scatter;
 pub use cloud_self_shadow::{
     CloudSelfShadowConstants, CloudSelfShadowControlError, CloudSelfShadowNativeInputs,
     CloudSelfShadowRecipe,
@@ -370,6 +372,9 @@ pub enum PassRecipe<'a> {
     /// Explicit current owned weather self-shadow proxy, no history.
     CloudSelfShadowBaseline(CloudSelfShadowRecipe<'a>),
     CloudSelfShadow(CloudSelfShadowRecipe<'a>),
+    CloudMultipleScatterBaseline(CloudMultipleScatterRecipe<'a>),
+    CloudMultipleScatterSingle(CloudMultipleScatterRecipe<'a>),
+    CloudMultipleScatter(CloudMultipleScatterRecipe<'a>),
     /// Explicit current owned display-linear and D32 depth defocus proxy.
     DepthOfField(DofRecipe<'a>),
     /// Conservative bounded owned display-linear local luma sharpening.
@@ -418,6 +423,9 @@ impl PassRecipe<'_> {
             }
             Self::DisplaySpatialAa(r) => (r.plan, r.pass),
             Self::CloudSelfShadowBaseline(r) | Self::CloudSelfShadow(r) => (r.plan, r.pass),
+            Self::CloudMultipleScatterBaseline(r)
+            | Self::CloudMultipleScatterSingle(r)
+            | Self::CloudMultipleScatter(r) => (r.plan, r.pass),
             Self::DepthOfField(r) => (r.plan, r.pass),
             Self::DisplaySharpen(r) => (r.plan, r.pass),
             Self::Bloom(r) => (r.plan, r.pass),
@@ -1801,6 +1809,9 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::DisplaySpatialAa(_)
                         | PassRecipe::CloudSelfShadowBaseline(_)
                         | PassRecipe::CloudSelfShadow(_)
+                        | PassRecipe::CloudMultipleScatterBaseline(_)
+                        | PassRecipe::CloudMultipleScatterSingle(_)
+                        | PassRecipe::CloudMultipleScatter(_)
                         | PassRecipe::DepthOfField(_)
                         | PassRecipe::DisplaySharpen(_)
                         | PassRecipe::Bloom(_)
@@ -2376,6 +2387,22 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::CloudMultipleScatterBaseline(r)
+                    | PassRecipe::CloudMultipleScatterSingle(r)
+                    | PassRecipe::CloudMultipleScatter(r) => {
+                        let (recipe, groups, registration) = cloud_multiple_scatter::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            cloud_self_shadow_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::CloudSelfShadowBaseline(r) | PassRecipe::CloudSelfShadow(r) => {
                         let (recipe, groups, registration) = cloud_self_shadow::check_recipe(
                             context, &device, epoch, plan, pass, recipe, r, recipes,
@@ -2748,6 +2775,7 @@ impl<'a> GraphExecutor<'a> {
         diffuse_spatial::check_family(recipes)?;
         cloud_reduced::check_family(recipes)?;
         cloud_self_shadow::check_family(recipes)?;
+        cloud_multiple_scatter::check_family(recipes)?;
         ssr_fresnel::check_family(recipes)?;
         dof::check_family(recipes)?;
         fog_local::check_family(recipes)?;
@@ -2796,7 +2824,11 @@ impl<'a> GraphExecutor<'a> {
                 .filter(|r| {
                     !matches!(
                         r,
-                        PassRecipe::CloudSelfShadowBaseline(_) | PassRecipe::CloudSelfShadow(_)
+                        PassRecipe::CloudSelfShadowBaseline(_)
+                            | PassRecipe::CloudSelfShadow(_)
+                            | PassRecipe::CloudMultipleScatterBaseline(_)
+                            | PassRecipe::CloudMultipleScatterSingle(_)
+                            | PassRecipe::CloudMultipleScatter(_)
                     )
                 })
                 // The separate depth-aware optical proxy has no old G01 marker.

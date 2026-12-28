@@ -20,6 +20,16 @@ actions!(
         Right,
         SelectLeft,
         SelectRight,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        SelectHome,
+        SelectEnd,
+        DocumentHome,
+        DocumentEnd,
+        SelectDocumentHome,
+        SelectDocumentEnd,
         Up,
         Down,
         SelectAll,
@@ -43,6 +53,16 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new("right", Right, Some("GgeInput")),
         KeyBinding::new("shift-left", SelectLeft, Some("GgeInput")),
         KeyBinding::new("shift-right", SelectRight, Some("GgeInput")),
+        KeyBinding::new("ctrl-left", WordLeft, Some("GgeInput")),
+        KeyBinding::new("ctrl-right", WordRight, Some("GgeInput")),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("GgeInput")),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("GgeInput")),
+        KeyBinding::new("shift-home", SelectHome, Some("GgeInput")),
+        KeyBinding::new("shift-end", SelectEnd, Some("GgeInput")),
+        KeyBinding::new("ctrl-home", DocumentHome, Some("GgeInput")),
+        KeyBinding::new("ctrl-end", DocumentEnd, Some("GgeInput")),
+        KeyBinding::new("ctrl-shift-home", SelectDocumentHome, Some("GgeInput")),
+        KeyBinding::new("ctrl-shift-end", SelectDocumentEnd, Some("GgeInput")),
         KeyBinding::new("up", Up, Some("GgeInput")),
         KeyBinding::new("down", Down, Some("GgeInput")),
         KeyBinding::new("home", Home, Some("GgeInput")),
@@ -258,6 +278,22 @@ impl Editor {
     }
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
         self.select(self.next(), true, window, cx);
+    }
+    fn move_keyboard(
+        &mut self,
+        movement: KeyboardMovement,
+        extend: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The native IME owns its marked composition until it settles. A
+        // new shortcut must not move its live selection to another segment.
+        if !self.focus.is_focused(window) || self.history.marked.is_some() {
+            return;
+        }
+        if let Some(cursor) = keyboard_destination(&self.text, self.cursor, movement) {
+            self.select(cursor, extend, window, cx);
+        }
     }
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
         self.anchor = 0;
@@ -957,6 +993,57 @@ impl Element for TextSurface {
         });
     }
 }
+/// Word navigation uses deterministic runs of grapheme clusters containing
+/// Unicode letters, numbers or underscore. Everything else is a separator;
+/// this is not locale-dependent word segmentation.
+#[derive(Clone, Copy)]
+enum KeyboardMovement {
+    WordLeft,
+    WordRight,
+    LineStart,
+    LineEnd,
+    DocumentStart,
+    DocumentEnd,
+}
+
+fn word_cluster(cluster: &str) -> bool {
+    cluster.chars().any(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn keyboard_destination(text: &str, cursor: usize, movement: KeyboardMovement) -> Option<usize> {
+    if !text.is_char_boundary(cursor) {
+        return None;
+    }
+    Some(match movement {
+        KeyboardMovement::WordLeft => text
+            .grapheme_indices(true)
+            .rev()
+            .skip_while(|(index, _)| *index >= cursor)
+            .skip_while(|(_, cluster)| !word_cluster(cluster))
+            .take_while(|(_, cluster)| word_cluster(cluster))
+            .last()
+            .map_or(0, |(index, _)| index),
+        KeyboardMovement::WordRight => text
+            .grapheme_indices(true)
+            .skip_while(|(index, cluster)| *index + cluster.len() <= cursor)
+            .skip_while(|(_, cluster)| word_cluster(cluster))
+            .find_map(|(index, cluster)| word_cluster(cluster).then_some(index))
+            .unwrap_or(text.len()),
+        KeyboardMovement::LineStart => text[..cursor].rfind('\n').map_or(0, |i| i + 1),
+        KeyboardMovement::LineEnd => text[cursor..].find('\n').map_or(text.len(), |i| {
+            let end = cursor + i;
+            // Editing normally uses LF; also never split a loaded CRLF.
+            if end > 0 && text.as_bytes()[end - 1] == b'\r' {
+                end - 1
+            } else {
+                end
+            }
+        }),
+        KeyboardMovement::DocumentStart => 0,
+        KeyboardMovement::DocumentEnd => text.len(),
+    })
+}
+
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
@@ -988,6 +1075,40 @@ impl Render for Editor {
             .on_action(self.listener(cx, Self::down))
             .on_action(self.listener(cx, Self::select_left))
             .on_action(self.listener(cx, Self::select_right))
+            .on_action(self.listener(cx, |this, _: &WordLeft, window, cx| {
+                this.move_keyboard(KeyboardMovement::WordLeft, false, window, cx);
+            }))
+            .on_action(self.listener(cx, |this, _: &WordRight, window, cx| {
+                this.move_keyboard(KeyboardMovement::WordRight, false, window, cx);
+            }))
+            .on_action(self.listener(cx, |this, _: &SelectWordLeft, window, cx| {
+                this.move_keyboard(KeyboardMovement::WordLeft, true, window, cx);
+            }))
+            .on_action(self.listener(cx, |this, _: &SelectWordRight, window, cx| {
+                this.move_keyboard(KeyboardMovement::WordRight, true, window, cx);
+            }))
+            .on_action(self.listener(cx, |this, _: &SelectHome, window, cx| {
+                this.move_keyboard(KeyboardMovement::LineStart, true, window, cx);
+            }))
+            .on_action(self.listener(cx, |this, _: &SelectEnd, window, cx| {
+                this.move_keyboard(KeyboardMovement::LineEnd, true, window, cx);
+            }))
+            .on_action(self.listener(cx, |this, _: &DocumentHome, window, cx| {
+                this.move_keyboard(KeyboardMovement::DocumentStart, false, window, cx);
+            }))
+            .on_action(self.listener(cx, |this, _: &DocumentEnd, window, cx| {
+                this.move_keyboard(KeyboardMovement::DocumentEnd, false, window, cx);
+            }))
+            .on_action(
+                self.listener(cx, |this, _: &SelectDocumentHome, window, cx| {
+                    this.move_keyboard(KeyboardMovement::DocumentStart, true, window, cx);
+                }),
+            )
+            .on_action(
+                self.listener(cx, |this, _: &SelectDocumentEnd, window, cx| {
+                    this.move_keyboard(KeyboardMovement::DocumentEnd, true, window, cx);
+                }),
+            )
             .on_action(self.listener(cx, Self::select_all))
             .on_action(self.listener(cx, Self::home))
             .on_action(self.listener(cx, Self::end))
@@ -1056,6 +1177,39 @@ mod tests {
         assert!(
             allowed_replacement(text, &(0..0), &"x".repeat(16384), true, true, 16384).is_none()
         );
+
+        use KeyboardMovement::*;
+        // All offsets are UTF-8 bytes, including the Cyrillic+combining
+        // grapheme and emoji. Word runs skip separators (not code-point count).
+        let text = "a_1, я\u{301} 😀 family\nnext";
+        for (movement, cursor, target) in [
+            (WordLeft, 7, 5),
+            (WordLeft, 5, 0),
+            (WordLeft, 15, 5),
+            (WordLeft, 26, 22),
+            (WordRight, 0, 5),
+            (WordRight, 7, 15),
+            (WordRight, 15, 22),
+            (WordRight, 22, 26),
+            (WordRight, 26, 26),
+            (LineStart, 15, 0),
+            (LineEnd, 15, 21),
+            (LineStart, 22, 22),
+            (LineEnd, 22, 26),
+            (DocumentStart, 15, 0),
+            (DocumentEnd, 0, 26),
+        ] {
+            assert_eq!(keyboard_destination(text, cursor, movement), Some(target));
+            assert!(target == text.len() || text.grapheme_indices(true).any(|(i, _)| i == target));
+        }
+        assert_eq!(keyboard_destination(text, 6, WordLeft), None);
+        assert_eq!(keyboard_destination(text, 27, DocumentEnd), None);
+        let text = "e\u{301} 👩‍👩‍👦 _id";
+        let id = text.find("_id").unwrap();
+        assert_eq!(keyboard_destination(text, 0, WordRight), Some(id));
+        assert_eq!(keyboard_destination(text, id, WordLeft), Some(0));
+        assert_eq!(keyboard_destination("x\r\ny", 0, LineEnd), Some(1));
+        assert_eq!(keyboard_destination("x\r\ny", 3, LineStart), Some(3));
     }
     #[test]
     fn same_byte_rebind_clears_undo_redo_and_composition_but_retained_dirty_origin_does_not() {

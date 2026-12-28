@@ -74,6 +74,26 @@ pub fn auto_exposure(preset: &Preset) -> Result<ExposureRoute, ExposureRefusal> 
     }
 }
 
+/// Explicit owned post peer intent; this does not change the Auto-only
+/// reference and combined paths or grant a native source/capability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PostRoute {
+    Original,
+    Auto,
+    Neutral,
+}
+pub fn post(preset: &Preset) -> Result<PostRoute, SchemaRefusal> {
+    let post = &effects(preset)?.post;
+    Ok(if !preset.master_requested() || !post.enabled {
+        PostRoute::Original
+    } else {
+        match post.tone_mapping {
+            ToneMapping::Auto => PostRoute::Auto,
+            ToneMapping::Neutral => PostRoute::Neutral,
+        }
+    })
+}
+
 /// The v2 fog toggle only permits consideration of the owner's independently
 /// supplied participating medium. No density or steps are provided by v2.
 pub fn fog_requested(preset: &Preset) -> Result<bool, SchemaRefusal> {

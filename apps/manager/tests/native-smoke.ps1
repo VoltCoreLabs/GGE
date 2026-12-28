@@ -130,6 +130,54 @@ function Read-ConflictRoot([long]$nativeHwnd){
         return $element
     }catch [Windows.Automation.ElementNotAvailableException]{return $null}
 }
+# A view-only jump must move the genuine viewport and keyboard focus.
+# Use the same retained exact HWND reader as the native folder witness.
+function Navigation-Visible($doc,$control){
+    $view=$doc.Current.BoundingRectangle
+    $rect=$control.Current.BoundingRectangle
+    return (!$view.IsEmpty -and !$rect.IsEmpty -and $rect.Width -gt 0 -and $rect.Height -gt 0 -and
+        $rect.Top -ge $view.Top -and $rect.Bottom -le $view.Bottom -and $rect.Right -gt $view.Left -and $rect.Left -lt $view.Right)
+}
+function Navigation-View([long]$hwnd,[bool]$atHome,[bool]$requireFocus){
+    $root=Read-ConflictRoot $hwnd
+    if($null -eq $root){return $null}
+    $doc=Find-OwnedDocument $root 'manager-main'
+    if($null -eq $doc -or $doc.Current.ProcessId -ne $process.Id){return $null}
+    $homeHeading=Find-Id $doc 'home-heading' 'Local game installation'
+    $diagnostics=Find-Id $doc 'advanced-toggle' 'Advanced diagnostics' ([Windows.Automation.ControlType]::Button)
+    $targetId=if($atHome){'workspace-home'}else{'workspace-diagnostics'}
+    $section=Find-Id $doc $targetId
+    if($null -eq $homeHeading -or $null -eq $diagnostics -or $null -eq $section -or
+       $homeHeading.Current.ProcessId -ne $process.Id -or $diagnostics.Current.ProcessId -ne $process.Id -or $section.Current.ProcessId -ne $process.Id){return $null}
+    if((Navigation-Visible $doc $homeHeading) -ne $atHome -or (Navigation-Visible $doc $diagnostics) -eq $atHome -or
+       ($requireFocus -and !$section.Current.HasKeyboardFocus)){return $null}
+    return $root
+}
+function Wait-Navigation([long]$hwnd,[bool]$atHome,[bool]$requireFocus){
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        Assert-OwnProcess
+        try{
+            $root=Navigation-View $hwnd $atHome $requireFocus
+            if($null -ne $root){return $root}
+        }catch [Windows.Automation.ElementNotAvailableException]{}
+        Start-Sleep -Milliseconds 100
+    }while($clock.Elapsed.TotalSeconds -lt 8)
+    throw "Native navigation viewport/focus not established; home=$atHome focusRequired=$requireFocus. No repeated Invoke."
+}
+function Exercise-Navigation([long]$hwnd){
+    $root=Wait-Navigation $hwnd $true $false
+    $button=Find-Id $root 'nav-diagnostics' 'Diagnostics' ([Windows.Automation.ControlType]::Button)
+    if($null -eq $button){throw 'Missing native Diagnostics jump.'}
+    Conflict-Invoke $button $hwnd
+    $root=Wait-Navigation $hwnd $false $true
+    $button=Find-Id $root 'nav-home' 'Home / game' ([Windows.Automation.ControlType]::Button)
+    if($null -eq $button){throw 'Missing native Home jump.'}
+    Conflict-Invoke $button $hwnd
+    [void](Wait-Navigation $hwnd $true $true)
+    [void](Wait-Receipt $true 10 $hwnd)
+    Write-Output 'PASS actual native GPUI section navigation Home→Diagnostics→Home; viewport/focus changed, same window and disconnected receipt.'
+}
 function Conflict-Document {
     # During the actual folder modal the process owns >16 top-level HWNDs.
     # Read the exact previously retained main HWND/provider directly, as the
@@ -623,6 +671,8 @@ try{
         Assert-OwnProcess
         if(![GgeOwnedNativeWindows]::Owns([IntPtr]$initial.Hwnd,[uint32]$process.Id) -or ![GgeOwnedNativeWindows]::IsWindowVisible([IntPtr]$initial.Hwnd) -or $initial.Toggle.Current.ProcessId -ne $process.Id -or !$initial.Toggle.Current.IsEnabled){throw 'Owned language control authority changed.'}
         $initial.Toggle.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        $english=Wait-Receipt $true 10 $initial.Hwnd
+        Exercise-Navigation $initial.Hwnd
         $english=Wait-Receipt $true 10 $initial.Hwnd
         if($ExerciseConflicts){
             Exercise-ConflictFixture

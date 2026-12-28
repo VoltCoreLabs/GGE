@@ -861,6 +861,104 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
     assert!(!manager.can_save_local());
     assert!(matches!(review(), Err(LocalError::Conflict)));
     assert_eq!(open_local(p).unwrap().revision, removed.revision);
+
+    // Directly rename a different inactive saved custom after the complete
+    // earlier fixture. The active dirty draft is not asked to supply intent.
+    let inactive = edit_local(
+        p,
+        request(
+            &removed,
+            Operation::Create {
+                name: "Inactive before".into(),
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(inactive.revision, removed.revision + 1);
+    assert_eq!(inactive.active_profile, removed.active_profile);
+    let target = inactive
+        .profiles
+        .iter()
+        .find(|row| row.name == "Inactive before")
+        .unwrap()
+        .id
+        .clone();
+    assert_ne!(inactive.active_profile.as_deref(), Some(target.as_str()));
+    let local = manager.begin_local().unwrap();
+    manager.finish_local(local, Ok(inactive.clone()), false);
+    let target_id = profile_id(&target).unwrap();
+    let raw_profiles = || {
+        let store = Store::reopen_managed_in_app_data(p).unwrap();
+        let CatalogState::Catalog(catalog) = store.catalog_snapshot().unwrap().state else {
+            panic!("catalogue fixture");
+        };
+        catalog
+            .profiles()
+            .into_iter()
+            .map(|profile| {
+                (
+                    profile.id,
+                    profile.original.to_json().unwrap(),
+                    profile.current.to_json().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut expected = raw_profiles();
+    let (_, _, current) = expected
+        .iter_mut()
+        .find(|(id, _, _)| *id == target_id)
+        .unwrap();
+    *current = Preset::from_json(current)
+        .unwrap()
+        .with_name("Inactive after")
+        .unwrap()
+        .to_json()
+        .unwrap();
+    let rename = request(
+        &inactive,
+        Operation::Rename {
+            profile: target.clone(),
+            name: "Inactive after".into(),
+        },
+    );
+    let renamed = edit_local(p, rename).unwrap();
+    assert_eq!(renamed.revision, inactive.revision + 1);
+    assert_eq!(renamed.active_profile, inactive.active_profile);
+    assert_eq!(renamed.current_json, inactive.current_json);
+    assert_eq!(renamed.original_json, inactive.original_json);
+    assert_eq!(renamed.profiles.len(), inactive.profiles.len());
+    assert_eq!(
+        renamed
+            .profiles
+            .iter()
+            .find(|row| row.id == target)
+            .unwrap()
+            .name,
+        "Inactive after"
+    );
+    assert_eq!(raw_profiles(), expected);
+    let local = manager.begin_local().unwrap();
+    manager.finish_local(local, Ok(renamed.clone()), false);
+    assert!(manager.local_draft.dirty);
+    assert_eq!(manager.local_draft.text, "retained unsaved draft");
+    assert_eq!(manager.local_draft.origin, draft_origin);
+    assert!(!manager.can_save_local());
+    assert_eq!(
+        edit_local(
+            p,
+            request(
+                &inactive,
+                Operation::Rename {
+                    profile: target,
+                    name: "Stale name".into(),
+                }
+            )
+        )
+        .unwrap_err(),
+        LocalError::Conflict
+    );
+    assert_eq!(open_local(p).unwrap().revision, renamed.revision);
 }
 
 #[test]

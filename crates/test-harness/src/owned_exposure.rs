@@ -12,6 +12,7 @@ use gge_ipc::{
     diagnostics::Backend,
     runtime::{FrameError, RuntimeOwner},
 };
+pub mod post;
 mod profile;
 use gge_presets::{
     Preset,
@@ -904,15 +905,23 @@ impl Lab<'_> {
         } else {
             &self.setup.sdr
         };
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe {
-            source.GetDesc(&mut desc);
-        }
         let bytes_per_pixel = if receipt.kind == Kind::Original {
             16
         } else {
             4
         };
+        let bytes = self.readback_bytes(source, bytes_per_pixel)?;
+        Ok(Capture { receipt, bytes })
+    }
+    fn readback_bytes(
+        &self,
+        source: &ID3D11Texture2D,
+        bytes_per_pixel: usize,
+    ) -> Result<Vec<u8>, Error> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            source.GetDesc(&mut desc);
+        }
         let mut staging = None;
         native(unsafe {
             self.setup.device.CreateTexture2D(
@@ -965,6 +974,6 @@ impl Lab<'_> {
             bytes.extend_from_slice(range);
         }
         native(unsafe { self.setup.device.GetDeviceRemovedReason() })?;
-        Ok(Capture { receipt, bytes })
+        Ok(bytes)
     }
 }

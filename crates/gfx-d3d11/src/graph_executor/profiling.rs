@@ -57,7 +57,9 @@ impl Kind {
             PassRecipe::FogVolume(_) => key(7, 0),
             PassRecipe::FogReducedSeed(_) | PassRecipe::FogReducedResolve(_)
             | PassRecipe::FogLocalBaseline(_)
-            | PassRecipe::FogLocalEmission(_) => Self::Unattributed,
+            | PassRecipe::FogLocalEmission(_)
+            | PassRecipe::FogDensityBaseline(_)
+            | PassRecipe::FogDensityApply(_) => Self::Unattributed,
             PassRecipe::CloudTemporalMarch(_) => key(8, 0),
             PassRecipe::CloudTemporalResolve(_) => key(8, 1),
             PassRecipe::CloudReducedMarch(_)|PassRecipe::CloudReducedCompose(_)=>Self::Unattributed,
@@ -69,6 +71,7 @@ impl Kind {
             | PassRecipe::MaterialSpotlightBaseline(_)
             | PassRecipe::MaterialSpotlight(_) => Self::Unattributed,
             PassRecipe::HemisphereAmbient(_) => Self::Unattributed,
+            PassRecipe::HorizonAo(_) => Self::Unattributed,
             PassRecipe::WeatherLight(_) => key(11, 0),
             PassRecipe::WeatherAtmosphere(_) => Self::Unattributed,
             PassRecipe::WeatherSolarDiskBaseline(_)|PassRecipe::WeatherSolarDisk(_)=>Self::Unattributed,

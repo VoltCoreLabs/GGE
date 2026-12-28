@@ -24,6 +24,8 @@ mod oracle;
 use oracle::{close, expected, expected_kernel, point, z64};
 #[path = "ao_checked_graph/dof.rs"]
 mod dof_fixture;
+#[path = "ao_checked_graph/horizon.rs"]
+mod horizon_fixture;
 #[path = "ao_checked_graph/intent.rs"]
 mod intent;
 #[path = "ao_checked_graph/post_chain.rs"]
@@ -932,6 +934,12 @@ fn check_frame_strength_filtered(
 
 #[test]
 fn actual_owned_ao_graph_native_geometry_cold_warm_history_and_original_off() {
+    run_owned_ao_graph();
+    horizon_fixture::run();
+}
+
+#[inline(never)]
+fn run_owned_ao_graph() {
     gge_shader_pack::verify_fullscreen_slices(META, VS, PS).unwrap();
     let (d, c) = device();
     let base = input(&d, COLOR);

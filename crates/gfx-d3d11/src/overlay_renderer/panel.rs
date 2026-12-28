@@ -12,6 +12,19 @@ const WHITE: [u8; 4] = [235, 242, 248, 255];
 const MUTED: [u8; 4] = [163, 181, 198, 255];
 const YELLOW: [u8; 4] = [255, 207, 110, 255];
 
+const CONTROLS: [Focus; 5] = [
+    Focus::Master,
+    Focus::Preset,
+    Focus::Effects,
+    Focus::Comparison,
+    Focus::Close,
+];
+// Exact half-open base-pixel row geometry shared by focus fill and hit test.
+// The two-pixel vertical gaps and the transparent/outside margins are inert.
+fn row_rect(row: usize) -> [u32; 4] {
+    [12, 66 + 20 * row as u32, 336, 18]
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PanelSpec {
     pub(super) width: u32,
@@ -38,6 +51,18 @@ impl PanelSpec {
     }
     pub(super) fn bytes(self) -> usize {
         (self.width * self.height * 4) as usize
+    }
+    pub(super) fn hit(self, point: [i32; 2]) -> Option<Focus> {
+        let x = u32::try_from(point[0]).ok()?;
+        let y = u32::try_from(point[1]).ok()?;
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let (x, y) = (x / self.scale, y / self.scale);
+        CONTROLS.into_iter().enumerate().find_map(|(row, focus)| {
+            let [left, top, width, height] = row_rect(row);
+            ((left..left + width).contains(&x) && (top..top + height).contains(&y)).then_some(focus)
+        })
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -181,24 +206,25 @@ pub(super) fn paint(spec: PanelSpec, visual: Visual, pixels: &mut [u8]) {
             }
         }
     };
-    for (row, (focus, label)) in [
-        (Focus::Master, master),
-        (Focus::Preset, b"PRESET INTENT".as_slice()),
-        (Focus::Effects, b"EFFECTS INTENT".as_slice()),
-        (Focus::Comparison, b"COMPARE: N/A".as_slice()),
-        (Focus::Close, b"CLOSE".as_slice()),
-    ]
-    .into_iter()
-    .enumerate()
+    for (row, (focus, label)) in CONTROLS
+        .into_iter()
+        .zip([
+            master,
+            b"PRESET INTENT".as_slice(),
+            b"EFFECTS INTENT".as_slice(),
+            b"COMPARE: N/A".as_slice(),
+            b"CLOSE".as_slice(),
+        ])
+        .enumerate()
     {
-        let y = 68 + 20 * row as u32;
+        let [left, top, width, height] = row_rect(row);
         if focus == visual.focus {
-            c.rect(12, y - 2, 336, 18, FOCUS_BG);
-            c.rect(12, y - 2, 3, 18, ACCENT);
+            c.rect(left, top, width, height, FOCUS_BG);
+            c.rect(left, top, 3, height, ACCENT);
         }
         c.text(
             20,
-            y,
+            top + 2,
             label,
             if focus == visual.focus { WHITE } else { MUTED },
         );
@@ -256,5 +282,22 @@ mod tests {
         assert_ne!(pixels, first);
         assert!(PanelSpec::for_layout(Layout::new(100, 100, 96).unwrap()).is_none());
         assert!(PanelSpec::for_layout(Layout::new(640, 480, 600).unwrap()).is_none());
+        for (dpi, scale) in [(96, 1), (192, 2), (288, 3)] {
+            let panel = PanelSpec::for_layout(Layout::new(1080, 684, dpi).unwrap()).unwrap();
+            for (row, control) in CONTROLS.into_iter().enumerate() {
+                let top = 66 + 20 * row as i32;
+                assert_eq!(panel.hit([12 * scale, top * scale]), Some(control));
+                assert_eq!(
+                    panel.hit([348 * scale - 1, (top + 18) * scale - 1]),
+                    Some(control)
+                );
+                assert_eq!(panel.hit([11 * scale, top * scale]), None);
+                assert_eq!(panel.hit([348 * scale, top * scale]), None);
+                assert_eq!(panel.hit([20 * scale, (top + 18) * scale]), None);
+            }
+            assert_eq!(panel.hit([-1, 68 * scale]), None);
+            assert_eq!(panel.hit([20 * scale, -1]), None);
+            assert_eq!(panel.hit([360 * scale, 68 * scale]), None);
+        }
     }
 }

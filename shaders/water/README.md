@@ -170,3 +170,44 @@ verifies four baseline outputs raw, actual scattering gain/loss and partial/
 full-foam witnesses against an independent f64 formula, current pinned
 alias/stale/OFF and old marker refusal. No additional named test, measured GPU
 timing, FPS or GTA acceptance claim.
+
+## Distinct owned wet-land puddle SSR
+
+The optional `gge.d3d11.water-puddle-owned-lab.v1` is an explicit current-only
+route. It uses the actual unchanged G09 detail/foam v2 program (96B), followed
+by the actual unchanged G05 current SSR trace (48B) and a separate 144B puddle
+composition. The private holder pins eleven distinct native current views
+(including both actual D32-capable depths), the exact same projection/extent
+and the actual prior native writer resources. The original, known diffuse
+and opaque ray source are explicitly attested to exclude this same puddle/SSR
+effect. No inferred class, feedback, history or old profile marker.
+
+The new film input is coverage, independently authored film roughness
+(.02–.8), reserved zero and valid one. Its roughness must match the separate
+native G05 material; that material supplies the sole authored cap. Only
+the actual old wettable class2 receipt with positive effective wetness and
+exact original/background depth, normal and radiance is admitted. The actual
+G05 integer nonself hit, metric D32, target facing and sampled source color
+must concord; a miss/unknown has no invented fallback. Native confidence
+already contains roughness and trace strength; neither is applied twice.
+
+The bounded wet-film proxy uses Schlick at fixed air/water IOR1.333. The
+weight is coverage × actual wetness × authored cap × actual native confidence
+× Fresnel. It replaces only a known remaining diffuse proxy
+`D*(1-.35*wetness)` toward the sampled opaque reflection, using a signed
+delta on the actual old color with represented residual and source-envelope
+bounds. A saturated old cap, absent diffuse, invalid/unsupported or
+unrepresentable tiny lane retains exact native old bits. Old solar and other
+nonambient contribution is not recomputed. Dry, water, invalid/miss and
+zero-coverage lanes keep the actual old output, all old RR/TR/diagnostics
+and original alpha. Global zero strength selects literal old v2, OFF
+returns Original with no optional work. This is not a physical transparent
+layer model, a GTA adapter or physical GPU/FPS claim.
+
+The offline trusted development pack crosses the existing source directories:
+`build-water-puddle-owned-lab --fxc <absolute SDK x64 fxc.exe> --shaders shaders --out <new-directory>`
+and `verify-water-puddle-owned-lab --bundle <directory>`. The existing named
+native water graph fixture runs the additional case after its old native
+resources return, using real controlled opaque floor/wall D32 and current
+source charts, actual old/G05 outputs and independent f64 calculations.
+No standalone shipping CLI or extra named test.

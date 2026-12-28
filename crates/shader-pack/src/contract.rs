@@ -1844,6 +1844,153 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::WaterPuddleOwnedLab => {
+            let baseline = "water_detail_foam_cs";
+            let trace = "ssr_trace_cs";
+            let compose = "water_puddle_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, program: &str, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, program: &str, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, program: &str, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let native = [
+                ("owned_original_linear_excluding_puddle_ssr", f),
+                ("actual_owned_surface_depth", d),
+                ("explicit_owned_surface_normal", f),
+                ("explicit_dry_wettable_water_material", f),
+                ("known_diffuse_component_excluding_puddle_ssr", f),
+                ("native_visible_background_depth", d),
+                ("native_visible_background_normal", f),
+                ("native_visible_background_radiance_excluding_puddle_ssr", f),
+                ("explicit_owned_water_world_detail_normal_foam_coverage", f),
+                (
+                    "explicit_current_puddle_reflection_material_roughness_cap_valid_reserved",
+                    f,
+                ),
+                (
+                    "explicit_current_puddle_coverage_film_roughness_reserved_valid",
+                    f,
+                ),
+            ];
+            let old = [
+                "actual_current_water_baseline_color",
+                "actual_current_water_baseline_reflection_hit",
+                "actual_current_water_baseline_transmission_hit",
+                "actual_current_water_baseline_diagnostic",
+            ];
+            let signal = [
+                "actual_current_ssr_fresh_rgb_confidence",
+                "actual_current_ssr_integer_hit_metric_depth_valid",
+            ];
+            let mut inputs = Vec::new();
+            for (slot, (name, format)) in native[..9].iter().copied().enumerate() {
+                inputs.push(resource(name, format, baseline, slot as u8));
+            }
+            for (slot, index) in [5, 6, 9, 7].into_iter().enumerate() {
+                let (name, format) = native[index];
+                inputs.push(resource(name, format, trace, slot as u8));
+            }
+            for (slot, name) in old.into_iter().enumerate() {
+                inputs.push(resource(name, f, compose, slot as u8));
+            }
+            for (slot, (name, format)) in native.into_iter().enumerate() {
+                inputs.push(resource(name, format, compose, (slot + 4) as u8));
+            }
+            for (slot, name) in signal.into_iter().enumerate() {
+                inputs.push(resource(name, f, compose, (slot + 15) as u8));
+            }
+            for (name, format, offset) in [
+                ("metric_projection", "FLOAT4", 0),
+                ("trace_thickness_water_wetness", "FLOAT4", 16),
+                ("absorption_rgb_reserved", "FLOAT4", 32),
+                ("unit_sun_reserved", "FLOAT4", 48),
+                ("sun_radiance_reserved", "FLOAT4", 64),
+                ("extent_steps_refinement", "UINT4", 80),
+            ] {
+                inputs.push(field(name, format, baseline, offset));
+                inputs.push(field(name, format, compose, offset));
+            }
+            for (name, format, offset) in [
+                ("same_metric_projection", "FLOAT4", 0),
+                (
+                    "ssr_trace_distance_thickness_strength_reserved",
+                    "FLOAT4",
+                    16,
+                ),
+                ("same_extent_steps_refinement", "UINT4", 32),
+            ] {
+                inputs.push(field(name, format, trace, offset));
+                inputs.push(field(name, format, compose, offset + 96));
+            }
+            let mut outputs = Vec::new();
+            for (slot, name) in old.into_iter().enumerate() {
+                outputs.push(uav(name, baseline, slot as u8));
+            }
+            for (slot, name) in signal.into_iter().enumerate() {
+                outputs.push(uav(name, trace, slot as u8));
+            }
+            for (slot, name) in [
+                "owned_wet_land_puddle_diffuse_share_replaced_color_original_alpha",
+                "raw_actual_water_baseline_reflection_hit",
+                "raw_actual_water_baseline_transmission_hit",
+                "raw_actual_water_baseline_diagnostic",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                outputs.push(uav(name, compose, slot as u8));
+            }
+            (
+                "gge.reference.owned-water-puddle-lab",
+                inputs,
+                outputs,
+                vec![
+                    "actual_same_current_eleven_distinct_owned_native_inputs_explicit_source_excludes_puddle_ssr",
+                    "literal_native_water_detail_foam_96_and_ssr_trace_48_private_same_holder_144_compose",
+                    "wet_class2_valid_old_native_receipt_equal_front_background_and_raw_zero_old_water_hits",
+                    "exact_current_integer_nonself_native_ssr_hit_metric_d32_facing_and_sampled_color_concordance",
+                    "explicit_puddle_coverage_film_roughness_and_single_authored_cap_native_confidence_once",
+                    "bounded_schlick_water_film_signed_known_remaining_diffuse_proxy_only_no_double_nonambient",
+                    "raw_old_baseline_dry_water_miss_invalid_tiny_or_zero_lane_original_alpha_and_old_receipts",
+                    "zero_strength_old_detail_route_off_original_no_history_no_optional_work",
+                    "8x8_compute_groups_at_most_262144_lab_pixels_no_game_inputs_or_physical_timing",
+                ],
+                "compute_no_viewport",
+                "native_depth_clear_is_not_known_background",
+                0,
+                0,
+            )
+        }
         Layout::FogReducedOwnedLab => {
             let seed = "fog_reduced_seed_cs";
             let resolve = "fog_reduced_resolve_cs";
@@ -4330,6 +4477,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::WaterOwnedLab
                     | Layout::WaterDetailFoamOwnedLab
                     | Layout::WaterMediumOwnedLab
+                    | Layout::WaterPuddleOwnedLab
                     | Layout::MaterialOwnedLab
                     | Layout::MaterialClearCoatOwnedLab
                     | Layout::SkinDiffusionOwnedLab

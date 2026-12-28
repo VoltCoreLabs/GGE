@@ -350,3 +350,5 @@ retry. At capacity, old records remain intact. This is a flushed and observed
 local namespace publication, not a power-loss durability guarantee. No paths or
 owner identifiers are displayed or exported, and no profile, game, runtime,
 network or system language setting is changed.
+
+A saved non-selected built-in or custom profile can be duplicated directly from its catalogue row, using the existing name field. The action requalifies the current confirmed catalogue, exact source row and name editor before the existing one-revision Duplicate CAS. The new custom receives the actual saved source as its new original/current under the requested name, not the active draft; active selection and dirty editor bytes remain untouched. No overwrite, automatic selection, Save or runtime action is performed.

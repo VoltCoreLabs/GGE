@@ -165,6 +165,15 @@ struct SafetyConfirmation {
     catalog: crate::preset_files::CatalogBinding,
 }
 
+/// Exact logical catalogue/name receipt for an explicit saved-row duplicate.
+/// The full rendered source row is separately captured and requalified.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InactiveDuplicateContext {
+    catalogue: crate::preset_files::CatalogBinding,
+    name: String,
+    name_generation: u64,
+}
+
 struct Desktop {
     state: ManagerState,
     focus: FocusHandle,
@@ -947,6 +956,68 @@ impl Desktop {
             self.change_local(Operation::Duplicate { profile, name }, cx);
         }
     }
+    fn inactive_duplicate_context(&self, cx: &Context<Self>) -> Option<InactiveDuplicateContext> {
+        if self.state.runtime_busy()
+            || self.preset_files.busy()
+            || self.history_preview.busy()
+            || self.removal.pending()
+            || self.safety_confirmation.is_some()
+        {
+            return None;
+        }
+        let snapshot = self.state.confirmed_saved_comparison_snapshot()?;
+        let catalogue = self.state.preset_file_binding()?;
+        if snapshot.revision >= gge_presets::storage::MAX_REVISIONS
+            || snapshot.profiles.iter().filter(|row| !row.builtin).count()
+                >= gge_presets::catalog::MAX_CUSTOM_PROFILES
+        {
+            return None;
+        }
+        let editor = self.name.read(cx);
+        let name = editor.text.clone();
+        // Reuse the closed name codec only. No inactive profile document
+        // is inferred from this known built-in; actual duplication below
+        // asks the existing catalogue CAS to copy the saved source row.
+        if gge_presets::Preset::builtin(gge_presets::BuiltinProfile::Natural)
+            .and_then(|preset| preset.with_name(&name))
+            .is_err()
+        {
+            return None;
+        }
+        Some(InactiveDuplicateContext {
+            catalogue,
+            name,
+            name_generation: editor.edit_generation(),
+        })
+    }
+
+    fn duplicate_inactive_saved(
+        &mut self,
+        binding: &InactiveDuplicateContext,
+        row: &preset_store::ProfileRow,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inactive_duplicate_context(cx).as_ref() != Some(binding)
+            || row.id == binding.catalogue.profile
+            || !self
+                .state
+                .confirmed_saved_comparison_snapshot()
+                .is_some_and(|snapshot| {
+                    snapshot.profiles.iter().find(|r| r.id == row.id) == Some(row)
+                })
+        {
+            self.stale_action = true;
+            return;
+        }
+        self.change_local(
+            Operation::Duplicate {
+                profile: row.id.clone(),
+                name: binding.name.clone(),
+            },
+            cx,
+        );
+    }
+
     fn rename_local(&mut self, cx: &mut Context<Self>) {
         if let Some(profile) = self.active_profile() {
             let name = self.name.read(cx).text.clone();
@@ -2863,6 +2934,39 @@ impl Desktop {
                         .child(self.button("preset-rollback-cancel",self.label("Отменить восстановление","Cancel restore"),true,Self::cancel_rollback,cx)))
             })
     }
+    fn inactive_duplicate_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let binding = self.inactive_duplicate_context(cx);
+        let snapshot = self.state.local_snapshot.as_ref();
+        div().id("preset-inactive-duplicate").accessibility_id("preset-inactive-duplicate")
+            .role(Role::Group).aria_label(self.label("Дублирование другого сохранённого пресета","Duplicate another saved preset"))
+            .flex().flex_col().gap_1()
+            .child(field_label(self.label("Дублировать другой сохранённый профиль","Duplicate another saved profile")))
+            .child(self.label("Выше введите имя новой копии. Копируется сохранённая версия выбранной строки, не текущий редактор. Активный профиль и черновик не переключаются.","Enter the new copy's name above. Copies the saved version of that row, not the current editor. Active profile and draft are not switched."))
+            .child(row().children(snapshot.into_iter().flat_map(|s| s.profiles.iter().filter(move |r| Some(&r.id) != s.active_profile.as_ref())).map(|profile| {
+                let profile = profile.clone();
+                let bound = binding.clone();
+                let suffix = if profile.builtin {
+                    self.label("встроенный","built-in")
+                } else {
+                    &profile.id[profile.id.len().saturating_sub(8)..]
+                };
+                let label = format!("{}: {} · v{} · {suffix}", self.label("Дублировать сохранённый","Duplicate saved"), profile.name, profile.schema_version);
+                self.button(
+                    format!("preset-duplicate-saved-{}",profile.id),
+                    label,
+                    bound.is_some(),
+                    move |this,cx| {
+                        if let Some(binding) = bound.as_ref() {
+                            this.duplicate_inactive_saved(binding,&profile,cx);
+                        } else {
+                            this.stale_action = true;
+                        }
+                    },
+                    cx,
+                )
+            })))
+    }
+
     fn preset_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.state.local_busy();
         let snapshot = self.state.local_snapshot.as_ref();
@@ -2899,6 +3003,7 @@ impl Desktop {
                     .child(self.safety_profile_panel(cx))
                     .child(self.removal_panel(cx))
                     .child(field_label(self.label("Имя нового / выбранного пресета","Name for a new / selected preset"))).child(self.name.clone())
+                    .child(self.inactive_duplicate_panel(cx))
                     .child(row()
                         .child(self.button("preset-create",self.label("Создать","Create"),!busy&&valid_name,Self::create_local,cx))
                         .child(self.button("preset-duplicate",self.label("Дублировать","Duplicate"),!busy&&valid_name&&active.is_some(),Self::duplicate_local,cx))

@@ -17,14 +17,20 @@ cargo build --locked --release -p gge-presets --example preset_ui_inspect --targ
 The actual native UIA invokes the owned PID/HWND/Document and exact stable control
 IDs, including native ValuePattern edits and actual Copy JSON clipboard actions.
 Every displayed revision/status is correlated with the independent strict store
-observer and immutable SHA-256 snapshots of all named raw records. The expected
-13 revisions exercise explicit initialize, create, select, rename, a disabled
+observer and immutable SHA-256 snapshots of all named raw records. The original
+13-revision sequence exercises explicit initialize, create, select, rename, a disabled
 invalid save/import (no new record), save changed local-only parameters, copy
 current vs original, reset G02 only, reset profile, duplicate, select, v1 import,
 select, explicit migration to v2 and rollback. Rollback appends byte-identical
 historical payload under a new revision; existing records/identity never change.
-Recovery read, current/original copy, and reopening do not append. Actual effect
-intent remains local and master-off; game install is disabled and no runtime ACK
+Recovery read, current/original copy, and reopening do not append. After that
+entire sequence, revision 14 duplicates the non-selected saved Cinematic profile
+without selecting it or saving the active editor. The copied saved source is
+distinct from Natural/Create and the active saved/dirty draft; the new ID has
+exact renamed original=current, all earlier profiles/records and the active
+dirty editor are unchanged, and Save remains stale until a separate user action.
+The final exact post-exit inventory contains 14 immutable revision pairs.
+Actual effect intent remains local and master-off; game install is disabled and no runtime ACK
 exists throughout. This does not claim native text keyboard/IME coverage or
 actual game effects. On success stop only the exact owned process, re-check the
 known full inventory, native identity and exact permitted two-link pairs, hashes/no foreign links or named streams, delete only individually

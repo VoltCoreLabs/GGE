@@ -466,10 +466,52 @@ try{
     $final=Wait-Revision 13 'Local revision loaded'
     Assert-Active $final $alpha.id 4
     Assert-Profile (Profile $final $alpha.id) $alphaOriginal $changed
+    # Entire original r1–13 flow and raw13==raw5 already proved. Exercise
+    # a distinct non-selected saved built-in, not Natural/Create or Alpha's draft.
+    $source=Profile $final 'builtin:cinematic'
+    if(!$source.builtin -or $source.id -ceq $alpha.id -or $source.name -cne 'Cinematic'){throw 'Expected exact inactive Cinematic source.'}
+    $name='UIA Inactive Copy'
+    $expectedCopy=$source.current_json.Replace('"preset_name":"Cinematic"','"preset_name":"UIA Inactive Copy"')
+    $naturalCopy=$natural.Replace('"preset_name":"Natural"','"preset_name":"UIA Inactive Copy"')
+    $activeCopy=$changed.Replace('"preset_name":"UIA Renamed"','"preset_name":"UIA Inactive Copy"')
+    $dirty=$changed.Replace('"target_extra_gpu_ms":1.25','"target_extra_gpu_ms":1.0')
+    $dirtyCopy=$dirty.Replace('"preset_name":"UIA Renamed"','"preset_name":"UIA Inactive Copy"')
+    if($expectedCopy -ceq $source.current_json -or $expectedCopy -ceq $naturalCopy -or
+       $expectedCopy -ceq $activeCopy -or $expectedCopy -ceq $dirtyCopy -or $dirty -ceq $changed){
+        throw 'Inactive duplicate fixture would not distinguish source from active, draft or Natural.'
+    }
+    Set-Editor 'preset-editor' $dirty
+    Set-Editor 'preset-name' $name
+    Invoke-Control "preset-duplicate-saved-$($source.id)" "Duplicate saved: $($source.name) · v$($source.schema_version) · built-in"
+    $v14=Wait-Revision 14
+    $inactiveCopy=NamedCustom $v14 $name
+    if(@($final.profiles|Where-Object id -CEQ $inactiveCopy.id).Count -ne 0){throw 'Inactive duplicate reused an existing ID.'}
+    Assert-Active $v14 $alpha.id 5
+    Assert-Profile $inactiveCopy $expectedCopy $expectedCopy
+    if($inactiveCopy.schema_version -ne $source.schema_version){throw 'Inactive duplicate silently changed schema.'}
+    foreach($old in @($final.profiles)){
+        $same=Profile $v14 $old.id
+        if($same.name -cne $old.name -or $same.schema_version -ne $old.schema_version -or $same.builtin -ne $old.builtin){throw 'Inactive duplicate changed a prior row.'}
+        Assert-Profile $same $old.original_json $old.current_json
+    }
+    [void](Wait-Ui {
+        param($doc)
+        $stale=Find-Id $doc 'preset-stale'
+        $save=Find-Id $doc 'preset-save'
+        $editor=Find-Id $doc 'preset-editor'
+        foreach($node in @($stale,$save,$editor)){
+            if($null -eq $node -or $node.Current.ProcessId -ne $script:process.Id){return $null}
+        }
+        if($stale.Current.Name -ceq 'Draft is stale or invalid. It remains in the editor.' -and !$save.Current.IsEnabled -and
+           $editor.Current.ControlType -eq [Windows.Automation.ControlType]::Edit -and
+           $editor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq $dirty -and
+           $null -eq (Find-Id $doc 'stale-action')){return $true}
+    } 'r14 inactive saved duplicate, exact active dirty draft unchanged and Save remains stale')
+    [void](Read-Store 14)
     if((Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash -cne $managerSha -or
        (Get-FileHash -LiteralPath $inspector.FullName -Algorithm SHA256).Hash -cne $inspectorSha){throw 'Fixture executable changed.'}
     $script:successful=$true
-    Write-Output 'PASS actual native local catalogue UIA: 13 contiguous immutable stage/final pairs, create/select/rename/invalid-save refusal/save/copy/reset-effect/reset/duplicate/import-v1/migrate/rollback exact raw payload/read-only recovery/reopen, offline same HWND; no peer/game action.'
+    Write-Output 'PASS actual native local catalogue UIA: 13 contiguous immutable stage/final pairs, create/select/rename/invalid-save refusal/save/copy/reset-effect/reset/duplicate/import-v1/migrate/rollback exact raw payload/read-only recovery/reopen, offline same HWND; no peer/game action. Plus exact r14 inactive Cinematic saved duplicate, new ID and original=current, active/editor and previous records retained.'
 }catch{
     $smokeFailed=$true
     Show-GgeUiaStartupLog $startupLog
@@ -481,10 +523,17 @@ try{
         if($script:successful){
             # Reopen the exact existing store after the Manager is gone: every
             # old native ID/link count and raw hash must still match before deletion.
-            $post=Read-Store 13 -AfterExit
-            if($post.active_profile -cne $alpha.id -or @($post.profiles).Count -ne 4){throw 'Unexpected persisted catalogue after Manager exit.'}
-            Assert-Profile (Profile $post $alpha.id) $alphaOriginal $changed
-            $confirmed=ExactFiles 13
+            $post=Read-Store 14 -AfterExit
+            if($post.active_profile -cne $alpha.id -or @($post.profiles).Count -ne 5){throw 'Unexpected persisted catalogue after Manager exit.'}
+            foreach($old in @($final.profiles)){
+                $same=Profile $post $old.id
+                if($same.name -cne $old.name -or $same.schema_version -ne $old.schema_version -or $same.builtin -ne $old.builtin){throw 'Prior profile row changed after exit.'}
+                Assert-Profile $same $old.original_json $old.current_json
+            }
+            $postCopy=Profile $post $inactiveCopy.id
+            if($postCopy.name -cne $name -or $postCopy.builtin -or $postCopy.schema_version -ne $source.schema_version){throw 'Inactive duplicate identity changed after exit.'}
+            Assert-Profile $postCopy $expectedCopy $expectedCopy
+            $confirmed=ExactFiles 14
             if($confirmed.Count -ne $script:knownFiles.Count){throw 'Unexpected fixture after Manager exit; preserve.'}
             # Only exact known, individually verified files, no recursive cleanup.
             foreach($path in $script:knownFiles.Keys){[IO.File]::Delete($path)}

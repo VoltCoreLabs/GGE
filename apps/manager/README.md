@@ -350,3 +350,5 @@ retry. At capacity, old records remain intact. This is a flushed and observed
 local namespace publication, not a power-loss durability guarantee. No paths or
 owner identifiers are displayed or exported, and no profile, game, runtime,
 network or system language setting is changed.
+
+The explicit owned exposure GPU read keeps a local-only, bounded history (32 distinct calibrated native sample frames and 32 read outcomes) for the current runtime session and revision. Repeated raw samples are not new points; contradictory identities fail closed. Separate WARP/hardware and Cold/Warm plots use exact sample frames and calibrated nanoseconds, not read frames or FPS. Non-numeric reads are listed separately, missing frames are not filled, and a real zero interval is retained. The collection is not saved or polled; same-target refresh retains it, while target change, disconnection or expired runtime request retires it. This is owned-lab observation, not GTA or physical performance evidence.

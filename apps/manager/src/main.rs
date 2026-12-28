@@ -19,6 +19,8 @@ mod language_preference;
 #[cfg(windows)]
 mod offline_support;
 #[cfg(windows)]
+mod owned_gpu_history;
+#[cfg(windows)]
 mod parameter_controls;
 #[cfg(windows)]
 mod preset_compare;

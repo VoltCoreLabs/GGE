@@ -3382,6 +3382,141 @@ impl Desktop {
                 .child(self.imported_lab_panel(cx))
             )
     }
+    fn owned_gpu_history_panel(
+        &self,
+        history: &crate::owned_gpu_history::GpuHistory,
+    ) -> impl IntoElement {
+        use crate::owned_gpu_history::{FRAME_SPAN, ReadOutcome, TIMING_SPAN};
+        let title = self.label(
+            "Недавние явные наблюдения этого стенда",
+            "Recent explicit observations of this lab",
+        );
+        let mut group = div().id("lab-gpu-history").accessibility_id("lab-gpu-history")
+            .role(Role::Group).aria_label(title).flex().flex_col().gap_2()
+            .child(field_label(title))
+            .child(status("lab-gpu-history-count", format!(
+                "{}: {} · {}: {}",
+                self.label("Калиброванные кадры", "Calibrated frames"),
+                history.samples().len(),
+                self.label("Чтения", "Reads"),
+                history.reads().len(),
+            )))
+            .child(self.label("До 32 различных калиброванных кадров и 32 чтений этой сессии и ревизии. Графики собственных интервалов без Present; не весь кадр, не FPS, не VRAM и не игра. Только явные запросы; нет автоматического опроса.", "Up to 32 distinct calibrated frames and 32 reads of this session and revision. Owned intervals without Present; not whole-frame timing, FPS, VRAM or the game. Explicit reads only; no automatic polling."));
+        for (backend, backend_id, backend_label) in [
+            (
+                OwnedGpuBackend::Warp,
+                "warp",
+                self.label("WARP (программный)", "WARP (software)"),
+            ),
+            (
+                OwnedGpuBackend::Hardware,
+                "hardware",
+                self.label("Аппаратный D3D11", "D3D11 hardware"),
+            ),
+        ] {
+            for (route, route_id) in [(OwnedGpuRoute::Cold, "Cold"), (OwnedGpuRoute::Warm, "Warm")]
+            {
+                let Some(plot) = history.plot(backend, route) else {
+                    continue;
+                };
+                let series_id =
+                    SharedString::from(format!("lab-gpu-history-series-{backend_id}-{route_id}"));
+                let scale = format!(
+                    "{backend_label} · {route_id} · {} {}..{} · 0..{} ns",
+                    self.label("Кадры замера", "Sample frames"),
+                    plot.first,
+                    plot.last,
+                    plot.max_ns,
+                );
+                let points = div().relative().w(px(280.)).h(px(128.)).rounded_md().bg(rgb(0x10191d))
+                    .child(div().absolute().left(px(8.)).top(px(8. + f32::from(TIMING_SPAN)))
+                        .w(px(f32::from(FRAME_SPAN))).h(px(1.)).bg(rgb(0x64807f)))
+                    .children(plot.points.iter().map(|point| {
+                        let sample = point.receipt.sample;
+                        let id = SharedString::from(format!("lab-gpu-history-point-{backend_id}-{route_id}-{}", sample.frame_id));
+                        let detail = format!(
+                            "{backend_label} · {route_id} · {}: {} · {}: {} · ticks {}..{} @ {} Hz · {} ns",
+                            self.label("Кадр замера", "Sample frame"),
+                            sample.frame_id,
+                            self.label("Ревизия", "Revision"),
+                            sample.revision,
+                            sample.start_tick, sample.end_tick, sample.frequency_hz,
+                            point.receipt.elapsed_ns,
+                        );
+                        div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(detail)
+                            .absolute().left(px(8. + f32::from(point.x) - 3.))
+                            .top(px(8. + f32::from(point.y) - 3.)).w(px(7.)).h(px(7.))
+                            .bg(rgb(0x89e4c8)).rounded_full()
+                    }));
+                group = group.child(
+                    div()
+                        .id(series_id.clone())
+                        .accessibility_id(series_id)
+                        .role(Role::Group)
+                        .aria_label(scale.clone())
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(field_label(&scale))
+                        .child(points)
+                        .children(plot.points.iter().map(|point| {
+                            let sample = point.receipt.sample;
+                            div().text_sm().child(format!(
+                                "{} {} · ticks {}..{} @ {} Hz · {} ns",
+                                self.label("Кадр замера", "Sample frame"),
+                                sample.frame_id,
+                                sample.start_tick,
+                                sample.end_tick,
+                                sample.frequency_hz,
+                                point.receipt.elapsed_ns,
+                            ))
+                        })),
+                );
+            }
+        }
+        group.child(field_label(self.label("Точка — отдельный калиброванный кадр; ноль на нижней оси. Пустые кадры не заполнены. Чтения ниже — не кадры замера и не длительности.", "A point is one calibrated sample frame; zero lies on the bottom axis. Missing frames stay blank. Reads below are not sample frames or durations.")))
+            .children(history.reads().iter().enumerate().map(|(index, read)| {
+                let id = SharedString::from(format!("lab-gpu-history-read-{index}"));
+                let frame = read.read_frame.map_or_else(
+                    || self.label("Кадр чтения недоступен", "Read frame unavailable").to_owned(),
+                    |frame| format!("{}: {frame}", self.label("Кадр чтения", "Read frame")),
+                );
+                let outcome = match read.outcome {
+                    ReadOutcome::Unavailable => self.label("Наблюдение недоступно", "Observation unavailable").to_owned(),
+                    ReadOutcome::Refused => self.label("Коррелированный отказ без кадра", "Correlated refusal without a frame").to_owned(),
+                    ReadOutcome::Settled { snapshot_frame, backend, capture_state, attempt } => {
+                        let backend = match backend {
+                            Some(OwnedGpuBackend::Warp) => self.label("WARP (программный)", "WARP (software)"),
+                            Some(OwnedGpuBackend::Hardware) => self.label("Аппаратный D3D11", "D3D11 hardware"),
+                            None => self.label("Адаптер недоступен", "Backend unavailable"),
+                        };
+                        let capture = match capture_state {
+                            OwnedGpuCaptureState::Disabled => self.label("Отключено", "Disabled"),
+                            OwnedGpuCaptureState::WaitingForAuto => self.label("Ожидание Auto", "Waiting for Auto"),
+                            OwnedGpuCaptureState::Collecting => self.label("Сбор", "Collecting"),
+                            OwnedGpuCaptureState::ActiveTarget => self.label("Цель сбора достигнута", "Capture target reached"),
+                            OwnedGpuCaptureState::AttemptCap => self.label("Лимит попыток достигнут", "Attempt limit reached"),
+                            OwnedGpuCaptureState::OwnerStopped => self.label("Сбор остановлен", "Capture stopped"),
+                            OwnedGpuCaptureState::Retired => self.label("Запросы недоступны", "Queries unavailable"),
+                        };
+                        let attempt = match attempt {
+                            Some(OwnedGpuAttemptOutcome::Calibrated) => self.label("Калибрована", "Calibrated"),
+                            Some(OwnedGpuAttemptOutcome::Pending) => self.label("Ожидание", "Pending"),
+                            Some(OwnedGpuAttemptOutcome::Skipped) => self.label("Пропущена", "Skipped"),
+                            Some(OwnedGpuAttemptOutcome::Discarded) => self.label("Отклонена", "Discarded"),
+                            Some(OwnedGpuAttemptOutcome::Unavailable) => self.label("Недоступна", "Unavailable"),
+                            None => self.label("Нет", "None"),
+                        };
+                        format!("{}: {snapshot_frame} · {backend} · {capture} · {}: {attempt}",
+                            self.label("Завершённое наблюдение", "Settled observation"),
+                            self.label("Последняя попытка", "Latest attempt"))
+                    }
+                };
+                let label = format!("{frame} · {outcome}");
+                div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).text_sm().child(label)
+            }))
+    }
+
     fn owned_gpu_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let title = self.label(
             "Тайминг собственного графа автоэкспозиции",
@@ -3406,7 +3541,8 @@ impl Desktop {
                 !self.state.runtime_busy() && self.state.runtime.target().is_some(),
                 Self::read_owned_gpu_metrics,
                 cx,
-            ));
+            ))
+            .when_some(self.state.gpu_history(), |el, history| el.child(self.owned_gpu_history_panel(history)));
         match self.state.gpu_observation() {
             Some(GpuObservation::Reading) => el.child(status(
                 "lab-gpu-timing-status",

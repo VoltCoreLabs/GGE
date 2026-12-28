@@ -2,6 +2,7 @@
 //! not the actual worker. Exact tickets and the shared local lease remain held until
 //! native settlement, and stale workers can never retarget a dirty editor.
 use crate::advanced_diagnostics::{Advanced, AdvancedReport, ExportBytes, ReportStatus};
+use crate::owned_gpu_history::GpuHistory;
 use crate::parameter_controls::{Reason, Scope};
 use crate::preset_store::{LocalError, LocalSnapshot, ProfileRow, RecoveryExport};
 use crate::runtime_live::{
@@ -165,6 +166,7 @@ pub(crate) struct RuntimeState {
     pub draft: Draft<Target>,
     pub last_ack: Option<RuntimeAck>,
     gpu_read_floor: Option<(Target, u64)>,
+    gpu_history: GpuHistory,
 }
 impl RuntimeState {
     pub(crate) fn target(&self) -> Option<Target> {
@@ -218,6 +220,8 @@ impl RuntimeState {
     }
 
     fn retain_current_gpu_floor(&mut self) {
+        let target = self.target();
+        self.gpu_history.retain_target(target.as_ref());
         if self
             .gpu_read_floor
             .as_ref()
@@ -229,6 +233,7 @@ impl RuntimeState {
 
     fn disconnect(&mut self) {
         self.gpu_read_floor = None;
+        self.gpu_history.retain_target(None);
         self.current = None;
         self.snapshot = None;
         self.last_ack = None;
@@ -853,6 +858,18 @@ impl ManagerState {
             .any(|row| row.id == target.profile && row.schema_version == 2)
             .then_some(target)
     }
+    pub(crate) fn gpu_history(&self) -> Option<&GpuHistory> {
+        self.runtime.target()?;
+        if self
+            .runtime_request
+            .active
+            .is_some_and(|active| active.runtime != Some(RuntimeAction::ReadGpuMetrics))
+        {
+            return None;
+        }
+        Some(&self.runtime.gpu_history)
+    }
+
     pub(crate) fn gpu_observation(&self) -> Option<&GpuObservation> {
         let target = self.runtime.target()?;
         match &self.gpu_observation {
@@ -910,6 +927,7 @@ impl ManagerState {
         };
         let action = active.runtime.expect("runtime action");
         self.gpu_observation = GpuObservation::NotRead;
+        self.runtime.gpu_history.retain_target(None);
         if action == RuntimeAction::ExportDiagnostics {
             self.advanced.clear(ReportStatus::Uncertain);
             return true;
@@ -971,6 +989,9 @@ impl ManagerState {
                     && read_frame
                         .is_none_or(|frame| self.runtime.record_gpu_read_frame(target, frame)) =>
             {
+                self.runtime
+                    .gpu_history
+                    .record_unavailable(target, read_frame);
                 self.gpu_observation = GpuObservation::Unavailable;
             }
             Ok(OwnedGpuRead::Settled(reading))
@@ -978,7 +999,12 @@ impl ManagerState {
                     && reading.target() == target
                     && self
                         .runtime
-                        .record_gpu_read_frame(target, reading.read_frame()) =>
+                        .record_gpu_read_frame(target, reading.read_frame())
+                    && self.runtime.gpu_history.record_settled(
+                        target,
+                        reading.read_frame(),
+                        *reading.snapshot(),
+                    ) =>
             {
                 self.gpu_observation = GpuObservation::Ready(reading);
             }

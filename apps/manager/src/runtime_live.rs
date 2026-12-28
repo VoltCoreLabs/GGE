@@ -264,6 +264,20 @@ pub(crate) struct OwnedGpuReading {
 }
 
 impl OwnedGpuReading {
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        target: crate::state::Target,
+        read_frame: u64,
+        snapshot: OwnedGpuSnapshot,
+    ) -> Self {
+        assert!(snapshot.is_valid() && snapshot.frame_id.checked_add(1) == Some(read_frame));
+        Self {
+            target,
+            read_frame,
+            snapshot,
+        }
+    }
+
     pub(crate) fn target(&self) -> &crate::state::Target {
         &self.target
     }

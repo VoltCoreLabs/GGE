@@ -55,8 +55,8 @@ $group = [Windows.Automation.PropertyCondition]::new([Windows.Automation.Automat
 $button = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)
 $desc = [Windows.Automation.TreeScope]::Descendants
 $locales = @(
-    [pscustomobject]@{Tag='ru'; Title='Нативный стенд GGE'; Offline='Движок не подключён'; Connect='Подключиться к стенду'; Reset='Сбросить эффект на стенде'; Disconnect='Отключиться от стенда'; Disconnected='Нет соединения со стендом.'; Connected='Состояние стенда прочитано.'; Acknowledged='Запрос конфигурации подтверждён стендом; игровые эффекты не применены.'; Session='Сессия стенда'; Revision='Ревизия runtime'; Ack='Последнее подтверждение'; Operation='Сброс эффекта (G01)'; Request='ID запроса'; Expected='Ожидалась ревизия'; Frame='Кадр ACK'; Applied='Игровые эффекты применены'; No='Нет'},
-    [pscustomobject]@{Tag='en'; Title='GGE native lab'; Offline='Engine disconnected'; Connect='Connect to lab'; Reset='Reset effect in lab'; Disconnect='Disconnect from lab'; Disconnected='No lab connection.'; Connected='Lab state loaded.'; Acknowledged='Configuration intent acknowledged by the lab; game effects are not applied.'; Session='Lab session'; Revision='Runtime revision'; Ack='Last acknowledgement'; Operation='Effect reset (G01)'; Request='Request ID'; Expected='Expected revision'; Frame='ACK frame'; Applied='Game effects applied'; No='No'}
+    [pscustomobject]@{Tag='ru'; Title='Нативный стенд GGE'; Offline='Движок не подключён'; Connect='Подключиться к стенду'; Reset='Сбросить эффект на стенде'; Disconnect='Отключиться от стенда'; Disconnected='Нет соединения со стендом.'; Connected='Состояние стенда прочитано.'; Acknowledged='Запрос конфигурации подтверждён стендом; игровые эффекты не применены.'; Session='Сессия стенда'; Revision='Ревизия runtime'; Ack='Последнее подтверждение'; Operation='Сброс эффекта (G01)'; Request='ID запроса'; Expected='Ожидалась ревизия'; Frame='Кадр ACK'; Applied='Игровые эффекты применены'; No='Нет'; Metrics='Наблюдения собственного стенда / Запросы и доступность'; ReadGpu='Прочитать GPU-тайминг'; GpuNotRead='Не запрошено.'; GpuUnavailable='Тайминг недоступен.'; HistoryEmpty='Калиброванные кадры: 0 · Чтения: 0'; HistoryOne='Калиброванные кадры: 0 · Чтения: 1'; ReadFrame='Кадр чтения'; ObservationUnavailable='Наблюдение недоступно'},
+    [pscustomobject]@{Tag='en'; Title='GGE native lab'; Offline='Engine disconnected'; Connect='Connect to lab'; Reset='Reset effect in lab'; Disconnect='Disconnect from lab'; Disconnected='No lab connection.'; Connected='Lab state loaded.'; Acknowledged='Configuration intent acknowledged by the lab; game effects are not applied.'; Session='Lab session'; Revision='Runtime revision'; Ack='Last acknowledgement'; Operation='Effect reset (G01)'; Request='Request ID'; Expected='Expected revision'; Frame='ACK frame'; Applied='Game effects applied'; No='No'; Metrics='Owned-lab observations / Intent and availability'; ReadGpu='Read GPU timing'; GpuNotRead='Not read.'; GpuUnavailable='Timing unavailable.'; HistoryEmpty='Calibrated frames: 0 · Reads: 0'; HistoryOne='Calibrated frames: 0 · Reads: 1'; ReadFrame='Read frame'; ObservationUnavailable='Observation unavailable'}
 )
 $diag = @{Polls=0; Document=$false; MaxRoots=0; Stale=0}
 function Assert-OwnProcess($process,$binary) {
@@ -133,9 +133,9 @@ function Find-PhaseView([string]$phase,[long]$windowId,[string]$localeTag,[strin
                     if ($localeTag -and $locale.Tag -cne $localeTag) {continue}
                     if (!(Has-Name $doc 'manager-version' $version) -or !(Has-Name $doc 'engine-status' $locale.Offline) -or !(Has-Name $doc 'lab-title' $locale.Title)) {continue}
                     $rows=Read-ReceiptGroups $doc $locale
-                    $wantedStatus = switch ($phase) {'initial' {$locale.Disconnected} 'connected' {$locale.Connected} 'ack' {$locale.Acknowledged} 'disconnected' {$locale.Disconnected} default {throw 'Invalid smoke phase.'}}
+                    $wantedStatus = switch ($phase) {'initial' {$locale.Disconnected} 'connected' {$locale.Connected} 'gpu-open' {$locale.Connected} 'gpu-read' {$locale.Connected} 'gpu-observed' {$locale.Connected} 'ack' {$locale.Acknowledged} 'disconnected' {$locale.Disconnected} default {throw 'Invalid smoke phase.'}}
                     if (!(Has-Name $doc 'lab-status' $wantedStatus)) {continue}
-                    $sessionValue=''; $requestValue=''; $frameValue=''
+                    $sessionValue=''; $requestValue=''; $frameValue=''; $gpuFrame=''
                     if ($phase -eq 'initial' -or $phase -eq 'disconnected') {
                         if ($rows.Current.Count -ne 0 -or $rows.Ack.Count -ne 0) {continue}
                         if ($phase -eq 'disconnected' -and $null -ne (Find-Button $doc 'lab-reset' $locale.Reset)) {continue}
@@ -146,9 +146,30 @@ function Find-PhaseView([string]$phase,[long]$windowId,[string]$localeTag,[strin
                         $current=[regex]::Match($rows.Current[0],$sessionPattern,[Text.RegularExpressions.RegexOptions]::CultureInvariant)
                         if (!$current.Success -or $current.Groups['session'].Value -ceq ('0' * 32)) {continue}
                         $sessionValue=$current.Groups['session'].Value
-                        if ($phase -eq 'connected') {
+                        if ($phase -cin @('connected','gpu-open','gpu-read','gpu-observed')) {
                             if ($current.Groups['revision'].Value -cne '0' -or $rows.Ack.Count -ne 0) {continue}
+                            if ($epoch -and $sessionValue -cne $epoch) {continue}
                             $next=Find-Button $doc 'lab-reset' $locale.Reset
+                            if ($phase -ceq 'gpu-open') {
+                                $next=Find-Button $doc 'lab-metrics' $locale.Metrics
+                            } elseif ($phase -ceq 'gpu-read') {
+                                if (!(Has-Name $doc 'lab-gpu-timing-status' $locale.GpuNotRead) -or
+                                    !(Has-Name $doc 'lab-gpu-history-count' $locale.HistoryEmpty) -or
+                                    $doc.FindAll($desc,(IdCondition 'lab-gpu-history-read-0')).Count -ne 0) {continue}
+                                $next=Find-Button $doc 'lab-read-gpu-timing' $locale.ReadGpu
+                            } elseif ($phase -ceq 'gpu-observed') {
+                                if (!(Has-Name $doc 'lab-gpu-timing-status' $locale.GpuUnavailable) -or
+                                    !(Has-Name $doc 'lab-gpu-history-count' $locale.HistoryOne)) {continue}
+                                $readRows=$doc.FindAll($desc,(IdCondition 'lab-gpu-history-read-0'))
+                                if ($readRows.Count -gt 1) {throw 'Ambiguous GPU history observation.'}
+                                if ($readRows.Count -ne 1 -or $readRows[0].Current.ProcessId -ne $manager.Id) {continue}
+                                $readPattern='^' + [regex]::Escape($locale.ReadFrame + ': ') + '(?<frame>[1-9][0-9]{0,19})' + [regex]::Escape(' · ' + $locale.ObservationUnavailable) + '$'
+                                $readReceipt=[regex]::Match($readRows[0].Current.Name,$readPattern,[Text.RegularExpressions.RegexOptions]::CultureInvariant)
+                                if (!$readReceipt.Success -or !(Positive-U64 $readReceipt.Groups['frame'].Value) -or
+                                    $doc.FindAll($desc,(IdCondition 'lab-gpu-calibrated')).Count -ne 0 -or
+                                    $doc.FindAll($desc,(IdCondition 'lab-gpu-history-read-1')).Count -ne 0) {continue}
+                                $gpuFrame=$readReceipt.Groups['frame'].Value
+                            }
                         } else {
                             if ($sessionValue -cne $epoch -or $current.Groups['revision'].Value -cne '1' -or $rows.Ack.Count -ne 1) {continue}
                             $ackPattern='^' + [regex]::Escape($locale.Ack + ': ' + $locale.Operation + ' · ' + $locale.Request + ': ') + '(?<request>[1-9][0-9]{0,19})' + [regex]::Escape(' · ' + $locale.Expected + ': 0 · ' + $locale.Revision + ': 1 · ' + $locale.Frame + ': ') + '(?<frame>[1-9][0-9]{0,19})' + [regex]::Escape(' · ' + $locale.Applied + ': ' + $locale.No) + '$'
@@ -156,11 +177,14 @@ function Find-PhaseView([string]$phase,[long]$windowId,[string]$localeTag,[strin
                             if (!$receipt.Success) {continue}
                             $requestValue=$receipt.Groups['request'].Value; $frameValue=$receipt.Groups['frame'].Value
                             if (!(Positive-U64 $requestValue) -or !(Positive-U64 $frameValue)) {continue}
+                            if (!(Has-Name $doc 'lab-gpu-timing-status' $locale.GpuNotRead) -or
+                                !(Has-Name $doc 'lab-gpu-history-count' $locale.HistoryEmpty) -or
+                                $doc.FindAll($desc,(IdCondition 'lab-gpu-history-read-0')).Count -ne 0) {continue}
                             $next=Find-Button $doc 'lab-disconnect' $locale.Disconnect
                         }
                     }
                     if ($null -eq $next -or !$next.Current.IsEnabled -or $next.Current.ProcessId -ne $manager.Id) {continue}
-                    $valid += [pscustomobject]@{Hwnd=$hwnd; Locale=$locale.Tag; Session=$sessionValue; Request=$requestValue; Frame=$frameValue; Button=$next}
+                    $valid += [pscustomobject]@{Hwnd=$hwnd; Locale=$locale.Tag; Session=$sessionValue; Request=$requestValue; Frame=$frameValue; GpuFrame=$gpuFrame; Button=$next}
                 }
             }
         } catch [Windows.Automation.ElementNotAvailableException] { $diag.Stale++ }
@@ -204,13 +228,19 @@ try {
     $initial=Wait-Phase 'initial' 30
     Invoke-Once $initial 'Connect'
     $connected=Wait-Phase 'connected' 35 $initial.Hwnd $initial.Locale
-    Invoke-Once $connected 'Reset G01'
+    $gpuOpen=Wait-Phase 'gpu-open' 10 $initial.Hwnd $initial.Locale $connected.Session
+    Invoke-Once $gpuOpen 'Open owned observations'
+    $gpuRead=Wait-Phase 'gpu-read' 10 $initial.Hwnd $initial.Locale $connected.Session
+    Invoke-Once $gpuRead 'Read GPU timing'
+    $gpuObserved=Wait-Phase 'gpu-observed' 25 $initial.Hwnd $initial.Locale $connected.Session
+    Invoke-Once $gpuObserved 'Reset G01'
     $acknowledged=Wait-Phase 'ack' 25 $initial.Hwnd $initial.Locale $connected.Session
+    if ([UInt64]$acknowledged.Frame -le [UInt64]$gpuObserved.GpuFrame) {throw 'Reset ACK did not follow the observed GPU read frame.'}
     Invoke-Once $acknowledged 'Disconnect'
     [void](Wait-Phase 'disconnected' 10 $initial.Hwnd $initial.Locale)
     if ((Get-FileHash -LiteralPath $managerBinary.FullName -Algorithm SHA256).Hash -cne $managerHash -or
         (Get-FileHash -LiteralPath $peerBinary.FullName -Algorithm SHA256).Hash -cne $peerHash) {throw 'Built executable changed during smoke.'}
-    Write-Output "PASS owned live native GPUI Manager UIA: driver=warp scope=owned_harness locale=$($initial.Locale) connect=1 reset=1 resetEffect=G01 disconnect=1 session=$($connected.Session) expectedRevision=0 runtimeRevision=1 requestId=$($acknowledged.Request) frameId=$($acknowledged.Frame) effectsApplied=false disconnected=true gameDisconnected=true localPresetInvokes=0 installedManager=$($InstalledManager.IsPresent) documentSeen=$($diag.Document) polls=$($diag.Polls) managerSha256=$managerHash harnessSha256=$peerHash"
+    Write-Output "PASS owned live native GPUI Manager UIA: driver=warp scope=owned_harness locale=$($initial.Locale) connect=1 reset=1 resetEffect=G01 disconnect=1 session=$($connected.Session) expectedRevision=0 runtimeRevision=1 requestId=$($acknowledged.Request) frameId=$($acknowledged.Frame) effectsApplied=false disconnected=true gameDisconnected=true localPresetInvokes=0 installedManager=$($InstalledManager.IsPresent) documentSeen=$($diag.Document) polls=$($diag.Polls) managerSha256=$managerHash harnessSha256=$peerHash gpuRead=1 gpuReadFrame=$($gpuObserved.GpuFrame) gpuReadUnavailable=true gpuCalibrated=0 gpuHistoryReset=true"
 } catch {
     $smokeFailed=$true
     Show-GgeUiaStartupLog $startupLog

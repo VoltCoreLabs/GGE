@@ -165,7 +165,7 @@ impl GpuHistory {
             .copied()
             .filter(|p| p.backend == backend && p.sample.route == route);
         let first = series.clone().next()?.sample.frame_id;
-        let last = series.clone().last()?.sample.frame_id;
+        let last = series.clone().next_back()?.sample.frame_id;
         let max_ns = series.clone().map(|p| p.elapsed_ns).max()?;
         let points = series
             .map(|receipt| Point {

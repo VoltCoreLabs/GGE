@@ -318,16 +318,36 @@ fn recovery_is_read_only_exact_profile_and_has_no_local_cas_authority() {
 }
 #[test]
 fn dirty_local_draft_not_retargeted_across_revision_or_profile() {
-    let mut state = with_local(ManagerState::default());
+    let dirty = || {
+        let mut state = with_local(ManagerState::default());
+        assert!(state.edit_parameter(
+            Scope::Local,
+            Setting::AoIntensity,
+            Some(Value::Fraction(0.25))
+        ));
+        state
+    };
+    let mut state = dirty();
     assert!(state.can_save_local());
-    state.local_draft.dirty = true;
     let old = state.local_draft.origin.clone();
     let text = state.local_draft.text.clone();
+    let generation = state.local_draft.generation;
     let t = state.begin_local().unwrap();
+    assert!(state.keep_draft_revision().is_none());
     state.finish_local(t, Ok(local(8, CUSTOM, "saved")), false);
     assert_eq!(state.local_draft.origin, old);
     assert_eq!(state.local_draft.text, text);
+    assert_eq!(state.local_draft.generation, generation);
     assert!(!state.can_save_local());
+    let saved = state.local_snapshot.as_ref().unwrap().current_json.clone();
+    assert_eq!(state.keep_draft_revision(), Some(8));
+    assert!(state.keep_local_draft());
+    assert_eq!(state.local_draft.origin.as_ref().unwrap().revision, 8);
+    assert_eq!(state.local_draft.generation, generation + 1);
+    assert_eq!(state.local_draft.text, text);
+    assert!(state.local_draft.dirty && state.can_save_local());
+    assert_eq!(state.local_snapshot.as_ref().unwrap().current_json, saved);
+    assert!(state.keep_draft_revision().is_none() && !state.keep_local_draft());
     state.load_local_draft();
     assert!(state.can_save_local());
     state.local_draft.dirty = true;
@@ -335,6 +355,104 @@ fn dirty_local_draft_not_retargeted_across_revision_or_profile() {
     state.finish_local(t, Ok(local(9, "builtin:natural", "saved")), false);
     assert!(!state.can_save_local());
     assert!(state.capture_target().is_none());
+    assert!(state.keep_draft_revision().is_none());
+
+    // Only the one accepted adjacent receipt and unchanged full selected
+    // profile identity plus both canonical source documents admit the offer.
+    let mut original_changed = local(8, CUSTOM, "saved");
+    original_changed.original_json = Some(json(&doc("Different original")));
+    let mut renamed = local(8, CUSTOM, "saved");
+    renamed.current_json = Some(json(&doc("Renamed")));
+    renamed
+        .profiles
+        .iter_mut()
+        .find(|r| r.id == CUSTOM)
+        .unwrap()
+        .name = "Renamed".to_owned();
+    let mut schema_changed = local(8, CUSTOM, "saved");
+    let v1 = r#"{"schema_version":1,"preset_name":"Custom","look":"natural","master_enabled":false,"quality":{"tier":"balanced","mode":"adaptive","target_extra_gpu_ms":1.5,"max_vram_mib":400}}"#;
+    let v1_preset = Preset::from_json(v1.as_bytes()).unwrap();
+    schema_changed.current_json = Some(v1.to_owned());
+    schema_changed.original_json = Some(v1.to_owned());
+    schema_changed
+        .profiles
+        .iter_mut()
+        .find(|r| r.id == CUSTOM)
+        .unwrap()
+        .schema_version = 1;
+    schema_changed.gates = gge_presets::capability::production_gate(&v1_preset)
+        .into_iter()
+        .map(|g| GateRow {
+            id: g.effect.as_str(),
+            requested: g.requested,
+            effective: g.effective,
+            availability: g.availability.as_str(),
+            disposition: g.disposition.as_str(),
+            evidence: g.evidence.as_str(),
+            applied: g.applied,
+        })
+        .collect();
+    let mut store_changed = local(8, CUSTOM, "saved");
+    store_changed.store_id = "44444444444444444444444444444444".to_owned();
+    for receipt in [
+        local(7, CUSTOM, "loaded"),
+        local(9, CUSTOM, "saved"),
+        original_changed,
+        renamed,
+        schema_changed,
+        store_changed,
+    ] {
+        assert!(valid_local(&receipt));
+        let mut state = dirty();
+        let t = state.begin_local().unwrap();
+        state.finish_local(t, Ok(receipt), false);
+        assert!(state.keep_draft_revision().is_none() && !state.keep_local_draft());
+    }
+    let mut state = dirty();
+    let t = state.begin_local().unwrap();
+    state.finish_local(t, Err(LocalError::Invalid), false);
+    assert!(state.local_snapshot.is_some()); // retained but not confirmed
+    let t = state.begin_local().unwrap();
+    state.finish_local(t, Ok(local(8, CUSTOM, "saved")), false);
+    assert!(state.keep_draft_revision().is_none());
+    let mut state = dirty();
+    let t = state.begin_local().unwrap();
+    state.finish_local(t, Ok(local(8, CUSTOM, "saved")), true);
+    assert!(!state.local_draft.dirty && state.keep_draft_revision().is_none());
+    for edit_while_pending in [true, false] {
+        let mut state = dirty();
+        let text = state.local_draft.text.clone();
+        let t = state.begin_local().unwrap();
+        if !edit_while_pending {
+            state.finish_local(t, Ok(local(8, CUSTOM, "saved")), false);
+            assert_eq!(state.keep_draft_revision(), Some(8));
+        }
+        assert!(state.edit_local_text("{}"));
+        assert!(state.edit_local_text(&text));
+        if edit_while_pending {
+            state.finish_local(t, Ok(local(8, CUSTOM, "saved")), false);
+        }
+        assert_eq!(state.local_draft.text, text);
+        assert!(state.keep_draft_revision().is_none());
+    }
+    let mut state = dirty();
+    let t = state.begin_local().unwrap();
+    state.finish_local(t, Ok(local(8, CUSTOM, "saved")), false);
+    assert_eq!(state.keep_draft_revision(), Some(8));
+    let t = state.begin_local().unwrap();
+    state.finish_local(t, Ok(local(9, CUSTOM, "saved")), false);
+    assert!(state.keep_draft_revision().is_none());
+    let mut state = with_local(connected());
+    assert!(state.edit_parameter(
+        Scope::Local,
+        Setting::AoIntensity,
+        Some(Value::Fraction(0.25))
+    ));
+    let t = state.begin_local().unwrap();
+    state.finish_local(t, Ok(local(8, CUSTOM, "saved")), false);
+    assert_eq!(state.keep_draft_revision(), Some(8));
+    let _capture = state.begin_runtime(RuntimeAction::Capture).unwrap();
+    assert!(state.keep_draft_offer.is_none() && state.keep_draft_pending.is_none());
 }
 #[test]
 fn local_timeout_busy_until_actual_settlement_late_receipt_not_adopted() {
@@ -343,6 +461,7 @@ fn local_timeout_busy_until_actual_settlement_late_receipt_not_adopted() {
     let draft = s.local_draft.text.clone();
     let ticket = s.begin_local().unwrap();
     assert!(s.expire_local(ticket));
+    assert!(s.keep_draft_pending.is_none() && s.keep_draft_offer.is_none());
     assert!(s.local_busy());
     assert!(s.begin_local().is_none());
     assert!(s.local_snapshot.is_none());

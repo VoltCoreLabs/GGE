@@ -44,6 +44,26 @@ pub(crate) struct LocalOrigin {
     pub revision: u16,
     pub profile: String,
 }
+/// In-memory copy of a dirty draft and its two exact saved sources at a
+/// confirmed custom profile, before starting one local request. It carries
+/// no storage handle or permission to write.
+struct KeepDraftSource {
+    origin: LocalOrigin,
+    row: ProfileRow,
+    saved: String,
+    original: String,
+    draft: String,
+    generation: u64,
+}
+struct KeepDraftPending {
+    ticket: Ticket,
+    source: KeepDraftSource,
+}
+struct KeepDraftOffer {
+    ticket: Ticket,
+    current: LocalOrigin,
+    source: KeepDraftSource,
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Target {
     pub session: String,
@@ -378,6 +398,8 @@ pub(crate) struct ManagerState {
     pub local_snapshot: Option<LocalSnapshot>,
     pub recovery: Option<RecoveryExport>,
     pub local_draft: Draft<LocalOrigin>,
+    keep_draft_pending: Option<KeepDraftPending>,
+    keep_draft_offer: Option<KeepDraftOffer>,
     pub runtime: RuntimeState,
     pub(crate) advanced: Advanced,
     gpu_observation: GpuObservation,
@@ -583,7 +605,112 @@ impl ManagerState {
             profile,
         })
     }
+    fn invalidate_draft_keep(&mut self) {
+        self.keep_draft_pending = None;
+        self.keep_draft_offer = None;
+    }
+
+    /// The editor observer is called for user edits as well as authoritative
+    /// loads. A true byte change retires both pending and ready proof even if
+    /// the editor subsequently returns to its former bytes.
+    pub(crate) fn edit_local_text(&mut self, text: &str) -> bool {
+        if self.local_draft.text == text {
+            return false;
+        }
+        self.invalidate_draft_keep();
+        self.local_draft.text = text.to_owned();
+        self.local_draft.dirty = true;
+        true
+    }
+
+    fn keep_source_before_request(&self) -> Option<KeepDraftSource> {
+        if self.runtime_busy() || !self.local_draft.dirty {
+            return None;
+        }
+        let snapshot = self.confirmed_saved_comparison_snapshot()?;
+        let origin = self.local_origin()?;
+        if self.local_draft.origin.as_ref() != Some(&origin) {
+            return None;
+        }
+        let row = snapshot
+            .profiles
+            .iter()
+            .find(|r| r.id == origin.profile && !r.builtin)?;
+        let draft = Preset::from_json(self.local_draft.text.as_bytes()).ok()?;
+        if draft.schema_version() != row.schema_version {
+            return None;
+        }
+        Some(KeepDraftSource {
+            origin,
+            row: row.clone(),
+            saved: snapshot.current_json.clone()?,
+            original: snapshot.original_json.clone()?,
+            draft: self.local_draft.text.clone(),
+            generation: self.local_draft.generation,
+        })
+    }
+
+    fn keep_current_for(&self, source: &KeepDraftSource) -> Option<LocalOrigin> {
+        if self.runtime_busy()
+            || !self.local_draft.dirty
+            || self.local_draft.origin.as_ref() != Some(&source.origin)
+            || self.local_draft.generation != source.generation
+            || self.local_draft.text != source.draft
+            || self.local_draft.generation.checked_add(1).is_none()
+        {
+            return None;
+        }
+        let snapshot = self.confirmed_saved_comparison_snapshot()?;
+        let current = self.local_origin()?;
+        if current.store != source.origin.store
+            || current.profile != source.origin.profile
+            || source.origin.revision.checked_add(1) != Some(current.revision)
+            || snapshot.current_json.as_deref() != Some(source.saved.as_str())
+            || snapshot.original_json.as_deref() != Some(source.original.as_str())
+            || snapshot.profiles.iter().find(|r| r.id == current.profile) != Some(&source.row)
+            || Preset::from_json(self.local_draft.text.as_bytes())
+                .ok()?
+                .schema_version()
+                != source.row.schema_version
+        {
+            return None;
+        }
+        Some(current)
+    }
+
+    /// Only the one exact completed adjacent request may offer an explicit
+    /// rebind. A new lease, editor change or uncertain receipt cannot inherit it.
+    pub(crate) fn keep_draft_revision(&self) -> Option<u16> {
+        let offer = self.keep_draft_offer.as_ref()?;
+        if self.local_request.sequence != offer.ticket.sequence
+            || self.local_request.generation != offer.ticket.generation
+            || self.keep_current_for(&offer.source).as_ref() != Some(&offer.current)
+        {
+            return None;
+        }
+        Some(offer.current.revision)
+    }
+
+    pub(crate) fn keep_local_draft(&mut self) -> bool {
+        if self.keep_draft_revision().is_none() {
+            return false;
+        }
+        let Some(offer) = self.keep_draft_offer.take() else {
+            return false;
+        };
+        let Some(generation) = self.local_draft.generation.checked_add(1) else {
+            return false;
+        };
+        // Same user intent, explicitly rebound to the current identical
+        // logical baseline. Save remains a separate existing CAS operation.
+        self.local_draft.origin = Some(offer.current);
+        self.local_draft.generation = generation;
+        self.invalidate_draft_keep();
+        true
+    }
+
     pub(crate) fn load_local_draft(&mut self) {
+        self.invalidate_draft_keep();
         self.local_draft = Draft {
             text: self
                 .local_snapshot
@@ -714,7 +841,13 @@ impl ManagerState {
             true
         }
         match scope {
-            Scope::Local => replace(&mut self.local_draft, text),
+            Scope::Local => {
+                let changed = replace(&mut self.local_draft, text);
+                if changed {
+                    self.invalidate_draft_keep();
+                }
+                changed
+            }
             Scope::Runtime => replace(&mut self.runtime.draft, text),
         }
     }
@@ -722,12 +855,18 @@ impl ManagerState {
         if self.local_lease {
             return None;
         }
+        // Capture the last confirmed receipt before Checking replaces it.
+        // Do not retain an old offer across a new admitted lease.
+        let source = self.keep_source_before_request();
         let ticket = self.local_request.start(None)?;
+        self.invalidate_draft_keep();
+        self.keep_draft_pending = source.map(|source| KeepDraftPending { ticket, source });
         self.local_lease = true;
         self.local_message = LocalMessage::Checking;
         Some(ticket)
     }
     fn accept_local(&mut self, snapshot: LocalSnapshot, explicit_save: bool) {
+        self.invalidate_draft_keep();
         self.local_message = match snapshot.persistence {
             "saved" => LocalMessage::Saved,
             "unchanged" => LocalMessage::Unchanged,
@@ -740,6 +879,7 @@ impl ManagerState {
         }
     }
     fn fail_local(&mut self, error: LocalError) {
+        self.invalidate_draft_keep();
         self.local_message = LocalMessage::Error(error);
         self.recovery = None;
         if matches!(
@@ -773,8 +913,24 @@ impl ManagerState {
         if !current {
             return;
         }
+        let pending = self
+            .keep_draft_pending
+            .take()
+            .filter(|p| p.ticket == ticket);
         match result {
-            Ok(s) if valid_local(&s) => self.accept_local(s, explicit_save),
+            Ok(s) if valid_local(&s) => {
+                self.accept_local(s, explicit_save);
+                if !explicit_save
+                    && let Some(pending) = pending
+                    && let Some(current) = self.keep_current_for(&pending.source)
+                {
+                    self.keep_draft_offer = Some(KeepDraftOffer {
+                        ticket,
+                        current,
+                        source: pending.source,
+                    });
+                }
+            }
             Ok(_) => self.fail_local(LocalError::Uncertain),
             Err(error) => self.fail_local(error),
         }
@@ -792,6 +948,7 @@ impl ManagerState {
         if !current {
             return;
         }
+        self.invalidate_draft_keep();
         self.local_snapshot = None;
         match result {
             Ok(recovery) if valid_recovery(&recovery) => {
@@ -886,6 +1043,7 @@ impl ManagerState {
             return Some(ticket);
         }
         if action == RuntimeAction::Capture {
+            self.invalidate_draft_keep();
             self.local_lease = true;
         }
         if action == RuntimeAction::Diagnostics {
@@ -927,6 +1085,7 @@ impl ManagerState {
         true
     }
     pub(crate) fn disconnect(&mut self) {
+        self.invalidate_draft_keep();
         self.gpu_observation = GpuObservation::NotRead;
         let active = self.runtime_request.active;
         self.advanced.clear(

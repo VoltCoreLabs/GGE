@@ -319,11 +319,7 @@ impl Desktop {
         .detach();
         cx.observe(&local_editor, |this, editor, cx| {
             let text = &editor.read(cx).text;
-            let changed = this.state.local_draft.text != *text;
-            if changed {
-                this.state.local_draft.text = text.clone();
-                this.state.local_draft.dirty = true;
-            }
+            let changed = this.state.edit_local_text(text);
             let history_retired = this.retire_history_preview(cx);
             let removal_retired = this.retire_removal_preview(cx);
             if changed || history_retired || removal_retired {
@@ -1357,6 +1353,15 @@ impl Desktop {
             });
         })
         .detach();
+    }
+    fn keep_local_draft(&mut self, cx: &mut Context<Self>) {
+        if self.local_editor.read(cx).text != self.state.local_draft.text
+            || !self.state.keep_local_draft()
+        {
+            self.stale_action = true;
+            return;
+        }
+        self.sync_editors(cx);
     }
     fn use_saved(&mut self, cx: &mut Context<Self>) {
         self.state.load_local_draft();
@@ -2920,6 +2925,9 @@ impl Desktop {
                     .child(field_label(if self.state.local_draft.dirty{self.label("JSON · Несохранённый черновик","JSON · Unsaved draft")}else{self.label("JSON для локального сохранения или импорта","JSON for local save or import")}))
                     .child(self.local_editor.clone())
                     .when(self.state.local_draft.dirty&&!self.state.can_save_local(),|el|el.child(status("preset-stale",self.label("Черновик относится к другому профилю или ревизии, либо JSON некорректен. Черновик сохранён.","Draft is stale or invalid. It remains in the editor."))))
+                    .when_some(self.state.keep_draft_revision().filter(|_| self.local_editor.read(cx).text == self.state.local_draft.text),|el,revision|el
+                        .child(status("preset-keep-draft-status",format!("{}: {revision}. {}",self.label("Выбранный профиль не изменился, ревизия","Selected profile unchanged, revision"),self.label("Можно сохранить черновик в редакторе для этой ревизии. Записи в каталог не будет, сохранение отдельно.","Keep the draft in the editor for this revision. Nothing is written; Save remains separate."))))
+                        .child(self.button("preset-keep-draft",self.label("Оставить черновик для неизменённого профиля","Keep draft on unchanged profile"),true,Self::keep_local_draft,cx)))
                     .child(self.label("Числа JSON — запрос, не замеренные FPS/VRAM.","JSON numbers are requests, not measured FPS or VRAM."))
                     .child(self.draft_comparison_panel(Scope::Local,cx))
                     .child(row().child(self.button("preset-save",self.label("Сохранить выбранный","Save selected"),editable&&self.state.can_save_local(),Self::save_local,cx))

@@ -350,3 +350,5 @@ retry. At capacity, old records remain intact. This is a flushed and observed
 local namespace publication, not a power-loss durability guarantee. No paths or
 owner identifiers are displayed or exported, and no profile, game, runtime,
 network or system language setting is changed.
+
+A retained dirty local draft is never automatically rebound after a catalogue change. If one successful adjacent local revision leaves the exact same selected custom profile, row/schema, saved JSON and immutable original JSON unchanged, the bound editor can explicitly **Keep draft on unchanged profile**. This changes only the in-memory draft origin/generation and retains the exact dirty bytes; it does not save, apply or infer physical store continuity. A new request, failed receipt, recovery/capture, editor change, mismatched source or later revision retires the offer. The existing separate Save performs its normal current-revision CAS.

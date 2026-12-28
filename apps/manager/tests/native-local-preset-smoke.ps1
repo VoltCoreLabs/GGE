@@ -362,6 +362,9 @@ try{
     $v7=Wait-Revision 7
     Assert-Active $v7 $alpha.id 4
     Assert-Profile (Profile $v7 $alpha.id) $alphaOriginal $renamed
+    # Keep an actual different valid editor draft while adding an independent
+    # copy of the saved profile. The active saved/current bytes remain exact.
+    Set-Editor 'preset-editor' $changed
     Set-Editor 'preset-name' 'UIA Duplicate'
     Invoke-Control 'preset-duplicate' 'Duplicate'
     $v8=Wait-Revision 8
@@ -371,6 +374,41 @@ try{
     $dup=$renamed.Replace('"preset_name":"UIA Renamed"','"preset_name":"UIA Duplicate"')
     Assert-Profile (Profile $v8 $alpha.id) $alphaOriginal $renamed
     Assert-Profile $duplicate $dup $dup
+    $keepControl=Wait-Ui {
+        param($doc)
+        $keep=Find-Id $doc 'preset-keep-draft'
+        $stale=Find-Id $doc 'preset-stale'
+        $save=Find-Id $doc 'preset-save'
+        $editor=Find-Id $doc 'preset-editor'
+        foreach($node in @($keep,$stale,$save,$editor)){
+            if($null -eq $node -or $node.Current.ProcessId -ne $script:process.Id){return $null}
+        }
+        if($keep.Current.Name -ceq 'Keep draft on unchanged profile' -and $keep.Current.IsEnabled -and
+           $keep.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
+           $editor.Current.ControlType -eq [Windows.Automation.ControlType]::Edit -and
+           $stale.Current.Name -ceq 'Draft is stale or invalid. It remains in the editor.' -and
+           !$save.Current.IsEnabled -and $editor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq $changed){return $keep}
+    } 'revision8 stale valid draft, exact unchanged-profile keep offered'
+    Assert-CurrentControl $keepControl
+    $keepControl.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    [void](Wait-Ui {
+        param($doc)
+        $save=Find-Id $doc 'preset-save'
+        $editor=Find-Id $doc 'preset-editor'
+        $receipt=Find-Id $doc 'preset-local-receipt'
+        if($null -ne $save -and $null -ne $editor -and $null -ne $receipt -and
+           $save.Current.ProcessId -eq $script:process.Id -and $editor.Current.ProcessId -eq $script:process.Id -and
+           $receipt.Current.ProcessId -eq $script:process.Id -and $save.Current.IsEnabled -and $receipt.Current.Name -ceq 'Revision: 8 · Local receipt: File synced and publication visible' -and
+           $null -eq (Find-Id $doc 'preset-keep-draft') -and $null -eq (Find-Id $doc 'preset-stale') -and
+           $null -eq (Find-Id $doc 'stale-action') -and
+           $editor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq $changed){return $true}
+    } 'exact dirty draft explicitly kept; no implicit save or retarget')
+    $kept=Read-Store 8
+    Assert-Active $kept $alpha.id 5
+    Assert-Profile (Profile $kept $alpha.id) $alphaOriginal $renamed
+    Assert-Profile (Profile $kept $duplicate.id) $dup $dup
+    Invoke-Control 'preset-use-saved' 'Replace draft with saved JSON'
+    [void](Wait-Ui {param($doc) $editor=Find-Id $doc 'preset-editor'; if($null -ne $editor -and $editor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq $renamed){return $true}} 'fixture deliberately replaces kept draft before prior selection flow')
     Invoke-Control "profile-$($duplicate.id)"
     $v9=Wait-Revision 9
     Assert-Active $v9 $duplicate.id 5
@@ -400,7 +438,8 @@ try{
         $saveNode=Find-Id $doc 'preset-save'
         if($null -ne $staleNode -and $null -ne $saveNode -and
            $staleNode.Current.ProcessId -eq $script:process.Id -and $saveNode.Current.ProcessId -eq $script:process.Id -and
-           $staleNode.Current.Name -ceq 'Draft is stale or invalid. It remains in the editor.' -and !$saveNode.Current.IsEnabled){return $true}
+           $staleNode.Current.Name -ceq 'Draft is stale or invalid. It remains in the editor.' -and !$saveNode.Current.IsEnabled -and
+           $null -eq (Find-Id $doc 'preset-keep-draft')){return $true}
     } 'revision11 stale retained draft and disabled Save')
     [void](Get-Control 'preset-draft-status' 'Draft comparison unavailable: current confirmed custom profile and valid bound draft required.')
     [void](Wait-Ui {param($doc) if($null -eq (Find-Id $doc 'preset-draft-gpu-ms') -and $null -eq (Find-Id $doc 'preset-draft-G02-intensity')){return $true}} 'stale revision has no typed preview rows')
@@ -469,7 +508,7 @@ try{
     if((Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash -cne $managerSha -or
        (Get-FileHash -LiteralPath $inspector.FullName -Algorithm SHA256).Hash -cne $inspectorSha){throw 'Fixture executable changed.'}
     $script:successful=$true
-    Write-Output 'PASS actual native local catalogue UIA: 13 contiguous immutable stage/final pairs, create/select/rename/invalid-save refusal/save/copy/reset-effect/reset/duplicate/import-v1/migrate/rollback exact raw payload/read-only recovery/reopen, offline same HWND; no peer/game action.'
+    Write-Output 'PASS actual native local catalogue UIA: 13 contiguous immutable stage/final pairs, create/select/rename/invalid-save refusal/save/copy/reset-effect/reset/duplicate/import-v1/migrate/rollback exact raw payload/read-only recovery/reopen, offline same HWND; no peer/game action. Explicit unchanged-profile dirty draft rebind at r8, no new revision.'
 }catch{
     $smokeFailed=$true
     Show-GgeUiaStartupLog $startupLog

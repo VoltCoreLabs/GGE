@@ -16,12 +16,13 @@ use windows::{
             },
             Direct3D11::*,
             Dxgi::{
-                DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-                DXGI_ERROR_DRIVER_INTERNAL_ERROR, IDXGIAdapter,
+                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
+                DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR, IDXGIAdapter,
+                IDXGIAdapter1, IDXGIDevice,
             },
         },
     },
-    core::HRESULT,
+    core::{HRESULT, IUnknown, Interface},
 };
 
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
@@ -54,6 +55,113 @@ impl DeviceEpoch {
     }
 }
 
+/// Qualified startup native feature level, not a game capability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceFeatureLevel {
+    L11_0,
+    L11_1,
+}
+
+/// Immutable startup observation for this exact private native device
+/// generation. No COM pointer, adapter LUID, name or persistent identity
+/// is carried. It is not a later device health observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceQualification {
+    epoch: DeviceEpoch,
+    driver: Driver,
+    feature_level: DeviceFeatureLevel,
+    software_adapter: bool,
+}
+impl DeviceQualification {
+    pub fn epoch(self) -> DeviceEpoch {
+        self.epoch
+    }
+    pub fn driver(self) -> Driver {
+        self.driver
+    }
+    pub fn feature_level(self) -> DeviceFeatureLevel {
+        self.feature_level
+    }
+    pub fn software_adapter(self) -> bool {
+        self.software_adapter
+    }
+}
+
+/// Actual startup qualification failure. Structural mismatches carry no
+/// invented HRESULT; native HRESULTs come from the exact observed getter
+/// or GetDeviceRemovedReason on the newly created device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceQualificationError {
+    NativeGetter(HRESULT),
+    DeviceRemoved(HRESULT),
+    UnsupportedFeatureLevel,
+    NotImmediateContext,
+    ForeignContextDevice,
+    NonCanonicalImmediate,
+    DriverMismatch,
+}
+
+fn getter<T>(value: windows::core::Result<T>) -> Result<T, DeviceQualificationError> {
+    value.map_err(|e| DeviceQualificationError::NativeGetter(e.code()))
+}
+fn identity<T: Interface>(value: &T) -> Result<IUnknown, DeviceQualificationError> {
+    getter(value.cast())
+}
+fn startup_health(device: &ID3D11Device) -> Result<(), DeviceQualificationError> {
+    // SAFETY: this is the newly created private device on its owner thread.
+    unsafe { device.GetDeviceRemovedReason() }
+        .map_err(|e| DeviceQualificationError::DeviceRemoved(e.code()))
+}
+
+fn qualify_startup(
+    device: &ID3D11Device,
+    immediate: &ID3D11DeviceContext,
+    epoch: DeviceEpoch,
+    driver: Driver,
+) -> Result<DeviceQualification, DeviceQualificationError> {
+    startup_health(device)?;
+    let observed = (|| {
+        // SAFETY: both native interfaces are this owner's newly created
+        // private pair. Property/identity getters only, no binding/mutation.
+        let feature_level = match unsafe { device.GetFeatureLevel() } {
+            D3D_FEATURE_LEVEL_11_0 => DeviceFeatureLevel::L11_0,
+            D3D_FEATURE_LEVEL_11_1 => DeviceFeatureLevel::L11_1,
+            _ => return Err(DeviceQualificationError::UnsupportedFeatureLevel),
+        };
+        if unsafe { immediate.GetType() } != D3D11_DEVICE_CONTEXT_IMMEDIATE {
+            return Err(DeviceQualificationError::NotImmediateContext);
+        }
+        let context_device = getter(unsafe { immediate.GetDevice() })?;
+        if identity(&context_device)? != identity(device)? {
+            return Err(DeviceQualificationError::ForeignContextDevice);
+        }
+        let canonical_immediate = getter(unsafe { device.GetImmediateContext() })?;
+        if identity(&canonical_immediate)? != identity(immediate)? {
+            return Err(DeviceQualificationError::NonCanonicalImmediate);
+        }
+        // Exactly the actual device's adapter, not an enumerated or
+        // caller-described adapter, and no inferred hardware fallback.
+        let dxgi: IDXGIDevice = getter(device.cast())?;
+        let adapter = getter(unsafe { dxgi.GetAdapter() })?;
+        let adapter: IDXGIAdapter1 = getter(adapter.cast())?;
+        let desc = getter(unsafe { adapter.GetDesc1() })?;
+        let software_adapter = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+        if software_adapter != (driver == Driver::Warp) {
+            return Err(DeviceQualificationError::DriverMismatch);
+        }
+        Ok(DeviceQualification {
+            epoch,
+            driver,
+            feature_level,
+            software_adapter,
+        })
+    })();
+    // Check actual native loss even when a structural/native getter failed.
+    // The short qualification COM references have already been released.
+    startup_health(device)?;
+    observed
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StateError {
     IdExhausted,
@@ -69,6 +177,7 @@ pub enum StartError<E> {
     State(StateError),
     Native(HRESULT),
     MissingInterfaces,
+    Qualification(DeviceQualificationError),
     Initialize(E),
 }
 
@@ -77,6 +186,9 @@ pub enum Fault {
     /// Initialization did not complete (including an unwinding initialization callback).
     Initialization,
     NativeCreation(HRESULT),
+    /// Startup pair/adapter qualification failed on a device which has
+    /// not reported removal. No fake native failure code is invented.
+    Qualification(DeviceQualificationError),
     WorkUnwound,
     /// Host returned a device-family error; reason is None if the device itself still reports S_OK.
     HostReported {
@@ -99,6 +211,7 @@ struct Live<R> {
     renderer: R,
     immediate: ID3D11DeviceContext,
     device: ID3D11Device,
+    qualification: DeviceQualification,
 }
 
 /// Thread-affine owner of a newly created device, its immediate context and one
@@ -140,8 +253,10 @@ impl<R> DeviceSession<R> {
     }
 
     /// Explicit owner operation, after render-thread startup (never under loader lock).
-    /// No automatic retry or hardware/WARP fallback. A failed initialization never
-    /// publishes a ticket. Starting after suspension/failure means trying a new device.
+    /// No automatic retry or hardware/WARP fallback. Qualify the actual new
+    /// private device/context/adapter before renderer initialization and also
+    /// require actual device health after initialization. A failed startup
+    /// never publishes a ticket. Starting after suspension/failure means trying a new device.
     pub fn start_with<E>(
         &mut self,
         driver: Driver,
@@ -184,19 +299,47 @@ impl<R> DeviceSession<R> {
         let (Some(device), Some(immediate)) = (device, immediate) else {
             return Err(StartError::MissingInterfaces);
         };
-        let renderer = initialize(&device, &immediate).map_err(StartError::Initialize)?;
+        let epoch = DeviceEpoch {
+            owner: self.owner,
+            generation,
+        };
+        let qualification = qualify_startup(&device, &immediate, epoch, driver)
+            .map_err(|reason| self.startup_failure::<E>(reason))?;
+        let initialized = initialize(&device, &immediate);
+        // Actual native removal during setup takes precedence even over
+        // an ordinary initialization error. On loss, the unpublished
+        // renderer drops before the private immediate/device on this thread.
+        startup_health(&device).map_err(|reason| self.startup_failure::<E>(reason))?;
+        let renderer = initialized.map_err(StartError::Initialize)?;
         self.live = Some(Live {
             renderer,
             immediate,
             device,
+            qualification,
         });
         self.generation = generation;
         self.phase = Phase::Active;
         self.fault = None;
-        Ok(DeviceEpoch {
-            owner: self.owner,
-            generation,
-        })
+        Ok(epoch)
+    }
+
+    fn startup_failure<E>(&mut self, reason: DeviceQualificationError) -> StartError<E> {
+        self.fault = Some(match reason {
+            DeviceQualificationError::DeviceRemoved(hr) => Fault::DeviceReported(hr),
+            other => Fault::Qualification(other),
+        });
+        StartError::Qualification(reason)
+    }
+
+    /// The immutable actual startup observation of the exact current epoch.
+    /// No native query here; explicitly call check_health for current health.
+    pub fn qualification(&self, ticket: DeviceEpoch) -> Result<DeviceQualification, StateError> {
+        self.validate(ticket)?;
+        Ok(self
+            .live
+            .as_ref()
+            .expect("active session owns native objects")
+            .qualification)
     }
 
     fn validate(&self, ticket: DeviceEpoch) -> Result<(), StateError> {

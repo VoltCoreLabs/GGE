@@ -1,0 +1,95 @@
+name: Owned cloud capture (manual WARP)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ordinary_run_id:
+        description: Successful ordinary main Workspace push run for this exact revision
+        required: true
+        type: string
+      artifact_id:
+        description: Exact unexpired owned cloud preview artifact ID from that run
+        required: true
+        type: string
+      artifact_sha256:
+        description: Independently observed lowercase SHA-256 of that ZIP
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: owned-cloud-capture
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    if: github.repository == 'VoltCoreLabs/GGE' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 300
+    env:
+      GGE_CAPTURE_ORDINARY_RUN: ${{ inputs.ordinary_run_id }}
+      GGE_CAPTURE_ARTIFACT: ${{ inputs.artifact_id }}
+      GGE_CAPTURE_DIGEST: ${{ inputs.artifact_sha256 }}
+    steps:
+      - name: Check out exact manual main source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Parse exact PowerShell source without execution
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Get-Item -LiteralPath './scripts/run-owned-cloud-capture.ps1').FullName,
+            [ref]$tokens, [ref]$errors)
+          if ($errors.Count -ne 0) { throw 'Owned cloud capture PowerShell syntax qualification failed.' }
+          Write-Output 'PASS exact PowerShell source syntax (not execution).'
+      - name: Qualify exact already verified ordinary build and cloud artifact
+        id: preflight
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/run-owned-cloud-capture.ps1 -Mode Preflight
+      - name: Download only the qualified immutable ZIP without extraction
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          artifact-ids: ${{ steps.preflight.outputs.artifact_id }}
+          run-id: ${{ steps.preflight.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ steps.preflight.outputs.download }}
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Verify pinned native Rust toolchain
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $version = & rustc --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^rustc 1\.100\.1 ') { throw 'Expected Rust 1.100.1.' }
+          $version
+          rustup target list --installed
+      - name: Run and independently verify the complete owned WARP capture
+        id: capture
+        shell: pwsh
+        env:
+          GGE_CAPTURE_ROOT: ${{ steps.preflight.outputs.root }}
+        run: ./scripts/run-owned-cloud-capture.ps1 -Mode Capture
+      - name: Upload only the verified lossless video and bounded forensic receipts
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 30
+        with:
+          name: gge-owned-cloud-capture-warp-${{ github.sha }}
+          path: ${{ steps.capture.outputs.stage }}
+          archive: true
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+          overwrite: false
+          include-hidden-files: false

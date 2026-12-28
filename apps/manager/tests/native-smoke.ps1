@@ -143,13 +143,13 @@ function Navigation-View([long]$hwnd,[bool]$atHome,[bool]$requireFocus){
     if($null -eq $root){return $null}
     $doc=Find-OwnedDocument $root 'manager-main'
     if($null -eq $doc -or $doc.Current.ProcessId -ne $process.Id){return $null}
-    $home=Find-Id $doc 'home-heading' 'Local game installation'
+    $homeHeading=Find-Id $doc 'home-heading' 'Local game installation'
     $diagnostics=Find-Id $doc 'advanced-toggle' 'Advanced diagnostics' ([Windows.Automation.ControlType]::Button)
     $targetId=if($atHome){'workspace-home'}else{'workspace-diagnostics'}
     $section=Find-Id $doc $targetId
-    if($null -eq $home -or $null -eq $diagnostics -or $null -eq $section -or
-       $home.Current.ProcessId -ne $process.Id -or $diagnostics.Current.ProcessId -ne $process.Id -or $section.Current.ProcessId -ne $process.Id){return $null}
-    if((Navigation-Visible $doc $home) -ne $atHome -or (Navigation-Visible $doc $diagnostics) -eq $atHome -or
+    if($null -eq $homeHeading -or $null -eq $diagnostics -or $null -eq $section -or
+       $homeHeading.Current.ProcessId -ne $process.Id -or $diagnostics.Current.ProcessId -ne $process.Id -or $section.Current.ProcessId -ne $process.Id){return $null}
+    if((Navigation-Visible $doc $homeHeading) -ne $atHome -or (Navigation-Visible $doc $diagnostics) -eq $atHome -or
        ($requireFocus -and !$section.Current.HasKeyboardFocus)){return $null}
     return $root
 }

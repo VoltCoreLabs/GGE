@@ -148,7 +148,11 @@ void CSFogLocalDensity(uint3 id:SV_DispatchThreadID)
     float hChord=sqrt(remaining/norm2);
     if(!isfinite(hChord)||hChord<=0.f)return;
     float tb=0.f,tf=0.f;
-    if(!rawOne(cover)&&!localTau(o.x,tc,hChord,norm2,radius2,tb))return;
+    [branch] if(!rawOne(cover))
+    {
+        if(!localTau(o.x,tc,hChord,norm2,radius2,tb))return;
+    }
+    else tb=0.f;
     if(!rawZero(cover))
     {
         if(!rawOne(cover)&&o.y==o.x)tf=tb;

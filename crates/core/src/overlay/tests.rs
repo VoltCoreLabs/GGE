@@ -1455,4 +1455,80 @@ fn native_admission_checks_exact_current_plan_before_any_draw() {
     assert!(fresh.owned_overlay_cpu.is_some());
     tap(&mut m, h, 2);
     assert!(!m.is_current_render_plan(&fresh));
+
+    // A restart gets an independent half-range random seed from its adapter;
+    // the actual allocator preserves nonzero/strictly checked monotonic IDs.
+    let mut low = RequestSequence::from_seed(0);
+    assert_eq!(low.advance(), Some(id(2)));
+    let mut high = RequestSequence::from_seed(u64::MAX);
+    assert_eq!(high.advance(), Some(id(1u64 << 63)));
+    let mut exhausted = RequestSequence(id(u64::MAX));
+    assert!(exhausted.advance().is_none());
+
+    // The explicit real-control mode cannot arm illustrative rows, accept
+    // edited mode/reading fields, or reuse a pre-read Presented authority.
+    let mut m =
+        Overlay::new_master_only(Binding::new(key(1), key(2), key(3), key(4), key(5)).unwrap());
+    bind(&mut m, h);
+    let cap = open(&mut m, h);
+    connect(&mut m, cap, r, 1);
+    let plan = next_plan(&mut m, h);
+    assert_eq!(plan.controls, OverlayControls::MasterOnly);
+    assert!(!m.is_current_render_plan(&RenderPlan {
+        controls: OverlayControls::Prototype,
+        ..plan
+    }));
+    assert!(!m.is_current_render_plan(&RenderPlan {
+        reading: true,
+        ..plan
+    }));
+    assert!(m.finish_frame(
+        plan.ticket,
+        FrameCompletion::Presented {
+            cpu_duration_ns: None
+        }
+    ));
+    let hit = Some(PointerHit::owned_presented(plan.ticket, Focus::Effects));
+    assert!(
+        m.pointer_primary(h, KeyEvent::Down { repeated: false }, hit)
+            .activation
+            .is_none()
+    );
+    assert!(m.pointer_primary(h, KeyEvent::Up, hit).activation.is_none());
+    assert_eq!(m.focus, Focus::Master);
+    tap(&mut m, h, 3);
+    let close_plan = next_plan(&mut m, h);
+    assert_eq!(close_plan.focus, Focus::Close);
+    assert!(close_plan.action_binding.is_none());
+    tap(&mut m, h, 4);
+    let bound = present(&mut m, h, IntentControl::Master);
+    assert_eq!(
+        m.begin_request(bound, id(1), IntentControl::Effect),
+        Err(RequestError::ControlMismatch)
+    );
+    let observation = m.begin_observation(cap).unwrap();
+    let reading = next_plan(&mut m, h);
+    assert!(reading.reading && reading.action_binding.is_none());
+    assert_eq!(reading.runtime, RuntimeView::Unavailable);
+    assert_eq!(
+        m.begin_request(bound, id(1), IntentControl::Master),
+        Err(RequestError::Busy)
+    );
+    assert_eq!(
+        m.settle_observation(observation, Some(snapshot(r, 1, Some(11), true))),
+        ObservationResult::Adopted
+    );
+    let current = present(&mut m, h, IntentControl::Master);
+    let mutation = m
+        .begin_request(current, id(1), IntentControl::Master)
+        .unwrap();
+    assert_eq!(m.begin_observation(cap), Err(ObservationError::Busy));
+    assert_eq!(
+        m.settle_request(mutation, Settlement::Acknowledged(ack(mutation, 12, false))),
+        SettlementResult::Adopted
+    );
+    let cancel = m.cancel_master_input(cap).unwrap();
+    assert_eq!(cancel.capture, Some(release(cap, true)));
+    assert_eq!(cancel.reset_owned_input, Some(h));
+    assert!(m.plan_frame(h, id(100)).is_none());
 }

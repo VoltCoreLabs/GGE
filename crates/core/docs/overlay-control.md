@@ -105,3 +105,15 @@ vs off, exact runtime correlation/pending/late settlement/epoch, and no render
 admission while closed. Portable policy evidence is not native host UI/input or
 GTA proof. P02.6 full card still requires actual owned native rendering and input
 restoration plus the approved guard and later applicable integration gates.
+
+
+The explicitly selected `Overlay::new_master_only` mode is a standalone
+real-control subset. Mode is immutable and checked in the exact issued and
+Presented view; the original `Overlay::new` Prototype behavior remains
+unchanged. Only Master and Close take focus/hits, and only Master can mint a
+configuration binding. A separate actual read clears old displayed authority
+while preserving the session watermark; reading and mutating requests cannot
+overlap in this mode. A real owned cancel can close the exact capture and
+reset the host-local held routes; actual focus loss still refuses restoration.
+Nothing here discovers a peer, submits IPC, acquires native focus or claims
+game input/application.

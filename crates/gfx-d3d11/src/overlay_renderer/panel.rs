@@ -1,6 +1,6 @@
 //! Original small native overlay panel raster, no font service, borrowed images,
 //! GPU metric fabrication or per-frame heap allocation. Pixels are display RGBA8.
-use gge_core::overlay::{CpuTiming, Focus, Layout, RenderPlan, RuntimeView};
+use gge_core::overlay::{CpuTiming, Focus, Layout, OverlayControls, RenderPlan, RuntimeView};
 
 pub(super) const BASE_WIDTH: u32 = 360;
 pub(super) const BASE_HEIGHT: u32 = 228;
@@ -67,8 +67,10 @@ impl PanelSpec {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Visual {
+    controls: OverlayControls,
     focus: Focus,
     runtime: RuntimeView,
+    reading: bool,
     pending: bool,
     ack: bool,
     action_ready: bool,
@@ -77,8 +79,10 @@ pub(super) struct Visual {
 impl From<&RenderPlan> for Visual {
     fn from(p: &RenderPlan) -> Self {
         Self {
+            controls: p.controls,
             focus: p.focus,
             runtime: p.runtime,
+            reading: p.reading,
             pending: p.pending,
             ack: p.last_ack.is_some(),
             action_ready: p.action_binding.is_some(),
@@ -206,30 +210,33 @@ pub(super) fn paint(spec: PanelSpec, visual: Visual, pixels: &mut [u8]) {
             }
         }
     };
+    let (preset, effects) = if visual.controls == OverlayControls::MasterOnly {
+        (b"PRESET: N/A".as_slice(), b"EFFECTS: N/A".as_slice())
+    } else {
+        (b"PRESET INTENT".as_slice(), b"EFFECTS INTENT".as_slice())
+    };
     for (row, (focus, label)) in CONTROLS
         .into_iter()
         .zip([
             master,
-            b"PRESET INTENT".as_slice(),
-            b"EFFECTS INTENT".as_slice(),
+            preset,
+            effects,
             b"COMPARE: N/A".as_slice(),
             b"CLOSE".as_slice(),
         ])
         .enumerate()
     {
         let [left, top, width, height] = row_rect(row);
-        if focus == visual.focus {
+        let focused = focus == visual.focus && visual.controls.allows_focus(focus);
+        if focused {
             c.rect(left, top, width, height, FOCUS_BG);
             c.rect(left, top, 3, height, ACCENT);
         }
-        c.text(
-            20,
-            top + 2,
-            label,
-            if focus == visual.focus { WHITE } else { MUTED },
-        );
+        c.text(20, top + 2, label, if focused { WHITE } else { MUTED });
     }
-    let status = if visual.pending {
+    let status = if visual.reading {
+        b"READING RUNTIME".as_slice()
+    } else if visual.pending {
         b"PENDING ACK".as_slice()
     } else if visual.ack {
         b"ACK OBSERVED".as_slice()
@@ -256,8 +263,10 @@ mod tests {
         let spec = PanelSpec::for_layout(Layout::new(640, 480, 96).unwrap()).unwrap();
         let mut pixels = vec![0; spec.bytes()];
         let base = Visual {
+            controls: OverlayControls::Prototype,
             focus: Focus::Master,
             runtime: RuntimeView::Unavailable,
+            reading: false,
             pending: false,
             ack: false,
             action_ready: false,
@@ -280,6 +289,23 @@ mod tests {
         };
         paint(spec, actual, &mut pixels);
         assert_ne!(pixels, first);
+        let master_only = Visual {
+            controls: OverlayControls::MasterOnly,
+            ..base
+        };
+        paint(spec, master_only, &mut pixels);
+        assert_ne!(pixels, first);
+        assert_eq!(&pixels[border..border + 4], &ACCENT);
+        let master_pixels = pixels.clone();
+        paint(
+            spec,
+            Visual {
+                reading: true,
+                ..master_only
+            },
+            &mut pixels,
+        );
+        assert_ne!(pixels, master_pixels);
         assert!(PanelSpec::for_layout(Layout::new(100, 100, 96).unwrap()).is_none());
         assert!(PanelSpec::for_layout(Layout::new(640, 480, 600).unwrap()).is_none());
         for (dpi, scale) in [(96, 1), (192, 2), (288, 3)] {

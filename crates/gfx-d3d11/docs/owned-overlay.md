@@ -130,3 +130,14 @@ No change to the native renderer or policy, no skipped desktop fallback.
 Actual native Windows execution remains required, and this scoped owned
 fixture does not certify external/global Alt+Tab, real game/menu, physical
 display timing, two-hour stability or complete Q04 acceptance.
+
+
+The immutable MasterOnly standalone mode keeps the existing panel geometry,
+but shows PRESET/EFFECTS/COMPARE as unavailable and never arms their hits.
+Only Master and local Close remain interactive. The exact policy render plan,
+actual Presented native ticket and mode qualify every hit; the private raster
+cache includes the mode and real read-pending state. The default Prototype
+pixels and original owned renderer fixture are unchanged. An explicit actual
+read shows READING RUNTIME and no prior actionable observation. A real
+standalone compositor may consume these contracts; no game surface, user-input
+automation or peer pixels are implied by this renderer.

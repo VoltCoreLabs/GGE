@@ -3,9 +3,14 @@
 //! responsibility. No game acquisition, GPU wait or independent present ACK.
 use super::*;
 use gge_core::execution_plan::SessionTicket;
-use std::{cell::Cell, marker::PhantomData, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    marker::PhantomData,
+    rc::Rc,
+};
 
 pub const CLOUD_VOLUME_BYTES: usize = 144;
+pub const CLOUD_JITTER_BYTES: usize = 160;
 pub const CLOUD_RESOLVE_BYTES: usize = 112;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CloudControlError {
@@ -16,6 +21,7 @@ pub enum CloudControlError {
     StaleSubmission,
     InvalidControls,
     HistoryMismatch,
+    InvalidInputs,
     Native(i32),
     MissingBuffer,
 }
@@ -224,6 +230,21 @@ fn resolve_valid(
         Err(CloudControlError::HistoryMismatch)
     }
 }
+/// Explicit current owner-native scene-linear and metric ray/depth pair.
+#[derive(Clone, Copy)]
+pub struct CloudJitterNativeInputs<'a> {
+    pub source: &'a ID3D11Texture2D,
+    pub source_srv: &'a ID3D11ShaderResourceView,
+    pub rays: &'a ID3D11Texture2D,
+    pub rays_srv: &'a ID3D11ShaderResourceView,
+}
+struct JitterPins {
+    submission: u64,
+    source: IUnknown,
+    source_srv: IUnknown,
+    rays: IUnknown,
+    rays_srv: IUnknown,
+}
 /// Two private DEFAULT b0s, actual native context/epoch, and an exact
 /// successful graph-submission camera/volume receipt tied to its session.
 /// No public handles, no stale or independently supplied previous authority.
@@ -237,6 +258,8 @@ pub struct CloudTemporalConstants {
     last_attempt: Cell<Option<u64>>,
     current: Cell<Option<Uploaded>>,
     committed: Cell<Option<Committed>>,
+    jitter: bool,
+    jitter_pins: RefCell<Option<JitterPins>>,
     _thread: PhantomData<Rc<()>>,
 }
 impl CloudTemporalConstants {
@@ -247,6 +270,24 @@ impl CloudTemporalConstants {
         context: &ID3D11DeviceContext,
         epoch: GraphEpoch,
         extent: [u32; 2],
+    ) -> Result<Self, CloudControlError> {
+        unsafe { Self::new_mode(context, epoch, extent, false) }
+    }
+    /// # Safety
+    /// The actual serialized private owner creates a separate jitter-only graph
+    /// family and history session. Never retag midpoint resources as its prior.
+    pub unsafe fn new_jitter(
+        context: &ID3D11DeviceContext,
+        epoch: GraphEpoch,
+        extent: [u32; 2],
+    ) -> Result<Self, CloudControlError> {
+        unsafe { Self::new_mode(context, epoch, extent, true) }
+    }
+    unsafe fn new_mode(
+        context: &ID3D11DeviceContext,
+        epoch: GraphEpoch,
+        extent: [u32; 2],
+        jitter: bool,
     ) -> Result<Self, CloudControlError> {
         if epoch.device_owner == 0 || epoch.device_generation == 0 || epoch.resource_generation == 0
         {
@@ -277,7 +318,11 @@ impl CloudTemporalConstants {
             Ok::<_, CloudControlError>([Some(b.ok_or(CloudControlError::MissingBuffer)?)])
         };
         Ok(Self {
-            march: create(CLOUD_VOLUME_BYTES)?,
+            march: create(if jitter {
+                CLOUD_JITTER_BYTES
+            } else {
+                CLOUD_VOLUME_BYTES
+            })?,
             resolve: create(CLOUD_RESOLVE_BYTES)?,
             context: n(context.cast())?,
             device: n(device.cast())?,
@@ -286,6 +331,8 @@ impl CloudTemporalConstants {
             last_attempt: Cell::new(None),
             current: Cell::new(None),
             committed: Cell::new(None),
+            jitter,
+            jitter_pins: RefCell::new(None),
             _thread: PhantomData,
         })
     }
@@ -303,8 +350,94 @@ impl CloudTemporalConstants {
         resolve: &[u8; CLOUD_RESOLVE_BYTES],
         camera: CloudCamera,
     ) -> Result<(), CloudControlError> {
+        unsafe {
+            self.update_wires(
+                context,
+                epoch,
+                FrameEvidence {
+                    submission,
+                    volume: *volume,
+                    camera,
+                },
+                resolve,
+                None,
+            )
+        }
+    }
+    /// # Safety
+    /// Only actual current immutable owner-native source/ray views, with the
+    /// qualified camera's world-ray convention; no arbitrary game stage. The
+    /// selected covered work is for this exact current resource generation and
+    /// native submission. Mode switches use another holder/session and cold work.
+    pub unsafe fn update_jitter(
+        &self,
+        context: &ID3D11DeviceContext,
+        epoch: GraphEpoch,
+        submission: u64,
+        work: gge_shader_pack::cloud::temporal::CoveredResolve,
+        inputs: CloudJitterNativeInputs<'_>,
+    ) -> Result<(), CloudControlError> {
         self.current.set(None);
+        drop(self.jitter_pins.replace(None));
+        let f = work.current().frame;
+        let wires = (|| {
+            if !self.jitter
+                || f.generation != epoch.resource_generation
+                || f.sequence != submission
+                || f.extent != self.extent
+            {
+                return Err(CloudControlError::InvalidControls);
+            }
+            Ok((
+                work.march_constants()
+                    .map_err(|_| CloudControlError::InvalidControls)?,
+                work.constants()
+                    .map_err(|_| CloudControlError::InvalidControls)?,
+            ))
+        })();
+        let (volume, resolve) = match wires {
+            Ok(wires) => wires,
+            Err(error) => {
+                self.committed.set(None);
+                return Err(error);
+            }
+        };
+        let camera = CloudCamera {
+            origin: f.camera.origin,
+            right: f.camera.right,
+            up: f.camera.up,
+            forward: f.camera.forward,
+            tan_half_fov: f.camera.tan_half_fov,
+        };
+        unsafe {
+            self.update_wires(
+                context,
+                epoch,
+                FrameEvidence {
+                    submission,
+                    volume,
+                    camera,
+                },
+                &resolve,
+                Some(inputs),
+            )
+        }
+    }
+    unsafe fn update_wires(
+        &self,
+        context: &ID3D11DeviceContext,
+        epoch: GraphEpoch,
+        frame: FrameEvidence,
+        resolve: &[u8; CLOUD_RESOLVE_BYTES],
+        inputs: Option<CloudJitterNativeInputs<'_>>,
+    ) -> Result<(), CloudControlError> {
+        self.current.set(None);
+        drop(self.jitter_pins.replace(None));
+        let submission = frame.submission;
         let attempt = (|| {
+            if self.jitter != inputs.is_some() {
+                return Err(CloudControlError::InvalidControls);
+            }
             if epoch != self.epoch {
                 return Err(CloudControlError::InvalidEpoch);
             }
@@ -326,15 +459,22 @@ impl CloudTemporalConstants {
                 return Err(CloudControlError::StaleSubmission);
             }
             self.last_attempt.set(Some(submission));
-            if !volume_valid(volume, self.extent) {
+            if !volume_valid(&frame.volume, self.extent) {
                 return Err(CloudControlError::InvalidControls);
             }
-            let frame = FrameEvidence {
-                submission,
-                volume: *volume,
-                camera,
-            };
             let history = resolve_valid(frame, resolve, self.extent, self.committed.get())?;
+            let pins = inputs
+                .map(|inputs| self.qualify_jitter(&device, submission, inputs))
+                .transpose()?;
+            let mut jitter_wire = [0u8; CLOUD_JITTER_BYTES];
+            let volume = if self.jitter {
+                jitter_wire[..CLOUD_VOLUME_BYTES].copy_from_slice(&frame.volume);
+                jitter_wire[CLOUD_VOLUME_BYTES..CLOUD_VOLUME_BYTES + 4]
+                    .copy_from_slice(&((submission % 8) as u32).to_le_bytes());
+                jitter_wire.as_slice()
+            } else {
+                frame.volume.as_slice()
+            };
             n(unsafe { device.GetDeviceRemovedReason() })?;
             unsafe {
                 context.UpdateSubresource(
@@ -355,6 +495,7 @@ impl CloudTemporalConstants {
                 );
             }
             n(unsafe { device.GetDeviceRemovedReason() })?;
+            drop(self.jitter_pins.replace(pins));
             self.current.set(Some(Uploaded { frame, history }));
             Ok(())
         })();
@@ -362,6 +503,55 @@ impl CloudTemporalConstants {
             self.committed.set(None);
         }
         attempt
+    }
+    fn qualify_jitter(
+        &self,
+        device: &ID3D11Device,
+        submission: u64,
+        inputs: CloudJitterNativeInputs<'_>,
+    ) -> Result<JitterPins, CloudControlError> {
+        let qualified = |texture, srv, rays| {
+            qualify(
+                device,
+                ResourceId(if rays { 1 } else { 0 }),
+                Shape {
+                    width: self.extent[0],
+                    height: self.extent[1],
+                    samples: 1,
+                    format: Format::Rgba32Float,
+                    domain: if rays {
+                        Domain::CloudRayDepth
+                    } else {
+                        Domain::SceneLinearRec709
+                    },
+                },
+                RequiredView::Read,
+                ResourceViews {
+                    texture: Some(texture),
+                    histogram: None,
+                    srv,
+                    uav: None,
+                    rtv: None,
+                    dsv: None,
+                },
+            )
+            .map(|_| ())
+            .map_err(|_| CloudControlError::InvalidInputs)
+        };
+        qualified(inputs.source, inputs.source_srv, false)?;
+        qualified(inputs.rays, inputs.rays_srv, true)?;
+        let source = n(inputs.source.cast::<IUnknown>())?;
+        let rays = n(inputs.rays.cast::<IUnknown>())?;
+        if source == rays {
+            return Err(CloudControlError::InvalidInputs);
+        }
+        Ok(JitterPins {
+            submission,
+            source,
+            source_srv: n(inputs.source_srv.cast::<IUnknown>())?,
+            rays,
+            rays_srv: n(inputs.rays_srv.cast::<IUnknown>())?,
+        })
     }
     // Used by the graph preadmission, and eventual shared exact volume wire
     // comparison with the independently registered cloud-shadow controls.
@@ -426,6 +616,10 @@ impl CloudTemporalConstants {
         if self.committed.get().is_some_and(|p| p.owner == owner) {
             self.committed.set(None);
         }
+        if self.jitter {
+            self.current.set(None);
+            drop(self.jitter_pins.replace(None));
+        }
     }
     // Called only after the actual CPU frame is admitted and all native loans
     // were qualified. A single upload can drive exactly one logical session
@@ -443,6 +637,7 @@ impl CloudTemporalConstants {
         if !self.is_current(owner, epoch, submission, history) {
             self.current.set(None);
             self.committed.set(None);
+            drop(self.jitter_pins.replace(None));
             return Err(GraphError::Logical(ExecutionError::Incomplete));
         }
         let frame = self
@@ -451,6 +646,7 @@ impl CloudTemporalConstants {
             .expect("admitted private controls")
             .frame;
         self.committed.set(None);
+        drop(self.jitter_pins.replace(None));
         Ok(Admitted {
             controls: self,
             owner,
@@ -486,6 +682,77 @@ pub(super) struct Registration<'a> {
     pub(super) plan: PlanId,
     pub(super) controls: &'a CloudTemporalConstants,
     pub(super) history: bool,
+    source: ResourceId,
+    rays: ResourceId,
+}
+impl Registration<'_> {
+    pub(super) fn check_inputs(
+        &self,
+        epoch: GraphEpoch,
+        submission: u64,
+        resources: &[NativeBinding<'_>],
+    ) -> Result<(), GraphError> {
+        if !self.controls.jitter {
+            return Ok(());
+        }
+        let error = GraphError::StaleCloudTemporalControls(self.plan);
+        let current = self.controls.jitter_pins.borrow();
+        let pins = current.as_ref().ok_or(error)?;
+        if pins.submission != submission || self.controls.epoch != epoch {
+            return Err(error);
+        }
+        for (resource, texture_pin, srv_pin) in [
+            (self.source, &pins.source, &pins.source_srv),
+            (self.rays, &pins.rays, &pins.rays_srv),
+        ] {
+            let Some(NativeBinding {
+                source:
+                    Source::Input {
+                        texture,
+                        srv,
+                        producer_epoch,
+                        producer_submission,
+                    },
+                ..
+            }) = resources.iter().find(|r| r.id == resource)
+            else {
+                return Err(error);
+            };
+            if *producer_epoch != epoch
+                || *producer_submission != submission
+                || identity(*texture)? != *texture_pin
+                || identity(*srv)? != *srv_pin
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+pub(super) fn check_jitter_family(registered: &[PassRecipe<'_>]) -> Result<(), GraphError> {
+    if registered.iter().any(|r| {
+        matches!(
+            r,
+            PassRecipe::CloudJitterMarch(_) | PassRecipe::CloudJitterResolve(_)
+        )
+    }) && registered.iter().any(|r| {
+        matches!(
+            r,
+            PassRecipe::CloudTemporalMarch(_)
+                | PassRecipe::CloudTemporalResolve(_)
+                | PassRecipe::CloudReducedMarch(_)
+                | PassRecipe::CloudReducedCompose(_)
+                | PassRecipe::CloudShadow(_)
+                | PassRecipe::CloudSelfShadowBaseline(_)
+                | PassRecipe::CloudSelfShadow(_)
+                | PassRecipe::CloudMultipleScatterBaseline(_)
+                | PassRecipe::CloudMultipleScatterSingle(_)
+                | PassRecipe::CloudMultipleScatter(_)
+        )
+    }) {
+        return Err(GraphError::RecipeCount);
+    }
+    Ok(())
 }
 pub(super) type Lineage<'a> = ([HistoryLink; 2], &'a CloudTemporalConstants);
 #[allow(
@@ -506,6 +773,13 @@ pub(super) fn check_recipe<'a>(
     let error = GraphError::InvalidRecipe(plan.id(), pass.id());
     let p = pass.ports();
     let extent = [p[0].shape.width, p[0].shape.height];
+    let jitter = matches!(
+        selected,
+        PassRecipe::CloudJitterMarch(_) | PassRecipe::CloudJitterResolve(_)
+    );
+    if jitter != r.constants.jitter {
+        return Err(error);
+    }
     if !extent_valid(extent)
         || p.iter().any(|p| {
             [p.shape.width, p.shape.height] != extent
@@ -553,7 +827,7 @@ pub(super) fn check_recipe<'a>(
             .ok_or(error)
     };
     let (constant_bytes, constants, tail, registration) = match selected {
-        PassRecipe::CloudTemporalMarch(_) => {
+        PassRecipe::CloudTemporalMarch(_) | PassRecipe::CloudJitterMarch(_) => {
             let [base, ray, color, scatter, geometry] = p else {
                 return Err(error);
             };
@@ -570,9 +844,18 @@ pub(super) fn check_recipe<'a>(
             {
                 return Err(error);
             }
-            (CLOUD_VOLUME_BYTES, &r.constants.march, 0, None)
+            (
+                if jitter {
+                    CLOUD_JITTER_BYTES
+                } else {
+                    CLOUD_VOLUME_BYTES
+                },
+                &r.constants.march,
+                0,
+                None,
+            )
         }
-        PassRecipe::CloudTemporalResolve(_) => {
+        PassRecipe::CloudTemporalResolve(_) | PassRecipe::CloudJitterResolve(_) => {
             let (base, ray, scatter, geometry, previous, out, resolved, diag, tail) = match p {
                 [b, r, s, g, o, n, d] => (b, r, s, g, None, o, n, d, 2),
                 [b, r, s, g, ps, pg, o, n, d] => (b, r, s, g, Some([ps, pg]), o, n, d, 0),
@@ -599,8 +882,10 @@ pub(super) fn check_recipe<'a>(
             if writer(geometry.id).map(|x| x.id()) != Some(march.id()) {
                 return Err(error);
             }
-            let Some(PassRecipe::CloudTemporalMarch(mr)) = registered_for(march.id()) else {
-                return Err(error);
+            let mr = match registered_for(march.id()) {
+                Some(PassRecipe::CloudTemporalMarch(mr)) if !jitter => mr,
+                Some(PassRecipe::CloudJitterMarch(mr)) if jitter => mr,
+                _ => return Err(error),
             };
             if !std::ptr::eq(mr.constants, r.constants) {
                 return Err(error);
@@ -641,6 +926,8 @@ pub(super) fn check_recipe<'a>(
                     plan: plan.id(),
                     controls: r.constants,
                     history: previous.is_some(),
+                    source: base.id,
+                    rays: ray.id,
                 }),
             )
         }

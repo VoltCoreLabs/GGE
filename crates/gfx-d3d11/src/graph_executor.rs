@@ -73,8 +73,8 @@ mod profiling;
 mod reduced_ao;
 mod shared_surface;
 pub use cloud_temporal::{
-    CLOUD_RESOLVE_BYTES, CLOUD_VOLUME_BYTES, CloudCamera, CloudControlError, CloudRecipe,
-    CloudTemporalConstants,
+    CLOUD_JITTER_BYTES, CLOUD_RESOLVE_BYTES, CLOUD_VOLUME_BYTES, CloudCamera, CloudControlError,
+    CloudJitterNativeInputs, CloudRecipe, CloudTemporalConstants,
 };
 pub use hemisphere_ambient::{
     HemisphereAmbientConstants, HemisphereAmbientControlError, HemisphereAmbientNativeInput,
@@ -433,6 +433,9 @@ pub enum PassRecipe<'a> {
     CloudTemporalMarch(CloudRecipe<'a>),
     /// Exact same current volume, qualified cold/warm ray-cloud history resolve.
     CloudTemporalResolve(CloudRecipe<'a>),
+    /// Distinct longitudinal stratified march and unchanged resolver, jitter-only history.
+    CloudJitterMarch(CloudRecipe<'a>),
+    CloudJitterResolve(CloudRecipe<'a>),
     /// Quarter-area current cloud optical scratch and exact full fallback.
     CloudReducedMarch(CloudReducedRecipe<'a>),
     CloudReducedCompose(CloudReducedRecipe<'a>),
@@ -482,7 +485,10 @@ impl PassRecipe<'_> {
             Self::DisplayLensOptics(r) => (r.plan, r.pass),
             Self::DisplaySharpen(r) => (r.plan, r.pass),
             Self::Bloom(r) => (r.plan, r.pass),
-            Self::CloudTemporalMarch(r) | Self::CloudTemporalResolve(r) => (r.plan, r.pass),
+            Self::CloudTemporalMarch(r)
+            | Self::CloudTemporalResolve(r)
+            | Self::CloudJitterMarch(r)
+            | Self::CloudJitterResolve(r) => (r.plan, r.pass),
             Self::CloudReducedMarch(r) | Self::CloudReducedCompose(r) => (r.plan, r.pass),
             Self::Compute(r)
             | Self::LuminanceHistogram(r)
@@ -1742,6 +1748,7 @@ impl<'a> GraphExecutor<'a> {
     /// CloudSelfShadowBaseline/CloudSelfShadow require actual trusted native
     /// programs from the paired pack: the unchanged CSCloudTemporalMarch and
     /// distinct CSCloudSelfShadow. Native identity checks cannot attest DXBC.
+    /// CloudJitterMarch/Resolve require the verified distinct jitter march and literal old resolver, on their own immutable jitter holder/session.
     /// FogLocalBaseline/FogLocalEmission similarly require the actual verified
     /// unchanged CSFogVolume and distinct CSFogLocalEmission pair.
     pub unsafe fn attach_mixed(
@@ -1906,6 +1913,8 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::CloudShadow(_)
                         | PassRecipe::CloudTemporalMarch(_)
                         | PassRecipe::CloudTemporalResolve(_)
+                        | PassRecipe::CloudJitterMarch(_)
+                        | PassRecipe::CloudJitterResolve(_)
                         | PassRecipe::CloudReducedMarch(_)
                         | PassRecipe::CloudReducedCompose(_) => RequiredView::Uav,
                         PassRecipe::Fullscreen(_)
@@ -2771,7 +2780,10 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
-                    PassRecipe::CloudTemporalMarch(r) | PassRecipe::CloudTemporalResolve(r) => {
+                    PassRecipe::CloudTemporalMarch(r)
+                    | PassRecipe::CloudTemporalResolve(r)
+                    | PassRecipe::CloudJitterMarch(r)
+                    | PassRecipe::CloudJitterResolve(r) => {
                         let (recipe, groups, tail, registration) = cloud_temporal::check_recipe(
                             context,
                             &device,
@@ -2937,7 +2949,7 @@ impl<'a> GraphExecutor<'a> {
             // plan; never allow orphan March work without the paired stamp.
             let marches = recipes
                 .iter()
-                .filter(|r| matches!(r,PassRecipe::CloudTemporalMarch(v) if v.plan==plan.id()))
+                .filter(|r| matches!(r,PassRecipe::CloudTemporalMarch(v) | PassRecipe::CloudJitterMarch(v) if v.plan==plan.id()))
                 .count();
             let resolves = cloud_temporal_controls
                 .iter()
@@ -2981,6 +2993,7 @@ impl<'a> GraphExecutor<'a> {
         }
         diffuse_spatial::check_family(recipes)?;
         cloud_reduced::check_family(recipes)?;
+        cloud_temporal::check_jitter_family(recipes)?;
         cloud_self_shadow::check_family(recipes)?;
         cloud_multiple_scatter::check_family(recipes)?;
         weather_solar_disk::check_family(recipes)?;
@@ -3621,6 +3634,7 @@ impl<'a> GraphExecutor<'a> {
         // current density/clock/origin/extent plus receiver projection BEFORE
         // any native loan admission or one-use cloud proof consumption.
         if let Some(active) = active_cloud {
+            active.check_inputs(epoch, submission, resources)?;
             for &(plan_id, pass_id, shadow) in &self.cloud_shadow_controls {
                 if plan_id == id && !active.controls.matches_shadow(shadow, epoch, submission) {
                     return Err(GraphError::CombinedCloudMismatch(plan_id, pass_id));

@@ -60,6 +60,7 @@ impl Kind {
             | PassRecipe::FogLocalEmission(_) => Self::Unattributed,
             PassRecipe::CloudTemporalMarch(_) => key(8, 0),
             PassRecipe::CloudTemporalResolve(_) => key(8, 1),
+            PassRecipe::CloudJitterMarch(_) | PassRecipe::CloudJitterResolve(_) => Self::Unattributed,
             PassRecipe::CloudReducedMarch(_)|PassRecipe::CloudReducedCompose(_)=>Self::Unattributed,
             PassRecipe::CloudShadow(_) => key(8, 2),
             PassRecipe::WaterWetness(_) => key(9, 0),

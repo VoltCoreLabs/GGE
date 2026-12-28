@@ -22,6 +22,8 @@ use windows::{
     },
     core::{IUnknown, Interface, PCSTR, s},
 };
+#[path = "cloud_checked_graph/jitter.rs"]
+mod jitter_fixture;
 #[path = "cloud_checked_graph/reduced.rs"]
 mod reduced_fixture;
 const W: u32 = 17;
@@ -271,7 +273,16 @@ fn compute(
 ) -> ID3D11ComputeShader {
     assert!(!source.contains("#include"));
     let bytes = compile_native(source, entry, s!("cs_5_0"));
-    let (r, desc) = reflection(&bytes);
+    compute_bytes(device, &bytes, reads, writes, cb_size)
+}
+fn compute_bytes(
+    device: &ID3D11Device,
+    bytes: &[u8],
+    reads: &[&str],
+    writes: &[&str],
+    cb_size: Option<u32>,
+) -> ID3D11ComputeShader {
+    let (r, desc) = reflection(bytes);
     assert_eq!(
         (desc.Version, desc.ConstantBuffers, desc.BoundResources),
         (
@@ -335,7 +346,7 @@ fn compute(
     let mut cs = None;
     unsafe {
         device
-            .CreateComputeShader(&bytes, None::<&ID3D11ClassLinkage>, Some(&mut cs))
+            .CreateComputeShader(bytes, None::<&ID3D11ClassLinkage>, Some(&mut cs))
             .unwrap();
     }
     cs.unwrap()
@@ -931,6 +942,11 @@ fn check(
 
 #[test]
 fn actual_warp_cloud_march_and_temporal_graph_preserve_source_and_exact_history() {
+    run_midpoint_cloud();
+    jitter_fixture::run();
+}
+#[inline(never)]
+fn run_midpoint_cloud() {
     let (d, c) = device();
     let (_foreign_device, foreign_context) = device();
     let source = base_image();

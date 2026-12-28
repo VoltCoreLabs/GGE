@@ -132,6 +132,7 @@ pub enum Layout {
     CloudReference,
     CloudWeatherReference,
     CloudTemporalLab,
+    CloudJitterOwnedLab,
     CloudReducedOwnedLab,
     AoOwnedLab,
     AoSpatialOwnedLab,
@@ -189,6 +190,7 @@ impl Layout {
             Self::CloudReference => "gge.d3d11.cloud-reference.v1",
             Self::CloudWeatherReference => "gge.d3d11.cloud-weather-reference.v1",
             Self::CloudTemporalLab => "gge.d3d11.cloud-temporal-lab.v1",
+            Self::CloudJitterOwnedLab => "gge.d3d11.cloud-jitter-owned-lab.v1",
             Self::CloudReducedOwnedLab => "gge.d3d11.cloud-reduced-owned-lab.v1",
             Self::AoOwnedLab => "gge.d3d11.ao-owned-lab.v1",
             Self::AoSpatialOwnedLab => "gge.d3d11.ao-spatial-owned-lab.v1",
@@ -797,6 +799,24 @@ impl Layout {
                     version: 0x0005_0050,
                 },
             ],
+            Self::CloudJitterOwnedLab => &[
+                ShaderSpec {
+                    id: "cloud_jitter_march_cs",
+                    source: "cloud_jitter_march_cs.hlsl",
+                    entry: "CSCloudJitterMarch",
+                    profile: "cs_5_0",
+                    file: "cloud_jitter_march_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "cloud_temporal_resolve_cs",
+                    source: "cloud_temporal_resolve_cs.hlsl",
+                    entry: "CSCloudTemporalResolve",
+                    profile: "cs_5_0",
+                    file: "cloud_temporal_resolve_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::CloudReducedOwnedLab => &[
                 ShaderSpec {
                     id: "cloud_reduced_march_cs",
@@ -1144,6 +1164,32 @@ pub fn verify_cloud_temporal_bundle(dir: &Path) -> Result<CloudTemporalPack, Pac
         .try_into()
         .map_err(|_| PackError("unexpected temporal program count".into()))?;
     Ok(CloudTemporalPack {
+        march,
+        resolve,
+        manifest: manifest.into_boxed_slice(),
+    })
+}
+
+/// Distinct verified longitudinal jitter march with the literal old native resolver.
+#[derive(Debug)]
+pub struct CloudJitterPack {
+    pub march: Box<[u8]>,
+    pub resolve: Box<[u8]>,
+    pub manifest: Box<[u8]>,
+}
+pub fn verify_cloud_jitter_owned_bundle(dir: &Path) -> Result<CloudJitterPack, PackError> {
+    let layout = Layout::CloudJitterOwnedLab;
+    let manifest = read_bounded(&dir.join("manifest.json"), MAX_MANIFEST_BYTES)?;
+    let m = parse_manifest(&manifest, layout)?;
+    let [march, resolve] = layout
+        .specs()
+        .iter()
+        .zip(&m.shaders)
+        .map(|(&s, a)| load_artifact(dir, s, a))
+        .collect::<Result<Vec<_>, _>>()?
+        .try_into()
+        .map_err(|_| PackError("unexpected jitter program count".into()))?;
+    Ok(CloudJitterPack {
         march,
         resolve,
         manifest: manifest.into_boxed_slice(),

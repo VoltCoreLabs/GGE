@@ -311,3 +311,20 @@ jobs:
           retention-days: 7
           overwrite: false
           include-hidden-files: false
+      - name: Prepare verified owned hardware qualification artifact on main
+        id: owned_hardware_qualification
+        if: ${{ success() && runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        shell: pwsh
+        timeout-minutes: 12
+        run: ./scripts/prepare-owned-hardware-qualification.ps1
+      - name: Upload verified owned hardware qualification ZIP on main
+        if: ${{ success() && runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gge-owned-hardware-qualification-win-x64-${{ github.sha }}
+          path: ${{ steps.owned_hardware_qualification.outputs.stage }}
+          archive: true
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: false
+          include-hidden-files: false

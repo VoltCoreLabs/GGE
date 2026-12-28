@@ -7,6 +7,8 @@ use std::io::Write;
 const ACTIVE: PlanId = PlanId(1);
 const PASS: PassId = PassId(10);
 const CENTER: usize = ((H / 2) * W + W / 2) as usize;
+const TINY: usize = CENTER + W as usize;
+const TINY_RESIDUAL: usize = CENTER - W as usize;
 const SKY: usize = 0;
 const BAD_NORMAL: usize = 1;
 const BAD_DEPTH: usize = 2;
@@ -235,6 +237,15 @@ fn authored() -> Scene {
     // authored nonambient residual; alpha must never be modified.
     scene.base[CENTER] = [-0., f32::from_bits(1), 0.4, -0.];
     scene.ambient[CENTER] = [0., -0., 0.1, 0.];
+    // Two actual occluded receivers: a positive min-normal ambient can
+    // attenuate to a subnormal even if its final color remains normal.
+    // The symmetric receiver has a positive subnormal residual instead.
+    scene.base[TINY][0] = f32::MIN_POSITIVE;
+    scene.ambient[TINY][0] = f32::MIN_POSITIVE;
+    scene.base[TINY][1] = 2. * f32::MIN_POSITIVE;
+    scene.ambient[TINY][1] = f32::MIN_POSITIVE;
+    scene.ambient[TINY_RESIDUAL][0] = 4. * f32::MIN_POSITIVE;
+    scene.base[TINY_RESIDUAL][0] = f32::from_bits(scene.ambient[TINY_RESIDUAL][0].to_bits() + 1);
     scene.depth[SKY] = 1.;
     scene.normal[BAD_NORMAL][3] = 0.;
     scene.depth[BAD_DEPTH] = -f32::from_bits(1);
@@ -645,6 +656,28 @@ pub(super) fn run() {
     assert!(color[CENTER][2] < scene.base[CENTER][2] && changed > 0);
     assert_eq!(color[CENTER][0].to_bits(), scene.base[CENTER][0].to_bits());
     assert_eq!(color[CENTER][1].to_bits(), scene.base[CENTER][1].to_bits());
+    let min_normal = f64::from(f32::MIN_POSITIVE);
+    let tiny = expected_horizon(&scene, TINY).factor;
+    let tiny_residual = expected_horizon(&scene, TINY_RESIDUAL).factor;
+    for (i, factor) in [(TINY, tiny), (TINY_RESIDUAL, tiny_residual)] {
+        assert!(factor[0] < 1. && factor[2] > 0.);
+        assert!(factors[i][0] < 1. && factors[i][2] > 0.);
+        assert!(color[i][2] < scene.base[i][2]);
+        assert_eq!(color[i][3].to_bits(), scene.base[i][3].to_bits());
+    }
+    let attenuated = f64::from(scene.ambient[TINY][0]) * tiny[0];
+    assert!(attenuated > 0. && attenuated < min_normal);
+    assert!(f64::from(scene.base[TINY][1] - scene.ambient[TINY][1]) + attenuated > min_normal);
+    let residual =
+        f64::from(scene.base[TINY_RESIDUAL][0]) - f64::from(scene.ambient[TINY_RESIDUAL][0]);
+    assert!(residual > 0. && residual < min_normal);
+    assert!(f64::from(scene.ambient[TINY_RESIDUAL][0]) * tiny_residual[0] > min_normal);
+    assert_eq!(color[TINY][0].to_bits(), scene.base[TINY][0].to_bits());
+    assert_eq!(color[TINY][1].to_bits(), scene.base[TINY][1].to_bits());
+    assert_eq!(
+        color[TINY_RESIDUAL][0].to_bits(),
+        scene.base[TINY_RESIDUAL][0].to_bits()
+    );
     assert_eq!(factors[LIT], [1., 0., 0., 1.]);
     planner.commit(work).unwrap();
     assert_eq!(

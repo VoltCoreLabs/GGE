@@ -54,9 +54,15 @@ uint occludedLane(uint bits,float ambient,float visibility)
     if(rawZero(ambient)||rawOne(visibility))return bits;
     precise float base=asfloat(bits);
     precise float residual=max(base-ambient,0.f);
-    precise float filtered=residual+ambient*visibility;
+    // A genuinely positive tiny residual or attenuated ambient may flush
+    // to zero in SM5. Refuse the lane rather than erase known contribution.
+    if((bits&0x7fffffffu)>(asuint(ambient)&0x7fffffffu)&&
+       (asuint(residual)&0x7fffffffu)<0x00800000u)return bits;
+    precise float attenuated=ambient*visibility;
+    if((asuint(attenuated)&0x7fffffffu)<0x00800000u)return bits;
+    precise float filtered=residual+attenuated;
     precise float candidate=min(base,max(residual,filtered));
-    if(!rawFinite(candidate)||candidate>=base)return bits;
+    if(!rawFinite(candidate)||(asuint(candidate)&0x7fffffffu)<0x00800000u||candidate>=base)return bits;
     return asuint(candidate);
 }
 [numthreads(8,8,1)]

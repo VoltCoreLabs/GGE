@@ -21,8 +21,8 @@ use gge_ipc::protocol::{
 };
 use gge_presets::parameter_edit::{Setting, Value};
 use gpui::{
-    AccessibleAction, App, Bounds, Context, Entity, FocusHandle, KeyBinding, Role, SharedString,
-    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
+    AccessibleAction, App, Bounds, Context, Entity, FocusHandle, KeyBinding, Role, ScrollHandle,
+    SharedString, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -66,6 +66,67 @@ fn known_folder(folder: &windows_sys::core::GUID) -> Result<PathBuf, LocalError>
 }
 
 actions!(manager, [TabNext, TabPrevious]);
+
+/// Stable children of the single scrolling workspace. Conditional controls
+/// stay inside their section, so a busy receipt cannot shift a destination.
+#[derive(Clone, Copy)]
+enum WorkspaceSection {
+    Home,
+    Lab,
+    Presets,
+    Diagnostics,
+    Release,
+}
+impl WorkspaceSection {
+    const ALL: [Self; 5] = [
+        Self::Home,
+        Self::Lab,
+        Self::Presets,
+        Self::Diagnostics,
+        Self::Release,
+    ];
+    const fn index(self) -> usize {
+        match self {
+            Self::Home => 0,
+            Self::Lab => 1,
+            Self::Presets => 2,
+            Self::Diagnostics => 3,
+            Self::Release => 4,
+        }
+    }
+    const fn nav_id(self) -> &'static str {
+        match self {
+            Self::Home => "nav-home",
+            Self::Lab => "nav-lab",
+            Self::Presets => "nav-presets",
+            Self::Diagnostics => "nav-diagnostics",
+            Self::Release => "nav-release",
+        }
+    }
+    const fn section_id(self) -> &'static str {
+        match self {
+            Self::Home => "workspace-home",
+            Self::Lab => "workspace-lab",
+            Self::Presets => "workspace-presets",
+            Self::Diagnostics => "workspace-diagnostics",
+            Self::Release => "workspace-release",
+        }
+    }
+    const fn label(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::Home, false) => "Главная / игра",
+            (Self::Home, true) => "Home / game",
+            (Self::Lab, false) => "Стенд GGE",
+            (Self::Lab, true) => "GGE lab",
+            (Self::Presets, false) => "Пресеты",
+            (Self::Presets, true) => "Presets",
+            (Self::Diagnostics, false) => "Диагностика",
+            (Self::Diagnostics, true) => "Diagnostics",
+            (Self::Release, false) => "Файл выпуска",
+            (Self::Release, true) => "Release artifact",
+        }
+    }
+}
 
 /// Uncommitted numeric input belongs to exactly one currently eligible JSON
 /// draft. Raw editor changes and every authoritative load retire the old input,
@@ -177,6 +238,8 @@ struct InactiveDuplicateContext {
 struct Desktop {
     state: ManagerState,
     focus: FocusHandle,
+    workspace_scroll: ScrollHandle,
+    workspace_focus: [FocusHandle; WorkspaceSection::ALL.len()],
     english: bool,
     language_generation: u64,
     language_snapshot: Option<LanguageSnapshot>,
@@ -374,6 +437,8 @@ impl Desktop {
         Self {
             state: ManagerState::default(),
             focus,
+            workspace_scroll: ScrollHandle::new(),
+            workspace_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(false)),
             english: false,
             language_generation: 0,
             language_snapshot: None,
@@ -4111,6 +4176,109 @@ impl Desktop {
             .when(current.is_none()&&runtime.draft.dirty,|el|el.child(field_label(self.label("Черновик (только чтение)","Draft (read only)"))).child(self.runtime_editor.clone()))
     }
 }
+impl Desktop {
+    fn navigate(&self, section: WorkspaceSection, window: &mut Window, cx: &mut Context<Self>) {
+        // Navigation changes only the view. Never invoke a bound product
+        // action, clear its receipt, change editor state or start a worker.
+        window.focus(&self.workspace_focus[section.index()], cx);
+        self.workspace_scroll.scroll_to_top_of_item(section.index());
+        cx.notify();
+    }
+
+    fn navigation_button(&self, section: WorkspaceSection, cx: &Context<Self>) -> impl IntoElement {
+        let id = section.nav_id();
+        let label = section.label(self.english);
+        let this = cx.entity().downgrade();
+        let element = div()
+            .id(id)
+            .accessibility_id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x355456))
+            .bg(rgb(0x244449))
+            .text_color(rgb(0xd4f3ea))
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(0x35646a)))
+            .focus(|style| style.border_color(rgb(0x81d8bd)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.navigate(section, window, cx);
+            }))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        this.navigate(section, window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| this.navigate(section, window, cx));
+            })
+            .child(label);
+        crate::semantics::Semantic::new(element, false, false)
+    }
+
+    fn workspace_navigation(&self, narrow: bool, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .id("workspace-navigation")
+            .accessibility_id("workspace-navigation")
+            .role(Role::Group)
+            .aria_label(self.label("Переход к разделу", "Jump to section"))
+            .flex()
+            .flex_shrink_0()
+            .bg(rgb(0x162429))
+            .gap_2()
+            .when(narrow, |el| el.flex_wrap().p_2())
+            .when(!narrow, |el| {
+                el.w(px(208.))
+                    .p_5()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_3xl()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(0x89e4c8))
+                            .child("GGE"),
+                    )
+                    .child(self.label("Менеджер графики", "Graphics manager"))
+                    .child(div().mt_4().text_color(rgb(0x93aeb0)).child("GTA V Legacy"))
+                    .child("Windows x64 / D3D11")
+            })
+            .children(
+                WorkspaceSection::ALL
+                    .into_iter()
+                    .map(|section| self.navigation_button(section, cx)),
+            )
+    }
+
+    fn workspace_section(
+        &self,
+        section: WorkspaceSection,
+        content: impl IntoElement,
+    ) -> impl IntoElement {
+        let id = section.section_id();
+        div()
+            .id(id)
+            .accessibility_id(id)
+            .role(Role::Group)
+            .aria_label(section.label(self.english))
+            .track_focus(&self.workspace_focus[section.index()])
+            .tab_stop(false)
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .focus(|style| style.bg(rgb(0x162429)))
+            .child(content)
+    }
+}
+
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.configure_editors(cx);
@@ -4119,11 +4287,10 @@ impl Render for Desktop {
             .on_action(cx.listener(|_,_:&TabNext,window,cx|window.focus_next(cx)))
             .on_action(cx.listener(|_,_:&TabPrevious,window,cx|window.focus_prev(cx)))
             .size_full().flex().bg(rgb(0x10191d)).text_color(rgb(0xf0f6f5))
-            .when(!narrow,|el|el.child(div().w(px(208.)).bg(rgb(0x162429)).flex().flex_col().p_5().gap_3()
-                .child(div().text_3xl().font_weight(gpui::FontWeight::BOLD).text_color(rgb(0x89e4c8)).child("GGE"))
-                .child(self.label("Менеджер графики","Graphics manager")).child(div().mt_4().text_color(rgb(0x93aeb0)).child("GTA V Legacy"))
-                .child("Windows x64 / D3D11")))
-            .child(div().id("main").accessibility_id("manager-main").role(Role::Document).aria_label(self.label("Рабочая область GGE","GGE workspace")).flex_1().overflow_y_scroll().flex().flex_col().p_5().gap_4()
+            .when(narrow, |el| el.flex_col())
+            .child(self.workspace_navigation(narrow, cx))
+            .child(div().id("main").accessibility_id("manager-main").role(Role::Document).aria_label(self.label("Рабочая область GGE","GGE workspace")).flex_1().overflow_y_scroll().track_scroll(&self.workspace_scroll).flex().flex_col().p_5().gap_4()
+                .child(self.workspace_section(WorkspaceSection::Home, div().flex().flex_col().gap_4()
                 .child(row().justify_between().child(heading("home-heading",self.label("Локальная копия игры","Local game installation")))
                     .child(self.button("language",self.label("Switch to English","Переключить на русский"),true,Self::toggle_language,cx)))
                 .child(div().flex().flex_col().gap_1()
@@ -4136,11 +4303,16 @@ impl Render for Desktop {
                 .child(status("engine-status",self.label("Движок не подключён","Engine disconnected")))
                 .when(self.stale_action,|el|el.child(status("stale-action",self.label("Состояние изменилось. Действие отклонено, сначала проверьте текущий выбор.","State changed. Action refused; review the current selection first."))))
                 .child(self.game_panel(cx))
-                .child(self.runtime_panel(cx)).child(self.preset_panel(cx)).child(self.advanced_panel(cx))
+                ))
+                .child(self.workspace_section(WorkspaceSection::Lab, self.runtime_panel(cx)))
+                .child(self.workspace_section(WorkspaceSection::Presets, self.preset_panel(cx)))
+                .child(self.workspace_section(WorkspaceSection::Diagnostics, self.advanced_panel(cx)))
+                .child(self.workspace_section(WorkspaceSection::Release, div().flex().flex_col().gap_4()
                 .child(self.button("release-preflight-toggle",self.label("Проверить файл выпуска","Check release artifact"),true,Self::toggle_release_preflight,cx))
                 .when(self.show_release_preflight,|el|el.child(self.release_preflight_panel(cx)))
                 .child(self.button("check-details",self.label("Что проверяет менеджер?","What does the manager check?"),true,|this,_|this.show_details = !this.show_details,cx))
-                .when(self.show_details,|el|el.child(self.label("Локальный статус менеджера не означает подключение к игре. Менеджер не меняет файлы игры. Отдельно можно явно подключиться к собственному стенду; это не подтверждает FPS или активные игровые эффекты.","Local Manager status does not mean a game connection. The Manager does not change game files. A separate owned lab connection can be requested explicitly; this does not establish game FPS or active game effects."))))
+                .when(self.show_details,|el|el.child(self.label("Локальный статус менеджера не означает подключение к игре. Менеджер не меняет файлы игры. Отдельно можно явно подключиться к собственному стенду; это не подтверждает FPS или активные игровые эффекты.","Local Manager status does not mean a game connection. The Manager does not change game files. A separate owned lab connection can be requested explicitly; this does not establish game FPS or active game effects.")))
+                )))
     }
 }
 pub(crate) fn run() -> std::process::ExitCode {

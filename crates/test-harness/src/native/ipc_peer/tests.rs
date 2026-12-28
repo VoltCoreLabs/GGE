@@ -195,4 +195,6 @@ fn two_process_warp_frame_ack_capture_conflict_replay_and_restart() {
     super::super::ipc_exposure::exercise();
     // Same fixed endpoint, after the exposure server has also stopped.
     super::super::ipc_ao::exercise();
+    // Same fixed endpoint, only after the actual AO peer has stopped.
+    super::super::swapchain::exercise_ldr_present_peer();
 }

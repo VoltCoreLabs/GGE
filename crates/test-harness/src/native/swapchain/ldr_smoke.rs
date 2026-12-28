@@ -1,5 +1,7 @@
 //! Explicit standalone known final-LDR source. No game/desktop capture, IPC,
 //! runtime compiler, external file output or presentation-rate measurement.
+mod present_peer;
+
 use super::{Window, chain_for_extent, present};
 use crate::{
     Options,
@@ -229,7 +231,15 @@ struct PhaseReceipt {
     status: &'static str,
 }
 
+#[cfg(test)]
+pub(super) fn exercise_present_peer() {
+    present_peer::exercise();
+}
+
 pub(super) fn run(options: Options) -> Result<(), String> {
+    if let Some(frames) = options.owned_ldr_present_peer {
+        return present_peer::run(&options, frames);
+    }
     let gain = LdrGain::new(options.ldr_gain.unwrap_or(1.5))
         .map_err(|e| format!("invalid owned gain: {e:?}"))?;
     if gain.is_identity() {

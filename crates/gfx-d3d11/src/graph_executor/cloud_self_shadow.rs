@@ -1,4 +1,5 @@
 //! Closed actual current owned scene-linear and metric ray pair, no history.
+pub(super) mod multiple_scatter;
 use super::*;
 use gge_shader_pack::cloud::self_shadow::{CONSTANT_BYTES, Work};
 use std::{

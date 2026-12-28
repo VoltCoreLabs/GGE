@@ -642,11 +642,11 @@ fn interruption_child() {
                 Action::Install,
             )
         }
-        "old-manager-backed-up" | "final-ready" => {
-            roots.cut.set(Some(if phase == "final-ready" {
-                "final-ready"
-            } else {
-                "old-manager-backed-up"
+        "old-manager-backed-up" | "applied-backups" | "final-ready" => {
+            roots.cut.set(Some(match phase.as_str() {
+                "final-ready" => "final-ready",
+                "applied-backups" => "applied-backups",
+                _ => "old-manager-backed-up",
             }));
             (
                 Session::fixture(
@@ -729,6 +729,7 @@ fn actual_process_interruption_after_native_old_payload_move_preserves_backup_an
     let newer = f.newer();
     cut_process(&f, "old-manager-backed-up");
     assert!(newer.review_finalization_with(&f.roots).is_err());
+    assert!(newer.review_applied_backups_with(&f.roots).is_err());
     assert!(matches!(
         f.session.inspect_with(&f.roots),
         Err(Error::Incomplete)
@@ -849,6 +850,7 @@ fn actual_process_interruption_after_native_old_payload_move_preserves_backup_an
         }
         assert!(newer.review_backup_resume_with(&partial.roots).is_err());
         assert!(newer.review_finalization_with(&partial.roots).is_err());
+        assert!(newer.review_applied_backups_with(&partial.roots).is_err());
         assert!(matches!(
             newer.inspect_with(&partial.roots),
             Err(Error::Incomplete)
@@ -857,12 +859,170 @@ fn actual_process_interruption_after_native_old_payload_move_preserves_backup_an
         partial.preserve();
     }
 
+    // Exact fully applied Update before either old-backup cleanup. The same
+    // real process cut and canonical journal are retained; only the new kind
+    // can admit the complete old roster, never the existing two kinds.
+    let applied = Fixture::new();
+    let installed = applied.install();
+    let newer = applied.newer();
+    cut_process(&applied, "applied-backups");
+    assert!(matches!(
+        newer.inspect_with(&applied.roots),
+        Err(Error::Incomplete)
+    ));
+    assert!(newer.review_backup_resume_with(&applied.roots).is_err());
+    assert!(newer.review_finalization_with(&applied.roots).is_err());
+    assert!(
+        applied
+            .session
+            .review_applied_backups_with(&applied.roots)
+            .is_err()
+    );
+    let root = applied
+        .roots
+        .local
+        .dir
+        .open_dir(INSTALL_ROOT)
+        .unwrap()
+        .unwrap();
+    let control = root.open_dir(CONTROL).unwrap().unwrap();
+    let manager = root.open_dir(MANAGER).unwrap().unwrap();
+    let maintenance = root.open_dir(MAINTENANCE).unwrap().unwrap();
+    let before = control.names().unwrap();
+    let manager_old = control
+        .observe("m0002.old", MAX_EXE_BYTES)
+        .unwrap()
+        .unwrap();
+    let setup_old = control
+        .observe("s0002.old", MAX_EXE_BYTES)
+        .unwrap()
+        .unwrap();
+    let manager_new = manager
+        .observe(MANAGER_EXE, MAX_EXE_BYTES)
+        .unwrap()
+        .unwrap();
+    let setup_new = maintenance
+        .observe(SETUP_EXE, MAX_EXE_BYTES)
+        .unwrap()
+        .unwrap();
+    let shortcut_new = applied
+        .roots
+        .programs
+        .dir
+        .observe(SHORTCUT, MAX_SHORTCUT as u64)
+        .unwrap()
+        .unwrap();
+    let registry_new = applied.roots.registration.observe().unwrap().unwrap();
+    assert_eq!(
+        fs::read(&installed.install_path).unwrap(),
+        b"fixture Manager version two"
+    );
+    assert!(!before.contains(&receipt_name(2)));
+    let wrong = newer.review_applied_backups_with(&applied.roots).unwrap();
+    assert_eq!(wrong.kind(), RecoveryKind::AppliedBackups);
+    assert_eq!(wrong.revision(), 2);
+    assert_eq!(wrong.old_version(), "0.1.0");
+    assert_eq!(wrong.new_version(), "0.2.0");
+    assert!(newer.finalize_update_with(&applied.roots, wrong).is_err());
+    let refused = newer.review_applied_backups_with(&applied.roots).unwrap();
+    let foreign = control.path().join("foreign-applied.bin");
+    fs::write(&foreign, b"fixture foreign").unwrap();
+    assert!(
+        newer
+            .finalize_applied_backups_with(&applied.roots, refused)
+            .is_err()
+    );
+    assert_eq!(fs::read(&foreign).unwrap(), b"fixture foreign");
+    fs::remove_file(&foreign).unwrap();
+    // Missing second backup after review refuses before touching the first.
+    // Move only within this disposable native fixture; restore the same ID.
+    let refused = newer.review_applied_backups_with(&applied.roots).unwrap();
+    let displaced = applied.temp.path().join("fixture-displaced-setup-old");
+    fs::rename(control.path().join("s0002.old"), &displaced).unwrap();
+    assert!(
+        newer
+            .finalize_applied_backups_with(&applied.roots, refused)
+            .is_err()
+    );
+    assert_eq!(
+        control.observe("m0002.old", MAX_EXE_BYTES).unwrap(),
+        Some(manager_old)
+    );
+    assert!(!control.exact(&receipt_name(2)).unwrap());
+    assert!(newer.review_applied_backups_with(&applied.roots).is_err());
+    fs::rename(&displaced, control.path().join("s0002.old")).unwrap();
+    assert_eq!(
+        control.observe("s0002.old", MAX_EXE_BYTES).unwrap(),
+        Some(setup_old)
+    );
+    // A held second old backup denies native deletion during preflight,
+    // before deletion of the first one can start.
+    let refused = newer.review_applied_backups_with(&applied.roots).unwrap();
+    let held = control.open_file("s0002.old").unwrap().unwrap();
+    assert!(
+        newer
+            .finalize_applied_backups_with(&applied.roots, refused)
+            .is_err()
+    );
+    drop(held);
+    assert_eq!(control.names().unwrap(), before);
+    assert_eq!(
+        control.observe("m0002.old", MAX_EXE_BYTES).unwrap(),
+        Some(manager_old)
+    );
+    assert_eq!(
+        control.observe("s0002.old", MAX_EXE_BYTES).unwrap(),
+        Some(setup_old)
+    );
+    let stale = newer.review_applied_backups_with(&applied.roots).unwrap();
+    let reviewed = newer.review_applied_backups_with(&applied.roots).unwrap();
+    let status = newer
+        .finalize_applied_backups_with(&applied.roots, reviewed)
+        .unwrap();
+    assert_eq!(status.revision, Some(2));
+    assert_eq!(status.installed_version.as_deref(), Some("0.2.0"));
+    assert!(status.can_launch);
+    assert!(
+        newer
+            .finalize_applied_backups_with(&applied.roots, stale)
+            .is_err()
+    );
+    let mut expected = before;
+    assert!(expected.remove("m0002.old"));
+    assert!(expected.remove("s0002.old"));
+    expected.insert(receipt_name(2));
+    assert_eq!(control.names().unwrap(), expected);
+    assert_eq!(
+        manager.observe(MANAGER_EXE, MAX_EXE_BYTES).unwrap(),
+        Some(manager_new)
+    );
+    assert_eq!(
+        maintenance.observe(SETUP_EXE, MAX_EXE_BYTES).unwrap(),
+        Some(setup_new)
+    );
+    assert_eq!(
+        applied
+            .roots
+            .programs
+            .dir
+            .observe(SHORTCUT, MAX_SHORTCUT as u64)
+            .unwrap(),
+        Some(shortcut_new)
+    );
+    assert!(applied.roots.registration.observe().unwrap().as_ref() == Some(&registry_new));
+    assert_eq!(
+        newer.inspect_with(&applied.roots).unwrap().token,
+        status.token
+    );
+    applied.preserve();
+
     // A real process exit one step later leaves all new artifacts and the
     // exact journal applied, with only the final receipt missing.
     let ready = Fixture::new();
     let installed = ready.install();
     let newer = ready.newer();
     cut_process(&ready, "final-ready");
+    assert!(newer.review_applied_backups_with(&ready.roots).is_err());
     assert!(matches!(
         newer.inspect_with(&ready.roots),
         Err(Error::Incomplete)

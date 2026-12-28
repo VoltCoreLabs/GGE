@@ -318,16 +318,36 @@ fn recovery_is_read_only_exact_profile_and_has_no_local_cas_authority() {
 }
 #[test]
 fn dirty_local_draft_not_retargeted_across_revision_or_profile() {
-    let mut state = with_local(ManagerState::default());
+    let dirty = || {
+        let mut state = with_local(ManagerState::default());
+        assert!(state.edit_parameter(
+            Scope::Local,
+            Setting::AoIntensity,
+            Some(Value::Fraction(0.25))
+        ));
+        state
+    };
+    let mut state = dirty();
     assert!(state.can_save_local());
-    state.local_draft.dirty = true;
     let old = state.local_draft.origin.clone();
     let text = state.local_draft.text.clone();
+    let generation = state.local_draft.generation;
     let t = state.begin_local().unwrap();
+    assert!(state.keep_draft_revision().is_none());
     state.finish_local(t, Ok(local(8, CUSTOM, "saved")), false);
     assert_eq!(state.local_draft.origin, old);
     assert_eq!(state.local_draft.text, text);
+    assert_eq!(state.local_draft.generation, generation);
     assert!(!state.can_save_local());
+    let saved = state.local_snapshot.as_ref().unwrap().current_json.clone();
+    assert_eq!(state.keep_draft_revision(), Some(8));
+    assert!(state.keep_local_draft());
+    assert_eq!(state.local_draft.origin.as_ref().unwrap().revision, 8);
+    assert_eq!(state.local_draft.generation, generation + 1);
+    assert_eq!(state.local_draft.text, text);
+    assert!(state.local_draft.dirty && state.can_save_local());
+    assert_eq!(state.local_snapshot.as_ref().unwrap().current_json, saved);
+    assert!(state.keep_draft_revision().is_none() && !state.keep_local_draft());
     state.load_local_draft();
     assert!(state.can_save_local());
     state.local_draft.dirty = true;
@@ -335,6 +355,104 @@ fn dirty_local_draft_not_retargeted_across_revision_or_profile() {
     state.finish_local(t, Ok(local(9, "builtin:natural", "saved")), false);
     assert!(!state.can_save_local());
     assert!(state.capture_target().is_none());
+    assert!(state.keep_draft_revision().is_none());
+
+    // Only the one accepted adjacent receipt and unchanged full selected
+    // profile identity plus both canonical source documents admit the offer.
+    let mut original_changed = local(8, CUSTOM, "saved");
+    original_changed.original_json = Some(json(&doc("Different original")));
+    let mut renamed = local(8, CUSTOM, "saved");
+    renamed.current_json = Some(json(&doc("Renamed")));
+    renamed
+        .profiles
+        .iter_mut()
+        .find(|r| r.id == CUSTOM)
+        .unwrap()
+        .name = "Renamed".to_owned();
+    let mut schema_changed = local(8, CUSTOM, "saved");
+    let v1 = r#"{"schema_version":1,"preset_name":"Custom","look":"natural","master_enabled":false,"quality":{"tier":"balanced","mode":"adaptive","target_extra_gpu_ms":1.5,"max_vram_mib":400}}"#;
+    let v1_preset = Preset::from_json(v1.as_bytes()).unwrap();
+    schema_changed.current_json = Some(v1.to_owned());
+    schema_changed.original_json = Some(v1.to_owned());
+    schema_changed
+        .profiles
+        .iter_mut()
+        .find(|r| r.id == CUSTOM)
+        .unwrap()
+        .schema_version = 1;
+    schema_changed.gates = gge_presets::capability::production_gate(&v1_preset)
+        .into_iter()
+        .map(|g| GateRow {
+            id: g.effect.as_str(),
+            requested: g.requested,
+            effective: g.effective,
+            availability: g.availability.as_str(),
+            disposition: g.disposition.as_str(),
+            evidence: g.evidence.as_str(),
+            applied: g.applied,
+        })
+        .collect();
+    let mut store_changed = local(8, CUSTOM, "saved");
+    store_changed.store_id = "44444444444444444444444444444444".to_owned();
+    for receipt in [
+        local(7, CUSTOM, "loaded"),
+        local(9, CUSTOM, "saved"),
+        original_changed,
+        renamed,
+        schema_changed,
+        store_changed,
+    ] {
+        assert!(valid_local(&receipt));
+        let mut state = dirty();
+        let t = state.begin_local().unwrap();
+        state.finish_local(t, Ok(receipt), false);
+        assert!(state.keep_draft_revision().is_none() && !state.keep_local_draft());
+    }
+    let mut state = dirty();
+    let t = state.begin_local().unwrap();
+    state.finish_local(t, Err(LocalError::Invalid), false);
+    assert!(state.local_snapshot.is_some()); // retained but not confirmed
+    let t = state.begin_local().unwrap();
+    state.finish_local(t, Ok(local(8, CUSTOM, "saved")), false);
+    assert!(state.keep_draft_revision().is_none());
+    let mut state = dirty();
+    let t = state.begin_local().unwrap();
+    state.finish_local(t, Ok(local(8, CUSTOM, "saved")), true);
+    assert!(!state.local_draft.dirty && state.keep_draft_revision().is_none());
+    for edit_while_pending in [true, false] {
+        let mut state = dirty();
+        let text = state.local_draft.text.clone();
+        let t = state.begin_local().unwrap();
+        if !edit_while_pending {
+            state.finish_local(t, Ok(local(8, CUSTOM, "saved")), false);
+            assert_eq!(state.keep_draft_revision(), Some(8));
+        }
+        assert!(state.edit_local_text("{}"));
+        assert!(state.edit_local_text(&text));
+        if edit_while_pending {
+            state.finish_local(t, Ok(local(8, CUSTOM, "saved")), false);
+        }
+        assert_eq!(state.local_draft.text, text);
+        assert!(state.keep_draft_revision().is_none());
+    }
+    let mut state = dirty();
+    let t = state.begin_local().unwrap();
+    state.finish_local(t, Ok(local(8, CUSTOM, "saved")), false);
+    assert_eq!(state.keep_draft_revision(), Some(8));
+    let t = state.begin_local().unwrap();
+    state.finish_local(t, Ok(local(9, CUSTOM, "saved")), false);
+    assert!(state.keep_draft_revision().is_none());
+    let mut state = with_local(connected());
+    assert!(state.edit_parameter(
+        Scope::Local,
+        Setting::AoIntensity,
+        Some(Value::Fraction(0.25))
+    ));
+    let t = state.begin_local().unwrap();
+    state.finish_local(t, Ok(local(8, CUSTOM, "saved")), false);
+    assert_eq!(state.keep_draft_revision(), Some(8));
+    let _capture = state.begin_runtime(RuntimeAction::Capture).unwrap();
+    assert!(state.keep_draft_offer.is_none() && state.keep_draft_pending.is_none());
 }
 #[test]
 fn local_timeout_busy_until_actual_settlement_late_receipt_not_adopted() {
@@ -343,6 +461,7 @@ fn local_timeout_busy_until_actual_settlement_late_receipt_not_adopted() {
     let draft = s.local_draft.text.clone();
     let ticket = s.begin_local().unwrap();
     assert!(s.expire_local(ticket));
+    assert!(s.keep_draft_pending.is_none() && s.keep_draft_offer.is_none());
     assert!(s.local_busy());
     assert!(s.begin_local().is_none());
     assert!(s.local_snapshot.is_none());
@@ -1057,6 +1176,7 @@ fn advanced_stale_read_or_file_choice_cannot_retarget_after_disconnect() {
     gpu.finish_ack(reset, &target, Ok(ack(RuntimeAction::Reset(EffectId::G01))));
     let target = gpu.runtime.target().unwrap();
     assert!(gpu.runtime.gpu_read_floor.is_none());
+    assert!(gpu.gpu_history().unwrap().reads().is_empty());
     assert_eq!(gpu.runtime.known_gpu_frame_floor(&target), Some(5));
     let read = gpu.begin_runtime(RuntimeAction::ReadGpuMetrics).unwrap();
     gpu.finish_gpu_metrics(read, &target, unavailable(Some(6)));
@@ -1065,6 +1185,172 @@ fn advanced_stale_read_or_file_choice_cannot_retarget_after_disconnect() {
     gpu.finish_gpu_metrics(slow, &target, unavailable(Some(7)));
     assert!(gpu.runtime.target().is_none() && gpu.gpu_observation().is_none());
     assert!(gpu.runtime.gpu_read_floor.is_none() && !gpu.runtime_busy());
+    assert!(gpu.gpu_history().is_none() && gpu.runtime.gpu_history.reads().is_empty());
+
+    // Local history is a projection of explicit, successful read receipts,
+    // not of UI timer ticks, read-frame durations or imported standalone rows.
+    use crate::owned_gpu_history::{FRAME_SPAN, ReadOutcome, TIMING_SPAN};
+    use gge_ipc::protocol::{
+        OwnedGpuAttempt, OwnedGpuAttemptOutcome, OwnedGpuBackend, OwnedGpuCaptureState,
+        OwnedGpuFreshness, OwnedGpuReceipt, OwnedGpuRoute, OwnedGpuSample, OwnedGpuSnapshot,
+    };
+    let mut gpu = connected();
+    let target = gpu.runtime.target().unwrap();
+    let settled = |sample_frame, snapshot_frame, backend, route, ticks, freshness| {
+        let sample = OwnedGpuSample {
+            frame_id: sample_frame,
+            revision: 0,
+            route,
+            start_tick: 0,
+            end_tick: ticks,
+            frequency_hz: 1,
+            freshness,
+        };
+        let snapshot = OwnedGpuSnapshot {
+            frame_id: snapshot_frame,
+            revision: 0,
+            route: if freshness == OwnedGpuFreshness::Historical {
+                OwnedGpuRoute::Original
+            } else {
+                route
+            },
+            backend: Some(backend),
+            capture_state: OwnedGpuCaptureState::Collecting,
+            latest_attempt: Some(OwnedGpuAttempt {
+                ordinal: 0,
+                intended_frame: sample_frame,
+                accepted: Some(OwnedGpuReceipt {
+                    frame_id: sample_frame,
+                    revision: 0,
+                    route,
+                }),
+                outcome: OwnedGpuAttemptOutcome::Calibrated,
+            }),
+            latest_calibrated: Some(sample),
+        };
+        Ok(OwnedGpuRead::Settled(OwnedGpuReading::fixture(
+            target.clone(),
+            snapshot_frame + 1,
+            snapshot,
+        )))
+    };
+    let read = |state: &mut ManagerState, result| {
+        let ticket = state.begin_runtime(RuntimeAction::ReadGpuMetrics).unwrap();
+        state.finish_gpu_metrics(ticket, &target, result);
+    };
+    use OwnedGpuBackend::{Hardware, Warp};
+    use OwnedGpuFreshness::{EarlierSameRevisionAndRoute, ExactAcceptedFrame, Historical};
+    use OwnedGpuRoute::{Cold, Warm};
+    read(&mut gpu, settled(3, 3, Warp, Cold, 0, ExactAcceptedFrame));
+    read(
+        &mut gpu,
+        settled(3, 4, Warp, Cold, 0, EarlierSameRevisionAndRoute),
+    );
+    read(&mut gpu, settled(3, 5, Warp, Cold, 0, Historical));
+    assert_eq!(gpu.gpu_history().unwrap().samples().len(), 1);
+    read(&mut gpu, unavailable(Some(7)));
+    read(&mut gpu, unavailable(None));
+    let disabled = OwnedGpuSnapshot {
+        frame_id: 7,
+        revision: 0,
+        route: OwnedGpuRoute::Original,
+        backend: None,
+        capture_state: OwnedGpuCaptureState::Disabled,
+        latest_attempt: None,
+        latest_calibrated: None,
+    };
+    read(
+        &mut gpu,
+        Ok(OwnedGpuRead::Settled(OwnedGpuReading::fixture(
+            target.clone(),
+            8,
+            disabled,
+        ))),
+    );
+    let pending = OwnedGpuSnapshot {
+        frame_id: 9,
+        revision: 0,
+        route: Cold,
+        backend: Some(Warp),
+        capture_state: OwnedGpuCaptureState::Collecting,
+        latest_attempt: Some(OwnedGpuAttempt {
+            ordinal: 1,
+            intended_frame: 9,
+            accepted: Some(OwnedGpuReceipt {
+                frame_id: 9,
+                revision: 0,
+                route: Cold,
+            }),
+            outcome: OwnedGpuAttemptOutcome::Pending,
+        }),
+        latest_calibrated: None,
+    };
+    read(
+        &mut gpu,
+        Ok(OwnedGpuRead::Settled(OwnedGpuReading::fixture(
+            target.clone(),
+            10,
+            pending,
+        ))),
+    );
+    read(
+        &mut gpu,
+        settled(10, 10, Warp, Cold, u64::MAX, ExactAcceptedFrame),
+    );
+    read(
+        &mut gpu,
+        settled(12, 12, Hardware, Warm, 1, ExactAcceptedFrame),
+    );
+    let history = gpu.gpu_history().unwrap();
+    assert_eq!(history.samples().len(), 3);
+    assert_eq!(history.reads().len(), 9);
+    assert_eq!(history.reads()[3].outcome, ReadOutcome::Unavailable);
+    assert_eq!(history.reads()[4].outcome, ReadOutcome::Refused);
+    assert_eq!(history.reads()[4].read_frame, None);
+    assert!(matches!(
+        history.reads()[5].outcome,
+        ReadOutcome::Settled {
+            capture_state: OwnedGpuCaptureState::Disabled,
+            ..
+        }
+    ));
+    assert!(matches!(
+        history.reads()[6].outcome,
+        ReadOutcome::Settled {
+            attempt: Some(OwnedGpuAttemptOutcome::Pending),
+            ..
+        }
+    ));
+    let plot = history.plot(Warp, Cold).unwrap();
+    assert_eq!(
+        (plot.first, plot.last, plot.max_ns),
+        (3, 10, u128::from(u64::MAX) * 1_000_000_000)
+    );
+    assert_eq!((plot.points[0].x, plot.points[0].y), (0, TIMING_SPAN));
+    assert_eq!((plot.points[1].x, plot.points[1].y), (FRAME_SPAN, 0));
+    assert_eq!(history.plot(Hardware, Warm).unwrap().points.len(), 1);
+    assert!(history.plot(Hardware, Cold).is_none());
+    let refresh = gpu.begin_runtime(RuntimeAction::Refresh).unwrap();
+    assert!(gpu.gpu_history().is_none());
+    let mut same = snapshot("0", SESSION);
+    same.status_frame_id = Some("14".into());
+    same.metrics_frame_id = Some("15".into());
+    same.submitted_frames = "15".into();
+    gpu.finish_query(refresh, Some(SESSION), Ok(same));
+    assert_eq!(gpu.gpu_history().unwrap().samples().len(), 3);
+    for frame in (20..86).step_by(2) {
+        read(
+            &mut gpu,
+            settled(frame, frame, Hardware, Warm, frame, ExactAcceptedFrame),
+        );
+    }
+    let history = gpu.gpu_history().unwrap();
+    assert_eq!((history.samples().len(), history.reads().len()), (32, 32));
+    assert_eq!(history.samples().front().unwrap().sample.frame_id, 22);
+    // A changed raw sample is contradictory even when now historical.
+    read(&mut gpu, settled(84, 86, Hardware, Warm, 85, Historical));
+    assert!(gpu.runtime.target().is_none() && gpu.gpu_history().is_none());
+    assert!(gpu.runtime.gpu_history.samples().is_empty());
 
     let mut gpu = connected();
     let target = gpu.runtime.target().unwrap();

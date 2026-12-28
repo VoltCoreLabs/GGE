@@ -85,6 +85,7 @@ enum Notice {
     Action(Action),
     RecoveryFinalized,
     RecoveryResumed,
+    RecoveryBackupsFinalized,
     RecoveryCanceled,
     Launched,
 }
@@ -405,6 +406,9 @@ impl Setup {
     fn review_backup_resume(&mut self, cx: &mut Context<Self>) {
         self.review_recovery(cx, RecoveryKind::ManagerBackupCut);
     }
+    fn review_applied_backups(&mut self, cx: &mut Context<Self>) {
+        self.review_recovery(cx, RecoveryKind::AppliedBackups);
+    }
     fn review_recovery(&mut self, cx: &mut Context<Self>, kind: RecoveryKind) {
         if !self.can_review_finalization() {
             return;
@@ -416,6 +420,7 @@ impl Setup {
             match kind {
                 RecoveryKind::Finalization => Session::review_finalization(),
                 RecoveryKind::ManagerBackupCut => Session::review_backup_resume(),
+                RecoveryKind::AppliedBackups => Session::review_applied_backups(),
             }
         });
         cx.spawn(async move |entity, cx| {
@@ -429,6 +434,7 @@ impl Setup {
                         this.error = Some(match kind {
                             RecoveryKind::Finalization => Failure::RecoveryReview(error),
                             RecoveryKind::ManagerBackupCut => Failure::RecoveryResumeReview(error),
+                            RecoveryKind::AppliedBackups => Failure::RecoveryBackupsReview(error),
                         })
                     }
                 }
@@ -457,6 +463,7 @@ impl Setup {
             match kind {
                 RecoveryKind::Finalization => Session::finalize_update(review),
                 RecoveryKind::ManagerBackupCut => Session::resume_backup_update(review),
+                RecoveryKind::AppliedBackups => Session::finalize_applied_backups(review),
             }
         });
         cx.spawn(async move |entity, cx| {
@@ -471,6 +478,7 @@ impl Setup {
                         this.notice = Some(match kind {
                             RecoveryKind::Finalization => Notice::RecoveryFinalized,
                             RecoveryKind::ManagerBackupCut => Notice::RecoveryResumed,
+                            RecoveryKind::AppliedBackups => Notice::RecoveryBackupsFinalized,
                         });
                     }
                     Err(error) => {
@@ -479,6 +487,9 @@ impl Setup {
                         this.error = Some(match kind {
                             RecoveryKind::Finalization => Failure::RecoveryFinalization(error),
                             RecoveryKind::ManagerBackupCut => Failure::RecoveryResume(error),
+                            RecoveryKind::AppliedBackups => {
+                                Failure::RecoveryBackupsFinalization(error)
+                            }
                         });
                     }
                 }
@@ -553,6 +564,10 @@ impl Setup {
                     "Точное состояние резервной копии проверено; требуется подтверждение продолжения обновления.",
                     "Exact Manager backup cut verified; Update resume needs confirmation.",
                 ),
+                RecoveryKind::AppliedBackups => self.text(
+                    "Новые файлы и полный набор собственных старых копий проверены; требуется подтверждение очистки и записи квитанции.",
+                    "New files and complete owned old backups verified; cleanup and receipt need confirmation.",
+                ),
             };
         }
         if let Some(error) = self.error {
@@ -583,6 +598,7 @@ impl Setup {
             Some(Notice::Action(Action::Uninstall))=>self.text("Менеджер и принадлежащие ему ярлык и запись удалены. Служебный Setup сохранён, если присутствовал.","Manager and its owned shortcut and registration removed. The maintenance Setup is retained if present."),
             Some(Notice::RecoveryFinalized)=>self.text("Квитанция обновления записана и проверена. Файлы приложения не менялись при завершении.","Update receipt published and verified. Finalization did not change application files."),
             Some(Notice::RecoveryResumed)=>self.text("Подготовленное обновление продолжено, записано и проверено.","Prepared Update resumed, committed and verified."),
+            Some(Notice::RecoveryBackupsFinalized)=>self.text("Проверенные старые копии удалены, квитанция обновления записана и проверена. Новые файлы и регистрация не изменялись.","Verified old backups removed, Update receipt committed and verified. New files and registration were not changed."),
             Some(Notice::RecoveryCanceled)=>self.text("Восстановление отменено. Ничего не записано.","Recovery canceled. Nothing written."),
             Some(Notice::Launched)=>self.text("Запрошен запуск проверенного менеджера.","Verified Manager launch requested."),
             None=>"",
@@ -694,9 +710,10 @@ impl Render for Setup {
                 ))
                 .when(self.can_review_finalization(), |el| el.child(
                     div().p_4().rounded_lg().border_1().border_color(rgb(0x355456)).bg(rgb(0x1b2b30)).flex().flex_col().gap_2()
-                    .child(line("setup-recovery-inspect-description", self.text("Проверить полностью применённое обновление с отсутствующей квитанцией либо одно точное прерывание перед публикацией нового Manager. Другие частичные состояния и откат не поддерживаются.", "Review a fully applied update missing its receipt or one exact interruption before publishing the new Manager. Other partial states and rollback are unsupported.")))
+                    .child(line("setup-recovery-inspect-description", self.text("Проверить полностью применённое обновление с отсутствующей квитанцией, точное прерывание перед публикацией нового Manager либо уже применённое обновление с полным набором собственных старых копий. Другие частичные состояния и откат не поддерживаются.", "Review a fully applied update missing its receipt, the exact interruption before publishing the new Manager, or an applied Update with all owned old backups. Other partial states and rollback are unsupported.")))
                     .child(self.button("setup-recovery-review", self.text("Проверить завершение обновления (чтение)", "Review update finalization (read only)"), true, Self::review_finalization, cx))
-                    .child(self.button("setup-resume-review", self.text("Проверить продолжение обновления (чтение)", "Review backup-cut Update resume (read only)"), true, Self::review_backup_resume, cx))))
+                    .child(self.button("setup-resume-review", self.text("Проверить продолжение обновления (чтение)", "Review backup-cut Update resume (read only)"), true, Self::review_backup_resume, cx))
+                    .child(self.button("setup-backups-review", self.text("Проверить старые копии после применённого обновления (чтение)", "Review applied Update old backups (read only)"), true, Self::review_applied_backups, cx))))
                 .when_some(self.recovery.as_ref().filter(|r| r.kind() == RecoveryKind::Finalization), |el, review| el.child(
                     div().id("setup-recovery-confirmation").accessibility_id("setup-recovery-confirmation").role(Role::Group)
                     .aria_label(self.text("Завершение квитанции обновления", "Update receipt finalization"))
@@ -715,6 +732,15 @@ impl Render for Setup {
                     .child(div().flex().gap_3()
                         .child(self.button("setup-resume-confirm", self.text("Подтвердить продолжение обновления", "Confirm Update resume"), !self.busy, Self::confirm_finalization, cx))
                         .child(self.button("setup-resume-cancel", self.text("Отмена", "Cancel"), !self.busy, Self::cancel_finalization, cx)))))
+                .when_some(self.recovery.as_ref().filter(|r| r.kind() == RecoveryKind::AppliedBackups), |el, review| el.child(
+                    div().id("setup-backups-confirmation").accessibility_id("setup-backups-confirmation").role(Role::Group)
+                    .aria_label(self.text("Завершение применённого обновления", "Finalize applied Update"))
+                    .p_4().rounded_lg().border_1().border_color(rgb(0x8c7041)).bg(rgb(0x2a2923)).flex().flex_col().gap_3()
+                    .child(line("setup-backups-review-status", self.text("Проверены новые Manager и Setup, ярлык, регистрация, точный журнал и полный набор старых собственных копий. Подтверждение заново всё проверит, удалит только эти старые копии и запишет отсутствующую квитанцию. Новые файлы и Registry не изменяются; это не откат.", "New Manager and Setup, shortcut, registration, exact journal and all owned old backups verified. Confirmation rechecks everything, removes only those old backups and commits the missing receipt. No new-file or Registry changes; not rollback.")))
+                    .child(line("setup-backups-review-version", format!("{}: {} → {} · {}: {}", self.text("Версия", "Version"), review.old_version(), review.new_version(), self.text("Ревизия", "Revision"), review.revision())))
+                    .child(div().flex().gap_3()
+                        .child(self.button("setup-backups-confirm", self.text("Подтвердить удаление старых копий и запись квитанции", "Confirm old backup cleanup and receipt"), !self.busy, Self::confirm_finalization, cx))
+                        .child(self.button("setup-backups-cancel", self.text("Отмена", "Cancel"), !self.busy, Self::cancel_finalization, cx)))))
                 .child(div().flex().flex_wrap().gap_3()
                     .child(self.button("setup-install",self.text("Установить","Install"),ready&&status.is_some_and(|s|s.can_install),Self::install,cx))
                     .child(self.button("setup-repair",self.text("Восстановить","Repair"),ready&&status.is_some_and(|s|s.can_repair),Self::repair,cx))

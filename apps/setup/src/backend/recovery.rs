@@ -1,12 +1,13 @@
-//! Explicit recovery of two exact Update cut shapes. Only a fully applied
-//! missing receipt or the pre-publication old Manager backup cut is admitted.
-//! Other mixed states, arbitrary cleanup and rollback remain blocked.
+//! Explicit recovery of three exact Update cut shapes: fully applied
+//! missing receipt, pre-publication old Manager backup, or fully applied with
+//! a complete old-backup roster. Mixed cuts and arbitrary rollback stay blocked.
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoveryKind {
     Finalization,
     ManagerBackupCut,
+    AppliedBackups,
 }
 
 /// A comparison-only UI binding. The actual one-use review is non-Clone and
@@ -113,12 +114,23 @@ fn read_pending_update(
     validate_step(&old, digest, &intent, &prepared, &next)?;
     let manager_stage = prepared.manager_stage.ok_or(Error::Integrity)?;
     let mut current = BTreeMap::from([(intent_leaf, intent_seal), (prepared_leaf, prepared_seal)]);
-    if kind == RecoveryKind::ManagerBackupCut {
-        current.insert(staging('m', rev), manager_stage);
-        current.insert(backup('m', rev), old_active.manager);
-        if let Some(seal) = prepared.maintenance_stage {
-            current.insert(staging('s', rev), seal);
+    match kind {
+        RecoveryKind::ManagerBackupCut => {
+            current.insert(staging('m', rev), manager_stage);
+            current.insert(backup('m', rev), old_active.manager);
+            if let Some(seal) = prepared.maintenance_stage {
+                current.insert(staging('s', rev), seal);
+            }
         }
+        RecoveryKind::AppliedBackups => {
+            // Complete exact old-backup roster, before *any* cleanup.
+            // A partial roster is not this kind, even if the new payload is live.
+            current.insert(backup('m', rev), old_active.manager);
+            if prepared.maintenance_stage.is_some() {
+                current.insert(backup('s', rev), old_maintenance);
+            }
+        }
+        RecoveryKind::Finalization => {}
     }
     for (name, seal) in &current {
         if !expected.insert(name.clone()) || control.observe(name, seal.bytes)? != Some(*seal) {
@@ -179,6 +191,25 @@ impl Session {
         let status = session.resume_backup_update_with(&roots, review)?;
         Ok((session, status))
     }
+    /// Read-only review of the fully applied Update with all exact old backups.
+    pub fn review_applied_backups() -> Result<RecoveryReview> {
+        let session = Self::current()?;
+        let roots = Roots::current()?;
+        session.review_applied_backups_with(&roots)
+    }
+    /// Consume that exact review. Only confirmed old backups may be removed
+    /// and the existing missing receipt committed; no payload or Registry write.
+    pub fn finalize_applied_backups(review: RecoveryReview) -> Result<(Self, Status)> {
+        let session = Self::current()?;
+        let roots = Roots::current()?;
+        let status = session.finalize_applied_backups_with(&roots, review)?;
+        Ok((session, status))
+    }
+    pub(super) fn review_applied_backups_with(&self, roots: &Roots) -> Result<RecoveryReview> {
+        Ok(self
+            .recovery_plan(roots, RecoveryKind::AppliedBackups)?
+            .review)
+    }
     pub(super) fn review_finalization_with(&self, roots: &Roots) -> Result<RecoveryReview> {
         Ok(self
             .recovery_plan(roots, RecoveryKind::Finalization)?
@@ -221,6 +252,9 @@ impl Session {
         match kind {
             RecoveryKind::Finalization => Self::verify_finalization_state(roots, &owned, &pending)?,
             RecoveryKind::ManagerBackupCut => Self::verify_backup_cut(roots, &owned, &pending)?,
+            RecoveryKind::AppliedBackups => {
+                Self::verify_applied_backups_state(roots, &owned, &pending)?
+            }
         }
         self.source.verify_current()?;
         let binding = RecoveryBinding {
@@ -263,6 +297,30 @@ impl Session {
         {
             return Err(Error::Incomplete);
         }
+        owned.verify_history(roots, &pending.current)?;
+        if roots
+            .programs
+            .dir
+            .exact(&shortcut_stage(owned.owner.token, pending.next.revision))?
+        {
+            return Err(Error::Incomplete);
+        }
+        owned.exactly(
+            roots,
+            pending.next.active.as_ref(),
+            pending.next.maintenance,
+        )?;
+        owned.verify_history(roots, &pending.current)
+    }
+
+    /// Verify the actual new state and exact allowed journal roster. This
+    /// helper is private to the admitted AppliedBackups path; its allowed set
+    /// shrinks only after a successful exact native deletion.
+    fn verify_applied_backups_state(
+        roots: &Roots,
+        owned: &Owned,
+        pending: &PendingUpdate,
+    ) -> Result<()> {
         owned.verify_history(roots, &pending.current)?;
         if roots
             .programs
@@ -430,6 +488,79 @@ impl Session {
             drop((manager_pin, maintenance_pin, shortcut_pin));
             Ok(status)
         })();
+        result.map_err(|_| Error::Interrupted)
+    }
+
+    pub(super) fn finalize_applied_backups_with(
+        &self,
+        roots: &Roots,
+        review: RecoveryReview,
+    ) -> Result<Status> {
+        let RecoveryPlan {
+            owned,
+            mut pending,
+            review: fresh,
+        } = self.recovery_plan(roots, RecoveryKind::AppliedBackups)?;
+        if review.binding != fresh.binding {
+            return Err(Error::Conflict);
+        }
+        let rev = pending.next.revision;
+        let old_manager = owned
+            .receipt
+            .active
+            .as_ref()
+            .ok_or(Error::Integrity)?
+            .manager;
+        let old_maintenance = owned.receipt.maintenance.ok_or(Error::Integrity)?;
+        let active = pending.next.active.as_ref().ok_or(Error::Integrity)?;
+        let maintenance = pending.next.maintenance.ok_or(Error::Integrity)?;
+        let manager_pin = owned
+            .manager
+            .open_file(MANAGER_EXE)?
+            .ok_or(Error::Modified)?;
+        let maintenance_pin = owned
+            .maintenance
+            .open_file(SETUP_EXE)?
+            .ok_or(Error::Modified)?;
+        let shortcut_pin = roots
+            .programs
+            .dir
+            .open_file(SHORTCUT)?
+            .ok_or(Error::Modified)?;
+        if manager_pin.seal(MAX_EXE_BYTES)? != active.manager
+            || maintenance_pin.seal(MAX_EXE_BYTES)? != maintenance
+            || shortcut_pin.seal(MAX_SHORTCUT as u64)? != active.shortcut
+        {
+            return Err(Error::Modified);
+        }
+        let mut backups = vec![(backup('m', rev), old_manager)];
+        if pending.maintenance_stage.is_some() {
+            backups.push((backup('s', rev), old_maintenance));
+        }
+        // Acquire every exact delete-capable pin first, then release it.
+        // The native remove_owned independently reacquires and validates.
+        // New live payloads and shortcut stay pinned throughout.
+        for (name, seal) in &backups {
+            drop(owned.control.exclusive_delete(name, *seal)?);
+        }
+        Self::verify_applied_backups_state(roots, &owned, &pending)?;
+        self.source.verify_current()?;
+        let result = (|| -> Result<Status> {
+            for (name, seal) in backups {
+                // The first delete follows the pre-mutation verification
+                // above. Reverify after each successful deletion, before
+                // another possible mutation or the missing receipt append.
+                owned.control.remove_owned(&name, seal)?;
+                pending.current.remove(&name);
+                Self::verify_applied_backups_state(roots, &owned, &pending)?;
+                self.source.verify_current()?;
+            }
+            let status = self.commit_pending(roots, owned, pending, review.binding.next_digest)?;
+            drop((manager_pin, maintenance_pin, shortcut_pin));
+            Ok(status)
+        })();
+        // Once a deletion path has been admitted, do not report an ordinary
+        // refusal or retry: the exact remaining state may be a mixed cut.
         result.map_err(|_| Error::Interrupted)
     }
 

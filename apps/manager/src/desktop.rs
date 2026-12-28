@@ -165,6 +165,15 @@ struct SafetyConfirmation {
     catalog: crate::preset_files::CatalogBinding,
 }
 
+/// Exact logical catalogue/name receipt for an explicit saved-row duplicate.
+/// The full rendered source row is separately captured and requalified.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InactiveDuplicateContext {
+    catalogue: crate::preset_files::CatalogBinding,
+    name: String,
+    name_generation: u64,
+}
+
 struct Desktop {
     state: ManagerState,
     focus: FocusHandle,
@@ -320,11 +329,7 @@ impl Desktop {
         .detach();
         cx.observe(&local_editor, |this, editor, cx| {
             let text = &editor.read(cx).text;
-            let changed = this.state.local_draft.text != *text;
-            if changed {
-                this.state.local_draft.text = text.clone();
-                this.state.local_draft.dirty = true;
-            }
+            let changed = this.state.edit_local_text(text);
             let history_retired = this.retire_history_preview(cx);
             let removal_retired = this.retire_removal_preview(cx);
             if changed || history_retired || removal_retired {
@@ -858,6 +863,16 @@ impl Desktop {
         let Some(ticket) = self.state.begin_local() else {
             return;
         };
+        self.start_local_change(ticket, request, explicit, cx);
+    }
+
+    fn start_local_change(
+        &mut self,
+        ticket: state::Ticket,
+        request: EditRequest,
+        explicit: bool,
+        cx: &mut Context<Self>,
+    ) {
         let work = cx.background_executor().spawn(async move {
             local_data_root().and_then(|root| preset_store::edit_local(&root, request))
         });
@@ -949,6 +964,68 @@ impl Desktop {
             self.change_local(Operation::Duplicate { profile, name }, cx);
         }
     }
+    fn inactive_duplicate_context(&self, cx: &Context<Self>) -> Option<InactiveDuplicateContext> {
+        if self.state.runtime_busy()
+            || self.preset_files.busy()
+            || self.history_preview.busy()
+            || self.removal.pending()
+            || self.safety_confirmation.is_some()
+        {
+            return None;
+        }
+        let snapshot = self.state.confirmed_saved_comparison_snapshot()?;
+        let catalogue = self.state.preset_file_binding()?;
+        if snapshot.revision >= gge_presets::storage::MAX_REVISIONS
+            || snapshot.profiles.iter().filter(|row| !row.builtin).count()
+                >= gge_presets::catalog::MAX_CUSTOM_PROFILES
+        {
+            return None;
+        }
+        let editor = self.name.read(cx);
+        let name = editor.text.clone();
+        // Reuse the closed name codec only. No inactive profile document
+        // is inferred from this known built-in; actual duplication below
+        // asks the existing catalogue CAS to copy the saved source row.
+        if gge_presets::Preset::builtin(gge_presets::BuiltinProfile::Natural)
+            .and_then(|preset| preset.with_name(&name))
+            .is_err()
+        {
+            return None;
+        }
+        Some(InactiveDuplicateContext {
+            catalogue,
+            name,
+            name_generation: editor.edit_generation(),
+        })
+    }
+
+    fn duplicate_inactive_saved(
+        &mut self,
+        binding: &InactiveDuplicateContext,
+        row: &preset_store::ProfileRow,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inactive_duplicate_context(cx).as_ref() != Some(binding)
+            || row.id == binding.catalogue.profile
+            || !self
+                .state
+                .confirmed_saved_comparison_snapshot()
+                .is_some_and(|snapshot| {
+                    snapshot.profiles.iter().find(|r| r.id == row.id) == Some(row)
+                })
+        {
+            self.stale_action = true;
+            return;
+        }
+        self.change_local(
+            Operation::Duplicate {
+                profile: row.id.clone(),
+                name: binding.name.clone(),
+            },
+            cx,
+        );
+    }
+
     fn rename_local(&mut self, cx: &mut Context<Self>) {
         if let Some(profile) = self.active_profile() {
             let name = self.name.read(cx).text.clone();
@@ -1231,14 +1308,45 @@ impl Desktop {
         })
         .detach();
     }
-    fn import_preset_file(&mut self, cx: &mut Context<Self>) {
-        let binding = self.state.preset_file_binding();
-        let Some(json) = self.preset_files.take_import(binding.as_ref()) else {
+    fn import_comparison(&self) -> Option<crate::preset_compare::ImportComparison> {
+        crate::preset_compare::ImportComparison::current(&self.state, &self.preset_files)
+    }
+
+    fn import_preset_file(
+        &mut self,
+        rendered: &crate::preset_compare::ImportBinding,
+        cx: &mut Context<Self>,
+    ) {
+        if self.local_editor.read(cx).text != self.state.local_draft.text
+            || !self
+                .import_comparison()
+                .as_ref()
+                .and_then(|review| review.admission())
+                .is_some_and(|current| rendered.matches(current))
+        {
+            self.stale_action = true;
+            return; // A refusal before a local lease never consumes the Ready file.
+        }
+        let Some(snapshot) = self.state.confirmed_saved_comparison_snapshot().cloned() else {
+            self.stale_action = true;
             return;
         };
-        // Same native catalogue CAS as the existing raw Import as new, never
-        // Save/rename/select or load into the active profile's editor.
-        self.change_local(Operation::Import { json }, cx);
+        // Admit the actual one local lease before consuming the exact already
+        // qualified candidate. No asynchronous work or UI event has intervened.
+        let Some(ticket) = self.state.begin_local() else {
+            self.stale_action = true;
+            return;
+        };
+        let Some(json) = self.preset_files.take_import(Some(rendered.catalogue())) else {
+            self.state
+                .finish_local(ticket, Err(LocalError::Invalid), false);
+            self.stale_action = true;
+            return;
+        };
+        let request = EditRequest::for_snapshot(&snapshot, Operation::Import { json });
+        // Same native catalogue CAS as raw Import as new, never Save/rename/
+        // select or load into the active profile's editor.
+        self.start_local_change(ticket, request, false, cx);
         if !self.state.local_busy() {
             self.preset_files.refuse_request();
         }
@@ -1359,6 +1467,15 @@ impl Desktop {
             });
         })
         .detach();
+    }
+    fn keep_local_draft(&mut self, cx: &mut Context<Self>) {
+        if self.local_editor.read(cx).text != self.state.local_draft.text
+            || !self.state.keep_local_draft()
+        {
+            self.stale_action = true;
+            return;
+        }
+        self.sync_editors(cx);
     }
     fn use_saved(&mut self, cx: &mut Context<Self>) {
         self.state.load_local_draft();
@@ -2759,9 +2876,34 @@ impl Desktop {
                 .child(self.button("preset-file-save-original",self.label("Сохранить исходный JSON в новый файл","Save original JSON to new file"),!file_busy&&self.saved_preset_file(SavedSource::Original).is_some(),|this,cx|this.save_preset_file(SavedSource::Original,cx),cx)))
             .when_some(self.preset_files.candidate(binding.as_ref()),|el,file|{
                 let preset = file.preset();
+                let comparison = self.import_comparison();
+                let admissible = comparison.as_ref().and_then(|review| review.admission()).cloned();
+                let unavailable = comparison.is_none();
                 el.child(status("preset-file-preview",format!("{} · v{} · {}",preset.name(),preset.schema_version(),self.label("Только локальный запрос","Local intent only"))))
                 .child(readonly_json(ReadonlyJsonSource::PresetFile,self.label("Проверенный JSON файла (предпросмотр)","Validated file JSON (preview)"),file.text(),self.english,cx,self))
-                .child(self.button("preset-file-import",self.label("Импортировать файл как новый профиль","Import file as new profile"),!file_busy,Self::import_preset_file,cx))
+                .child(div().id("preset-file-compare-panel").accessibility_id("preset-file-compare-panel").role(Role::Group)
+                    .aria_label(self.label("Сравнение перед импортом","Compare before importing"))
+                    .flex().flex_col().gap_1()
+                    .child(field_label(self.label("Сохранённый выбранный профиль → файл","Selected saved profile → file")))
+                    .child(self.label("Только различия заявленных полей. Черновик, игра, замеры и совместимость с игрой не проверяются. Импорт отдельным профилем не меняет выбранный и его черновик.","Typed requested-field changes only. No draft, game, measurements or game compatibility check. Import as new does not change the selected profile or its draft."))
+                    .when_some(comparison, |el, review| el
+                        .child(status("preset-file-compare-status", review.status(self.english)))
+                        .child(status("preset-file-compare-schema-note", review.schema_label(self.english)))
+                        .child(status("preset-file-compare-name-note", review.name_label(self.english)))
+                        .child(status("preset-file-compare-capacity", review.capacity_label(self.english)))
+                        .when(review.admission().is_none(), |el| el.child(status("preset-file-import-unavailable",self.label("Импорт сейчас недоступен. Предпросмотр остаётся только для чтения.","Import is unavailable now. The preview remains read only."))))
+                        .children(review.rows(self.english).map(|(id,label)| {
+                            let id=SharedString::from(id);
+                            div().id(id.clone()).accessibility_id(id).role(Role::Status).aria_label(label.clone()).text_color(rgb(0xbacdcb)).child(label)
+                        })))
+                    .when(unavailable, |el| el.child(status("preset-file-compare-status",self.label("Сравнение и импорт недоступны: нужна текущая подтверждённая квитанция каталога и тот же файл.","Comparison and import unavailable: a current confirmed catalogue receipt and the same file are required.")))))
+                .child(self.button("preset-file-import",self.label("Импортировать файл как новый профиль","Import file as new profile"),!file_busy&&admissible.is_some(),move|this,cx| {
+                    if let Some(binding)=admissible.as_ref() {
+                        this.import_preset_file(binding,cx);
+                    } else {
+                        this.stale_action=true;
+                    }
+                },cx))
             })
     }
     fn saved_comparison_panel(&self) -> impl IntoElement {
@@ -2921,6 +3063,39 @@ impl Desktop {
                         .child(self.button("preset-rollback-cancel",self.label("Отменить восстановление","Cancel restore"),true,Self::cancel_rollback,cx)))
             })
     }
+    fn inactive_duplicate_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let binding = self.inactive_duplicate_context(cx);
+        let snapshot = self.state.local_snapshot.as_ref();
+        div().id("preset-inactive-duplicate").accessibility_id("preset-inactive-duplicate")
+            .role(Role::Group).aria_label(self.label("Дублирование другого сохранённого пресета","Duplicate another saved preset"))
+            .flex().flex_col().gap_1()
+            .child(field_label(self.label("Дублировать другой сохранённый профиль","Duplicate another saved profile")))
+            .child(self.label("Выше введите имя новой копии. Копируется сохранённая версия выбранной строки, не текущий редактор. Активный профиль и черновик не переключаются.","Enter the new copy's name above. Copies the saved version of that row, not the current editor. Active profile and draft are not switched."))
+            .child(row().children(snapshot.into_iter().flat_map(|s| s.profiles.iter().filter(move |r| Some(&r.id) != s.active_profile.as_ref())).map(|profile| {
+                let profile = profile.clone();
+                let bound = binding.clone();
+                let suffix = if profile.builtin {
+                    self.label("встроенный","built-in")
+                } else {
+                    &profile.id[profile.id.len().saturating_sub(8)..]
+                };
+                let label = format!("{}: {} · v{} · {suffix}", self.label("Дублировать сохранённый","Duplicate saved"), profile.name, profile.schema_version);
+                self.button(
+                    format!("preset-duplicate-saved-{}",profile.id),
+                    label,
+                    bound.is_some(),
+                    move |this,cx| {
+                        if let Some(binding) = bound.as_ref() {
+                            this.duplicate_inactive_saved(binding,&profile,cx);
+                        } else {
+                            this.stale_action = true;
+                        }
+                    },
+                    cx,
+                )
+            })))
+    }
+
     fn preset_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.state.local_busy();
         let snapshot = self.state.local_snapshot.as_ref();
@@ -2957,6 +3132,7 @@ impl Desktop {
                     .child(self.safety_profile_panel(cx))
                     .child(self.removal_panel(cx))
                     .child(field_label(self.label("Имя нового / выбранного пресета","Name for a new / selected preset"))).child(self.name.clone())
+                    .child(self.inactive_duplicate_panel(cx))
                     .child(row()
                         .child(self.button("preset-create",self.label("Создать","Create"),!busy&&valid_name,Self::create_local,cx))
                         .child(self.button("preset-duplicate",self.label("Дублировать","Duplicate"),!busy&&valid_name&&active.is_some(),Self::duplicate_local,cx))
@@ -2978,6 +3154,9 @@ impl Desktop {
                     .child(field_label(if self.state.local_draft.dirty{self.label("JSON · Несохранённый черновик","JSON · Unsaved draft")}else{self.label("JSON для локального сохранения или импорта","JSON for local save or import")}))
                     .child(self.local_editor.clone())
                     .when(self.state.local_draft.dirty&&!self.state.can_save_local(),|el|el.child(status("preset-stale",self.label("Черновик относится к другому профилю или ревизии, либо JSON некорректен. Черновик сохранён.","Draft is stale or invalid. It remains in the editor."))))
+                    .when_some(self.state.keep_draft_revision().filter(|_| self.local_editor.read(cx).text == self.state.local_draft.text),|el,revision|el
+                        .child(status("preset-keep-draft-status",format!("{}: {revision}. {}",self.label("Выбранный профиль не изменился, ревизия","Selected profile unchanged, revision"),self.label("Можно сохранить черновик в редакторе для этой ревизии. Записи в каталог не будет, сохранение отдельно.","Keep the draft in the editor for this revision. Nothing is written; Save remains separate."))))
+                        .child(self.button("preset-keep-draft",self.label("Оставить черновик для неизменённого профиля","Keep draft on unchanged profile"),true,Self::keep_local_draft,cx)))
                     .child(self.label("Числа JSON — запрос, не замеренные FPS/VRAM.","JSON numbers are requests, not measured FPS or VRAM."))
                     .child(self.draft_comparison_panel(Scope::Local,cx))
                     .child(row().child(self.button("preset-save",self.label("Сохранить выбранный","Save selected"),editable&&self.state.can_save_local(),Self::save_local,cx))
@@ -3593,6 +3772,141 @@ impl Desktop {
                 .child(self.imported_memory_panel(cx))
             )
     }
+    fn owned_gpu_history_panel(
+        &self,
+        history: &crate::owned_gpu_history::GpuHistory,
+    ) -> impl IntoElement {
+        use crate::owned_gpu_history::{FRAME_SPAN, ReadOutcome, TIMING_SPAN};
+        let title = self.label(
+            "Недавние явные наблюдения этого стенда",
+            "Recent explicit observations of this lab",
+        );
+        let mut group = div().id("lab-gpu-history").accessibility_id("lab-gpu-history")
+            .role(Role::Group).aria_label(title).flex().flex_col().gap_2()
+            .child(field_label(title))
+            .child(status("lab-gpu-history-count", format!(
+                "{}: {} · {}: {}",
+                self.label("Калиброванные кадры", "Calibrated frames"),
+                history.samples().len(),
+                self.label("Чтения", "Reads"),
+                history.reads().len(),
+            )))
+            .child(self.label("До 32 различных калиброванных кадров и 32 чтений этой сессии и ревизии. Графики собственных интервалов без Present; не весь кадр, не FPS, не VRAM и не игра. Только явные запросы; нет автоматического опроса.", "Up to 32 distinct calibrated frames and 32 reads of this session and revision. Owned intervals without Present; not whole-frame timing, FPS, VRAM or the game. Explicit reads only; no automatic polling."));
+        for (backend, backend_id, backend_label) in [
+            (
+                OwnedGpuBackend::Warp,
+                "warp",
+                self.label("WARP (программный)", "WARP (software)"),
+            ),
+            (
+                OwnedGpuBackend::Hardware,
+                "hardware",
+                self.label("Аппаратный D3D11", "D3D11 hardware"),
+            ),
+        ] {
+            for (route, route_id) in [(OwnedGpuRoute::Cold, "Cold"), (OwnedGpuRoute::Warm, "Warm")]
+            {
+                let Some(plot) = history.plot(backend, route) else {
+                    continue;
+                };
+                let series_id =
+                    SharedString::from(format!("lab-gpu-history-series-{backend_id}-{route_id}"));
+                let scale = format!(
+                    "{backend_label} · {route_id} · {} {}..{} · 0..{} ns",
+                    self.label("Кадры замера", "Sample frames"),
+                    plot.first,
+                    plot.last,
+                    plot.max_ns,
+                );
+                let points = div().relative().w(px(280.)).h(px(128.)).rounded_md().bg(rgb(0x10191d))
+                    .child(div().absolute().left(px(8.)).top(px(8. + f32::from(TIMING_SPAN)))
+                        .w(px(f32::from(FRAME_SPAN))).h(px(1.)).bg(rgb(0x64807f)))
+                    .children(plot.points.iter().map(|point| {
+                        let sample = point.receipt.sample;
+                        let id = SharedString::from(format!("lab-gpu-history-point-{backend_id}-{route_id}-{}", sample.frame_id));
+                        let detail = format!(
+                            "{backend_label} · {route_id} · {}: {} · {}: {} · ticks {}..{} @ {} Hz · {} ns",
+                            self.label("Кадр замера", "Sample frame"),
+                            sample.frame_id,
+                            self.label("Ревизия", "Revision"),
+                            sample.revision,
+                            sample.start_tick, sample.end_tick, sample.frequency_hz,
+                            point.receipt.elapsed_ns,
+                        );
+                        div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(detail)
+                            .absolute().left(px(8. + f32::from(point.x) - 3.))
+                            .top(px(8. + f32::from(point.y) - 3.)).w(px(7.)).h(px(7.))
+                            .bg(rgb(0x89e4c8)).rounded_full()
+                    }));
+                group = group.child(
+                    div()
+                        .id(series_id.clone())
+                        .accessibility_id(series_id)
+                        .role(Role::Group)
+                        .aria_label(scale.clone())
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(field_label(&scale))
+                        .child(points)
+                        .children(plot.points.iter().map(|point| {
+                            let sample = point.receipt.sample;
+                            div().text_sm().child(format!(
+                                "{} {} · ticks {}..{} @ {} Hz · {} ns",
+                                self.label("Кадр замера", "Sample frame"),
+                                sample.frame_id,
+                                sample.start_tick,
+                                sample.end_tick,
+                                sample.frequency_hz,
+                                point.receipt.elapsed_ns,
+                            ))
+                        })),
+                );
+            }
+        }
+        group.child(field_label(self.label("Точка — отдельный калиброванный кадр; ноль на нижней оси. Пустые кадры не заполнены. Чтения ниже — не кадры замера и не длительности.", "A point is one calibrated sample frame; zero lies on the bottom axis. Missing frames stay blank. Reads below are not sample frames or durations.")))
+            .children(history.reads().iter().enumerate().map(|(index, read)| {
+                let id = SharedString::from(format!("lab-gpu-history-read-{index}"));
+                let frame = read.read_frame.map_or_else(
+                    || self.label("Кадр чтения недоступен", "Read frame unavailable").to_owned(),
+                    |frame| format!("{}: {frame}", self.label("Кадр чтения", "Read frame")),
+                );
+                let outcome = match read.outcome {
+                    ReadOutcome::Unavailable => self.label("Наблюдение недоступно", "Observation unavailable").to_owned(),
+                    ReadOutcome::Refused => self.label("Коррелированный отказ без кадра", "Correlated refusal without a frame").to_owned(),
+                    ReadOutcome::Settled { snapshot_frame, backend, capture_state, attempt } => {
+                        let backend = match backend {
+                            Some(OwnedGpuBackend::Warp) => self.label("WARP (программный)", "WARP (software)"),
+                            Some(OwnedGpuBackend::Hardware) => self.label("Аппаратный D3D11", "D3D11 hardware"),
+                            None => self.label("Адаптер недоступен", "Backend unavailable"),
+                        };
+                        let capture = match capture_state {
+                            OwnedGpuCaptureState::Disabled => self.label("Отключено", "Disabled"),
+                            OwnedGpuCaptureState::WaitingForAuto => self.label("Ожидание Auto", "Waiting for Auto"),
+                            OwnedGpuCaptureState::Collecting => self.label("Сбор", "Collecting"),
+                            OwnedGpuCaptureState::ActiveTarget => self.label("Цель сбора достигнута", "Capture target reached"),
+                            OwnedGpuCaptureState::AttemptCap => self.label("Лимит попыток достигнут", "Attempt limit reached"),
+                            OwnedGpuCaptureState::OwnerStopped => self.label("Сбор остановлен", "Capture stopped"),
+                            OwnedGpuCaptureState::Retired => self.label("Запросы недоступны", "Queries unavailable"),
+                        };
+                        let attempt = match attempt {
+                            Some(OwnedGpuAttemptOutcome::Calibrated) => self.label("Калибрована", "Calibrated"),
+                            Some(OwnedGpuAttemptOutcome::Pending) => self.label("Ожидание", "Pending"),
+                            Some(OwnedGpuAttemptOutcome::Skipped) => self.label("Пропущена", "Skipped"),
+                            Some(OwnedGpuAttemptOutcome::Discarded) => self.label("Отклонена", "Discarded"),
+                            Some(OwnedGpuAttemptOutcome::Unavailable) => self.label("Недоступна", "Unavailable"),
+                            None => self.label("Нет", "None"),
+                        };
+                        format!("{}: {snapshot_frame} · {backend} · {capture} · {}: {attempt}",
+                            self.label("Завершённое наблюдение", "Settled observation"),
+                            self.label("Последняя попытка", "Latest attempt"))
+                    }
+                };
+                let label = format!("{frame} · {outcome}");
+                div().id(id.clone()).accessibility_id(id).role(Role::Group).aria_label(label.clone()).text_sm().child(label)
+            }))
+    }
+
     fn owned_gpu_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let title = self.label(
             "Тайминг собственного графа автоэкспозиции",
@@ -3617,7 +3931,8 @@ impl Desktop {
                 !self.state.runtime_busy() && self.state.runtime.target().is_some(),
                 Self::read_owned_gpu_metrics,
                 cx,
-            ));
+            ))
+            .when_some(self.state.gpu_history(), |el, history| el.child(self.owned_gpu_history_panel(history)));
         match self.state.gpu_observation() {
             Some(GpuObservation::Reading) => el.child(status(
                 "lab-gpu-timing-status",

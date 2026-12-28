@@ -1,4 +1,6 @@
 //! Added real cloud self-shadow dispatch to the existing native sparse G08 fixture.
+#[path = "multiple_scatter.rs"]
+mod multiple_scatter_fixture;
 use super::*;
 use gge_gfx_d3d11::graph_executor::{
     CloudSelfShadowConstants, CloudSelfShadowNativeInputs, CloudSelfShadowRecipe,
@@ -336,7 +338,8 @@ fn observed_at(
 ) -> [Vec<[f32; 4]>; 3] {
     std::array::from_fn(|i| read_color(d, c, output_texture(arena, set, start + i)))
 }
-pub(super) fn run(
+#[inline(never)]
+fn run_single(
     d: &ID3D11Device,
     c: &ID3D11DeviceContext,
     march: &ID3D11ComputeShader,
@@ -587,4 +590,16 @@ pub(super) fn run(
     exact(&read_color(d, c, &base.texture), &source);
     exact(&read_color(d, c, &ray.texture), &rays);
     sentinel.verify(d, c);
+}
+
+/// Keep the existing named native fixture and both large native helper
+/// frames sequential, not nested, preserving the original single-shadow body.
+pub(super) fn run(
+    d: &ID3D11Device,
+    c: &ID3D11DeviceContext,
+    march: &ID3D11ComputeShader,
+    sentinel: &Sentinel,
+) {
+    run_single(d, c, march, sentinel);
+    multiple_scatter_fixture::run(d, c, march, sentinel);
 }

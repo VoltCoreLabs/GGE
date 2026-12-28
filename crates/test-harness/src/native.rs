@@ -7,6 +7,9 @@ mod preview;
 mod scene;
 mod surface;
 mod swapchain;
+#[cfg(test)]
+#[path = "../tests/ao_checked_graph/compiler.rs"]
+mod test_compiler;
 
 use crate::Options;
 use crate::fixture::{FRAMES, HEIGHT, PATCH_H, PATCH_W, WIDTH, row_offset};
@@ -203,7 +206,7 @@ fn create_device(
 }
 
 pub(super) fn run(options: Options) -> Result<(), String> {
-    if options.owned_ldr_smoke {
+    if options.owned_ldr_smoke || options.owned_ldr_present_peer.is_some() {
         return swapchain::run_ldr_smoke(options);
     }
     if options.cloud_lab {

@@ -139,6 +139,7 @@ pub enum Layout {
     SsrOwnedLab,
     SsrSpatialOwnedLab,
     SsrFresnelOwnedLab,
+    SsrEnvironmentOwnedLab,
     SsrHierarchyOwnedLab,
     DiffuseOwnedLab,
     DiffuseHierarchyOwnedLab,
@@ -148,6 +149,7 @@ pub enum Layout {
     ContactDiskOwnedLab,
     WeatherLightLab,
     WeatherAtmosphereOwnedLab,
+    WeatherSolarDiskOwnedLab,
     FogOwnedLab,
     FogReducedOwnedLab,
     FogLocalOwnedLab,
@@ -159,6 +161,7 @@ pub enum Layout {
     SkinDiffusionOwnedLab,
     CloudShadowLab,
     CloudSelfShadowOwnedLab,
+    CloudMultipleScatterOwnedLab,
     ColorGradeOwnedLab,
     ColorLutOwnedLab,
     SpatialAaOwnedLab,
@@ -190,6 +193,7 @@ impl Layout {
             Self::SsrOwnedLab => "gge.d3d11.ssr-owned-lab.v1",
             Self::SsrSpatialOwnedLab => "gge.d3d11.ssr-spatial-owned-lab.v1",
             Self::SsrFresnelOwnedLab => "gge.d3d11.ssr-fresnel-owned-lab.v1",
+            Self::SsrEnvironmentOwnedLab => "gge.d3d11.ssr-environment-owned-lab.v1",
             Self::SsrHierarchyOwnedLab => "gge.d3d11.ssr-hierarchy-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
             Self::DiffuseHierarchyOwnedLab => "gge.d3d11.diffuse-hierarchy-owned-lab.v1",
@@ -199,6 +203,7 @@ impl Layout {
             Self::ContactDiskOwnedLab => "gge.d3d11.contact-disk-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
             Self::WeatherAtmosphereOwnedLab => "gge.d3d11.weather-atmosphere-owned-lab.v2",
+            Self::WeatherSolarDiskOwnedLab => "gge.d3d11.weather-solar-disk-owned-lab.v1",
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
             Self::FogReducedOwnedLab => "gge.d3d11.fog-reduced-owned-lab.v1",
             Self::FogLocalOwnedLab => "gge.d3d11.fog-local-owned-lab.v1",
@@ -210,6 +215,7 @@ impl Layout {
             Self::SkinDiffusionOwnedLab => "gge.d3d11.skin-diffusion-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::CloudSelfShadowOwnedLab => "gge.d3d11.cloud-self-shadow-owned-lab.v1",
+            Self::CloudMultipleScatterOwnedLab => "gge.d3d11.cloud-multiple-scatter-owned-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
             Self::ColorLutOwnedLab => "gge.d3d11.color-lut-owned-lab.v1",
             Self::SpatialAaOwnedLab => "gge.d3d11.spatial-aa-owned-lab.v1",
@@ -275,6 +281,14 @@ impl Layout {
                     version: 0x0005_0050,
                 },
             ],
+            Self::CloudMultipleScatterOwnedLab => &[ShaderSpec {
+                id: "cloud_multiple_scatter_cs",
+                source: "cloud_multiple_scatter_cs.hlsl",
+                entry: "CSCloudMultipleScatter",
+                profile: "cs_5_0",
+                file: "cloud_multiple_scatter_cs.dxbc",
+                version: 0x0005_0050,
+            }],
             Self::CloudShadowLab => &[ShaderSpec {
                 id: "cloud_shadow_cs",
                 source: "cloud_shadow_cs.hlsl",
@@ -535,6 +549,14 @@ impl Layout {
                 file: "weather_atmosphere_cs.dxbc",
                 version: 0x0005_0050,
             }],
+            Self::WeatherSolarDiskOwnedLab => &[ShaderSpec {
+                id: "weather_solar_disk_cs",
+                source: "weather_solar_disk_cs.hlsl",
+                entry: "CSWeatherSolarDisk",
+                profile: "cs_5_0",
+                file: "weather_solar_disk_cs.dxbc",
+                version: 0x0005_0050,
+            }],
             Self::ContactOwnedLab => &[
                 ShaderSpec {
                     id: "contact_trace_cs",
@@ -617,6 +639,14 @@ impl Layout {
                 entry: "CSSsrFresnelComposite",
                 profile: "cs_5_0",
                 file: "ssr_fresnel_composite_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::SsrEnvironmentOwnedLab => &[ShaderSpec {
+                id: "ssr_environment_composite_cs",
+                source: "ssr_environment_composite_cs.hlsl",
+                entry: "CSSsrEnvironmentComposite",
+                profile: "cs_5_0",
+                file: "ssr_environment_composite_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::SsrHierarchyOwnedLab => &[ShaderSpec {
@@ -1150,6 +1180,12 @@ pub fn verify_ssr_fresnel_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackErro
     Ok(composite)
 }
 
+/// Exact authored environment presentation; original trace/resolve/Fresnel packs required separately.
+pub fn verify_ssr_environment_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [composite] = read_fixed(dir, Layout::SsrEnvironmentOwnedLab)?;
+    Ok(composite)
+}
+
 /// Exact optional roughness spatial presentation filter; original SSR pack unchanged.
 pub fn verify_ssr_spatial_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
     let [spatial] = read_fixed(dir, Layout::SsrSpatialOwnedLab)?;
@@ -1230,6 +1266,12 @@ pub fn verify_weather_atmosphere_owned_bundle(
 ) -> Result<WeatherAtmosphereOwnedPack, PackError> {
     let [color] = read_fixed(dir, Layout::WeatherAtmosphereOwnedLab)?;
     Ok(WeatherAtmosphereOwnedPack { color })
+}
+
+/// Distinct current-only authored sun disk. The literal old atmosphere program must be independently verified.
+pub fn verify_weather_solar_disk_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [color] = read_fixed(dir, Layout::WeatherSolarDiskOwnedLab)?;
+    Ok(color)
 }
 
 /// Exact checked owned participating-medium development program.
@@ -1435,6 +1477,11 @@ pub struct CloudSelfShadowPack {
 pub fn verify_cloud_self_shadow_owned_bundle(dir: &Path) -> Result<CloudSelfShadowPack, PackError> {
     let [baseline, shadow] = read_fixed(dir, Layout::CloudSelfShadowOwnedLab)?;
     Ok(CloudSelfShadowPack { baseline, shadow })
+}
+/// Distinct current-only arithmetic redistribution program; independently verified old self-shadow pair required.
+pub fn verify_cloud_multiple_scatter_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [composite] = read_fixed(dir, Layout::CloudMultipleScatterOwnedLab)?;
+    Ok(composite)
 }
 pub fn verify_cloud_shadow_bundle(dir: &Path) -> Result<CloudShadowPack, PackError> {
     let [shadow] = read_fixed(dir, Layout::CloudShadowLab)?;

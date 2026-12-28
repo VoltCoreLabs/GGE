@@ -81,6 +81,8 @@ pub enum Domain {
     ReflectionMaterial,
     /// Explicit current optical RGB F0 and raw validity, never history.
     ReflectionOpticalF0,
+    /// Actual current native Fresnel reference for authored environment fallback; scratch only.
+    ReflectionEnvironmentReference,
     /// Internal HDR reflected radiance and current confidence, never scene color.
     ReflectionSignal,
     /// Presentation-only spatially filtered current reflection; never temporal history.
@@ -172,6 +174,11 @@ pub enum Domain {
     WeatherSky,
     /// Explicit unscattered current sky boundary radiance, not old sky retagging.
     WeatherBoundarySky,
+    /// Explicit unscattered boundary whose current owned sky original and residual are separately attested sunless.
+    WeatherSunlessBoundary,
+    /// Actual current native old atmosphere reference, never imported/exported/history.
+    WeatherSolarDiskReferenceColor,
+    WeatherSolarDiskReferenceDiagnostic,
     /// Current upper hemisphere world ray and atmosphere coverage.
     WeatherSkyRay,
     /// Exactly one authorized geometry/sky lane, validity and reserved bits.
@@ -258,6 +265,12 @@ pub enum Domain {
     CloudSelfShadowScatterT,
     /// Actual current primary/secondary samples and bounded direct optical loss.
     CloudSelfShadowDiagnostic,
+    /// Actual current native single-shadow outputs for the separate redistribution pass.
+    CloudMultipleScatterSingleColor,
+    CloudMultipleScatterSingleScatterT,
+    CloudMultipleScatterSingleDiagnostic,
+    /// Final current-only scatter/transmittance, never history.
+    CloudMultipleScatterScatterT,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Shape {
@@ -315,6 +328,7 @@ impl Shape {
             self.domain,
             Domain::ReflectionMaterial
                 | Domain::ReflectionOpticalF0
+                | Domain::ReflectionEnvironmentReference
                 | Domain::ReflectionSignal
                 | Domain::ReflectionSpatialSignal
                 | Domain::ReflectionHit
@@ -390,6 +404,9 @@ impl Shape {
                 | Domain::WeatherAmbient
                 | Domain::WeatherSky
                 | Domain::WeatherBoundarySky
+                | Domain::WeatherSunlessBoundary
+                | Domain::WeatherSolarDiskReferenceColor
+                | Domain::WeatherSolarDiskReferenceDiagnostic
                 | Domain::WeatherSkyRay
                 | Domain::WeatherSurfaceMask
                 | Domain::WeatherDeviceDepth
@@ -463,6 +480,10 @@ impl Shape {
                 | Domain::CloudSelfShadowBaselineGeometry
                 | Domain::CloudSelfShadowScatterT
                 | Domain::CloudSelfShadowDiagnostic
+                | Domain::CloudMultipleScatterSingleColor
+                | Domain::CloudMultipleScatterSingleScatterT
+                | Domain::CloudMultipleScatterSingleDiagnostic
+                | Domain::CloudMultipleScatterScatterT
         )
     }
     pub const fn is_depth_hierarchy(self) -> bool {
@@ -904,6 +925,7 @@ pub fn compile(
                 ),
                 Domain::ReflectionDiagnostic
                 | Domain::ReflectionSpatialSignal
+                | Domain::ReflectionEnvironmentReference
                 | Domain::ReflectionTraceCounts => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
@@ -1019,10 +1041,13 @@ pub fn compile(
                 | Domain::WeatherAmbient
                 | Domain::WeatherSky
                 | Domain::WeatherBoundarySky
+                | Domain::WeatherSunlessBoundary
                 | Domain::WeatherSkyRay
                 | Domain::WeatherSurfaceMask
                 | Domain::WeatherDeviceDepth => matches!(r.storage, Storage::Input { .. }),
-                Domain::WeatherDiagnostic => {
+                Domain::WeatherDiagnostic
+                | Domain::WeatherSolarDiskReferenceColor
+                | Domain::WeatherSolarDiskReferenceDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,
@@ -1122,7 +1147,11 @@ pub fn compile(
                 | Domain::CloudSelfShadowBaselineScatterT
                 | Domain::CloudSelfShadowBaselineGeometry
                 | Domain::CloudSelfShadowScatterT
-                | Domain::CloudSelfShadowDiagnostic => {
+                | Domain::CloudSelfShadowDiagnostic
+                | Domain::CloudMultipleScatterSingleColor
+                | Domain::CloudMultipleScatterSingleScatterT
+                | Domain::CloudMultipleScatterSingleDiagnostic
+                | Domain::CloudMultipleScatterScatterT => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

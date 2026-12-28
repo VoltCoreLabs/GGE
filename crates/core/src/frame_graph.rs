@@ -216,6 +216,15 @@ pub enum Domain {
     SkinDiffusionBaselineDirect,
     SkinDiffusionBaselineAmbient,
     SkinDiffusionBaselineDiagnostic,
+    /// Explicit entire base and separated components exclude the keyed local light.
+    MaterialSpotlightFreeOriginal,
+    MaterialSpotlightFreeDirect,
+    MaterialSpotlightFreeAmbient,
+    MaterialSpotlightVisibility,
+    MaterialSpotlightBaselineColor,
+    MaterialSpotlightBaselineDirect,
+    MaterialSpotlightBaselineAmbient,
+    MaterialSpotlightBaselineDiagnostic,
     /// Explicit separately authored direct sun contribution at current receiver.
     CloudShadowDirect,
     /// Exact actual same-frame forward D32 ground receiver depth.
@@ -415,6 +424,14 @@ impl Shape {
                 | Domain::SkinDiffusionBaselineDirect
                 | Domain::SkinDiffusionBaselineAmbient
                 | Domain::SkinDiffusionBaselineDiagnostic
+                | Domain::MaterialSpotlightFreeOriginal
+                | Domain::MaterialSpotlightFreeDirect
+                | Domain::MaterialSpotlightFreeAmbient
+                | Domain::MaterialSpotlightVisibility
+                | Domain::MaterialSpotlightBaselineColor
+                | Domain::MaterialSpotlightBaselineDirect
+                | Domain::MaterialSpotlightBaselineAmbient
+                | Domain::MaterialSpotlightBaselineDiagnostic
         )
     }
     pub const fn is_cloud_shadow_domain(self) -> bool {
@@ -1015,7 +1032,11 @@ pub fn compile(
                 | Domain::MaterialOldAmbient
                 | Domain::MaterialSkinProfile
                 | Domain::MaterialClearCoat
-                | Domain::MaterialSkinRegion => matches!(r.storage, Storage::Input { .. }),
+                | Domain::MaterialSkinRegion
+                | Domain::MaterialSpotlightFreeOriginal
+                | Domain::MaterialSpotlightFreeDirect
+                | Domain::MaterialSpotlightFreeAmbient
+                | Domain::MaterialSpotlightVisibility => matches!(r.storage, Storage::Input { .. }),
                 Domain::MaterialDirectTarget
                 | Domain::MaterialAmbientTarget
                 | Domain::MaterialDiagnostic => {
@@ -1024,7 +1045,11 @@ pub fn compile(
                 Domain::SkinDiffusionBaselineColor
                 | Domain::SkinDiffusionBaselineDirect
                 | Domain::SkinDiffusionBaselineAmbient
-                | Domain::SkinDiffusionBaselineDiagnostic => {
+                | Domain::SkinDiffusionBaselineDiagnostic
+                | Domain::MaterialSpotlightBaselineColor
+                | Domain::MaterialSpotlightBaselineDirect
+                | Domain::MaterialSpotlightBaselineAmbient
+                | Domain::MaterialSpotlightBaselineDiagnostic => {
                     matches!(r.storage, Storage::Transient)
                 }
                 _ => false,

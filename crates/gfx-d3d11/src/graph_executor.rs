@@ -127,6 +127,11 @@ pub use skin_diffusion::{
     SkinDiffusionConstants, SkinDiffusionControlError, SkinDiffusionNativeInput,
     SkinDiffusionRecipe,
 };
+mod material_spotlight;
+pub use material_spotlight::{
+    MaterialSpotlightConstants, MaterialSpotlightControlError, MaterialSpotlightNativeInput,
+    MaterialSpotlightRecipe,
+};
 mod cloud_shadow;
 pub use cloud_shadow::{
     CLOUD_SHADOW_RECEIVER_BYTES, CLOUD_SHADOW_VOLUME_BYTES, CloudShadowConstants,
@@ -169,6 +174,7 @@ pub enum GraphError {
     InvalidWeatherControls(PlanId, PassId),
     StaleMaterialControls(PlanId),
     InvalidSkinDiffusionControls(PlanId, PassId),
+    InvalidMaterialSpotlightControls(PlanId, PassId),
     InvalidColorGradeControls(PlanId, PassId),
     InvalidColorLutAtlas(PlanId, PassId),
     InvalidSpatialAaControls(PlanId, PassId),
@@ -361,6 +367,8 @@ pub enum PassRecipe<'a> {
     MaterialClearCoat(MaterialClearCoatRecipe<'a>),
     SkinDiffusionBaseline(SkinDiffusionRecipe<'a>),
     SkinDiffusion(SkinDiffusionRecipe<'a>),
+    MaterialSpotlightBaseline(MaterialSpotlightRecipe<'a>),
+    MaterialSpotlight(MaterialSpotlightRecipe<'a>),
     /// Exact owned post-tone-map display-linear grade before any transfer.
     DisplayColorGrade(ColorGradeRecipe<'a>),
     /// Explicit immutable, owner-qualified display-linear 3D LUT atlas.
@@ -410,6 +418,7 @@ impl PassRecipe<'_> {
             Self::MaterialLighting(r) => (r.plan, r.pass),
             Self::MaterialClearCoat(r) => (r.plan, r.pass),
             Self::SkinDiffusionBaseline(r) | Self::SkinDiffusion(r) => (r.plan, r.pass),
+            Self::MaterialSpotlightBaseline(r) | Self::MaterialSpotlight(r) => (r.plan, r.pass),
             Self::DisplayColorGrade(r) => (r.plan, r.pass),
             Self::DisplayColorLut(r) => (r.plan, r.pass),
             Self::DepthHierarchySeed(r) | Self::DepthHierarchyReduce(r) => (r.plan, r.pass),
@@ -935,6 +944,7 @@ pub struct GraphExecutor<'a> {
     cloud_self_shadow_controls: Vec<cloud_self_shadow::Registration<'a>>,
     dof_controls: Vec<dof::Registration<'a>>,
     skin_diffusion_controls: Vec<skin_diffusion::Registration<'a>>,
+    material_spotlight_controls: Vec<material_spotlight::Registration<'a>>,
     water_medium_controls: Vec<water_medium::Registration<'a>>,
     sharpen_controls: Vec<(PlanId, PassId, &'a SharpenConstants)>,
     bloom_controls: Vec<bloom::Registration<'a>>,
@@ -1708,6 +1718,7 @@ impl<'a> GraphExecutor<'a> {
         let mut cloud_self_shadow_controls = Vec::new();
         let mut dof_controls = Vec::new();
         let mut skin_diffusion_controls = Vec::new();
+        let mut material_spotlight_controls = Vec::new();
         let mut water_medium_controls = Vec::new();
         let mut sharpen_controls = Vec::new();
         let mut bloom_controls = Vec::new();
@@ -1796,6 +1807,8 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::MaterialClearCoat(_)
                         | PassRecipe::SkinDiffusionBaseline(_)
                         | PassRecipe::SkinDiffusion(_)
+                        | PassRecipe::MaterialSpotlightBaseline(_)
+                        | PassRecipe::MaterialSpotlight(_)
                         | PassRecipe::DisplayColorGrade(_)
                         | PassRecipe::DisplayColorLut(_)
                         | PassRecipe::DisplaySpatialAa(_)
@@ -2362,6 +2375,20 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::MaterialSpotlightBaseline(r) | PassRecipe::MaterialSpotlight(r) => {
+                        let (recipe, groups, registration) = material_spotlight::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            material_spotlight_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::WaterMediumBaseline(r) | PassRecipe::WaterMedium(r) => {
                         let (recipe, groups, registration) = water_medium::check_recipe(
                             context, &device, epoch, plan, pass, recipe, r, recipes,
@@ -2752,6 +2779,7 @@ impl<'a> GraphExecutor<'a> {
         dof::check_family(recipes)?;
         fog_local::check_family(recipes)?;
         skin_diffusion::check_family(recipes)?;
+        material_spotlight::check_family(recipes)?;
         water_medium::check_family(recipes)?;
         layered_color::check_family(&plans, recipes)?;
         if checked.len() != recipes.len() {
@@ -2817,6 +2845,8 @@ impl<'a> GraphExecutor<'a> {
                         PassRecipe::MaterialClearCoat(_)
                             | PassRecipe::SkinDiffusionBaseline(_)
                             | PassRecipe::SkinDiffusion(_)
+                            | PassRecipe::MaterialSpotlightBaseline(_)
+                            | PassRecipe::MaterialSpotlight(_)
                     )
                 })
                 // The new atmosphere stage cannot be the original G11 marker.
@@ -2870,6 +2900,7 @@ impl<'a> GraphExecutor<'a> {
             cloud_self_shadow_controls,
             dof_controls,
             skin_diffusion_controls,
+            material_spotlight_controls,
             water_medium_controls,
             sharpen_controls,
             bloom_controls,
@@ -3278,6 +3309,9 @@ impl<'a> GraphExecutor<'a> {
         for registration in &self.skin_diffusion_controls {
             registration.check_current(id, epoch, submission, resources)?;
         }
+        for registration in &self.material_spotlight_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         for registration in &self.water_medium_controls {
             registration.check_current(id, epoch, submission, resources)?;
         }
@@ -3565,6 +3599,9 @@ impl<'a> GraphExecutor<'a> {
             registration.admit(id, submission);
         }
         for registration in &self.skin_diffusion_controls {
+            registration.admit(id, submission);
+        }
+        for registration in &self.material_spotlight_controls {
             registration.admit(id, submission);
         }
         for registration in &self.water_medium_controls {

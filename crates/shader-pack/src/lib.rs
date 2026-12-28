@@ -149,6 +149,7 @@ pub enum Layout {
     MaterialOwnedLab,
     MaterialClearCoatOwnedLab,
     SkinDiffusionOwnedLab,
+    MaterialSpotlightOwnedLab,
     CloudShadowLab,
     CloudSelfShadowOwnedLab,
     ColorGradeOwnedLab,
@@ -199,6 +200,7 @@ impl Layout {
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::MaterialClearCoatOwnedLab => "gge.d3d11.material-clear-coat-owned-lab.v2",
             Self::SkinDiffusionOwnedLab => "gge.d3d11.skin-diffusion-owned-lab.v1",
+            Self::MaterialSpotlightOwnedLab => "gge.d3d11.material-spotlight-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::CloudSelfShadowOwnedLab => "gge.d3d11.cloud-self-shadow-owned-lab.v1",
             Self::ColorGradeOwnedLab => "gge.d3d11.color-grade-owned-lab.v1",
@@ -421,6 +423,24 @@ impl Layout {
                     entry: "CSSkinDiffusion",
                     profile: "cs_5_0",
                     file: "skin_diffusion_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
+            Self::MaterialSpotlightOwnedLab => &[
+                ShaderSpec {
+                    id: "material_lighting_cs",
+                    source: "material_lighting_cs.hlsl",
+                    entry: "CSMaterialLighting",
+                    profile: "cs_5_0",
+                    file: "material_lighting_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "material_spotlight_cs",
+                    source: "material_spotlight_cs.hlsl",
+                    entry: "CSMaterialSpotlight",
+                    profile: "cs_5_0",
+                    file: "material_spotlight_cs.dxbc",
                     version: 0x0005_0050,
                 },
             ],
@@ -1400,6 +1420,22 @@ pub fn verify_skin_diffusion_owned_bundle(dir: &Path) -> Result<SkinDiffusionOwn
     Ok(SkinDiffusionOwnedPack {
         baseline,
         diffusion,
+    })
+}
+
+/// Exact distinct trusted-development G10 baseline and spotlight programs.
+#[derive(Debug)]
+pub struct MaterialSpotlightOwnedPack {
+    pub baseline: Box<[u8]>,
+    pub spotlight: Box<[u8]>,
+}
+pub fn verify_material_spotlight_owned_bundle(
+    dir: &Path,
+) -> Result<MaterialSpotlightOwnedPack, PackError> {
+    let [baseline, spotlight] = read_fixed(dir, Layout::MaterialSpotlightOwnedLab)?;
+    Ok(MaterialSpotlightOwnedPack {
+        baseline,
+        spotlight,
     })
 }
 

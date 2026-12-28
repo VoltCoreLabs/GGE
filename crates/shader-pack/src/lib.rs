@@ -126,6 +126,7 @@ pub enum Layout {
     Copy,
     SceneDepth,
     SurfaceMotion,
+    SharedSurfaceOwnedLab,
     LitWater,
     PreviewSdr,
     AutoExposure,
@@ -183,6 +184,7 @@ impl Layout {
             Self::Copy => ABI,
             Self::SceneDepth => "gge.d3d11.scene-depth.v1",
             Self::SurfaceMotion => "gge.d3d11.surface-motion.v1",
+            Self::SharedSurfaceOwnedLab => "gge.d3d11.shared-surface-owned-lab.v1",
             Self::LitWater => "gge.d3d11.lit-water.v1",
             Self::PreviewSdr => "gge.d3d11.preview-sdr.v1",
             Self::AutoExposure => "gge.d3d11.auto-exposure.v1",
@@ -875,6 +877,14 @@ impl Layout {
                     version: 0x0000_0050,
                 },
             ],
+            Self::SharedSurfaceOwnedLab => &[ShaderSpec {
+                id: "shared_surface_geometry_ps",
+                source: "shared_surface_geometry_ps.hlsl",
+                entry: "PSOwnedGeometry",
+                profile: "ps_5_0",
+                file: "shared_surface_geometry_ps.dxbc",
+                version: 0x0000_0050,
+            }],
             Self::SurfaceMotion => &[
                 ShaderSpec {
                     id: "surface_vs",
@@ -1650,6 +1660,15 @@ pub fn verify_scene_depth_slices<'a>(
         scene_vs,
         scene_color_ps,
     })
+}
+
+/// Verify the single authored shared-surface PS in an explicitly trusted
+/// owned-lab directory. This checks the fixed manifest and captured bytecode
+/// integrity, not the publisher or shader semantics. Use the separately
+/// verified reference fullscreen VS and the exact native geometry contract.
+pub fn verify_shared_surface_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [geometry] = read_fixed(dir, Layout::SharedSurfaceOwnedLab)?;
+    Ok(geometry)
 }
 
 /// Verify the independent scene MRT programs in a trusted directory.

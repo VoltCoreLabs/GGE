@@ -573,7 +573,15 @@ fn geo_shader(device: &ID3D11Device) -> ID3D11PixelShader {
 }
 fn geo_shader_with(device: &ID3D11Device, source: &str, targets: u32) -> ID3D11PixelShader {
     let bytes = compile_native(source, s!("PSOwnedGeometry"), s!("ps_5_0"));
-    let (r, desc) = reflection(&bytes);
+    geo_shader_bytes_with(device, &bytes, targets, false)
+}
+fn geo_shader_bytes_with(
+    device: &ID3D11Device,
+    bytes: &[u8],
+    targets: u32,
+    shared: bool,
+) -> ID3D11PixelShader {
+    let (r, desc) = reflection(bytes);
     assert_eq!(
         (
             desc.Version,
@@ -583,6 +591,52 @@ fn geo_shader_with(device: &ID3D11Device, source: &str, targets: u32) -> ID3D11P
         ),
         (0x50, 1, 1, targets + 1)
     );
+    if shared {
+        assert_eq!((targets, desc.InputParameters), (4, 1));
+        let mut input = D3D11_SIGNATURE_PARAMETER_DESC::default();
+        unsafe { r.GetInputParameterDesc(0, &mut input).unwrap() };
+        assert_eq!(
+            (
+                input.SystemValueType,
+                input.SemanticIndex,
+                input.ComponentType
+            ),
+            (D3D_NAME_POSITION, 0, D3D_REGISTER_COMPONENT_FLOAT32)
+        );
+        assert_eq!(input.Mask & 3, 3);
+
+        let mut bind = D3D11_SHADER_INPUT_BIND_DESC::default();
+        unsafe { r.GetResourceBindingDesc(0, &mut bind).unwrap() };
+        assert_eq!(
+            (bind.Type, bind.BindPoint, bind.BindCount),
+            (D3D_SIT_CBUFFER, 0, 1)
+        );
+        assert_eq!(unsafe { bind.Name.to_string().unwrap() }, "OwnedGeometry");
+        let cb = unsafe { r.GetConstantBufferByIndex(0) }.unwrap();
+        let mut bd = D3D11_SHADER_BUFFER_DESC::default();
+        unsafe { cb.GetDesc(&mut bd).unwrap() };
+        assert_eq!((bd.Type, bd.Size, bd.Variables), (D3D_CT_CBUFFER, 16, 1));
+        assert_eq!(unsafe { bd.Name.to_string().unwrap() }, "OwnedGeometry");
+        let var = unsafe { cb.GetVariableByIndex(0) }.unwrap();
+        let mut vd = D3D11_SHADER_VARIABLE_DESC::default();
+        unsafe { var.GetDesc(&mut vd).unwrap() };
+        assert_eq!((vd.StartOffset, vd.Size), (0, 16));
+        assert_eq!(unsafe { vd.Name.to_string().unwrap() }, "ExtentVariant");
+        let ty = unsafe { var.GetType() }.unwrap();
+        let mut td = D3D11_SHADER_TYPE_DESC::default();
+        unsafe { ty.GetDesc(&mut td).unwrap() };
+        assert_eq!(
+            (
+                td.Class,
+                td.Type,
+                td.Rows,
+                td.Columns,
+                td.Elements,
+                td.Members
+            ),
+            (D3D_SVC_VECTOR, D3D_SVT_UINT, 1, 4, 0, 0)
+        );
+    }
     let mut mask = 0;
     let mut depth = false;
     for i in 0..desc.OutputParameters {
@@ -590,13 +644,23 @@ fn geo_shader_with(device: &ID3D11Device, source: &str, targets: u32) -> ID3D11P
         unsafe {
             r.GetOutputParameterDesc(i, &mut o).unwrap();
         }
+        if shared {
+            assert_eq!(o.ComponentType, D3D_REGISTER_COMPONENT_FLOAT32);
+        }
         match o.SystemValueType {
             D3D_NAME_TARGET => {
                 assert!(o.SemanticIndex < targets && o.Mask == 15);
+                if shared {
+                    assert_eq!(o.Register, o.SemanticIndex);
+                    assert_eq!(mask & (1 << o.SemanticIndex), 0);
+                }
                 mask |= 1 << o.SemanticIndex;
             }
             D3D_NAME_DEPTH => {
                 assert!(!depth && o.Mask == 1);
+                if shared {
+                    assert_eq!(o.SemanticIndex, 0);
+                }
                 depth = true;
             }
             _ => panic!("unexpected geometry output"),
@@ -606,7 +670,7 @@ fn geo_shader_with(device: &ID3D11Device, source: &str, targets: u32) -> ID3D11P
     let mut ps = None;
     unsafe {
         device
-            .CreatePixelShader(&bytes, None::<&ID3D11ClassLinkage>, Some(&mut ps))
+            .CreatePixelShader(bytes, None::<&ID3D11ClassLinkage>, Some(&mut ps))
             .unwrap();
     }
     ps.unwrap()

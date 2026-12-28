@@ -203,6 +203,28 @@ fn original_geometry_shader_abi_and_shipped_instructions_match() {
             );
         }
     }
+    // The existing authored shared geometry now has its own offline pack.
+    // Runtime native signature qualification uses the same literal in the
+    // existing shared graph fixture, not a second render fixture here.
+    let shared = scratch.path().join("shared surface programs");
+    let result = build_layout("build-shared-surface-owned-lab", &fxc, &source, &shared);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let verified = Command::new(env!("CARGO_BIN_EXE_gge-shader-pack"))
+        .args(["verify-shared-surface-owned-lab", "--bundle"])
+        .arg(&shared)
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let geometry = gge_shader_pack::verify_shared_surface_owned_bundle(&shared).unwrap();
+    assert!(geometry.starts_with(b"DXBC"));
 }
 
 #[test]

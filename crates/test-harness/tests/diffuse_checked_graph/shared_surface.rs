@@ -27,7 +27,8 @@ const AO_COMMON: &str = include_str!("../../../../shaders/ao/ao_common.hlsli");
 const AO_GATHER: &str = include_str!("../../../../shaders/ao/ao_reconstruct_cs.hlsl");
 const SSR_COMMON: &str = include_str!("../../../../shaders/ssr/ssr_common.hlsli");
 const SSR_TRACE: &str = include_str!("../../../../shaders/ssr/ssr_trace_cs.hlsl");
-const SHARED_GEOMETRY: &str = include_str!("shared_surface.hlsl");
+const SHARED_GEOMETRY: &str =
+    include_str!("../../../../shaders/scene/shared_surface_geometry_ps.hlsl");
 
 fn shared_plan(which: PlanId, swapped: bool) -> CheckedExecutionPlan {
     let v = Variant::new(which.0).unwrap();
@@ -263,7 +264,22 @@ fn actual_owned_one_surface_producer_shared_by_original_ao_ssr_diffuse_readers()
             .unwrap()
     };
     let vs = vs.unwrap();
-    let geo = geo_shader_with(&d, SHARED_GEOMETRY, 4);
+    // Compile the actual reviewed literal with strict native FXC and use the
+    // exact verified in-memory bytes, never reopen a verified shader path.
+    let shared_bundle = tempfile::tempdir().unwrap();
+    let shared_bytes = compile_native(SHARED_GEOMETRY, s!("PSOwnedGeometry"), s!("ps_5_0"));
+    let layout = gge_shader_pack::Layout::SharedSurfaceOwnedLab;
+    std::fs::write(
+        shared_bundle.path().join(layout.specs()[0].file),
+        &shared_bytes,
+    )
+    .unwrap();
+    let manifest = gge_shader_pack::offline_manifest(shared_bundle.path(), layout).unwrap();
+    std::fs::write(shared_bundle.path().join("manifest.json"), manifest).unwrap();
+    let verified =
+        gge_shader_pack::verify_shared_surface_owned_bundle(shared_bundle.path()).unwrap();
+    assert_eq!(&*verified, shared_bytes.as_slice());
+    let geo = geo_shader_bytes_with(&d, &verified, 4, true);
     let ao = compute_with_common(
         &d,
         AO_GATHER,

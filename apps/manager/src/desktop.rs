@@ -165,6 +165,58 @@ struct SafetyConfirmation {
     catalog: crate::preset_files::CatalogBinding,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ProfileFilterKind {
+    #[default]
+    All,
+    Builtin,
+    Custom,
+    V1,
+    V2,
+}
+impl ProfileFilterKind {
+    const ALL: [Self; 5] = [Self::All, Self::Builtin, Self::Custom, Self::V1, Self::V2];
+    fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Builtin => "builtin",
+            Self::Custom => "custom",
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+        }
+    }
+    fn matches(self, row: &preset_store::ProfileRow) -> bool {
+        match self {
+            Self::All => true,
+            Self::Builtin => row.builtin,
+            Self::Custom => !row.builtin,
+            Self::V1 => row.schema_version == 1,
+            Self::V2 => row.schema_version == 2,
+        }
+    }
+}
+/// View-only binding: a delayed selection cannot survive a query or mode
+/// change and return to an identical spelling. Saturated generations refuse.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProfileFilterBinding {
+    query: String,
+    edit_generation: u64,
+    kind: ProfileFilterKind,
+    generation: u64,
+}
+impl ProfileFilterBinding {
+    fn qualified(&self) -> bool {
+        self.query.len() <= gge_presets::MAX_NAME_BYTES
+            && self.edit_generation < u64::MAX
+            && self.generation < u64::MAX
+    }
+    fn matches(&self, row: &preset_store::ProfileRow) -> bool {
+        self.query.len() <= gge_presets::MAX_NAME_BYTES
+            && self.kind.matches(row)
+            && row.name.to_lowercase().contains(&self.query.to_lowercase())
+    }
+}
+
 struct Desktop {
     state: ManagerState,
     focus: FocusHandle,
@@ -175,6 +227,9 @@ struct Desktop {
     language_loading: bool,
     language_saving: bool,
     name: Entity<Editor>,
+    profile_filter: Entity<Editor>,
+    profile_filter_kind: ProfileFilterKind,
+    profile_filter_generation: u64,
     rollback: Entity<Editor>,
     local_editor: Entity<Editor>,
     runtime_editor: Entity<Editor>,
@@ -209,6 +264,7 @@ struct ButtonBinding {
     local_effect: gge_presets::EffectId,
     runtime_effect: gge_presets::EffectId,
     editors: [u64; 8],
+    profile_filter: ProfileFilterBinding,
     diagnostics: (u64, bool, Option<usize>),
     advanced_open: bool,
     imported_lab: (u64, LabStatus),
@@ -258,6 +314,16 @@ impl Desktop {
                 cx,
             )
         });
+        let profile_filter = cx.new(|cx| {
+            Editor::new(
+                "preset-filter-query",
+                "Имя для поиска профиля",
+                false,
+                gge_presets::MAX_NAME_BYTES,
+                cx,
+            )
+        });
+        cx.observe(&profile_filter, |_, _, cx| cx.notify()).detach();
         let rollback =
             cx.new(|cx| Editor::new("preset-revision", "Версия для восстановления", false, 3, cx));
         let local_editor = cx.new(|cx| {
@@ -375,6 +441,9 @@ impl Desktop {
             language_loading: true,
             language_saving: false,
             name,
+            profile_filter,
+            profile_filter_kind: ProfileFilterKind::All,
+            profile_filter_generation: 0,
             rollback,
             local_editor,
             runtime_editor,
@@ -435,6 +504,15 @@ impl Desktop {
                     "Name for a new / selected preset",
                 ),
                 self.state.local_editor_enabled(),
+                cx,
+            )
+        });
+        let filter_editable =
+            self.state.local_editor_enabled() && self.profile_filter_binding(cx).qualified();
+        self.profile_filter.update(cx, |field, cx| {
+            field.configure(
+                self.label("Имя для поиска профиля", "Search profile name"),
+                filter_editable,
                 cx,
             )
         });
@@ -544,6 +622,77 @@ impl Desktop {
             Scope::Runtime => &self.runtime_numeric,
         }
     }
+    fn profile_filter_binding(&self, cx: &Context<Self>) -> ProfileFilterBinding {
+        let editor = self.profile_filter.read(cx);
+        ProfileFilterBinding {
+            query: editor.text.clone(),
+            edit_generation: editor.edit_generation(),
+            kind: self.profile_filter_kind,
+            generation: self.profile_filter_generation,
+        }
+    }
+
+    fn set_profile_filter(&mut self, kind: ProfileFilterKind, cx: &mut Context<Self>) {
+        if !self.profile_filter_binding(cx).qualified() || self.profile_filter_kind == kind {
+            self.stale_action = true;
+            return;
+        }
+        let Some(next) = self.profile_filter_generation.checked_add(1) else {
+            self.stale_action = true;
+            return;
+        };
+        self.profile_filter_kind = kind;
+        self.profile_filter_generation = next;
+    }
+
+    fn clear_profile_filter(&mut self, cx: &mut Context<Self>) {
+        let binding = self.profile_filter_binding(cx);
+        if !binding.qualified()
+            || (binding.query.is_empty() && binding.kind == ProfileFilterKind::All)
+        {
+            self.stale_action = true;
+            return;
+        }
+        let Some(next) = self.profile_filter_generation.checked_add(1) else {
+            self.stale_action = true;
+            return;
+        };
+        self.profile_filter_kind = ProfileFilterKind::All;
+        self.profile_filter_generation = next;
+        self.profile_filter
+            .update(cx, |editor, cx| editor.load("", next, cx));
+    }
+
+    fn select_filtered_profile(
+        &mut self,
+        filter: &ProfileFilterBinding,
+        catalogue: &crate::preset_files::CatalogBinding,
+        row: &preset_store::ProfileRow,
+        cx: &mut Context<Self>,
+    ) {
+        if !filter.qualified()
+            || &self.profile_filter_binding(cx) != filter
+            || !filter.matches(row)
+            || self.state.preset_file_binding().as_ref() != Some(catalogue)
+            || row.id == catalogue.profile
+            || !self
+                .state
+                .confirmed_saved_comparison_snapshot()
+                .is_some_and(|receipt| {
+                    receipt.profiles.iter().find(|r| r.id == row.id) == Some(row)
+                })
+        {
+            self.stale_action = true;
+            return;
+        }
+        self.change_local(
+            Operation::Select {
+                profile: row.id.clone(),
+            },
+            cx,
+        );
+    }
+
     fn button_binding(&self, cx: &Context<Self>) -> ButtonBinding {
         ButtonBinding {
             authority: self.state.action_binding(),
@@ -559,6 +708,7 @@ impl Desktop {
                 self.runtime_numeric.fields[0].read(cx).edit_generation(),
                 self.runtime_numeric.fields[1].read(cx).edit_generation(),
             ],
+            profile_filter: self.profile_filter_binding(cx),
             diagnostics: self.diagnostics.binding(),
             advanced_open: self.show_advanced_diagnostics,
             imported_lab: self.lab_diagnostics.binding(),
@@ -2863,6 +3013,141 @@ impl Desktop {
                         .child(self.button("preset-rollback-cancel",self.label("Отменить восстановление","Cancel restore"),true,Self::cancel_rollback,cx)))
             })
     }
+    fn profile_selection_panel(
+        &self,
+        snapshot: &preset_store::LocalSnapshot,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let filter = self.profile_filter_binding(cx);
+        let matches = snapshot
+            .profiles
+            .iter()
+            .filter(|row| filter.matches(row))
+            .count();
+        let outside = snapshot
+            .profiles
+            .iter()
+            .any(|row| Some(&row.id) == snapshot.active_profile.as_ref() && !filter.matches(row));
+        let binding = self
+            .state
+            .confirmed_saved_comparison_snapshot()
+            .and_then(|_| self.state.preset_file_binding());
+        let enabled = filter.qualified() && !self.state.local_busy();
+        let count = format!(
+            "{}: {matches} {} {} · {}",
+            self.label("Совпадений", "Matches"),
+            self.label("из", "of"),
+            snapshot.profiles.len(),
+            if outside {
+                self.label(
+                    "Выбранный профиль вне фильтра: показан",
+                    "Selected profile outside filter: shown",
+                )
+            } else {
+                self.label(
+                    "Выбранный профиль соответствует фильтру",
+                    "Selected profile matches filter",
+                )
+            }
+        );
+        div()
+            .id("preset-filter-panel")
+            .accessibility_id("preset-filter-panel")
+            .role(Role::Group)
+            .aria_label(self.label("Выбор профиля и поиск", "Profile selection and search"))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(field_label(
+                self.label("Выбранный профиль", "Selected profile"),
+            ))
+            .child(self.profile_filter.clone())
+            .child(
+                row().children(ProfileFilterKind::ALL.into_iter().map(|kind| {
+                    let name = match kind {
+                        ProfileFilterKind::All => self.label("Все", "All"),
+                        ProfileFilterKind::Builtin => self.label("Встроенные", "Built-in"),
+                        ProfileFilterKind::Custom => self.label("Пользовательские", "Custom"),
+                        ProfileFilterKind::V1 => "v1",
+                        ProfileFilterKind::V2 => "v2",
+                    };
+                    self.button(
+                        format!("preset-filter-{}", kind.id()),
+                        name,
+                        enabled && kind != filter.kind,
+                        move |this, cx| this.set_profile_filter(kind, cx),
+                        cx,
+                    )
+                })),
+            )
+            .child(self.button(
+                "preset-filter-clear",
+                self.label("Очистить имя и категорию", "Clear name and category"),
+                enabled && (!filter.query.is_empty() || filter.kind != ProfileFilterKind::All),
+                Self::clear_profile_filter,
+                cx,
+            ))
+            .child(status("preset-filter-status", count))
+            .when(!filter.qualified(), |el| {
+                el.child(status(
+                    "preset-filter-unavailable",
+                    self.label(
+                        "Действия фильтра недоступны.",
+                        "Filter actions unavailable.",
+                    ),
+                ))
+            })
+            .child(
+                row().children(
+                    snapshot
+                        .profiles
+                        .iter()
+                        .filter(|profile| {
+                            filter.matches(profile)
+                                || Some(&profile.id) == snapshot.active_profile.as_ref()
+                        })
+                        .map(|profile| {
+                            let profile = profile.clone();
+                            let selected = Some(&profile.id) == snapshot.active_profile.as_ref();
+                            let matched = filter.matches(&profile);
+                            let label = format!(
+                                "{} · v{}{} · {}{}",
+                                profile.name,
+                                profile.schema_version,
+                                if selected { " ✓" } else { "" },
+                                if profile.builtin {
+                                    self.label("встроенный", "built-in").to_owned()
+                                } else {
+                                    profile.id[profile.id.len().saturating_sub(8)..].to_owned()
+                                },
+                                if selected && !matched {
+                                    self.label(" · вне фильтра", " · outside filter")
+                                } else {
+                                    ""
+                                }
+                            );
+                            let rendered = filter.clone();
+                            let catalogue = binding.clone();
+                            self.button(
+                                format!("profile-{}", profile.id),
+                                label,
+                                enabled && matched && !selected && catalogue.is_some(),
+                                move |this, cx| {
+                                    if let Some(catalogue) = catalogue.as_ref() {
+                                        this.select_filtered_profile(
+                                            &rendered, catalogue, &profile, cx,
+                                        );
+                                    } else {
+                                        this.stale_action = true;
+                                    }
+                                },
+                                cx,
+                            )
+                        }),
+                ),
+            )
+    }
+
     fn preset_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.state.local_busy();
         let snapshot = self.state.local_snapshot.as_ref();
@@ -2890,12 +3175,7 @@ impl Desktop {
                 let mut el=el.child(status("preset-local-receipt",format!("{}: {} · {}: {}",self.label("Ревизия","Revision"),s.revision,self.label("Локальная квитанция","Local receipt"),match s.durability{Some("file_synced_and_visible")=>self.label("Файл синхронизирован, публикация видима","File synced and publication visible"),Some("file_and_directory_synced")=>self.label("Файл и каталог синхронизированы","File and directory synced"),_=>"—"})));
                 if s.mode=="legacy"{el=el.child(self.label("Старый одиночный пресет. Миграция только по вашему запросу.","Legacy single preset. Migration only on your request."))
                     .child(self.button("preset-init-catalog",self.label("Мигрировать в каталог","Migrate to catalogue"),!busy,|this,cx|this.change_local(Operation::InitializeCatalog,cx),cx));}
-                if catalog{el=el.child(field_label(self.label("Выбранный профиль","Selected profile")))
-                    .child(row().children(s.profiles.iter().map(|profile|{
-                        let id=profile.id.clone();let selected=Some(&id)==s.active_profile.as_ref();
-                        let label=format!("{} · v{}{} · {}",profile.name,profile.schema_version,if selected{" ✓"}else{""},if profile.builtin{self.label("встроенный","built-in").to_owned()}else{id[id.len().saturating_sub(8)..].to_owned()});
-                        self.button(format!("profile-{id}"),label,!busy&&!selected,move|this,cx|this.change_local(Operation::Select{profile:id.clone()},cx),cx)
-                    })))
+                if catalog{el=el.child(self.profile_selection_panel(s,cx))
                     .child(self.safety_profile_panel(cx))
                     .child(self.removal_panel(cx))
                     .child(field_label(self.label("Имя нового / выбранного пресета","Name for a new / selected preset"))).child(self.name.clone())

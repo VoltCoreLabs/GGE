@@ -350,3 +350,5 @@ retry. At capacity, old records remain intact. This is a flushed and observed
 local namespace publication, not a power-loss durability guarantee. No paths or
 owner identifiers are displayed or exported, and no profile, game, runtime,
 network or system language setting is changed.
+
+The selectable catalogue list has a view-only name search and category (All, Built-in, Custom, v1, v2). Search is bounded to 96 UTF-8 bytes and uses deterministic Unicode lowercasing and literal substring on display names, not locale-aware full case folding, accent normalization, IDs or JSON. Category and query both must match. The exact match count excludes the selected-profile exception: the active row remains visible once in its original order, marked outside filter when necessary. Clearing the view does not select, save, apply or persist anything; existing removal/history and confirmation panels remain unfiltered. A delayed selection must still match the exact current filter and confirmed catalogue receipt.

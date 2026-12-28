@@ -325,6 +325,66 @@ try{
     $unchanged=Read-Store 4
     Assert-Active $unchanged $alpha.id 4
     Assert-Profile (Profile $unchanged $alpha.id) $alphaOriginal $renamed
+    # Read-only selection view search. Active Renamed stays pinned even
+    # when only Natural matches or no names match; other action panels remain.
+    $filterRaw4=RawPayload 4
+    $filterDraft=Get-Control 'preset-editor'
+    $filterDraftBytes=$filterDraft.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
+    $filterClipboard=Get-Clipboard -Raw
+    Set-Editor 'preset-filter-query' 'nAtUrAl'
+    [void](Wait-Ui {
+        param($doc)
+        $status=Find-Id $doc 'preset-filter-status'
+        $selected=Find-Id $doc "profile-$($alpha.id)"
+        $naturalNode=Find-Id $doc 'profile-builtin:natural'
+        if($null -ne $status -and $null -ne $selected -and $null -ne $naturalNode -and
+           $status.Current.Name -ceq 'Matches: 1 of 4 · Selected profile outside filter: shown' -and
+           !$selected.Current.IsEnabled -and $selected.Current.Name.EndsWith(' · outside filter',[StringComparison]::Ordinal) -and
+           $naturalNode.Current.IsEnabled -and $null -eq (Find-Id $doc 'profile-builtin:cinematic') -and
+           $null -eq (Find-Id $doc 'profile-builtin:performance')){return $true}
+    } 'actual case-insensitive name filter with active pinned exactly once')
+    Set-Editor 'preset-filter-query' 'No matching fixture name'
+    [void](Wait-Ui {
+        param($doc)
+        $status=Find-Id $doc 'preset-filter-status'
+        $selected=Find-Id $doc "profile-$($alpha.id)"
+        if($null -ne $status -and $null -ne $selected -and
+           $status.Current.Name -ceq 'Matches: 0 of 4 · Selected profile outside filter: shown' -and
+           !$selected.Current.IsEnabled -and $selected.Current.Name.EndsWith(' · outside filter',[StringComparison]::Ordinal) -and
+           $null -eq (Find-Id $doc 'profile-builtin:natural') -and
+           $null -eq (Find-Id $doc 'profile-builtin:cinematic') -and
+           $null -eq (Find-Id $doc 'profile-builtin:performance')){return $true}
+    } 'zero matching names, active still visible')
+    Invoke-Control 'preset-filter-clear' 'Clear name and category'
+    [void](Get-Control 'preset-filter-status' 'Matches: 4 of 4 · Selected profile matches filter')
+    Invoke-Control 'preset-filter-builtin' 'Built-in'
+    [void](Get-Control 'preset-filter-status' 'Matches: 3 of 4 · Selected profile outside filter: shown')
+    Set-Editor 'preset-filter-query' 'renamed'
+    [void](Get-Control 'preset-filter-status' 'Matches: 0 of 4 · Selected profile outside filter: shown')
+    Invoke-Control 'preset-filter-clear' 'Clear name and category'
+    [void](Get-Control 'preset-filter-status' 'Matches: 4 of 4 · Selected profile matches filter')
+    Invoke-Control 'preset-filter-v1' 'v1'
+    [void](Get-Control 'preset-filter-status' 'Matches: 0 of 4 · Selected profile outside filter: shown')
+    Invoke-Control 'preset-filter-clear' 'Clear name and category'
+    [void](Wait-Ui {
+        param($doc)
+        $status=Find-Id $doc 'preset-filter-status'
+        $query=Find-Id $doc 'preset-filter-query'
+        $all=Find-Id $doc 'preset-filter-all'
+        $selected=Find-Id $doc "profile-$($alpha.id)"
+        $editor=Find-Id $doc 'preset-editor'
+        if($null -ne $status -and $null -ne $query -and $null -ne $all -and $null -ne $selected -and $null -ne $editor -and
+           $status.Current.Name -ceq 'Matches: 4 of 4 · Selected profile matches filter' -and !$all.Current.IsEnabled -and
+           !$selected.Current.IsEnabled -and !$selected.Current.Name.EndsWith(' · outside filter',[StringComparison]::Ordinal) -and
+           $query.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq '' -and
+           $editor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq $filterDraftBytes -and
+           $null -ne (Find-Id $doc 'profile-builtin:natural') -and $null -ne (Find-Id $doc 'profile-builtin:cinematic') -and
+           $null -ne (Find-Id $doc 'profile-builtin:performance') -and $null -eq (Find-Id $doc 'stale-action')){return $true}
+    } 'clear restores old selection view and exact editor bytes')
+    $filterAfter=Read-Store 4
+    Assert-Active $filterAfter $alpha.id 4
+    Assert-Profile (Profile $filterAfter $alpha.id) $alphaOriginal $renamed
+    if((RawPayload 4) -cne $filterRaw4 -or (Get-Clipboard -Raw) -cne $filterClipboard){throw 'View-only filter changed exact local revision or clipboard.'}
     $changed=$renamed.Replace('"target_extra_gpu_ms":1.5','"target_extra_gpu_ms":1.25').Replace('"intensity":0.0','"intensity":0.25')
     if($changed -ceq $renamed -or !$changed.Contains('"target_extra_gpu_ms":1.25') -or !$changed.Contains('"intensity":0.25')){throw 'Expected distinct valid local-only fixture settings.'}
     # Restore the valid unchanged draft after the invalid raw-editor witness;
@@ -469,7 +529,7 @@ try{
     if((Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash -cne $managerSha -or
        (Get-FileHash -LiteralPath $inspector.FullName -Algorithm SHA256).Hash -cne $inspectorSha){throw 'Fixture executable changed.'}
     $script:successful=$true
-    Write-Output 'PASS actual native local catalogue UIA: 13 contiguous immutable stage/final pairs, create/select/rename/invalid-save refusal/save/copy/reset-effect/reset/duplicate/import-v1/migrate/rollback exact raw payload/read-only recovery/reopen, offline same HWND; no peer/game action.'
+    Write-Output 'PASS actual native local catalogue UIA: 13 contiguous immutable stage/final pairs, create/select/rename/invalid-save refusal/save/copy/reset-effect/reset/duplicate/import-v1/migrate/rollback exact raw payload/read-only recovery/reopen, offline same HWND; no peer/game action. Read-only r4 selection name/category filter, active pinned, clear restores view and exact draft/raw/clipboard.'
 }catch{
     $smokeFailed=$true
     Show-GgeUiaStartupLog $startupLog

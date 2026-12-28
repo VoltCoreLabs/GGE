@@ -55,7 +55,9 @@ impl Kind {
             PassRecipe::FogVolume(_) => key(7, 0),
             PassRecipe::FogReducedSeed(_) | PassRecipe::FogReducedResolve(_)
             | PassRecipe::FogLocalBaseline(_)
-            | PassRecipe::FogLocalEmission(_) => Self::Unattributed,
+            | PassRecipe::FogLocalEmission(_)
+            | PassRecipe::FogDensityBaseline(_)
+            | PassRecipe::FogDensityApply(_) => Self::Unattributed,
             PassRecipe::CloudTemporalMarch(_) => key(8, 0),
             PassRecipe::CloudTemporalResolve(_) => key(8, 1),
             PassRecipe::CloudReducedMarch(_)|PassRecipe::CloudReducedCompose(_)=>Self::Unattributed,

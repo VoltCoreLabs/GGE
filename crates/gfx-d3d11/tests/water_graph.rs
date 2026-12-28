@@ -30,6 +30,8 @@ use windows::{
 };
 #[path = "water_graph/medium.rs"]
 mod medium;
+#[path = "water_graph/puddle.rs"]
+mod puddle_fixture;
 const W: u32 = 32;
 const H: u32 = 24;
 const EXTENT: [u32; 2] = [W, H];
@@ -1423,6 +1425,12 @@ fn sentinel(d: &ID3D11Device, c: &ID3D11DeviceContext, shader: &ID3D11ComputeSha
 }
 #[test]
 fn checked_owned_water_graph_current_controls_actual_dual_hits_wetness_and_guard() {
+    run_existing_water_graph();
+    puddle_fixture::run();
+}
+
+#[inline(never)]
+fn run_existing_water_graph() {
     // Debug native receipt values carry two bounded 128-entry arrays.
     // Finish each large fixture frame before entering the next one.
     let old = run_water_baseline();

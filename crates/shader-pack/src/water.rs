@@ -1,5 +1,6 @@
 //! Owned G09 water/wetness reference. Explicit current surface, separately known
 //! opaque background, controlled rain response and actual visible ray hits only.
+pub mod puddle;
 use crate::{
     ao::{Format, Projection, Stamp, View},
     weather_light::{self as wl, Weather},

@@ -14,7 +14,7 @@ use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveT
 use crate::profile_removal::{self, Panel as RemovalPanel};
 use crate::release_preflight::{self, Outcome as ReleaseOutcome};
 use crate::runtime_live;
-use crate::state::{self, GpuObservation, ManagerState, RuntimeAction};
+use crate::state::{self, DraftSaveAs, GpuObservation, ManagerState, RuntimeAction};
 use gge_installer::native::authenticode::ArtifactRole;
 use gge_ipc::protocol::{
     OwnedGpuAttemptOutcome, OwnedGpuBackend, OwnedGpuCaptureState, OwnedGpuFreshness, OwnedGpuRoute,
@@ -1032,6 +1032,38 @@ impl Desktop {
             self.change_local(Operation::Rename { profile, name }, cx);
         }
     }
+    fn draft_save_as_context(&self, cx: &Context<Self>) -> Option<DraftSaveAs> {
+        if self.preset_files.busy()
+            || self.history_preview.busy()
+            || self.removal.pending()
+            || self.safety_confirmation.is_some()
+        {
+            return None;
+        }
+        let editor = self.local_editor.read(cx);
+        let name = self.name.read(cx);
+        self.state.draft_save_as(
+            &editor.text,
+            editor.edit_generation(),
+            &name.text,
+            name.edit_generation(),
+        )
+    }
+
+    fn save_draft_as_new(&mut self, visible: &DraftSaveAs, cx: &mut Context<Self>) {
+        let Some(current) = self.draft_save_as_context(cx) else {
+            self.stale_action = true;
+            return;
+        };
+        if &current != visible {
+            self.stale_action = true;
+            return;
+        }
+        // Import already creates a fresh custom ID with original=current,
+        // never selects it. A non-Save receipt retains the active dirty draft.
+        self.change_local(current.into_operation(), cx);
+    }
+
     fn reset_local(&mut self, cx: &mut Context<Self>) {
         if let Some(profile) = self.active_profile() {
             self.change_local(Operation::Reset { profile }, cx);
@@ -3112,6 +3144,26 @@ impl Desktop {
         let valid_name = !name.is_empty() && name.len() <= gge_presets::MAX_NAME_BYTES;
         let valid_json =
             gge_presets::Preset::from_json(self.state.local_draft.text.as_bytes()).is_ok();
+        let save_as = self.draft_save_as_context(cx);
+        let save_as_label = save_as.as_ref().map_or_else(
+            || {
+                self.label(
+                    "Сохранить черновик как новый профиль",
+                    "Save draft as new profile",
+                )
+                .to_owned()
+            },
+            |review| {
+                format!(
+                    "{} · {}",
+                    self.label(
+                        "Сохранить черновик как новый профиль",
+                        "Save draft as new profile"
+                    ),
+                    review.name()
+                )
+            },
+        );
         panel().id("preset-panel").role(Role::Group).aria_label(self.label("Локальные пресеты","Local presets"))
             .child(heading("preset-title",self.label("Локальные пресеты","Local presets")))
             .child(self.label("Сохранение меняет только локальные настройки. Без подтверждённого движка ничего не применяется.","Saving changes local intent only. Nothing is applied without a confirmed engine."))
@@ -3136,9 +3188,11 @@ impl Desktop {
                     .child(row()
                         .child(self.button("preset-create",self.label("Создать","Create"),!busy&&valid_name,Self::create_local,cx))
                         .child(self.button("preset-duplicate",self.label("Дублировать","Duplicate"),!busy&&valid_name&&active.is_some(),Self::duplicate_local,cx))
+                        .child(self.button("preset-save-as-new",save_as_label,save_as.is_some(),move|this,cx|if let Some(review)=save_as.as_ref(){this.save_draft_as_new(review,cx)},cx))
                         .child(self.button("preset-rename",self.label("Переименовать","Rename"),editable&&valid_name,Self::rename_local,cx))
                         .child(self.button("preset-reset",self.label("Сбросить выбранный","Reset selected"),editable,Self::reset_local,cx))
                         .child(self.button("preset-migrate",self.label("Мигрировать выбранный","Migrate selected"),editable&&active.is_some_and(|a|a.schema_version==1),Self::migrate_local,cx)))
+                    .child(self.label("Новый профиль из изменённого черновика не заменяет и не выбирает профили. Для копии сохранённых настроек используйте «Дублировать».","Saving a changed draft as new does not replace or select profiles. To copy saved settings, use Duplicate."))
                     .child(self.effects("preset-effects",self.local_effect,can_inspect_v2,false,cx))
                     .child(self.parameter_panel(Scope::Local,cx))
                     .child(self.button("preset-reset-effect",self.label("Сбросить эффект","Reset effect"),v2,Self::reset_local_effect,cx))

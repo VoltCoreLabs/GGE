@@ -4,7 +4,7 @@
 use crate::advanced_diagnostics::{Advanced, AdvancedReport, ExportBytes, ReportStatus};
 use crate::owned_gpu_history::GpuHistory;
 use crate::parameter_controls::{Reason, Scope};
-use crate::preset_store::{LocalError, LocalSnapshot, ProfileRow, RecoveryExport};
+use crate::preset_store::{LocalError, LocalSnapshot, Operation, ProfileRow, RecoveryExport};
 use crate::runtime_live::{
     BridgeError, LocalPersist, OwnedGpuRead, OwnedGpuReading, RuntimeAck, RuntimeSnapshot,
     SaveOutcome,
@@ -48,6 +48,7 @@ pub(crate) struct LocalOrigin {
 /// In-memory copy of a dirty draft and its two exact saved sources at a
 /// confirmed custom profile, before starting one local request. It carries
 /// no storage handle or permission to write.
+#[derive(Clone, Eq, PartialEq)]
 struct KeepDraftSource {
     origin: LocalOrigin,
     row: ProfileRow,
@@ -398,6 +399,26 @@ pub(crate) struct ActionBinding {
     runtime_busy: bool,
     advanced_status: ReportStatus,
 }
+/// Exact named copy of a dirty, current-bound custom draft. The review
+/// has no filesystem or runtime authority; native Import is the existing CAS.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct DraftSaveAs {
+    authority: ActionBinding,
+    source: KeepDraftSource,
+    name: String,
+    name_generation: u64,
+    editor_generation: u64,
+    json: String,
+}
+impl DraftSaveAs {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+    pub(crate) fn into_operation(self) -> Operation {
+        Operation::Import { json: self.json }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ManagerState {
     pub local_snapshot: Option<LocalSnapshot>,
@@ -452,6 +473,55 @@ impl ManagerState {
         let snapshot = self.local_snapshot.as_ref()?;
         (snapshot.revision > 0 && valid_local(snapshot)).then_some(snapshot)
     }
+    /// Review the exact unsaved intent independently of the saved profile.
+    /// The same current-bound source qualification used by Keep also rejects
+    /// a failed receipt, stale origin, built-in, invalid or cross-schema draft.
+    pub(crate) fn draft_save_as(
+        &self,
+        editor_text: &str,
+        editor_generation: u64,
+        name: &str,
+        name_generation: u64,
+    ) -> Option<DraftSaveAs> {
+        if editor_generation == u64::MAX
+            || name_generation == u64::MAX
+            || self.local_draft.generation == u64::MAX
+            || self.local_draft.text != editor_text
+        {
+            return None;
+        }
+        let source = self.keep_source_before_request()?;
+        let snapshot = self.confirmed_saved_comparison_snapshot()?;
+        if snapshot.revision >= gge_presets::storage::MAX_REVISIONS
+            || snapshot.profiles.iter().filter(|row| !row.builtin).count()
+                >= gge_presets::catalog::MAX_CUSTOM_PROFILES
+        {
+            return None;
+        }
+        let renamed = |raw: &str| {
+            Preset::from_json(raw.as_bytes())
+                .ok()?
+                .with_name(name)
+                .ok()?
+                .to_json()
+                .ok()
+        };
+        let json = renamed(&source.draft)?;
+        // Compare both exact canonical documents under the same new name.
+        // Pure formatting/name changes belong to existing saved Duplicate.
+        if json == renamed(&source.saved)? {
+            return None;
+        }
+        Some(DraftSaveAs {
+            authority: self.action_binding(),
+            source,
+            name: name.to_owned(),
+            name_generation,
+            editor_generation,
+            json: String::from_utf8(json).ok()?,
+        })
+    }
+
     /// Current authoritative baseline only. A stale/invalid draft, failed
     /// receipt or any unsettled local/runtime operation cannot be previewed.
     pub(crate) fn draft_comparison_source(

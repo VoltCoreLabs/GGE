@@ -373,6 +373,46 @@ pub(crate) struct ActionBinding {
     runtime_busy: bool,
     advanced_status: ReportStatus,
 }
+/// Only explicit replacement of the currently shown unsaved draft. These
+/// are not store operations, runtime commands, or serialized preferences.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DraftReplacementKind {
+    LocalSaved,
+    RuntimeCurrent,
+    RuntimeLocalSaved,
+}
+impl DraftReplacementKind {
+    pub(crate) const fn is_local(self) -> bool {
+        matches!(self, Self::LocalSaved)
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ReplacementOrigin {
+    Local(Option<LocalOrigin>),
+    Runtime(Option<Target>),
+}
+/// One immutable, in-process review. No caller can replace its admitted bytes.
+pub(crate) struct DraftReplacement {
+    kind: DraftReplacementKind,
+    authority: ActionBinding,
+    origin: ReplacementOrigin,
+    draft: String,
+    source: String,
+    runtime_config: Option<String>,
+    editor_generation: u64,
+}
+impl DraftReplacement {
+    pub(crate) const fn kind(&self) -> DraftReplacementKind {
+        self.kind
+    }
+}
+struct ReplacementParts<'a> {
+    origin: ReplacementOrigin,
+    draft: &'a str,
+    source: &'a str,
+    runtime_config: Option<&'a str>,
+}
+
 #[derive(Default)]
 pub(crate) struct ManagerState {
     pub local_snapshot: Option<LocalSnapshot>,
@@ -452,54 +492,7 @@ impl ManagerState {
                 if self.runtime.draft.origin.as_ref() != Some(&target) {
                     return None;
                 }
-                let current = self.runtime.current.as_ref()?;
-                let base = match self.runtime_message {
-                    RuntimeMessage::Connected => {
-                        let snapshot = self.runtime.snapshot.as_ref()?;
-                        if !valid_runtime(snapshot)
-                            || snapshot.session_id != target.session
-                            || snapshot.runtime_revision != target.revision
-                            || snapshot.config_json != current.config
-                        {
-                            return None;
-                        }
-                        DraftBase::RuntimeSnapshot(target.revision)
-                    }
-                    RuntimeMessage::Acknowledged
-                    | RuntimeMessage::Captured
-                    | RuntimeMessage::CapturedUnchanged => {
-                        let ack = self.runtime.last_ack.as_ref()?;
-                        if self.runtime.snapshot.is_some()
-                            || ack.session_id != target.session
-                            || ack.runtime_revision != target.revision
-                            || ack.config_json != current.config
-                        {
-                            return None;
-                        }
-                        let action = match (self.runtime_message, ack.operation) {
-                            (RuntimeMessage::Acknowledged, "apply_config") => RuntimeAction::Apply,
-                            (RuntimeMessage::Acknowledged, "reset_effect") => RuntimeAction::Reset(
-                                EffectId::ALL
-                                    .into_iter()
-                                    .find(|e| Some(e.as_str()) == ack.effect)?,
-                            ),
-                            (
-                                RuntimeMessage::Captured | RuntimeMessage::CapturedUnchanged,
-                                "save_preset",
-                            ) => RuntimeAction::Capture,
-                            _ => return None,
-                        };
-                        let prior = Target {
-                            session: target.session,
-                            revision: ack.expected_revision.clone(),
-                        };
-                        if !matches_ack(ack, &prior, action) {
-                            return None;
-                        }
-                        DraftBase::RuntimeAck(target.revision)
-                    }
-                    _ => return None,
-                };
+                let (base, current) = self.confirmed_runtime_source()?;
                 Some(DraftComparisonSource {
                     base,
                     baseline: &current.config,
@@ -507,6 +500,179 @@ impl ManagerState {
                 })
             }
         }
+    }
+
+    /// The exact successful runtime receipt, independent of the draft's
+    /// provenance. A dirty stale draft can be reviewed for replacement, but
+    /// cannot authorize Send or be used as evidence for the source.
+    fn confirmed_runtime_source(&self) -> Option<(DraftBase, &Current)> {
+        if self.local_busy() || self.runtime_busy() {
+            return None;
+        }
+        let target = self.runtime.target()?;
+        let current = self.runtime.current.as_ref()?;
+        let base = match self.runtime_message {
+            RuntimeMessage::Connected => {
+                let snapshot = self.runtime.snapshot.as_ref()?;
+                if !valid_runtime(snapshot)
+                    || snapshot.session_id != target.session
+                    || snapshot.runtime_revision != target.revision
+                    || snapshot.config_json != current.config
+                {
+                    return None;
+                }
+                DraftBase::RuntimeSnapshot(target.revision)
+            }
+            RuntimeMessage::Acknowledged
+            | RuntimeMessage::Captured
+            | RuntimeMessage::CapturedUnchanged => {
+                let ack = self.runtime.last_ack.as_ref()?;
+                if self.runtime.snapshot.is_some()
+                    || ack.session_id != target.session
+                    || ack.runtime_revision != target.revision
+                    || ack.config_json != current.config
+                {
+                    return None;
+                }
+                let action = match (self.runtime_message, ack.operation) {
+                    (RuntimeMessage::Acknowledged, "apply_config") => RuntimeAction::Apply,
+                    (RuntimeMessage::Acknowledged, "reset_effect") => RuntimeAction::Reset(
+                        EffectId::ALL
+                            .into_iter()
+                            .find(|e| Some(e.as_str()) == ack.effect)?,
+                    ),
+                    (
+                        RuntimeMessage::Captured | RuntimeMessage::CapturedUnchanged,
+                        "save_preset",
+                    ) => RuntimeAction::Capture,
+                    _ => return None,
+                };
+                let prior = Target {
+                    session: target.session,
+                    revision: ack.expected_revision.clone(),
+                };
+                if !matches_ack(ack, &prior, action) {
+                    return None;
+                }
+                DraftBase::RuntimeAck(target.revision)
+            }
+            _ => return None,
+        };
+        Some((base, current))
+    }
+
+    fn replacement_parts(&self, kind: DraftReplacementKind) -> Option<ReplacementParts<'_>> {
+        if self.local_busy() || self.runtime_busy() {
+            return None;
+        }
+        if kind.is_local() {
+            let draft = &self.local_draft;
+            if !draft.dirty
+                || draft.generation == u64::MAX
+                || draft.text.len() > gge_presets::MAX_DOCUMENT_BYTES
+            {
+                return None;
+            }
+            let receipt = self.confirmed_saved_comparison_snapshot()?;
+            return Some(ReplacementParts {
+                origin: ReplacementOrigin::Local(draft.origin.clone()),
+                draft: &draft.text,
+                source: receipt.current_json.as_deref()?,
+                runtime_config: None,
+            });
+        }
+        let draft = &self.runtime.draft;
+        if !draft.dirty
+            || draft.generation == u64::MAX
+            || draft.text.len() > gge_presets::MAX_DOCUMENT_BYTES
+        {
+            return None;
+        }
+        let (_, runtime) = self.confirmed_runtime_source()?;
+        let source = if kind == DraftReplacementKind::RuntimeCurrent {
+            runtime.config.as_str()
+        } else {
+            self.confirmed_saved_comparison_snapshot()?
+                .current_json
+                .as_deref()?
+        };
+        ConfigDocument::from_json(source.as_bytes()).ok()?;
+        Some(ReplacementParts {
+            origin: ReplacementOrigin::Runtime(draft.origin.clone()),
+            draft: &draft.text,
+            source,
+            runtime_config: Some(&runtime.config),
+        })
+    }
+
+    pub(crate) fn can_review_draft_replacement(
+        &self,
+        kind: DraftReplacementKind,
+        editor_text: &str,
+        editor_generation: u64,
+    ) -> bool {
+        editor_generation != u64::MAX
+            && self
+                .replacement_parts(kind)
+                .is_some_and(|p| p.draft == editor_text)
+    }
+
+    pub(crate) fn review_draft_replacement(
+        &self,
+        kind: DraftReplacementKind,
+        editor_text: &str,
+        editor_generation: u64,
+    ) -> Option<DraftReplacement> {
+        let p = self.replacement_parts(kind)?;
+        if p.draft != editor_text || editor_generation == u64::MAX {
+            return None;
+        }
+        Some(DraftReplacement {
+            kind,
+            authority: self.action_binding(),
+            origin: p.origin,
+            draft: p.draft.to_owned(),
+            source: p.source.to_owned(),
+            runtime_config: p.runtime_config.map(str::to_owned),
+            editor_generation,
+        })
+    }
+
+    pub(crate) fn matches_draft_replacement(
+        &self,
+        review: &DraftReplacement,
+        editor_text: &str,
+        editor_generation: u64,
+    ) -> bool {
+        editor_generation != u64::MAX
+            && editor_generation == review.editor_generation
+            && editor_text == review.draft
+            && self.action_binding() == review.authority
+            && self.replacement_parts(review.kind).is_some_and(|p| {
+                p.origin == review.origin
+                    && p.draft == review.draft
+                    && p.source == review.source
+                    && p.runtime_config == review.runtime_config.as_deref()
+            })
+    }
+
+    /// The only use of this review consumes it after exact requalification.
+    /// These are the existing explicit in-memory loads, not a Save or Send.
+    pub(crate) fn confirm_draft_replacement(
+        &mut self,
+        review: DraftReplacement,
+        editor_text: &str,
+        editor_generation: u64,
+    ) -> bool {
+        if !self.matches_draft_replacement(&review, editor_text, editor_generation) {
+            return false;
+        }
+        match review.kind {
+            DraftReplacementKind::LocalSaved => self.load_local_draft(),
+            DraftReplacementKind::RuntimeCurrent => self.runtime.load_draft(None),
+            DraftReplacementKind::RuntimeLocalSaved => self.runtime.load_draft(Some(review.source)),
+        }
+        true
     }
 
     /// Read-only current receipt for the explicitly offline support projection.

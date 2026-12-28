@@ -14,7 +14,9 @@ use crate::preset_store::{self, EditRequest, LocalError, Operation, RuntimeSaveT
 use crate::profile_removal::{self, Panel as RemovalPanel};
 use crate::release_preflight::{self, Outcome as ReleaseOutcome};
 use crate::runtime_live;
-use crate::state::{self, GpuObservation, ManagerState, RuntimeAction};
+use crate::state::{
+    self, DraftReplacement, DraftReplacementKind, GpuObservation, ManagerState, RuntimeAction,
+};
 use gge_installer::native::authenticode::ArtifactRole;
 use gge_ipc::protocol::{
     OwnedGpuAttemptOutcome, OwnedGpuBackend, OwnedGpuCaptureState, OwnedGpuFreshness, OwnedGpuRoute,
@@ -201,6 +203,8 @@ struct Desktop {
     support_file: SupportFile,
     support_preview: SupportPreview<SupportLease>,
     readonly_copy_request: Option<(u64, ReadonlyJsonSource)>,
+    draft_replacement_sequence: u64,
+    draft_replacement: Option<DraftReplacement>,
     stale_action: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -228,6 +232,7 @@ struct ButtonBinding {
     support_file: (u64, SupportFileStatus),
     support_preview: (u64, bool),
     readonly_copy_request: Option<(u64, ReadonlyJsonSource)>,
+    draft_replacement: (u64, Option<DraftReplacementKind>),
 }
 /// Exact completed observation and local authority captured at file selection.
 /// Internal only: no IDs, paths or Candidate enter the report bytes.
@@ -327,16 +332,21 @@ impl Desktop {
             }
             let history_retired = this.retire_history_preview(cx);
             let removal_retired = this.retire_removal_preview(cx);
-            if changed || history_retired || removal_retired {
+            let replacement_retired = this.retire_draft_replacement(cx);
+            if changed || history_retired || removal_retired || replacement_retired {
                 cx.notify();
             }
         })
         .detach();
         cx.observe(&runtime_editor, |this, editor, cx| {
             let text = &editor.read(cx).text;
-            if this.state.runtime.draft.text != *text {
+            let changed = this.state.runtime.draft.text != *text;
+            if changed {
                 this.state.runtime.draft.text = text.clone();
                 this.state.runtime.draft.dirty = true;
+            }
+            let replacement_retired = this.retire_draft_replacement(cx);
+            if changed || replacement_retired {
                 cx.notify();
             }
         })
@@ -402,6 +412,8 @@ impl Desktop {
             support_file: SupportFile::default(),
             support_preview: SupportPreview::default(),
             readonly_copy_request: None,
+            draft_replacement_sequence: 0,
+            draft_replacement: None,
             stale_action: false,
         }
     }
@@ -492,6 +504,7 @@ impl Desktop {
         self.retire_history_preview(cx);
         self.retire_removal_preview(cx);
         self.retire_support_preview();
+        self.retire_draft_replacement(cx);
         if self.safety_confirmation.as_ref().is_some_and(|pending| {
             self.state.preset_file_binding().as_ref() != Some(&pending.catalog)
                 || !self.can_create_safety_profile()
@@ -579,6 +592,10 @@ impl Desktop {
             support_file: self.support_file.binding(),
             support_preview: self.support_preview.binding(),
             readonly_copy_request: self.readonly_copy_request,
+            draft_replacement: (
+                self.draft_replacement_sequence,
+                self.draft_replacement.as_ref().map(DraftReplacement::kind),
+            ),
         }
     }
     fn copy_readonly_json(
@@ -1360,15 +1377,154 @@ impl Desktop {
         })
         .detach();
     }
+    fn replacement_editor(&self, kind: DraftReplacementKind) -> &Entity<Editor> {
+        if kind.is_local() {
+            &self.local_editor
+        } else {
+            &self.runtime_editor
+        }
+    }
+
+    fn replacement_dirty(&self, kind: DraftReplacementKind) -> bool {
+        if kind.is_local() {
+            self.state.local_draft.dirty
+        } else {
+            self.state.runtime.draft.dirty
+        }
+    }
+
+    /// The clean path keeps its existing one-click admission. Dirty input
+    /// requires the separate current-source and exact edit-generation proof.
+    fn can_replace_draft(&self, kind: DraftReplacementKind, cx: &Context<Self>) -> bool {
+        if !self.replacement_dirty(kind) {
+            return true;
+        }
+        let editor = self.replacement_editor(kind).read(cx);
+        self.draft_replacement_sequence != u64::MAX
+            && self
+                .state
+                .can_review_draft_replacement(kind, &editor.text, editor.edit_generation())
+    }
+
+    fn review_draft_replacement(&mut self, kind: DraftReplacementKind, cx: &mut Context<Self>) {
+        self.draft_replacement = None;
+        let editor = self.replacement_editor(kind).read(cx);
+        let review =
+            self.state
+                .review_draft_replacement(kind, &editor.text, editor.edit_generation());
+        if let (Some(review), Some(sequence)) =
+            (review, self.draft_replacement_sequence.checked_add(1))
+        {
+            self.draft_replacement_sequence = sequence;
+            self.draft_replacement = Some(review);
+        } else {
+            self.stale_action = true;
+        }
+    }
+
+    fn retire_draft_replacement(&mut self, cx: &Context<Self>) -> bool {
+        let stale = self.draft_replacement.as_ref().is_some_and(|review| {
+            let editor = self.replacement_editor(review.kind()).read(cx);
+            !self
+                .state
+                .matches_draft_replacement(review, &editor.text, editor.edit_generation())
+        });
+        if stale {
+            self.draft_replacement = None;
+        }
+        stale
+    }
+
+    fn confirm_draft_replacement(&mut self, cx: &mut Context<Self>) {
+        let Some(review) = self.draft_replacement.take() else {
+            self.stale_action = true;
+            return;
+        };
+        let editor = self.replacement_editor(review.kind()).clone();
+        let field = editor.read(cx);
+        if self
+            .state
+            .confirm_draft_replacement(review, &field.text, field.edit_generation())
+        {
+            self.sync_editors(cx);
+        } else {
+            self.stale_action = true;
+        }
+    }
+
+    fn cancel_draft_replacement(&mut self, _: &mut Context<Self>) {
+        self.draft_replacement = None;
+    }
+
+    fn draft_replacement_panel(&self, local: bool, cx: &Context<Self>) -> impl IntoElement {
+        let (review_id, confirm_id, cancel_id) = if local {
+            (
+                "preset-replace-draft-review",
+                "preset-replace-draft-confirm",
+                "preset-replace-draft-cancel",
+            )
+        } else {
+            (
+                "lab-replace-draft-review",
+                "lab-replace-draft-confirm",
+                "lab-replace-draft-cancel",
+            )
+        };
+        let message = match self.draft_replacement.as_ref().map(DraftReplacement::kind) {
+            Some(DraftReplacementKind::LocalSaved) => self.label(
+                "Заменить несохранённый черновик текущим сохранённым профилем? Изменения черновика будут потеряны. Файл не изменится.",
+                "Replace the unsaved draft with the currently saved profile? Draft changes will be lost. The file will not change.",
+            ),
+            Some(DraftReplacementKind::RuntimeCurrent) => self.label(
+                "Заменить несохранённое намерение текущим подтверждённым JSON стенда? Изменения черновика будут потеряны. Ничего не отправляется runtime.",
+                "Replace unsaved intent with the current confirmed lab JSON? Draft changes will be lost. Nothing is sent to runtime.",
+            ),
+            Some(DraftReplacementKind::RuntimeLocalSaved) => self.label(
+                "Заменить несохранённое намерение текущим сохранённым локальным профилем v2? Изменения черновика будут потеряны. Ничего не отправляется runtime.",
+                "Replace unsaved intent with the currently saved local v2 profile? Draft changes will be lost. Nothing is sent to runtime.",
+            ),
+            None => "",
+        };
+        panel().child(status(review_id, message)).child(
+            row()
+                .child(self.button(
+                    confirm_id,
+                    self.label("Заменить черновик", "Confirm replace draft"),
+                    true,
+                    Self::confirm_draft_replacement,
+                    cx,
+                ))
+                .child(self.button(
+                    cancel_id,
+                    self.label("Отмена · сохранить черновик", "Cancel · keep draft"),
+                    true,
+                    Self::cancel_draft_replacement,
+                    cx,
+                )),
+        )
+    }
+
     fn use_saved(&mut self, cx: &mut Context<Self>) {
+        if self.state.local_draft.dirty {
+            self.review_draft_replacement(DraftReplacementKind::LocalSaved, cx);
+            return;
+        }
         self.state.load_local_draft();
         self.sync_editors(cx);
     }
     fn use_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.state.runtime.draft.dirty {
+            self.review_draft_replacement(DraftReplacementKind::RuntimeCurrent, cx);
+            return;
+        }
         self.state.runtime.load_draft(None);
         self.sync_editors(cx);
     }
     fn use_local_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.state.runtime.draft.dirty {
+            self.review_draft_replacement(DraftReplacementKind::RuntimeLocalSaved, cx);
+            return;
+        }
         if let Some(text) = self
             .state
             .local_snapshot
@@ -2974,7 +3130,8 @@ impl Desktop {
                     .when(self.show_local_exports,|el|el.child(readonly_json(ReadonlyJsonSource::LocalCurrent,self.label("Сохранённый JSON (экспорт)","Saved JSON (export)"),s.current_json.as_deref().unwrap_or(""),self.english,cx,self))
                        .child(readonly_json(ReadonlyJsonSource::LocalOriginal,self.label("Исходный JSON (сравнение)","Original JSON (compare)"),s.original_json.as_deref().unwrap_or(""),self.english,cx,self))
                        .child(self.saved_comparison_panel())
-                       .child(self.button("preset-use-saved",self.label("Заменить черновик сохранённым JSON","Replace draft with saved JSON"),!busy&&s.current_json.is_some(),Self::use_saved,cx)))
+                       .child(self.button("preset-use-saved",if self.state.local_draft.dirty{self.label("Проверить замену черновика","Review replacing draft with saved JSON")}else{self.label("Заменить черновик сохранённым JSON","Replace draft with saved JSON")},!busy&&s.current_json.is_some()&&self.can_replace_draft(DraftReplacementKind::LocalSaved,cx),Self::use_saved,cx)))
+                    .when(self.draft_replacement.as_ref().is_some_and(|review|review.kind().is_local()),|el|el.child(self.draft_replacement_panel(true,cx)))
                     .child(field_label(if self.state.local_draft.dirty{self.label("JSON · Несохранённый черновик","JSON · Unsaved draft")}else{self.label("JSON для локального сохранения или импорта","JSON for local save or import")}))
                     .child(self.local_editor.clone())
                     .when(self.state.local_draft.dirty&&!self.state.can_save_local(),|el|el.child(status("preset-stale",self.label("Черновик относится к другому профилю или ревизии, либо JSON некорректен. Черновик сохранён.","Draft is stale or invalid. It remains in the editor."))))
@@ -3780,9 +3937,10 @@ impl Desktop {
                  .when(runtime.draft.dirty&&!runtime.can_apply(),|el|el.child(status("runtime-stale",self.label("Черновик относится к другой сессии или ревизии, либо JSON некорректен. Явно загрузите актуальный JSON.","Draft is stale or invalid. Explicitly load current JSON for a new request."))))
                  .child(self.draft_comparison_panel(Scope::Runtime,cx))
                  .child(row()
-                    .child(self.button("lab-use-runtime",self.label("Загрузить текущий JSON runtime","Load current runtime JSON"),available,Self::use_runtime,cx))
-                    .child(self.button("lab-use-local",self.label("Загрузить сохранённый локальный пресет v2","Load saved local v2 preset"),available&&!self.state.local_busy()&&local_v2,Self::use_local_runtime,cx))
+                    .child(self.button("lab-use-runtime",if runtime.draft.dirty{self.label("Проверить замену текущим JSON runtime","Review loading current runtime JSON")}else{self.label("Загрузить текущий JSON runtime","Load current runtime JSON")},available&&self.can_replace_draft(DraftReplacementKind::RuntimeCurrent,cx),Self::use_runtime,cx))
+                    .child(self.button("lab-use-local",if runtime.draft.dirty{self.label("Проверить замену локальным пресетом v2","Review loading saved local v2 preset")}else{self.label("Загрузить сохранённый локальный пресет v2","Load saved local v2 preset")},available&&!self.state.local_busy()&&local_v2&&self.can_replace_draft(DraftReplacementKind::RuntimeLocalSaved,cx),Self::use_local_runtime,cx))
                     .child(self.button("lab-apply",self.label("Отправить намерение","Send intent"),available&&runtime.can_apply(),Self::apply_runtime,cx)))
+                 .when(self.draft_replacement.as_ref().is_some_and(|review|!review.kind().is_local()),|el|el.child(self.draft_replacement_panel(false,cx)))
                  .child(self.effects("lab-effects",self.runtime_effect,available,true,cx))
                  .child(self.parameter_panel(Scope::Runtime,cx))
                  .child(self.button("lab-reset",self.label("Сбросить эффект на стенде","Reset effect in lab"),available,Self::reset_effect,cx))

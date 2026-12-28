@@ -797,7 +797,17 @@ fn explicit_same_byte_local_rebind_increments_authority_but_dirty_retention_does
     assert!(!state.can_save_local());
     assert!(crate::preset_compare::DraftComparison::current(&state, Scope::Local).is_none());
     let old_binding = state.action_binding();
-    state.load_local_draft();
+    let review = state
+        .review_draft_replacement(DraftReplacementKind::LocalSaved, &same_bytes, 10)
+        .unwrap();
+    // An ABA editor edit, even to the same bytes, must retire the old review.
+    assert!(!state.confirm_draft_replacement(review, &same_bytes, 12));
+    assert_eq!(state.action_binding(), old_binding);
+    assert!(state.local_draft.dirty && state.local_draft.text == same_bytes);
+    let review = state
+        .review_draft_replacement(DraftReplacementKind::LocalSaved, &same_bytes, 12)
+        .unwrap();
+    assert!(state.confirm_draft_replacement(review, &same_bytes, 12));
     assert_eq!(state.local_draft.text, same_bytes);
     assert!(!state.local_draft.dirty);
     assert!(state.local_draft.generation > old_generation);
@@ -853,7 +863,11 @@ fn dirty_runtime_origin_survives_actual_new_epoch_then_same_byte_explicit_load_r
     let same_bytes = state.runtime.draft.text.clone();
     let origin = state.runtime.draft.origin.clone();
     let generation = state.runtime.draft.generation;
+    let old_review = state
+        .review_draft_replacement(DraftReplacementKind::RuntimeCurrent, &same_bytes, 1)
+        .unwrap();
     let t = state.begin_runtime(RuntimeAction::Refresh).unwrap();
+    assert!(!state.matches_draft_replacement(&old_review, &same_bytes, 1));
     state.finish_query(t, Some(SESSION), Ok(snapshot("0", OTHER)));
     assert!(state.runtime.current.is_none());
     let t = state.begin_runtime(RuntimeAction::Connect).unwrap();
@@ -866,7 +880,12 @@ fn dirty_runtime_origin_survives_actual_new_epoch_then_same_byte_explicit_load_r
     assert!(!state.edit_parameter(Scope::Runtime, Setting::Master, Some(Value::Bool(false))));
     assert_eq!(state.runtime.draft.generation, generation);
     let old_binding = state.action_binding();
-    state.runtime.load_draft(None);
+    assert!(!state.confirm_draft_replacement(old_review, &same_bytes, 1));
+    assert_eq!(state.action_binding(), old_binding);
+    let review = state
+        .review_draft_replacement(DraftReplacementKind::RuntimeCurrent, &same_bytes, 1)
+        .unwrap();
+    assert!(state.confirm_draft_replacement(review, &same_bytes, 1));
     assert_eq!(state.runtime.draft.text, same_bytes);
     assert_eq!(state.runtime.draft.origin.as_ref().unwrap().session, OTHER);
     assert!(state.runtime.draft.generation > generation);
@@ -901,6 +920,34 @@ fn dirty_runtime_origin_survives_actual_new_epoch_then_same_byte_explicit_load_r
     assert!(!state.edit_parameter(Scope::Runtime, setting, Some(Value::Fraction(0.5))));
     assert_eq!(state.runtime.draft.text, "{");
     assert!(crate::preset_compare::DraftComparison::current(&state, Scope::Runtime).is_none());
+
+    let mut state = with_local(state);
+    let choice = DraftReplacementKind::RuntimeLocalSaved;
+    assert!(!state.can_review_draft_replacement(choice, "{", u64::MAX));
+    let review = state.review_draft_replacement(choice, "{", 4).unwrap();
+    let lease = state.begin_local().unwrap();
+    assert!(!state.matches_draft_replacement(&review, "{", 4));
+    state.finish_local(lease, Err(LocalError::Invalid), false);
+    assert!(state.local_snapshot.is_some());
+    assert!(!state.confirm_draft_replacement(review, "{", 4));
+    assert!(state.review_draft_replacement(choice, "{", 4).is_none());
+    assert!(state.runtime.draft.dirty && state.runtime.draft.text == "{");
+    let lease = state.begin_local().unwrap();
+    state.finish_local(lease, Ok(local(7, CUSTOM, "loaded")), false);
+    let saved = state
+        .local_snapshot
+        .as_ref()
+        .unwrap()
+        .current_json
+        .clone()
+        .unwrap();
+    let review = state.review_draft_replacement(choice, "{", 4).unwrap();
+    assert!(state.confirm_draft_replacement(review, "{", 4));
+    assert!(state.runtime.draft.dirty && state.runtime.draft.text == saved);
+    assert_eq!(state.runtime.current.as_ref().unwrap().config, current);
+    assert_eq!(state.runtime.draft.origin, target);
+    assert!(state.runtime.last_ack.is_none() && !state.runtime_busy());
+    assert_eq!(state.local_snapshot.as_ref().unwrap().revision, 7);
 }
 
 #[test]

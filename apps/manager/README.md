@@ -60,6 +60,15 @@ The historical P00.3 wireframes are design references, not shipped UI code.
   and Disconnect preserve epoch/request/revision/frame correlation. A local
   save uses the acknowledged runtime snapshot, not an editor draft; runtime
   ACK and durable local CAS receipt are separate. No automatic retry.
+- Replacing an unsaved local or owned-lab intent draft from the currently
+  confirmed saved profile, current runtime JSON, or saved local v2 profile
+  first opens a separate Review / Confirm / Cancel action. Review retains
+  even invalid and stale exact editor bytes; the proof binds current source,
+  draft origin, generations and operation leases. Any change retires it;
+  Cancel does not replace the draft. Only the exact Confirm can perform the
+  existing in-memory load, never Save, Send or a file/revision change. Clean
+  drafts retain the existing one-click load. The local v2→runtime load is
+  still unsent intent and must use the separate explicit Send.
 - Editor state retains dirty local store/revision/profile and runtime
   epoch/revision provenance even when selection, conflict, timeout or disconnect
   invalidates the current authority. New worker actions remain locked until

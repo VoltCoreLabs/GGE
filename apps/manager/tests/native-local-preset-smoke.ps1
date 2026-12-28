@@ -322,6 +322,23 @@ try{
     Assert-Disabled 'preset-import'
     [void](Get-Control 'preset-draft-status' 'Draft comparison unavailable: current confirmed custom profile and valid bound draft required.')
     [void](Wait-Ui {param($doc) if($null -eq (Find-Id $doc 'preset-draft-gpu-ms') -and $null -eq (Find-Id $doc 'preset-draft-G02-intensity')){return $true}} 'invalid draft has no typed preview rows')
+    # Review a destructive in-memory replacement, then cancel. Invalid raw
+    # text is still the exact draft; no Save or new revision is admitted.
+    Invoke-Control 'preset-exports' 'Saved JSON / original JSON'
+    Invoke-Control 'preset-use-saved' 'Review replacing draft with saved JSON'
+    [void](Get-Control 'preset-replace-draft-review' 'Replace the unsaved draft with the currently saved profile? Draft changes will be lost. The file will not change.')
+    $invalidEditor=Get-Control 'preset-editor'
+    if($invalidEditor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -cne '{'){throw 'Review changed invalid draft.'}
+    Invoke-Control 'preset-replace-draft-cancel' 'Cancel · keep draft'
+    [void](Wait-Ui {
+        param($doc)
+        $editor=Find-Id $doc 'preset-editor'
+        if($null -ne $editor -and $editor.Current.ProcessId -eq $script:process.Id -and
+           $editor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq '{' -and
+           $null -eq (Find-Id $doc 'preset-replace-draft-confirm')){return $true}
+    } 'cancel preserves exact invalid draft and retires replacement')
+    Assert-Disabled 'preset-save'
+    Invoke-Control 'preset-exports' 'Saved JSON / original JSON'
     $unchanged=Read-Store 4
     Assert-Active $unchanged $alpha.id 4
     Assert-Profile (Profile $unchanged $alpha.id) $alphaOriginal $renamed
@@ -404,7 +421,10 @@ try{
     } 'revision11 stale retained draft and disabled Save')
     [void](Get-Control 'preset-draft-status' 'Draft comparison unavailable: current confirmed custom profile and valid bound draft required.')
     [void](Wait-Ui {param($doc) if($null -eq (Find-Id $doc 'preset-draft-gpu-ms') -and $null -eq (Find-Id $doc 'preset-draft-G02-intensity')){return $true}} 'stale revision has no typed preview rows')
-    Invoke-Control 'preset-use-saved' 'Replace draft with saved JSON'
+    Invoke-Control 'preset-use-saved' 'Review replacing draft with saved JSON'
+    [void](Get-Control 'preset-replace-draft-review' 'Replace the unsaved draft with the currently saved profile? Draft changes will be lost. The file will not change.')
+    Assert-Disabled 'preset-save'
+    Invoke-Control 'preset-replace-draft-confirm' 'Confirm replace draft'
     [void](Get-Control 'preset-draft-status' 'Saved revision: 11 · Draft field differences: 0 · Field presence changes: 0 · Absent in both v1 documents: 18')
     $preMigrate=Read-Store 11
     Assert-Active $preMigrate $imported.id 6
@@ -470,6 +490,7 @@ try{
        (Get-FileHash -LiteralPath $inspector.FullName -Algorithm SHA256).Hash -cne $inspectorSha){throw 'Fixture executable changed.'}
     $script:successful=$true
     Write-Output 'PASS actual native local catalogue UIA: 13 contiguous immutable stage/final pairs, create/select/rename/invalid-save refusal/save/copy/reset-effect/reset/duplicate/import-v1/migrate/rollback exact raw payload/read-only recovery/reopen, offline same HWND; no peer/game action.'
+    Write-Output 'PASS actual native dirty-draft replacement: invalid raw cancel at r4; stale exact same-byte confirm/rebind at r11, no extra revision.'
 }catch{
     $smokeFailed=$true
     Show-GgeUiaStartupLog $startupLog

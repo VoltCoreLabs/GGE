@@ -10,7 +10,7 @@ use gge_shader_pack::{
     Layout,
     ao::{self, Format, Refusal, View},
     diffuse::{self, Action, Frame, Inputs, Layers, Proven, Quality, Role, Settings, Surface},
-    ssr::History,
+    ssr::{History, MotionSchedule},
 };
 use std::num::NonZeroU64;
 fn frame(seq: u64, camera: [f32; 3], quality: Quality) -> Frame {
@@ -63,6 +63,13 @@ fn active(f: Frame, p: Option<Frame>, i: Inputs) -> diffuse::Work {
     };
     w
 }
+fn planning_matches(f: Frame, prior: Option<Frame>, motion: MotionSchedule, work: diffuse::Work) {
+    let plan = diffuse::plan_history(true, f, prior, motion)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.history(), work.history());
+    assert_eq!(plan.resolve_constants(), work.resolve_constants());
+}
 #[test]
 fn additive_exact_abi_and_independent_lane_admission() {
     assert_eq!(
@@ -88,63 +95,91 @@ fn additive_exact_abi_and_independent_lane_admission() {
         let u = |i: usize| u32::from_le_bytes(g[i * 4..(i + 1) * 4].try_into().unwrap());
         assert_eq!(g.len(), 48);
         assert_eq!([u(8), u(9), u(10), u(11)], [32, 24, k[0], k[1]]);
-        let w = active(f, Some(frame(1, [0.; 3], q)), inputs(f));
+        let prior = Some(frame(1, [0.; 3], q));
+        let w = active(f, prior, inputs(f));
         assert_eq!(w.history(), History::Reproject);
+        planning_matches(f, prior, MotionSchedule::Scheduled, w);
         let wire = w.resolve_constants();
         assert_eq!(wire.len(), 64);
         assert_eq!(&wire[56..60], &1u32.to_le_bytes());
         assert_eq!(&wire[60..64], &3u32.to_le_bytes());
         let mut f2 = f;
         f2.settings.bounce = 0.;
-        assert_eq!(
-            &active(f2, None, inputs(f2)).resolve_constants()[60..64],
-            &2u32.to_le_bytes()
-        );
+        let cold = active(f2, None, inputs(f2));
+        assert_eq!(cold.history(), History::NoPrior);
+        planning_matches(f2, None, MotionSchedule::Scheduled, cold);
+        assert_eq!(&cold.resolve_constants()[60..64], &2u32.to_le_bytes());
         f2 = f;
         f2.settings.sky = 0.;
-        assert_eq!(
-            &active(f2, None, inputs(f2)).resolve_constants()[60..64],
-            &1u32.to_le_bytes()
-        );
+        let cold = active(f2, None, inputs(f2));
+        assert_eq!(cold.history(), History::NoPrior);
+        planning_matches(f2, None, MotionSchedule::Scheduled, cold);
+        assert_eq!(&cold.resolve_constants()[60..64], &1u32.to_le_bytes());
     }
     let a = frame(1, [0.; 3], Quality::Balanced);
     let mut b = frame(2, [0.; 3], Quality::Balanced);
     b.settings.radius_m = f32::NAN;
     assert_eq!(diffuse::select(false, b, None, None), Ok(Action::Original));
     assert_eq!(
+        diffuse::plan_history(false, b, None, MotionSchedule::Scheduled),
+        Ok(None)
+    );
+    assert_eq!(
         diffuse::select(true, b, None, None),
+        Err(Refusal::InvalidSettings)
+    );
+    assert_eq!(
+        diffuse::plan_history(true, b, None, MotionSchedule::Scheduled),
         Err(Refusal::InvalidSettings)
     );
     b = frame(2, [0.; 3], Quality::Balanced);
     b.settings.bounce = 0.;
     b.settings.sky = 0.;
     assert_eq!(diffuse::select(true, b, None, None), Ok(Action::Original));
+    assert_eq!(
+        diffuse::plan_history(true, b, None, MotionSchedule::Scheduled),
+        Ok(None)
+    );
     b = frame(2, [0.; 3], Quality::Balanced);
     let i = inputs(b);
+    // A proposed warm plan cannot satisfy native input evidence.
     assert_eq!(
-        diffuse::select(true, b, None, None),
+        diffuse::plan_history(true, b, Some(a), MotionSchedule::Scheduled)
+            .unwrap()
+            .unwrap()
+            .history(),
+        History::Reproject
+    );
+    assert_eq!(
+        diffuse::select(true, b, None, Some(a)),
         Err(Refusal::MissingInputs)
     );
     let mut bad = i;
     bad.direct.view.resource = i.base.view.resource;
     assert_eq!(
-        diffuse::select(true, b, Some(bad), None),
+        diffuse::select(true, b, Some(bad), Some(a)),
         Err(Refusal::AliasedViews)
     );
     bad = i;
     bad.sky.role = Role::LinearBase;
     assert_eq!(
-        diffuse::select(true, b, Some(bad), None),
+        diffuse::select(true, b, Some(bad), Some(a)),
         Err(Refusal::StaleEvidence)
     );
     bad = i;
     bad.motion = None;
-    assert_eq!(active(b, Some(a), bad).history(), History::Motion);
+    let w = active(b, Some(a), bad);
+    assert_eq!(w.history(), History::Motion);
+    planning_matches(b, Some(a), MotionSchedule::Unavailable, w);
     b.geometry.camera_cut = true;
-    assert_eq!(active(b, Some(a), inputs(b)).history(), History::Cut);
+    let w = active(b, Some(a), inputs(b));
+    assert_eq!(w.history(), History::Cut);
+    planning_matches(b, Some(a), MotionSchedule::Scheduled, w);
     b.geometry.camera_cut = false;
     b.settings.sky = 0.;
-    assert_eq!(active(b, Some(a), inputs(b)).history(), History::Settings);
+    let w = active(b, Some(a), inputs(b));
+    assert_eq!(w.history(), History::Settings);
+    planning_matches(b, Some(a), MotionSchedule::Scheduled, w);
 }
 struct Owned {
     d: Vec<f32>,
@@ -464,6 +499,10 @@ fn positive_subnormal_strength_is_canonical_off_and_inactive_channels_keep_exact
     f.settings.sky = f32::from_bits(0x007fffff);
     assert_eq!(f.settings.lane_mask(), 0);
     assert_eq!(diffuse::select(true, f, None, None), Ok(Action::Original));
+    assert_eq!(
+        diffuse::plan_history(true, f, None, MotionSchedule::Scheduled),
+        Ok(None)
+    );
     let wire = f.gather_constants().unwrap();
     assert_eq!(&wire[24..32], &[0; 8]);
     let (b, s, _) = source.gather(f);
@@ -482,10 +521,9 @@ fn positive_subnormal_strength_is_canonical_off_and_inactive_channels_keep_exact
     old.geometry.stamp = frame(1, [0.; 3], Quality::Balanced).geometry.stamp;
     old.geometry.clock_ns -= 33_333_333;
     old.settings.sky = 0.;
-    assert_eq!(
-        active(f, Some(old), inputs(f)).history(),
-        History::Reproject
-    );
+    let w = active(f, Some(old), inputs(f));
+    assert_eq!(w.history(), History::Reproject);
+    planning_matches(f, Some(old), MotionSchedule::Scheduled, w);
     let neg = f32::from_bits(0x80000001);
     let mut invalid = f;
     invalid.settings.bounce = neg;

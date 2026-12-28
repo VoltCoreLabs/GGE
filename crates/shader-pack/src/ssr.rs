@@ -110,6 +110,36 @@ pub enum History {
     Motion,
     Reproject,
 }
+
+/// Whether the proposed owned graph schedules a current motion producer.
+/// This is planning metadata, not proof that a native motion resource exists.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MotionSchedule {
+    Unavailable,
+    Scheduled,
+}
+
+/// Scalar temporal controls only. Does not confer native provenance, accepted
+/// owner history, resource identity, ticket authority or graph admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HistoryControls {
+    history: History,
+    resolve_constants: [u8; RESOLVE_BYTES],
+}
+impl HistoryControls {
+    pub(crate) const fn new(history: History, resolve_constants: [u8; RESOLVE_BYTES]) -> Self {
+        Self {
+            history,
+            resolve_constants,
+        }
+    }
+    pub const fn history(self) -> History {
+        self.history
+    }
+    pub const fn resolve_constants(self) -> [u8; RESOLVE_BYTES] {
+        self.resolve_constants
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Work {
     current: Frame,
@@ -127,32 +157,35 @@ impl Work {
         self.history
     }
     pub fn resolve_constants(self) -> [u8; RESOLVE_BYTES] {
-        let c = self.current.geometry;
-        let p = self.prior.unwrap_or(self.current).geometry;
-        let q = c.projection;
-        wire([
-            q.near.to_bits(),
-            q.far.to_bits(),
-            q.tan_half_fov[0].to_bits(),
-            q.tan_half_fov[1].to_bits(),
-            c.origin[0].to_bits(),
-            c.origin[1].to_bits(),
-            c.origin[2].to_bits(),
-            if self.prior.is_some() {
-                HISTORY_WEIGHT.to_bits()
-            } else {
-                0
-            },
-            p.origin[0].to_bits(),
-            p.origin[1].to_bits(),
-            p.origin[2].to_bits(),
-            0,
-            c.extent[0],
-            c.extent[1],
-            u32::from(self.prior.is_some()),
-            0,
-        ])
+        resolve_wire(self.current, self.prior)
     }
+}
+fn resolve_wire(current: Frame, prior: Option<Frame>) -> [u8; RESOLVE_BYTES] {
+    let c = current.geometry;
+    let p = prior.unwrap_or(current).geometry;
+    let q = c.projection;
+    wire([
+        q.near.to_bits(),
+        q.far.to_bits(),
+        q.tan_half_fov[0].to_bits(),
+        q.tan_half_fov[1].to_bits(),
+        c.origin[0].to_bits(),
+        c.origin[1].to_bits(),
+        c.origin[2].to_bits(),
+        if prior.is_some() {
+            HISTORY_WEIGHT.to_bits()
+        } else {
+            0
+        },
+        p.origin[0].to_bits(),
+        p.origin[1].to_bits(),
+        p.origin[2].to_bits(),
+        0,
+        c.extent[0],
+        c.extent[1],
+        u32::from(prior.is_some()),
+        0,
+    ])
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(
@@ -207,11 +240,7 @@ pub fn select(
     inputs: Option<Inputs>,
     prior: Option<Frame>,
 ) -> Result<Action, Refusal> {
-    if !enabled {
-        return Ok(Action::Original);
-    }
-    c.validate()?;
-    if c.settings.strength == 0. {
+    if !active_frame(enabled, c)? {
         return Ok(Action::Original);
     }
     let i = inputs.ok_or(Refusal::MissingInputs)?;
@@ -238,7 +267,28 @@ pub fn select(
         .motion
         .and_then(|m| proof(m, Role::Motion, Format::Float4).ok())
         .is_some_and(|m| v.iter().all(|r| r.resource != m.resource));
-    let reason = if g.camera_cut {
+    let reason = history_choice(c, prior, motion);
+    Ok(Action::Trace(Work {
+        current: c,
+        prior: if reason == History::Reproject {
+            prior
+        } else {
+            None
+        },
+        history: reason,
+    }))
+}
+fn active_frame(enabled: bool, c: Frame) -> Result<bool, Refusal> {
+    if !enabled {
+        return Ok(false);
+    }
+    c.validate()?;
+    Ok(c.settings.strength != 0.)
+}
+
+fn history_choice(c: Frame, prior: Option<Frame>, motion: bool) -> History {
+    let g = c.geometry;
+    if g.camera_cut {
         History::Cut
     } else if let Some(old) = prior {
         let p = old.geometry;
@@ -269,17 +319,35 @@ pub fn select(
         }
     } else {
         History::NoPrior
-    };
-    Ok(Action::Trace(Work {
-        current: c,
-        prior: if reason == History::Reproject {
-            prior
-        } else {
-            None
-        },
-        history: reason,
-    }))
+    }
 }
+
+/// Plan only scalar temporal controls for an intended owned frame. The caller
+/// must supply only metadata of the last actually accepted owner frame as
+/// `prior` (or None after invalidation). Scheduling motion is not its proof.
+/// A native owner still must qualify current producers, exact history tickets
+/// and resource identities through its checked graph. This never returns Work.
+pub fn plan_history(
+    enabled: bool,
+    c: Frame,
+    prior: Option<Frame>,
+    motion: MotionSchedule,
+) -> Result<Option<HistoryControls>, Refusal> {
+    if !active_frame(enabled, c)? {
+        return Ok(None);
+    }
+    let history = history_choice(c, prior, motion == MotionSchedule::Scheduled);
+    let admitted_prior = if history == History::Reproject {
+        prior
+    } else {
+        None
+    };
+    Ok(Some(HistoryControls::new(
+        history,
+        resolve_wire(c, admitted_prior),
+    )))
+}
+
 fn xyz(v: [f32; 3]) -> [f64; 3] {
     v.map(f64::from)
 }

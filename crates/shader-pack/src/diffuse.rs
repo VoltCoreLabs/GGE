@@ -2,7 +2,7 @@
 //! No game source, inferred albedo, unseen radiance or previous-pass feedback.
 use crate::{
     ao::{Format, Frame as Geometry, Projection, Refusal, Stamp, View},
-    ssr::History,
+    ssr::{History, HistoryControls, MotionSchedule},
 };
 pub const GATHER_BYTES: usize = 48;
 pub const RESOLVE_BYTES: usize = 64;
@@ -139,32 +139,35 @@ impl Work {
         self.history
     }
     pub fn resolve_constants(self) -> [u8; RESOLVE_BYTES] {
-        let g = self.current.geometry;
-        let old = self.prior.unwrap_or(self.current).geometry;
-        let p = g.projection;
-        wire([
-            p.near.to_bits(),
-            p.far.to_bits(),
-            p.tan_half_fov[0].to_bits(),
-            p.tan_half_fov[1].to_bits(),
-            g.origin[0].to_bits(),
-            g.origin[1].to_bits(),
-            g.origin[2].to_bits(),
-            if self.prior.is_some() {
-                HISTORY_WEIGHT.to_bits()
-            } else {
-                0
-            },
-            old.origin[0].to_bits(),
-            old.origin[1].to_bits(),
-            old.origin[2].to_bits(),
-            0,
-            g.extent[0],
-            g.extent[1],
-            u32::from(self.prior.is_some()),
-            self.current.settings.lane_mask(),
-        ])
+        resolve_wire(self.current, self.prior)
     }
+}
+fn resolve_wire(current: Frame, prior: Option<Frame>) -> [u8; RESOLVE_BYTES] {
+    let g = current.geometry;
+    let old = prior.unwrap_or(current).geometry;
+    let p = g.projection;
+    wire([
+        p.near.to_bits(),
+        p.far.to_bits(),
+        p.tan_half_fov[0].to_bits(),
+        p.tan_half_fov[1].to_bits(),
+        g.origin[0].to_bits(),
+        g.origin[1].to_bits(),
+        g.origin[2].to_bits(),
+        if prior.is_some() {
+            HISTORY_WEIGHT.to_bits()
+        } else {
+            0
+        },
+        old.origin[0].to_bits(),
+        old.origin[1].to_bits(),
+        old.origin[2].to_bits(),
+        0,
+        g.extent[0],
+        g.extent[1],
+        u32::from(prior.is_some()),
+        current.settings.lane_mask(),
+    ])
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(
@@ -219,11 +222,7 @@ pub fn select(
     inputs: Option<Inputs>,
     prior: Option<Frame>,
 ) -> Result<Action, Refusal> {
-    if !enabled {
-        return Ok(Action::Original);
-    }
-    c.validate()?;
-    if c.settings.lane_mask() == 0 {
+    if !active_frame(enabled, c)? {
         return Ok(Action::Original);
     }
     let i = inputs.ok_or(Refusal::MissingInputs)?;
@@ -254,7 +253,28 @@ pub fn select(
         .motion
         .and_then(|m| proof(m, Role::Motion, v).ok())
         .is_some_and(|m| required.iter().all(|p| p.resource != m.resource));
-    let reason = if g.camera_cut {
+    let reason = history_choice(c, prior, motion);
+    Ok(Action::Gather(Work {
+        current: c,
+        prior: if reason == History::Reproject {
+            prior
+        } else {
+            None
+        },
+        history: reason,
+    }))
+}
+fn active_frame(enabled: bool, c: Frame) -> Result<bool, Refusal> {
+    if !enabled {
+        return Ok(false);
+    }
+    c.validate()?;
+    Ok(c.settings.lane_mask() != 0)
+}
+
+fn history_choice(c: Frame, prior: Option<Frame>, motion: bool) -> History {
+    let g = c.geometry;
+    if g.camera_cut {
         History::Cut
     } else if let Some(old) = prior {
         let p = old.geometry;
@@ -287,17 +307,35 @@ pub fn select(
         }
     } else {
         History::NoPrior
-    };
-    Ok(Action::Gather(Work {
-        current: c,
-        prior: if reason == History::Reproject {
-            prior
-        } else {
-            None
-        },
-        history: reason,
-    }))
+    }
 }
+
+/// Plan only scalar temporal controls for an intended owned frame. The caller
+/// must supply only metadata of the last actually accepted owner frame as
+/// `prior` (or None after invalidation). Scheduling motion is not its proof.
+/// A native owner must qualify actual current producers, exact history tickets
+/// and resource identities through its checked graph. No Work is returned.
+pub fn plan_history(
+    enabled: bool,
+    c: Frame,
+    prior: Option<Frame>,
+    motion: MotionSchedule,
+) -> Result<Option<HistoryControls>, Refusal> {
+    if !active_frame(enabled, c)? {
+        return Ok(None);
+    }
+    let history = history_choice(c, prior, motion == MotionSchedule::Scheduled);
+    let admitted_prior = if history == History::Reproject {
+        prior
+    } else {
+        None
+    };
+    Ok(Some(HistoryControls::new(
+        history,
+        resolve_wire(c, admitted_prior),
+    )))
+}
+
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     (0..3).map(|k| a[k] * b[k]).sum()
 }

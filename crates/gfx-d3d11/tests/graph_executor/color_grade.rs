@@ -313,6 +313,12 @@ pub(super) fn chart() -> [[f32; 4]; (W * H) as usize] {
 }
 #[test]
 fn actual_owned_grade_verified_graph_raw_identity_and_gamut() {
+    run_owned_grade();
+    lens_optics_fixture::exercise();
+}
+
+#[inline(never)]
+fn run_owned_grade() {
     // The test-only x64 caller's DAZ/FTZ mode must not change raw control
     // admission. Keep the shader-pack's forbid(unsafe_code) intact. FXSAVE
     // reports the CPU's writable MXCSR mask; never set unsupported bits.
@@ -533,5 +539,4 @@ fn actual_owned_grade_verified_graph_raw_identity_and_gamut() {
     assert!(changed > 15);
     assert!(exact(&read(&d, &c, &original.texture), &chart));
     unsafe { d.GetDeviceRemovedReason().unwrap() };
-    lens_optics_fixture::exercise();
 }

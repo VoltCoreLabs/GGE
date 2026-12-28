@@ -712,6 +712,75 @@ impl Desktop {
         );
     }
 
+    fn reorder_context(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<(ProfileFilterBinding, crate::preset_files::CatalogBinding)> {
+        let filter = self.profile_filter_binding(cx);
+        if !filter.qualified()
+            || filter.kind != ProfileFilterKind::All
+            || !filter.query.is_empty()
+            || self.state.runtime_busy()
+            || self.preset_files.busy()
+            || self.history_preview.busy()
+            || self.removal.pending()
+            || self.safety_confirmation.is_some()
+        {
+            return None;
+        }
+        let receipt = self.state.confirmed_saved_comparison_snapshot()?;
+        let catalogue = self.state.preset_file_binding()?;
+        (receipt.revision < gge_presets::storage::MAX_REVISIONS).then_some((filter, catalogue))
+    }
+
+    fn adjacent_custom<'a>(
+        snapshot: &'a preset_store::LocalSnapshot,
+        profile: &preset_store::ProfileRow,
+        up: bool,
+    ) -> Option<&'a preset_store::ProfileRow> {
+        if profile.builtin {
+            return None;
+        }
+        let position = snapshot.profiles.iter().position(|row| row == profile)?;
+        let adjacent = if up {
+            position.checked_sub(1)
+        } else {
+            position.checked_add(1)
+        }?;
+        snapshot.profiles.get(adjacent).filter(|row| !row.builtin)
+    }
+
+    fn move_custom_profile(
+        &mut self,
+        binding: &(ProfileFilterBinding, crate::preset_files::CatalogBinding),
+        profile: &preset_store::ProfileRow,
+        adjacent: &preset_store::ProfileRow,
+        up: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reorder_context(cx).as_ref() != Some(binding) {
+            self.stale_action = true;
+            return;
+        }
+        let Some(snapshot) = self.state.confirmed_saved_comparison_snapshot() else {
+            self.stale_action = true;
+            return;
+        };
+        if Self::adjacent_custom(snapshot, profile, up) != Some(adjacent) {
+            self.stale_action = true;
+            return;
+        }
+        self.change_local(
+            Operation::MoveCustom {
+                expected: Box::new(snapshot.clone()),
+                profile: profile.id.clone(),
+                adjacent: adjacent.id.clone(),
+                up,
+            },
+            cx,
+        );
+    }
+
     fn button_binding(&self, cx: &Context<Self>) -> ButtonBinding {
         ButtonBinding {
             authority: self.state.action_binding(),
@@ -3467,6 +3536,7 @@ impl Desktop {
             .confirmed_saved_comparison_snapshot()
             .and_then(|_| self.state.preset_file_binding());
         let enabled = filter.qualified() && !self.state.local_busy();
+        let reorder = self.reorder_context(cx);
         let count = format!(
             "{}: {matches} {} {} · {}",
             self.label("Совпадений", "Matches"),
@@ -3562,21 +3632,65 @@ impl Desktop {
                             );
                             let rendered = filter.clone();
                             let catalogue = binding.clone();
-                            self.button(
-                                format!("profile-{}", profile.id),
-                                label,
-                                enabled && matched && !selected && catalogue.is_some(),
-                                move |this, cx| {
-                                    if let Some(catalogue) = catalogue.as_ref() {
-                                        this.select_filtered_profile(
-                                            &rendered, catalogue, &profile, cx,
-                                        );
-                                    } else {
-                                        this.stale_action = true;
-                                    }
-                                },
-                                cx,
-                            )
+                            let select_profile = profile.clone();
+                            row()
+                                .child(self.button(
+                                    format!("profile-{}", profile.id),
+                                    label,
+                                    enabled && matched && !selected && catalogue.is_some(),
+                                    move |this, cx| {
+                                        if let Some(catalogue) = catalogue.as_ref() {
+                                            this.select_filtered_profile(
+                                                &rendered,
+                                                catalogue,
+                                                &select_profile,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.stale_action = true;
+                                        }
+                                    },
+                                    cx,
+                                ))
+                                .when(
+                                    !profile.builtin
+                                        && filter.kind == ProfileFilterKind::All
+                                        && filter.query.is_empty(),
+                                    |element| {
+                                        element.children([true, false].map(|up| {
+                                            let adjacent =
+                                                Self::adjacent_custom(snapshot, &profile, up)
+                                                    .cloned();
+                                            let context = reorder.clone();
+                                            let target = profile.clone();
+                                            self.button(
+                                                format!(
+                                                    "profile-move-{}-{}",
+                                                    if up { "up" } else { "down" },
+                                                    target.id
+                                                ),
+                                                if up {
+                                                    self.label("Выше", "Move up")
+                                                } else {
+                                                    self.label("Ниже", "Move down")
+                                                },
+                                                enabled && context.is_some() && adjacent.is_some(),
+                                                move |this, cx| {
+                                                    if let (Some(context), Some(adjacent)) =
+                                                        (&context, &adjacent)
+                                                    {
+                                                        this.move_custom_profile(
+                                                            context, &target, adjacent, up, cx,
+                                                        );
+                                                    } else {
+                                                        this.stale_action = true;
+                                                    }
+                                                },
+                                                cx,
+                                            )
+                                        }))
+                                    },
+                                )
                         }),
                 ),
             )

@@ -194,6 +194,35 @@ impl Catalog {
             .find(|c| c.id == id)
             .ok_or(CatalogError::MissingProfile)
     }
+    /// Move only between two adjacent custom identities in the requested direction.
+    /// The immutable built-in prefix, active identity and both documents stay unchanged.
+    pub fn move_custom(
+        &mut self,
+        profile: ProfileId,
+        adjacent: ProfileId,
+        up: bool,
+    ) -> Result<(), CatalogError> {
+        let (ProfileId::Custom(id), ProfileId::Custom(neighbor)) = (profile, adjacent) else {
+            return Err(CatalogError::ImmutableBuiltin);
+        };
+        let position = self
+            .customs
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or(CatalogError::MissingProfile)?;
+        let other = if up {
+            position.checked_sub(1)
+        } else {
+            position.checked_add(1)
+        }
+        .ok_or(CatalogError::MissingProfile)?;
+        if self.customs.get(other).is_none_or(|c| c.id != neighbor) {
+            return Err(CatalogError::MissingProfile);
+        }
+        self.customs.swap(position, other);
+        Ok(())
+    }
+
     /// New custom from Natural. Explicitly select it separately if desired.
     pub fn create(&mut self, name: &str) -> Result<ProfileId, CatalogError> {
         self.duplicate(ProfileId::Builtin(BuiltinProfile::Natural), name)
@@ -466,6 +495,23 @@ mod tests {
         let raw = catalog.encode_record().unwrap();
         assert!(Preset::from_json(&raw).is_err());
         assert!(Catalog::decode_record(&raw).unwrap() == catalog);
+        let mut reordered = catalog.clone();
+        assert_eq!(
+            reordered.move_custom(a, natural, true),
+            Err(CatalogError::ImmutableBuiltin)
+        );
+        assert_eq!(
+            reordered.move_custom(a, b, true),
+            Err(CatalogError::MissingProfile)
+        );
+        reordered.move_custom(a, b, false).unwrap();
+        assert_eq!(reordered.active(), a);
+        assert!(reordered.preserves_profiles(&catalog));
+        assert_eq!(reordered.profiles()[3].id, b);
+        assert_eq!(reordered.profiles()[4].id, a);
+        assert!(Catalog::decode_record(&reordered.encode_record().unwrap()).unwrap() == reordered);
+        reordered.move_custom(a, b, true).unwrap();
+        assert_eq!(reordered.encode_record().unwrap(), raw);
         assert!(catalog.without_inactive_custom(a).is_none());
         assert!(catalog.without_inactive_custom(natural).is_none());
         let removed = catalog.without_inactive_custom(b).unwrap();

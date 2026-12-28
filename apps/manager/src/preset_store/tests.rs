@@ -861,6 +861,66 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
     assert!(!manager.can_save_local());
     assert!(matches!(review(), Err(LocalError::Conflict)));
     assert_eq!(open_local(p).unwrap().revision, removed.revision);
+
+    // Reorder only a real adjacent custom pair, preserving every exact
+    // canonical document and the existing active selection and dirty draft.
+    let catalogue_bytes = || {
+        let store = Store::reopen_managed_in_app_data(p).unwrap();
+        let CatalogState::Catalog(catalog) = store.catalog_snapshot().unwrap().state else {
+            panic!("catalogue fixture");
+        };
+        catalog
+            .profiles()
+            .into_iter()
+            .map(|profile| {
+                (
+                    profile.id,
+                    profile.original.to_json().unwrap(),
+                    profile.current.to_json().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut bytes = catalogue_bytes();
+    let mut rows = removed.profiles.clone();
+    let first = rows[3].id.clone();
+    let second = rows[4].id.clone();
+    let movement = |expected: &LocalSnapshot, up| Operation::MoveCustom {
+        expected: Box::new(expected.clone()),
+        profile: first.clone(),
+        adjacent: second.clone(),
+        up,
+    };
+    assert_eq!(
+        edit_local(p, request(&removed, movement(&removed, true))).unwrap_err(),
+        LocalError::Invalid
+    );
+    let mut wrong_order = removed.clone();
+    wrong_order.profiles.swap(3, 4);
+    assert_eq!(
+        edit_local(p, request(&removed, movement(&wrong_order, false))).unwrap_err(),
+        LocalError::Conflict
+    );
+    let reordered = edit_local(p, request(&removed, movement(&removed, false))).unwrap();
+    rows.swap(3, 4);
+    bytes.swap(3, 4);
+    assert_eq!(reordered.revision, removed.revision + 1);
+    assert_eq!(reordered.profiles, rows);
+    assert_eq!(reordered.active_profile, removed.active_profile);
+    assert_eq!(reordered.current_json, removed.current_json);
+    assert_eq!(reordered.original_json, removed.original_json);
+    assert_eq!(catalogue_bytes(), bytes);
+    assert_eq!(
+        edit_local(p, request(&removed, movement(&removed, false))).unwrap_err(),
+        LocalError::Conflict
+    );
+    let local = manager.begin_local().unwrap();
+    manager.finish_local(local, Ok(reordered.clone()), false);
+    assert!(manager.local_draft.dirty);
+    assert_eq!(manager.local_draft.text, "retained unsaved draft");
+    assert_eq!(manager.local_draft.origin, draft_origin);
+    assert!(!manager.can_save_local());
+    assert_eq!(open_local(p).unwrap().revision, reordered.revision);
 }
 
 #[test]
@@ -960,6 +1020,7 @@ fn native_edit_command_accepts_only_closed_objects() {
         r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"remove_inactive_custom","profile":"builtin:natural","name":"Natural"}}"#,
         r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"unknown"}}"#,
         r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"create_safety_profile_and_select"}}"#,
+        r#"{"schemaVersion":1,"storeId":"00000000000000000000000000000000","expectedRevision":1,"operation":{"op":"move_custom","profile":"custom:x","adjacent":"custom:y","up":true}}"#,
     ] {
         assert!(
             from_str::<EditRequest>(malformed).is_err(),

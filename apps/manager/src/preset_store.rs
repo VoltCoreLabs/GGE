@@ -152,6 +152,15 @@ pub(crate) enum Operation {
     /// JSON command grammar cannot deserialize this operation.
     #[serde(skip_deserializing)]
     CreateSafetyProfileAndSelect,
+    /// In-process only: exact displayed catalogue and adjacent pair, not
+    /// an externally deserializable operation or a retargeted index.
+    #[serde(skip_deserializing)]
+    MoveCustom {
+        expected: Box<LocalSnapshot>,
+        profile: String,
+        adjacent: String,
+        up: bool,
+    },
     Reset {
         profile: String,
     },
@@ -375,6 +384,20 @@ pub(crate) fn edit_local(root: &Path, request: EditRequest) -> Result<LocalSnaps
         }
         _ => {}
     }
+    if let Operation::MoveCustom { expected, .. } = &request.operation {
+        let actual = local_snapshot(
+            &store,
+            CatalogSnapshot {
+                version: current.version,
+                state: current.state.clone(),
+            },
+            "loaded",
+            None,
+        )?;
+        if expected.mode != "catalog" || !same_preview_receipt(expected, &actual) {
+            return Err(LocalError::Conflict);
+        }
+    }
     let CatalogState::Catalog(mut catalog) = current.state else {
         return Err(LocalError::Unavailable);
     };
@@ -559,6 +582,14 @@ fn change(catalog: &mut Catalog, operation: Operation) -> Result<(), LocalError>
             // error discards this local copy, never a partial new profile.
             catalog.select(id).map_err(catalog_error)
         }
+        Operation::MoveCustom {
+            profile,
+            adjacent,
+            up,
+            ..
+        } => catalog
+            .move_custom(profile_id(&profile)?, profile_id(&adjacent)?, up)
+            .map_err(catalog_error),
         Operation::Reset { profile } => catalog.reset(profile_id(&profile)?).map_err(catalog_error),
         Operation::ResetEffect { profile, effect } => catalog
             .reset_effect(profile_id(&profile)?, effect_id(&effect)?)

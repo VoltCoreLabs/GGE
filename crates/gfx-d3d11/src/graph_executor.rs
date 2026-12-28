@@ -63,6 +63,7 @@ mod fog;
 mod g01_display;
 mod g01_linear_display;
 mod hemisphere_ambient;
+mod horizon_ao;
 mod layered_color;
 mod profiling;
 mod reduced_ao;
@@ -74,6 +75,9 @@ pub use cloud_temporal::{
 pub use hemisphere_ambient::{
     HemisphereAmbientConstants, HemisphereAmbientControlError, HemisphereAmbientNativeInput,
     HemisphereAmbientRecipe,
+};
+pub use horizon_ao::{
+    HorizonAoConstants, HorizonAoControlError, HorizonAoNativeInput, HorizonAoRecipe,
 };
 pub use profiling::{
     GraphProfiler, JointDiffusePoll, JointDiffuseProfiler, JointDiffuseReceipt, JointDiffuseStage,
@@ -187,6 +191,7 @@ pub enum GraphError {
     StaleMaterialControls(PlanId),
     InvalidSkinDiffusionControls(PlanId, PassId),
     InvalidHemisphereAmbientControls(PlanId, PassId),
+    InvalidHorizonAoControls(PlanId, PassId),
     InvalidColorGradeControls(PlanId, PassId),
     InvalidColorLutAtlas(PlanId, PassId),
     InvalidSpatialAaControls(PlanId, PassId),
@@ -387,6 +392,7 @@ pub enum PassRecipe<'a> {
     SkinDiffusionBaseline(SkinDiffusionRecipe<'a>),
     SkinDiffusion(SkinDiffusionRecipe<'a>),
     HemisphereAmbient(HemisphereAmbientRecipe<'a>),
+    HorizonAo(HorizonAoRecipe<'a>),
     /// Exact owned post-tone-map display-linear grade before any transfer.
     DisplayColorGrade(ColorGradeRecipe<'a>),
     /// Explicit immutable, owner-qualified display-linear 3D LUT atlas.
@@ -444,6 +450,7 @@ impl PassRecipe<'_> {
             Self::MaterialClearCoat(r) => (r.plan, r.pass),
             Self::SkinDiffusionBaseline(r) | Self::SkinDiffusion(r) => (r.plan, r.pass),
             Self::HemisphereAmbient(r) => (r.plan, r.pass),
+            Self::HorizonAo(r) => (r.plan, r.pass),
             Self::DisplayColorGrade(r) => (r.plan, r.pass),
             Self::DisplayColorLut(r) => (r.plan, r.pass),
             Self::DepthHierarchySeed(r) | Self::DepthHierarchyReduce(r) => (r.plan, r.pass),
@@ -976,6 +983,7 @@ pub struct GraphExecutor<'a> {
     dof_controls: Vec<dof::Registration<'a>>,
     skin_diffusion_controls: Vec<skin_diffusion::Registration<'a>>,
     hemisphere_ambient_controls: Vec<hemisphere_ambient::Registration<'a>>,
+    horizon_ao_controls: Vec<horizon_ao::Registration<'a>>,
     water_medium_controls: Vec<water_medium::Registration<'a>>,
     sharpen_controls: Vec<(PlanId, PassId, &'a SharpenConstants)>,
     bloom_controls: Vec<bloom::Registration<'a>>,
@@ -1761,6 +1769,7 @@ impl<'a> GraphExecutor<'a> {
         let mut dof_controls = Vec::new();
         let mut skin_diffusion_controls = Vec::new();
         let mut hemisphere_ambient_controls = Vec::new();
+        let mut horizon_ao_controls = Vec::new();
         let mut water_medium_controls = Vec::new();
         let mut sharpen_controls = Vec::new();
         let mut bloom_controls = Vec::new();
@@ -1856,6 +1865,7 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::SkinDiffusionBaseline(_)
                         | PassRecipe::SkinDiffusion(_)
                         | PassRecipe::HemisphereAmbient(_)
+                        | PassRecipe::HorizonAo(_)
                         | PassRecipe::DisplayColorGrade(_)
                         | PassRecipe::DisplayColorLut(_)
                         | PassRecipe::DisplaySpatialAa(_)
@@ -1943,6 +1953,7 @@ impl<'a> GraphExecutor<'a> {
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
                                 || p.shape.is_hemisphere_ambient_domain()
+                                || p.shape.is_horizon_ao_domain()
                                 || p.shape.is_fog_domain()
                                 || p.shape.is_contact_domain()
                                 || p.shape.is_weather_domain()
@@ -2486,6 +2497,17 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail: 0,
                         });
                     }
+                    PassRecipe::HorizonAo(r) => {
+                        let (recipe, groups, registration) =
+                            horizon_ao::check_recipe(context, &device, epoch, plan, pass, r)?;
+                        horizon_ao_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::SkinDiffusionBaseline(r) | PassRecipe::SkinDiffusion(r) => {
                         let (recipe, groups, registration) = skin_diffusion::check_recipe(
                             context, &device, epoch, plan, pass, recipe, r, recipes,
@@ -2815,6 +2837,7 @@ impl<'a> GraphExecutor<'a> {
                                 || p.shape.is_ssr_domain()
                                 || p.shape.is_gi_domain()
                                 || p.shape.is_hemisphere_ambient_domain()
+                                || p.shape.is_horizon_ao_domain()
                                 || p.shape.is_fog_domain()
                                 || p.shape.is_contact_domain()
                                 || p.shape.is_weather_domain()
@@ -2912,6 +2935,7 @@ impl<'a> GraphExecutor<'a> {
         fog_local::check_family(recipes)?;
         skin_diffusion::check_family(recipes)?;
         hemisphere_ambient::check_family(recipes)?;
+        horizon_ao::check_family(recipes)?;
         water_medium::check_family(recipes)?;
         layered_color::check_family(&plans, recipes)?;
         if checked.len() != recipes.len() {
@@ -2976,6 +3000,7 @@ impl<'a> GraphExecutor<'a> {
                 })
                 // Distinct analytical hemisphere route is not the old joint sky marker.
                 .filter(|r| !matches!(r, PassRecipe::HemisphereAmbient(_)))
+                .filter(|r| !matches!(r, PassRecipe::HorizonAo(_)))
                 // The new coat route is not the old material profile marker.
                 .filter(|r| {
                     !matches!(
@@ -3050,6 +3075,7 @@ impl<'a> GraphExecutor<'a> {
             dof_controls,
             skin_diffusion_controls,
             hemisphere_ambient_controls,
+            horizon_ao_controls,
             water_medium_controls,
             sharpen_controls,
             bloom_controls,
@@ -3464,6 +3490,9 @@ impl<'a> GraphExecutor<'a> {
         for registration in &self.hemisphere_ambient_controls {
             registration.check_current(id, epoch, submission, resources)?;
         }
+        for registration in &self.horizon_ao_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         for registration in &self.water_medium_controls {
             registration.check_current(id, epoch, submission, resources)?;
         }
@@ -3760,6 +3789,9 @@ impl<'a> GraphExecutor<'a> {
             registration.admit(id, submission);
         }
         for registration in &self.hemisphere_ambient_controls {
+            registration.admit(id, submission);
+        }
+        for registration in &self.horizon_ao_controls {
             registration.admit(id, submission);
         }
         for registration in &self.water_medium_controls {

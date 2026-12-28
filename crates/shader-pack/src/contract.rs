@@ -2634,6 +2634,90 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::HorizonAoOwnedLab => {
+            let program = "ao_horizon_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs: Vec<_> = [
+                ("owned_original_linear_with_known_unoccluded_ambient", f),
+                ("actual_current_native_forward_d32", "R32_FLOAT"),
+                ("explicit_current_world_normal_valid", f),
+                (
+                    "actual_known_additive_unoccluded_diffuse_ambient_reserved_zero",
+                    f,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (name, format))| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("metric_projection_near_far_tan_xy", "FLOAT4", 0),
+                (
+                    "radius_metres_elevation_bias_strength_reserved_zero",
+                    "FLOAT4",
+                    16,
+                ),
+                ("extent_fixed_eight_directions_four_rings", "UINT4", 32),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = [
+                "owned_linear_color_only_known_diffuse_ambient_occluded_original_alpha",
+                "actual_visibility_positive_candidate_taps_positive_tangent_sectors_valid",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, name)| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            (
+                "gge.reference.owned-horizon-ao-lab",
+                inputs,
+                outputs,
+                vec![
+                    "exact_current_owned_four_distinct_native_inputs_and_known_unoccluded_diffuse_ambient_pair",
+                    "native_d32_front_receiver_fixed_axis_current_world_normal_no_sky_or_offscreen_inference",
+                    "bounded_metric_eight_screen_directions_four_rings",
+                    "actual_receiver_tangent_azimuth_eight_equal_sectors_max_not_sum_per_sector",
+                    "squared_biased_elevation_and_radial_falloff_fixed_sector_denominator",
+                    "bounded_known_diffuse_ambient_only_preserved_represented_residual_raw_alpha_no_double_ao",
+                    "off_or_zero_strength_original_no_optional_work_no_history_or_combined_old_ao",
+                    "compute_b0_48_bytes_t0_to_3_u0_to_1_8x8_at_most_262144_lab_pixels",
+                    "horizon_inspired_screen_space_proxy_not_full_gtao_or_physical_timing",
+                ],
+                "compute_no_viewport",
+                "native_clear_depth_is_not_a_receiver",
+                0,
+                0,
+            )
+        }
         Layout::DiffuseOwnedLab => {
             let gather = "diffuse_gather_cs";
             let resolve = "diffuse_temporal_cs";
@@ -4033,6 +4117,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::DiffuseHierarchyOwnedLab
                     | Layout::DiffuseSpatialOwnedLab
                     | Layout::HemisphereAmbientOwnedLab
+                    | Layout::HorizonAoOwnedLab
                     | Layout::ContactOwnedLab
                     | Layout::ContactDiskOwnedLab
                     | Layout::WeatherLightLab

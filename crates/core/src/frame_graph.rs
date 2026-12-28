@@ -122,6 +122,11 @@ pub enum Domain {
     HemisphereAmbientVisibility,
     HemisphereAmbientTarget,
     HemisphereAmbientDiagnostic,
+    /// Explicit owned current-only horizon-inspired ambient visibility.
+    HorizonAoDepth,
+    HorizonAoNormal,
+    HorizonAoAmbient,
+    HorizonAoFactor,
     /// Explicit same-frame background radiance for the owned fog producer.
     FogBackground,
     /// Distinct ordinary opaque/known-sky D32 source (forward depth).
@@ -362,6 +367,16 @@ impl Shape {
                 | Domain::HemisphereAmbientVisibility
                 | Domain::HemisphereAmbientTarget
                 | Domain::HemisphereAmbientDiagnostic
+        )
+    }
+
+    pub const fn is_horizon_ao_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::HorizonAoDepth
+                | Domain::HorizonAoNormal
+                | Domain::HorizonAoAmbient
+                | Domain::HorizonAoFactor
         )
     }
     pub const fn is_fog_domain(self) -> bool {
@@ -621,6 +636,21 @@ impl Shape {
         }
         if self.is_hemisphere_ambient_domain() {
             let format = if self.domain == Domain::HemisphereAmbientDepth {
+                Format::R32DepthFamily
+            } else {
+                Format::Rgba32Float
+            };
+            return self.samples == 1
+                && self.format == format
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 262144);
+        }
+        if self.is_horizon_ao_domain() {
+            let format = if self.domain == Domain::HorizonAoDepth {
                 Format::R32DepthFamily
             } else {
                 Format::Rgba32Float
@@ -981,6 +1011,21 @@ pub fn compile(
                 return Err(PlanError::InternalOnly(r.id));
             }
         }
+
+        if r.shape.is_horizon_ao_domain() {
+            let allowed = match r.shape.domain {
+                Domain::HorizonAoDepth | Domain::HorizonAoNormal | Domain::HorizonAoAmbient => {
+                    matches!(r.storage, Storage::Input { .. })
+                }
+                Domain::HorizonAoFactor => {
+                    matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(PlanError::InternalOnly(r.id));
+            }
+        }
         // G07 semantic inputs must be explicit current owned producer loans;
         // diagnostic outputs are internal scratch/retained only, not history/imports.
         if r.shape.is_fog_domain() {
@@ -1207,6 +1252,7 @@ pub fn compile(
             || res[&id].shape.is_ssr_domain()
             || res[&id].shape.is_gi_domain()
             || res[&id].shape.is_hemisphere_ambient_domain()
+            || res[&id].shape.is_horizon_ao_domain()
             || res[&id].shape.is_fog_domain()
             || res[&id].shape.is_contact_domain()
             || res[&id].shape.is_weather_domain()

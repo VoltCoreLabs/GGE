@@ -24,6 +24,7 @@ mod dxbc;
 pub mod exposure;
 pub mod fog;
 pub mod hemisphere_ambient;
+pub mod horizon_ao;
 pub mod material;
 pub mod preview;
 pub mod sharpen;
@@ -57,6 +58,12 @@ pub fn verify_diffuse_spatial_owned_bundle(dir: &Path) -> Result<Box<[u8]>, Pack
 pub fn verify_hemisphere_ambient_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
     let [ambient] = read_fixed(dir, Layout::HemisphereAmbientOwnedLab)?;
     Ok(ambient)
+}
+
+/// Distinct current horizon-inspired AO development program.
+pub fn verify_horizon_ao_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [ao] = read_fixed(dir, Layout::HorizonAoOwnedLab)?;
+    Ok(ao)
 }
 
 pub const SHADERS: [ShaderSpec; 2] = [
@@ -145,6 +152,7 @@ pub enum Layout {
     DiffuseHierarchyOwnedLab,
     DiffuseSpatialOwnedLab,
     HemisphereAmbientOwnedLab,
+    HorizonAoOwnedLab,
     ContactOwnedLab,
     ContactDiskOwnedLab,
     WeatherLightLab,
@@ -199,6 +207,7 @@ impl Layout {
             Self::DiffuseHierarchyOwnedLab => "gge.d3d11.diffuse-hierarchy-owned-lab.v1",
             Self::DiffuseSpatialOwnedLab => "gge.d3d11.diffuse-spatial-owned-lab.v1",
             Self::HemisphereAmbientOwnedLab => "gge.d3d11.hemisphere-ambient-owned-lab.v1",
+            Self::HorizonAoOwnedLab => "gge.d3d11.horizon-ao-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
             Self::ContactDiskOwnedLab => "gge.d3d11.contact-disk-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
@@ -605,6 +614,14 @@ impl Layout {
                 entry: "CSHemisphereAmbient",
                 profile: "cs_5_0",
                 file: "hemisphere_ambient_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::HorizonAoOwnedLab => &[ShaderSpec {
+                id: "ao_horizon_cs",
+                source: "ao_horizon_cs.hlsl",
+                entry: "CSHorizonAo",
+                profile: "cs_5_0",
+                file: "ao_horizon_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::DiffuseOwnedLab => &[

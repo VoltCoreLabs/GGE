@@ -66,6 +66,7 @@ impl Kind {
             PassRecipe::MaterialLighting(_) => key(10, 0),
             PassRecipe::MaterialClearCoat(_) | PassRecipe::SkinDiffusionBaseline(_) | PassRecipe::SkinDiffusion(_) => Self::Unattributed,
             PassRecipe::HemisphereAmbient(_) => Self::Unattributed,
+            PassRecipe::HorizonAo(_) => Self::Unattributed,
             PassRecipe::WeatherLight(_) => key(11, 0),
             PassRecipe::WeatherAtmosphere(_) => Self::Unattributed,
             PassRecipe::WeatherSolarDiskBaseline(_)|PassRecipe::WeatherSolarDisk(_)=>Self::Unattributed,

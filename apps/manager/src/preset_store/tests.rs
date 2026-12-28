@@ -725,6 +725,86 @@ fn actual_local_operations_preserve_profile_identity_and_revision_receipts() {
     assert!(!manager.can_save_local());
     assert!(matches!(review(), Err(LocalError::Conflict)));
     assert_eq!(open_local(p).unwrap().revision, removed.revision);
+
+    // Explicitly rebind this fixture to the saved current custom, then make
+    // a dirty unsaved intent. Name-only changes really use saved Duplicate.
+    use gge_presets::parameter_edit::{Setting, Value};
+    assert!(
+        manager
+            .draft_save_as("retained unsaved draft", 1, "Copy of unsaved draft", 1)
+            .is_none()
+    );
+    manager.load_local_draft();
+    let saved = Preset::from_json(removed.current_json.as_deref().unwrap().as_bytes()).unwrap();
+    let name = "Copy of unsaved draft";
+    let name_only =
+        String::from_utf8(saved.with_name("Editor name").unwrap().to_json().unwrap()).unwrap();
+    assert!(manager.edit_local_text(&name_only));
+    assert!(manager.draft_save_as(&name_only, 1, name, 1).is_none());
+    let changed = saved
+        .with_setting(Setting::AoIntensity, Value::Fraction(0.375))
+        .unwrap();
+    let raw = String::from_utf8(changed.to_json().unwrap()).unwrap();
+    let expected_json = changed.with_name(name).unwrap().to_json().unwrap();
+    assert!(manager.edit_local_text(&raw));
+    let origin = manager.local_draft.origin.clone();
+    let visible = manager.draft_save_as(&raw, 2, name, 1).unwrap();
+    assert_eq!(visible.name(), name);
+    assert!(manager.draft_save_as(&raw, u64::MAX, name, 1).is_none());
+    for (editor_generation, name_generation) in [(3, 1), (2, 2)] {
+        let changed_binding = manager
+            .draft_save_as(&raw, editor_generation, name, name_generation)
+            .unwrap();
+        assert!(changed_binding != visible);
+    }
+    let raw_profiles = || {
+        let store = Store::reopen_managed_in_app_data(p).unwrap();
+        let CatalogState::Catalog(catalog) = store.catalog_snapshot().unwrap().state else {
+            panic!("catalogue fixture");
+        };
+        catalog
+            .profiles()
+            .into_iter()
+            .map(|profile| {
+                (
+                    profile.id,
+                    profile.original.to_json().unwrap(),
+                    profile.current.to_json().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut expected = raw_profiles();
+    let operation = visible.into_operation();
+    assert!(
+        matches!(&operation, Operation::Import { json } if json.as_bytes() == expected_json.as_slice())
+    );
+    let local = manager.begin_local().unwrap();
+    assert!(manager.draft_save_as(&raw, 2, name, 1).is_none());
+    let copied = edit_local(p, request(&removed, operation)).unwrap();
+    assert_eq!(copied.revision, removed.revision + 1);
+    assert_eq!(copied.active_profile, removed.active_profile);
+    assert_eq!(copied.current_json, removed.current_json);
+    assert_eq!(copied.original_json, removed.original_json);
+    let id = profile_id(
+        &copied
+            .profiles
+            .iter()
+            .find(|row| row.name == name)
+            .unwrap()
+            .id,
+    )
+    .unwrap();
+    assert!(matches!(id, ProfileId::Custom(_)));
+    assert!(expected.iter().all(|(prior, _, _)| *prior != id));
+    expected.push((id, expected_json.clone(), expected_json));
+    assert_eq!(raw_profiles(), expected);
+    manager.finish_local(local, Ok(copied.clone()), false);
+    assert!(manager.local_draft.dirty);
+    assert_eq!(manager.local_draft.text, raw);
+    assert_eq!(manager.local_draft.origin, origin);
+    assert!(!manager.can_save_local() && manager.draft_save_as(&raw, 2, name, 1).is_none());
+    assert_eq!(open_local(p).unwrap().revision, copied.revision);
 }
 
 #[test]

@@ -52,7 +52,18 @@ The historical P00.3 wireframes are design references, not shipped UI code.
   and the unsaved draft remain intact. Select another profile first to remove
   the selected one. No file deletion, runtime change or external remove command.
   Read-only recovery preserves last-good data, current/original export and
-  explicit profile selection. JSON import/export remains bounded plain text
+  explicit profile selection. **Save draft as new profile** uses the existing
+  name editor and a genuinely changed, valid unsaved draft of the current
+  confirmed custom profile, with its existing v1/v2 schema. Exact current
+  origin, editor and name generations and the catalogue receipt are checked
+  before the existing Import CAS. Formatting-only or name-only changes are
+  refused; use saved Duplicate for those. This creates a fresh custom ID
+  whose original and saved current are the exact renamed draft, not the
+  previous saved content. All existing profiles and active selection remain
+  unchanged; the dirty draft keeps its old origin/bytes (Keep, Select, Save
+  and Send remain explicit separate actions). No implicit migration, file
+  overwrite, runtime operation or physical-root continuity claim.
+  JSON import/export remains bounded plain text
   (paste/copy) and the original local preset files/format are unchanged.
 - The **GGE native lab** connects only to an explicitly launched, separately
   owned D3D11 peer. It uses the same fixed seven typed IPC methods and the

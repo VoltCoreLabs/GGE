@@ -160,9 +160,9 @@ void CSContactRelief(uint3 id:SV_DispatchThreadID)
        abs(orderedDot(n.xyz,t.xyz))>1.e-4f||!rawOne(q.w)||!rowRegion(q.z)||
        !positiveBound(q.x,float(ExtentChart.z))||!positiveBound(q.y,float(ExtentChart.w))||
        any(q.xy>=float2(ExtentChart.zw)))return;
-    precise float3 point=reconstruct(id.xy,size,z,Projection);
+    precise float3 receiverPosition=reconstruct(id.xy,size,z,Projection);
     precise float3 N=unitVector(n.xyz);
-    if(orderedDot(N,point)>=-.001f)return;
+    if(orderedDot(N,receiverPosition)>=-.001f)return;
     precise float3 T=unitVector(t.xyz-N*orderedDot(N,t.xyz));
     precise float3 B=unitVector(cross(N,T)); // explicit right-handed V
     precise float3 L=unitVector(LightStrength.xyz);

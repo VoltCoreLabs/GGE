@@ -164,6 +164,11 @@ pub enum Domain {
     WeatherSky,
     /// Explicit unscattered current sky boundary radiance, not old sky retagging.
     WeatherBoundarySky,
+    /// Explicit unscattered boundary whose current owned sky original and residual are separately attested sunless.
+    WeatherSunlessBoundary,
+    /// Actual current native old atmosphere reference, never imported/exported/history.
+    WeatherSolarDiskReferenceColor,
+    WeatherSolarDiskReferenceDiagnostic,
     /// Current upper hemisphere world ray and atmosphere coverage.
     WeatherSkyRay,
     /// Exactly one authorized geometry/sky lane, validity and reserved bits.
@@ -370,6 +375,9 @@ impl Shape {
                 | Domain::WeatherAmbient
                 | Domain::WeatherSky
                 | Domain::WeatherBoundarySky
+                | Domain::WeatherSunlessBoundary
+                | Domain::WeatherSolarDiskReferenceColor
+                | Domain::WeatherSolarDiskReferenceDiagnostic
                 | Domain::WeatherSkyRay
                 | Domain::WeatherSurfaceMask
                 | Domain::WeatherDeviceDepth
@@ -968,10 +976,13 @@ pub fn compile(
                 | Domain::WeatherAmbient
                 | Domain::WeatherSky
                 | Domain::WeatherBoundarySky
+                | Domain::WeatherSunlessBoundary
                 | Domain::WeatherSkyRay
                 | Domain::WeatherSurfaceMask
                 | Domain::WeatherDeviceDepth => matches!(r.storage, Storage::Input { .. }),
-                Domain::WeatherDiagnostic => {
+                Domain::WeatherDiagnostic
+                | Domain::WeatherSolarDiskReferenceColor
+                | Domain::WeatherSolarDiskReferenceDiagnostic => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }
                 _ => false,

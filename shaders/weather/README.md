@@ -158,3 +158,58 @@ Build/verify the distinct trusted development bundle with
 `build-weather-atmosphere-owned-lab` and
 `verify-weather-atmosphere-owned-lab`. The existing explicit owned example
 has a mutually exclusive `--atmosphere-bundle` option.
+
+
+### Distinct owned explicit sun-disk boundary radiance
+
+The opt-in current-only disk route uses the actual unchanged native
+`CSWeatherAtmosphere` (112-byte b0) first, with its real current reference
+color and diagnostic in distinct internal scratch, then a separate 144-byte
+current presentation shader. The legitimate owner explicitly attests the
+entire current original visible sky lane, including any unclassified residual,
+and its known unscattered boundary contribution both **sunless**. Typed
+separate sunless proofs agree with the exact current old boundary/ray evidence
+and all seven current native input views; the private holder pins canonical
+texture/SRV identities and actual D32 capability. Merely retagging an existing
+completed sky or inferring the disk from its color is not this contract.
+The old programs, ABI, weather planner and markers are unchanged.
+
+The independent authored boundary disk radiance RGB [0,64], normal-or-zero,
+is **not** old atmospheric directional irradiance or measured solar
+calibration. The owner explicitly selects angular radius [.002,.02] radians
+and feather [.00025,radius/2]. The exact positive ordered squared-chord
+thresholds `4 sin²((radius ± feather)/2)` are formed in f64 and stored in
+the sealed 144B extension. Already qualified near-unit actual current ray
+and sun are normalized for the precise squared difference; no unstable
+near-one acos or inferred screen-position sun. Smooth cubic support is
+bounded [0,1].
+
+Only a valid current old sky diagnostic with exact RGB-change consistency,
+raw clear D32, exact qualified sky mask, actual raw-zero direct/ambient,
+known boundary within original, and current valid upper ray/coverage may
+add a positive disk term. Raw alpha agrees with actual original.
+The disk is known separate **boundary radiance** and uses
+`coverage * diskMask * oldHorizonVisibility * T(ray) * diskRGB * SkyCoefficient`
+exactly once, with the old finite Rayleigh/Mie optical depths, old view
+air mass and smooth above-horizon visibility. No extra DirectCoefficient,
+AmbientCoefficient or old directional irradiance multiplication.
+Zero density legitimately transmits one in this separately opted-in disk
+route. No disk below/on the horizon. Each channel accepts only a finite
+positive normal representable increase capped at 64; raw old geometry,
+invalid/unknown inputs, no contribution, unchanged channels and alpha
+are preserved. Zero disk selects literal old atmosphere; OFF returns
+the original actual source without optional work. No captured environment,
+physical sun calibration, arbitrary gameplay sky mask, game or FPS claim.
+
+Offline additional trusted shader bundle (the exact old atmosphere bundle
+remains independently required):
+```powershell
+cargo run --locked -p gge-shader-pack -- build-weather-solar-disk-owned-lab --fxc 'C:\absolute\SDK\fxc.exe' --shaders shaders/weather --out target/weather-solar-disk-new
+cargo run --locked -p gge-shader-pack -- verify-weather-solar-disk-owned-lab --bundle target/weather-solar-disk-new
+```
+The existing named WARP native fixture adds a sequential actual old and
+new shader helper, actual current authored center/feather/outside/partial
+rays, real D32, independent f64 old and disk comparison, day/zero-density,
+near-horizon positive and exact sunset/night, source and geometry refusals,
+current canonical input/D32 capability and literal OFF. No new named test
+or physical/visual/game acceptance inferred.

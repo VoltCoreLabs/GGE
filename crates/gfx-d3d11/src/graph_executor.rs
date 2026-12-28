@@ -84,9 +84,13 @@ pub use fog::{FOG_CONSTANT_BYTES, FogConstants, FogControlError, FogRecipe, FogR
 mod fog_local;
 pub use fog_local::{FogLocalConstants, FogLocalControlError, FogLocalNativeInput, FogLocalRecipe};
 mod weather;
+use weather::sun_disk as weather_solar_disk;
 pub use weather::{
     ATMOSPHERE_CONSTANT_BYTES, AtmosphereConstants, AtmosphereRecipe, WEATHER_CONSTANT_BYTES,
     WeatherConstants, WeatherControlError, WeatherRecipe,
+};
+pub use weather_solar_disk::{
+    SolarDiskConstants, SolarDiskControlError, SolarDiskNativeInput, SolarDiskRecipe,
 };
 mod water;
 pub use water::{
@@ -167,6 +171,7 @@ pub enum GraphError {
     InvalidFogLocalControls(PlanId, PassId),
     /// Exact owned G11 controls were not uploaded for this submission.
     InvalidWeatherControls(PlanId, PassId),
+    InvalidSolarDiskControls(PlanId, PassId),
     StaleMaterialControls(PlanId),
     InvalidSkinDiffusionControls(PlanId, PassId),
     InvalidColorGradeControls(PlanId, PassId),
@@ -349,6 +354,8 @@ pub enum PassRecipe<'a> {
     WeatherLight(WeatherRecipe<'a>),
     /// Explicit current owner sky boundary and ray, not old G11 marker.
     WeatherAtmosphere(AtmosphereRecipe<'a>),
+    WeatherSolarDiskBaseline(SolarDiskRecipe<'a>),
+    WeatherSolarDisk(SolarDiskRecipe<'a>),
     /// Exact owned water/wetness dual optical rays and known diffuse.
     WaterWetness(WaterRecipe<'a>),
     /// Distinct current native world detail/foam input, not the old water marker.
@@ -465,6 +472,7 @@ impl PassRecipe<'_> {
             Self::FogLocalBaseline(r) | Self::FogLocalEmission(r) => (r.plan, r.pass),
             Self::WeatherLight(r) => (r.plan, r.pass),
             Self::WeatherAtmosphere(r) => (r.plan, r.pass),
+            Self::WeatherSolarDiskBaseline(r) | Self::WeatherSolarDisk(r) => (r.plan, r.pass),
             Self::CloudShadow(r) => (r.plan, r.pass),
         }
     }
@@ -927,6 +935,7 @@ pub struct GraphExecutor<'a> {
     // G11 exact current controls are checked before any active-frame admission.
     weather_controls: Vec<(PlanId, PassId, &'a WeatherConstants)>,
     atmosphere_controls: Vec<(PlanId, PassId, &'a AtmosphereConstants)>,
+    solar_disk_controls: Vec<weather_solar_disk::Registration<'a>>,
     water_controls: Vec<(PlanId, PassId, &'a WaterConstants)>,
     material_controls: Vec<(PlanId, &'a MaterialConstants)>,
     color_grade_controls: Vec<(PlanId, PassId, &'a ColorGradeConstants)>,
@@ -1700,6 +1709,7 @@ impl<'a> GraphExecutor<'a> {
         let mut contact_lineages = Vec::new();
         let mut weather_controls = Vec::new();
         let mut atmosphere_controls = Vec::new();
+        let mut solar_disk_controls = Vec::new();
         let mut water_controls = Vec::new();
         let mut material_controls = Vec::new();
         let mut color_grade_controls = Vec::new();
@@ -1788,6 +1798,8 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::FogLocalEmission(_)
                         | PassRecipe::WeatherLight(_)
                         | PassRecipe::WeatherAtmosphere(_)
+                        | PassRecipe::WeatherSolarDiskBaseline(_)
+                        | PassRecipe::WeatherSolarDisk(_)
                         | PassRecipe::WaterWetness(_)
                         | PassRecipe::WaterDetailFoam(_)
                         | PassRecipe::WaterMediumBaseline(_)
@@ -2288,6 +2300,20 @@ impl<'a> GraphExecutor<'a> {
                             null_read_tail,
                         });
                     }
+                    PassRecipe::WeatherSolarDiskBaseline(r) | PassRecipe::WeatherSolarDisk(r) => {
+                        let (recipe, groups, registration) = weather_solar_disk::check_recipe(
+                            context, &device, epoch, plan, pass, recipe, r, recipes,
+                        )?;
+                        if let Some(registration) = registration {
+                            solar_disk_controls.push(registration);
+                        }
+                        checked.push(Recipe::Compute {
+                            recipe,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
                     PassRecipe::WeatherLight(r) => {
                         let (recipe, groups) =
                             weather::check_weather_recipe(context, &device, epoch, plan, pass, r)?;
@@ -2748,6 +2774,7 @@ impl<'a> GraphExecutor<'a> {
         diffuse_spatial::check_family(recipes)?;
         cloud_reduced::check_family(recipes)?;
         cloud_self_shadow::check_family(recipes)?;
+        weather_solar_disk::check_family(recipes)?;
         ssr_fresnel::check_family(recipes)?;
         dof::check_family(recipes)?;
         fog_local::check_family(recipes)?;
@@ -2820,7 +2847,14 @@ impl<'a> GraphExecutor<'a> {
                     )
                 })
                 // The new atmosphere stage cannot be the original G11 marker.
-                .filter(|r| !matches!(r, PassRecipe::WeatherAtmosphere(_)))
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        PassRecipe::WeatherAtmosphere(_)
+                            | PassRecipe::WeatherSolarDiskBaseline(_)
+                            | PassRecipe::WeatherSolarDisk(_)
+                    )
+                })
                 // The old closed G02 marker schedule does not include the new filter.
                 .filter(|r| !matches!(r, PassRecipe::AmbientOcclusionSpatial(_)))
                 // The old closed SSR marker schedule does not include this filter.
@@ -2862,6 +2896,7 @@ impl<'a> GraphExecutor<'a> {
             diffuse_spatial_controls,
             weather_controls,
             atmosphere_controls,
+            solar_disk_controls,
             water_controls,
             material_controls,
             color_grade_controls,
@@ -3249,6 +3284,9 @@ impl<'a> GraphExecutor<'a> {
                 return Err(GraphError::InvalidWeatherControls(plan_id, pass_id));
             }
         }
+        for registration in &self.solar_disk_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         // A mismatched native water constant block can return before writing
         // every declared UAV. Check exact current epoch/submission upload
         // proof before graph resource/dispatch admission; OFF has no recipe.
@@ -3568,6 +3606,9 @@ impl<'a> GraphExecutor<'a> {
             registration.admit(id, submission);
         }
         for registration in &self.water_medium_controls {
+            registration.admit(id, submission);
+        }
+        for registration in &self.solar_disk_controls {
             registration.admit(id, submission);
         }
         if self.arena_set.is_none() {

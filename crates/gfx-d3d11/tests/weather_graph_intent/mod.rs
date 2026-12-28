@@ -13,6 +13,7 @@ use gge_shader_pack::{
 use std::io::Write;
 #[path = "../../../test-harness/examples/owned_weather_light/native.rs"]
 mod atmosphere_example;
+mod sun_disk_fixture;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Intent {
@@ -655,6 +656,7 @@ fn validated_weather_intent_actual_native_transition_original_and_failure() {
     drop(out);
     drop(lab);
     run_owned_atmosphere();
+    sun_disk_fixture::run();
 }
 
 fn run_owned_atmosphere() {

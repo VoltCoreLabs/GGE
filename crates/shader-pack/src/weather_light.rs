@@ -1,6 +1,8 @@
 //! Owned explicit G11 solar/weather light-coefficient lab. No inferred environment,
 //! gameplay clock, whole-frame filter, fog/precipitation, exposure or HUD transform.
 use crate::ao::{Format, Frame as Geometry, Stamp, View};
+pub mod sun_disk;
+
 pub const CONSTANT_BYTES: usize = 64;
 pub const ATMOSPHERE_CONSTANT_BYTES: usize = 112;
 pub const SECOND_NS: u64 = 1_000_000_000;

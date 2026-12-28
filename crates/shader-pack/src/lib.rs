@@ -140,6 +140,7 @@ pub enum Layout {
     ContactDiskOwnedLab,
     WeatherLightLab,
     WeatherAtmosphereOwnedLab,
+    WeatherSolarDiskOwnedLab,
     FogOwnedLab,
     FogReducedOwnedLab,
     FogLocalOwnedLab,
@@ -190,6 +191,7 @@ impl Layout {
             Self::ContactDiskOwnedLab => "gge.d3d11.contact-disk-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
             Self::WeatherAtmosphereOwnedLab => "gge.d3d11.weather-atmosphere-owned-lab.v2",
+            Self::WeatherSolarDiskOwnedLab => "gge.d3d11.weather-solar-disk-owned-lab.v1",
             Self::FogOwnedLab => "gge.d3d11.fog-owned-lab.v1",
             Self::FogReducedOwnedLab => "gge.d3d11.fog-reduced-owned-lab.v1",
             Self::FogLocalOwnedLab => "gge.d3d11.fog-local-owned-lab.v1",
@@ -524,6 +526,14 @@ impl Layout {
                 entry: "CSWeatherAtmosphere",
                 profile: "cs_5_0",
                 file: "weather_atmosphere_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::WeatherSolarDiskOwnedLab => &[ShaderSpec {
+                id: "weather_solar_disk_cs",
+                source: "weather_solar_disk_cs.hlsl",
+                entry: "CSWeatherSolarDisk",
+                profile: "cs_5_0",
+                file: "weather_solar_disk_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::ContactOwnedLab => &[
@@ -1213,6 +1223,12 @@ pub fn verify_weather_atmosphere_owned_bundle(
 ) -> Result<WeatherAtmosphereOwnedPack, PackError> {
     let [color] = read_fixed(dir, Layout::WeatherAtmosphereOwnedLab)?;
     Ok(WeatherAtmosphereOwnedPack { color })
+}
+
+/// Distinct current-only authored sun disk. The literal old atmosphere program must be independently verified.
+pub fn verify_weather_solar_disk_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [color] = read_fixed(dir, Layout::WeatherSolarDiskOwnedLab)?;
+    Ok(color)
 }
 
 /// Exact checked owned participating-medium development program.

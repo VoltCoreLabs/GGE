@@ -66,6 +66,7 @@ impl Kind {
             PassRecipe::MaterialClearCoat(_) | PassRecipe::SkinDiffusionBaseline(_) | PassRecipe::SkinDiffusion(_) => Self::Unattributed,
             PassRecipe::WeatherLight(_) => key(11, 0),
             PassRecipe::WeatherAtmosphere(_) => Self::Unattributed,
+            PassRecipe::WeatherSolarDiskBaseline(_)|PassRecipe::WeatherSolarDisk(_)=>Self::Unattributed,
             // The new explicit owned display-linear grade has no existing G01
             // marker identity. Selected per-effect profiling must not attribute it
             // to the old exposure/preview/HUD four-stage schedule.

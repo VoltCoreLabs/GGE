@@ -1,6 +1,7 @@
 //! Closed owned G11 native recipe admission. The actual verified shader source,
 //! same-frame direct/ambient/sky/depth/mask provenance and component semantics
 //! remain the trusted local adapter's responsibility; no game acquisition or GPU wait.
+pub(super) mod sun_disk;
 use super::*;
 use std::{cell::Cell, marker::PhantomData, rc::Rc};
 

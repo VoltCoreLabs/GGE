@@ -2170,6 +2170,102 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::WeatherSolarDiskOwnedLab => {
+            let program = "weather_solar_disk_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let d = "R32_FLOAT";
+            let resource = |name, format, slot| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, slot| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            (
+                "gge.reference.weather-solar-disk-owned-lab",
+                vec![
+                    resource(
+                        "explicit_owner_sunless_original_visible_sky_including_residual",
+                        f,
+                        0,
+                    ),
+                    resource("owned_direct_component", f, 1),
+                    resource("owned_ambient_component", f, 2),
+                    resource(
+                        "explicit_owner_sunless_unscattered_boundary_component",
+                        f,
+                        3,
+                    ),
+                    resource("explicit_geometry_sky_valid_mask", f, 4),
+                    resource("native_forward_d32_depth", d, 5),
+                    resource("owned_upper_hemisphere_sky_ray_coverage", f, 6),
+                    resource("actual_current_native_old_atmosphere_reference_color", f, 7),
+                    resource("actual_current_native_old_atmosphere_diagnostic", f, 8),
+                    field("direct_rgb_coefficient_reserved", "FLOAT4", 0),
+                    field("ambient_rgb_coefficient_reserved", "FLOAT4", 16),
+                    field("sky_rgb_coefficient_reserved", "FLOAT4", 32),
+                    field("extent_reserved", "UINT4", 48),
+                    field("sun_direction_rayleigh_density", "FLOAT4", 64),
+                    field("sun_irradiance_mie_density", "FLOAT4", 80),
+                    field("ambient_radiance_reserved", "FLOAT4", 96),
+                    field(
+                        "explicit_disk_boundary_radiance_rgb_reserved",
+                        "FLOAT4",
+                        112,
+                    ),
+                    field(
+                        "authored_inner_outer_squared_chord_support_reserved",
+                        "FLOAT4",
+                        128,
+                    ),
+                ],
+                vec![uav(
+                    "bounded_current_authored_solar_disk_linear_color_raw_alpha",
+                    0,
+                )],
+                vec![
+                    "explicit_current_owner_sunless_original_visible_sky_and_boundary_no_inferred_rgb",
+                    "sealed_same_current_actual_all_seven_native_input_pins_d32_capability",
+                    "private_exact_old112_new144_pair_and_actual_old_reference_writer",
+                    "raw_actual_native_sky_diagnostic_and_current_clear_depth_unit_positive_coverage",
+                    "explicit_separate_incident_boundary_radiance_not_old_directional_irradiance",
+                    "normalized_actual_ray_sun_squared_chord_stable_smooth_support",
+                    "same_old_finite_optical_column_and_horizon_visibility_sky_coefficient_once",
+                    "positive_representable_bounded_hdr_increase_only_raw_unchanged_alpha",
+                    "zero_disk_literal_old_atmosphere_off_original_no_old_markers_no_game_or_timing",
+                ],
+                "compute_no_viewport",
+                "native_depth_clear_requires_explicit_sky_mask",
+                0,
+                0,
+            )
+        }
         Layout::ContactOwnedLab => {
             let trace = "contact_trace_cs";
             let resolve = "contact_temporal_cs";
@@ -3666,6 +3762,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::ContactDiskOwnedLab
                     | Layout::WeatherLightLab
                     | Layout::WeatherAtmosphereOwnedLab
+                    | Layout::WeatherSolarDiskOwnedLab
                     | Layout::FogOwnedLab
                     | Layout::FogReducedOwnedLab
                     | Layout::FogLocalOwnedLab

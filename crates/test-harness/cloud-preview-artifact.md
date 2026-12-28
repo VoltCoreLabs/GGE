@@ -43,4 +43,28 @@ uninstall; pull-request CI skips both. The artifact is eligible only when
 these steps and ordinary gates actually succeed. It is not a standalone
 workflow, public release, or retroactive change to accepted receipts.
 
+## Optional Manager-controlled own preview / Управление из Manager
+
+With a matching native Manager from the project (not included in this ZIP),
+start the explicit separate mode instead of the mouse-driven tour:
+
+```powershell
+./gge-test-harness.exe --cloud-lab --cloud-bundle ./bundle --preview-cloud-manager --cloud-quality balanced
+```
+
+After the first real successful Original Present, connect the Manager to
+the local owned runtime, edit Master and Clouds enable/coverage and Send.
+The preview uses those latest requested v2 cloud controls on actual native
+submission boundaries; CLI quality remains fixed and the other effects
+are not applied. Left/right clicks no longer change settings. Close the
+window or Ctrl+C to stop the endpoint. The fixed authored 1800-tick tour
+has a cooperative five-minute limit, not a measured FPS/hard native timeout.
+It is still a synthetic owned preview, not in-game rendering or a release.
+
+В этом отдельном режиме настройте Master и Clouds в Manager и отправьте
+пресет; визуализация использует только управление облаками. Качество
+фиксируется аргументом запуска. Это не интеграция с GTA, а собственная
+синтетическая сцена. Остальные эффекты остаются недоступны; закройте окно
+или нажмите Ctrl+C для остановки.
+
 The source commit, relative SHA-256 inventory and license notices follow.

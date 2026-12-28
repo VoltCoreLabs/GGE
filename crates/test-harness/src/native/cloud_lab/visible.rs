@@ -259,7 +259,7 @@ impl Display {
 }
 /// No timer/query objects, polling or hidden evidence work in the visible
 /// loop. Execute exactly the actual owner's submitted march/resolve closures.
-struct Untimed;
+pub(super) struct Untimed;
 impl WorkTiming for Untimed {
     fn admit_frame(&self, _frame: u64) -> Result<(), String> {
         Ok(())

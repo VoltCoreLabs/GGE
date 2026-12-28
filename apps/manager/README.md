@@ -72,8 +72,12 @@ The historical P00.3 wireframes are design references, not shipped UI code.
 - Russian/English labels, native editable multiline JSON, bounded UTF-8/UTF-16
   text handling and clipboard, keyboard navigation, focus indication and
   AccessKit roles, stable AutomationIds, disabled/read-only properties and
-  actions. Wider screens include a side rail; narrow layouts use the same
-  scrollable content with an appropriate minimum window size.
+  actions. The native section navigation stays available in a wide side rail
+  or a compact wrapping row on narrow layouts. Home/game, GGE lab, Presets,
+  Diagnostics and Release artifact jump and focus the corresponding section
+  of the same scrollable workspace. Existing controls, pending receipts,
+  drafts and confirmations remain present; navigation is view-only and does
+  not connect, apply, open, save, install or start an operation.
 
 ## Verification
 
@@ -86,7 +90,10 @@ pwsh -File apps/manager/tests/native-smoke.ps1 -Exe target/x86_64-pc-windows-msv
 
 It verifies native PE product identity, same launched PID and HWND, a single
 GPUI workspace, exact version/disconnected/empty local store status and disabled
-game installation, then actual native language Invoke RU→EN→RU. It does not
+game installation, then actual native language Invoke RU→EN→RU and
+English Home→Diagnostics→Home section navigation, verifying the actual
+viewport transition, destination focus and unchanged disconnected receipt on
+the same window. It does not
 read, initialize or write local presets, and closes only its own launched child.
 The same hosted gate also exercises the explicit `-ExerciseConflicts` option:
 a fresh inert fixture folder, same owned native folder dialog, exact grouped

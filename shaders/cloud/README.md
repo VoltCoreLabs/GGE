@@ -435,3 +435,63 @@ actual first/second/third native outputs, independent f64 density and measured
 loss/opacity redistribution oracle, positive bounded fill, thick tiny ambient,
 zero-sun/no-room/raw/no-loss/malformed/OFF and exact current input refusal.
 No new named test, no GTA or physical acceptance inferred.
+
+
+## Distinct owned longitudinal stratified temporal march (G08 Jitter8)
+
+The opt-in `gge.d3d11.cloud-jitter-owned-lab.v1` is a separate actual
+cloud march and the unchanged `CSCloudTemporalResolve` native program.
+It changes the longitudinal locations of the same bounded quadrature
+samples, not the camera projection, ray UV, weather field or shutter.
+It is a deterministic stratified jitter pattern, not a blue-noise texture,
+not a convergence, flicker reduction, visual quality or GPU-timing claim.
+
+The private immutable jitter-only holder has one 160B march b0 (literal
+old 144B weather prefix, UINT4 at byte144: actual native submission modulo
+eight and three zero reserved words) and the literal old 112B resolve b0.
+The existing current owner-selected covered work, extent, camera, exact
+adjacent accepted submission, weather, settings, clock, wind reprojection,
+cut and resource-generation proof still gate history. The actual native
+source and metric ray/depth texture and SRV are separately qualified and
+pinned for this exact submission, never inferred from color or from game
+depth. The matching two registered passes share the exact holder and actual
+current source/ray IDs, and commit history after real native issue and
+successful logical finish. A jitter holder cannot be registered as the
+old midpoint recipe; jitter graphs cannot mix the old cloud families.
+Switch mode with a distinct holder/session, discard old history and
+select cold. The old source, old 144B shader and its profile/pack remain
+unchanged. OFF/empty weather selects the actual original before optional
+setup/dispatch using the existing covered selector.
+
+For the actual raw clear-sky distance 100000m only, hash the integer
+screen pixel and fixed density seed with a distinct tag (unsigned 32-bit
+wrapping operations). XOR the three-bit integer hash with the bit-reversed
+actual submission residue and use `(ordinal+0.5)/8` inside each original
+segment step. The eight residues span all eight interior fractions once
+per stationary pixel. The foreground does not use temporal history and
+retains the midpoint estimator. At a represented narrow or collapsed
+stratum use the literal midpoint estimator rather than claim a distinct
+interior location. Never evaluate outside the actual clipped opaque
+interval; if no legal represented point is available, retain the
+original and neutral optical result. There are at most the original
+16/32/64 density evaluations per ray, with the original weather/advection,
+premultiplied scatter, stable opacity and optical centroid equations.
+No old history or optical quantity is fabricated on a miss. New active
+DXBC arithmetic is verified by an independent f64 oracle, not claimed
+bit-identical to the separately compiled active midpoint shader.
+
+Offline development commands:
+```powershell
+cargo run --locked -p gge-shader-pack -- build-cloud-jitter-owned-lab --fxc <absolute SDK x64 fxc.exe> --shaders shaders/cloud --out <new-directory>
+cargo run --locked -p gge-shader-pack -- verify-cloud-jitter-owned-lab --bundle <directory>
+```
+
+The existing checked-cloud graph native test uses the unchanged old
+fixture first, then a separate tiny owned WARP graph and actual verified
+jitter/resolve pack. It checks all eight actual submission phases, an
+independent f64 integral of current fresh optics/centroid and subsequent
+actual temporal output, real foreground/sky/no-hit/malformed/alpha,
+a positive but collapsed represented clip, current native pin and
+mode/previous/cut refusals, and exact original OFF. These are authored
+checks until ordinary Windows execution; no extra named test or claimed
+physical/GTA/FPS result.

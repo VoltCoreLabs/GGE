@@ -3913,6 +3913,130 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::CloudJitterOwnedLab => {
+            let march = "cloud_jitter_march_cs";
+            let resolve = "cloud_temporal_resolve_cs";
+            let resource = |name, program: &str, slot| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let field = |name, format, program: &str, offset_bytes| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        slot: 0,
+                        program: program.into(),
+                        offset_bytes,
+                    },
+                )
+            };
+            let uav = |name, program: &str, slot| {
+                port(
+                    name,
+                    "R32G32B32A32_FLOAT",
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot,
+                    },
+                )
+            };
+            let mut inputs = vec![
+                resource("owned_scene_linear_rec709", march, 0),
+                resource("unit_world_ray_and_opaque_distance_m", march, 1),
+            ];
+            for (name, format, offset) in [
+                ("origin_time", "FLOAT4", 0),
+                ("box_min_extinction_per_meter", "FLOAT4", 16),
+                ("box_max_variation", "FLOAT4", 32),
+                ("wind_scale", "FLOAT4", 48),
+                ("sun_direction_g", "FLOAT4", 64),
+                ("sun_radiance", "FLOAT4", 80),
+                ("ambient", "FLOAT4", 96),
+                ("extent_steps_seed", "UINT4", 112),
+                (
+                    "coverage_extinction_gain_feather_vertical_taper",
+                    "FLOAT4",
+                    128,
+                ),
+            ] {
+                inputs.push(field(name, format, march, offset));
+            }
+            inputs.push(field(
+                "current_submission_modulo_eight_reserved",
+                "UINT4",
+                march,
+                144,
+            ));
+            for (name, slot) in [
+                ("owned_scene_linear_rec709", 0),
+                ("current_unit_world_ray_and_opaque_distance_m", 1),
+                ("current_premultiplied_scatter_and_transmittance", 2),
+                ("current_optical_centroid_entry_exit_opaque_m", 3),
+                ("previous_resolved_scatter_and_transmittance_if_admitted", 4),
+                (
+                    "previous_optical_centroid_entry_exit_opaque_m_if_admitted",
+                    5,
+                ),
+            ] {
+                inputs.push(resource(name, resolve, slot));
+            }
+            for (name, format, offset) in [
+                ("current_world_camera_origin", "FLOAT4", 0),
+                ("previous_origin_tan_half_fov_x", "FLOAT4", 16),
+                ("previous_right_tan_half_fov_y", "FLOAT4", 32),
+                ("previous_up_history_weight", "FLOAT4", 48),
+                ("previous_forward", "FLOAT4", 64),
+                ("world_wind_back_advection_m", "FLOAT4", 80),
+                ("extent_history_admission", "UINT4", 96),
+            ] {
+                inputs.push(field(name, format, resolve, offset));
+            }
+            let outputs = vec![
+                uav("fresh_cloud_composite_linear_rec709", march, 0),
+                uav("current_premultiplied_scatter_and_transmittance", march, 1),
+                uav("current_optical_centroid_entry_exit_opaque_m", march, 2),
+                uav("resolved_cloud_composite_current_alpha", resolve, 0),
+                uav(
+                    "resolved_cloud_scatter_and_transmittance_history",
+                    resolve,
+                    1,
+                ),
+                uav("history_weight_prior_pixel_reason_diagnostic", resolve, 2),
+            ];
+            (
+                "gge.reference.cloud-jitter-owned-lab",
+                inputs,
+                outputs,
+                vec![
+                    "owned_synthetic_same_frame_camera_rays_and_scene_linear_color",
+                    "finite_metric_opaque_sky_distance_not_device_depth",
+                    "strictly_distinct_single_mip_equal_extent_views",
+                    "compute_b0_jitter_march_160_resolve_112_bytes",
+                    "8x8_compute_group_at_most_262144_lab_pixels",
+                    "at_most_64_stratified_or_midpoint_samples_per_ray",
+                    "optical_depth_weighted_world_centroid",
+                    "actual_submission_modulo_eight_pixel_hash_reversed_phase",
+                    "jitter_sky_only_private_mode_specific_history",
+                    "previous_history_only_on_valid_consecutive_sky",
+                    "world_wind_back_advection_nearest_history_and_current_neighbourhood_clamp",
+                    "off_or_empty_returns_original_without_dispatch",
+                    "no_game_inputs_or_publisher_authentication",
+                ],
+                "compute_no_viewport",
+                "opaque_ray_distance_clip_and_sky_only_temporal",
+                0,
+                0,
+            )
+        }
         Layout::CloudReducedOwnedLab => {
             let march = "cloud_reduced_march_cs";
             let compose = "cloud_reduced_compose_cs";
@@ -4304,6 +4428,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 Layout::CloudReference
                     | Layout::CloudWeatherReference
                     | Layout::CloudTemporalLab
+                    | Layout::CloudJitterOwnedLab
                     | Layout::CloudReducedOwnedLab
                     | Layout::AoOwnedLab
                     | Layout::AoSpatialOwnedLab
@@ -4572,6 +4697,11 @@ pub(super) fn expected(layout: Layout) -> Effect {
         } else if matches!(layout, Layout::SsrOwnedLab | Layout::SsrHierarchyOwnedLab) {
             Quality {
                 applicability: "owned_lab_bounded_coarse_steps_plus_five_refinement".into(),
+                levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
+            }
+        } else if matches!(layout, Layout::CloudJitterOwnedLab) {
+            Quality {
+                applicability: "owned_lab_fixed_stratified_or_midpoint_step_count".into(),
                 levels: vec!["low_16".into(), "balanced_32".into(), "high_64".into()],
             }
         } else if matches!(

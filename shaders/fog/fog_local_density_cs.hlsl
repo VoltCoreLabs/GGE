@@ -102,7 +102,7 @@ uint lane(uint old,float back,float front,float cover,float light,float wb,float
     }
     if(!isfinite(change)||(asuint(change)&0x7fffffffu)<0x00800000u)return old;
     precise float updated=clamp(asfloat(old)+change,0.f,64.f);
-    if(!isfinite(updated)||updated==asfloat(old))return old;
+    if((asuint(updated)&0x7f800000u)==0x7f800000u||updated==asfloat(old))return old;
     return asuint(updated);
 }
 [numthreads(8,8,1)]
@@ -162,7 +162,7 @@ void CSFogLocalDensity(uint3 id:SV_DispatchThreadID)
     float3 light=clamp(MediumTint.rgb*(AmbientRadiance.rgb+SunRadiance.rgb*phase),0.f,64.f);
     precise float wb=o.z*stableOpacity(tb);
     precise float wf=o.w*stableOpacity(tf);
-    if(!all(isfinite(light))||!isfinite(wb)||!isfinite(wf)||wb<0.f||wf<0.f||wb>1.f||wf>1.f)return;
+    if(any((asuint(light)&0x7f800000u)==0x7f800000u)||!isfinite(wb)||!isfinite(wf)||wb<0.f||wf<0.f||wb>1.f||wf>1.f)return;
     DensityColor[id.xy]=asfloat(uint4(
         lane(raw.x,back.x,front.x,cover,light.x,wb,wf),
         lane(raw.y,back.y,front.y,cover,light.y,wb,wf),

@@ -371,12 +371,13 @@ public static class GgeOwnedLabModalControls {
     // v3 positively observed ComboBoxEx child relations. The old native
     // UIA provider does not expose those control names/HWNDs. No fallback
     // to an unnamed UIA Edit/Button, historical IDs or broad input.
+    static bool ExactOpenCaption(string expected) {return expected=="Select standalone lab JSON"||expected=="Select standalone memory JSON";}
     static bool ExpectedButtonCaption(string expected,string caption) {
-        if(expected=="Select standalone lab JSON")return String.Equals(expected,caption,StringComparison.Ordinal);
+        if(ExactOpenCaption(expected))return String.Equals(expected,caption,StringComparison.Ordinal);
         // Win32 mnemonic marker does not change the Save command's caption.
         return expected=="Save"&&(caption=="Save"||caption=="&Save");
     }
-    static bool ValidExpected(string expected) {return expected=="Select standalone lab JSON"||expected=="Save";}
+    static bool ValidExpected(string expected) {return ExactOpenCaption(expected)||expected=="Save";}
     static bool UniqueModal(IntPtr modal,IntPtr owner,uint pid) {
         if(!Modal(modal,owner,pid))return false;
         var seen=Observe(pid,owner);
@@ -465,7 +466,7 @@ public static class GgeOwnedLabModalControls {
             CurrentFilename(bound);
     }
     public static bool SetExactPath(Binding bound,string path) {
-        if(bound==null||bound.Expected!="Select standalone lab JSON"||!ValidFixtureText(path)||!Requalify(bound)||!CurrentFilename(bound))return false;
+        if(bound==null||!ExactOpenCaption(bound.Expected)||!ValidFixtureText(path)||!Requalify(bound)||!CurrentFilename(bound))return false;
         UIntPtr result;
         // Exactly one WM_SETTEXT on the independently verified native Edit.
         // System message (<WM_USER) has documented cross-process string marshalling.
@@ -473,7 +474,7 @@ public static class GgeOwnedLabModalControls {
         return Requalify(bound)&&ReadExactPath(bound,path);
     }
     public static bool ClickExactPath(Binding bound,string path) {
-        if(bound==null||bound.Expected!="Select standalone lab JSON"||!ValidFixtureText(path)||!Requalify(bound)||!ReadExactPath(bound,path)||
+        if(bound==null||!ExactOpenCaption(bound.Expected)||!ValidFixtureText(path)||!Requalify(bound)||!ReadExactPath(bound,path)||
             PositiveButton(bound.Modal,bound.Owner,bound.Pid,bound.Expected)!=bound.Button||
             !UniqueModal(bound.Modal,bound.Owner,bound.Pid))return false;
         UIntPtr result;
@@ -588,7 +589,7 @@ if(Test-Path -LiteralPath $work){throw 'Fixture collision.'}
 $fixture=Get-Item -LiteralPath $work
 if(!$fixture.PSIsContainer -or ($fixture.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Expected ordinary private fixture directory.'}
 $work=$fixture.FullName
-$source=Join-Path $work 'standalone.json';$bad=Join-Path $work 'malformed.json'
+$source=Join-Path $work 'standalone.json';$bad=Join-Path $work 'malformed.json';$memorySource=Join-Path $work 'standalone-memory.json'
 # The production accessible route writes ONLY a new filename in the actual
 # current-user Documents Known Folder. No fixture-specific destination hook.
 $documents=[Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
@@ -654,6 +655,17 @@ if($invalid -ceq $text){throw 'Nonvacuous malformed fixture required.'}
 Write-NewFixture $bad $invalid
 $sourceHash=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
 $badHash=(Get-FileHash -LiteralPath $bad -Algorithm SHA256).Hash
+# Actual separate owned WARP invocation, not synthetic hardware numbers.
+$memoryLines=@(& $recorder.FullName --warp --video-memory)
+if($LASTEXITCODE -ne 0 -or $memoryLines.Count -ne 1 -or [Text.Encoding]::UTF8.GetByteCount([string]$memoryLines[0]) -gt 4096){throw 'Expected one bounded actual WARP memory JSON line.'}
+$memoryText=[string]$memoryLines[0]
+$memory=ConvertFrom-Json -InputObject $memoryText -Depth 16 -AsHashtable
+if($memory.Count -ne 6 -or $memory.schema -cne 'owned_video_memory_v1' -or $memory.scope -cne 'owned_d3d11_process_node0' -or $memory.producer -cne 'owned_g01_diagnostic' -or
+   $memory.sample_boundary -cne 'after_owned_submissions_and_bounded_profile_collection' -or $memory.requested_driver -cne 'warp' -or
+   $memory.observation.Count -ne 3 -or $memory.observation.status -cne 'unavailable' -or $memory.observation.observed_adapter -cne 'software' -or
+   $memory.observation.reason.Count -ne 1 -or $memory.observation.reason.kind -cne 'software_adapter'){throw 'Actual WARP memory receipt must be closed and nonnumeric.'}
+Write-NewFixture $memorySource ($memoryText+"`n")
+$memoryHash=(Get-FileHash -LiteralPath $memorySource -Algorithm SHA256).Hash
 $script:process=$null;$script:hwnd=0L;$script:english=$false;$script:importStage='startup';$startupLog=$null;$ok=$false
 $script:modalExpectedButton=$null;$script:modalProviderShown=$false;$script:modalWaitProbe=$null;$script:retainedModalHwnd=0L
 $clipBefore=Get-Clipboard -Raw
@@ -951,17 +963,18 @@ function Invoke-DocumentsSave([string]$expectedStatus,[bool]$csv=$false){
     $fresh.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 function Assert-ExpectedFixturePath([string]$caption,[string]$candidatePath){
-    # This hosted fixture can name exactly the two private input leaves, never
+    # This hosted fixture can name exactly the three private input leaves, never
     # a caller-selected arbitrary destination or any Save modal action.
     $expected=if($script:importStage -ceq 'choose-source' -and $caption -ceq 'Select standalone lab JSON'){$source}
         elseif($script:importStage -ceq 'choose-malformed' -and $caption -ceq 'Select standalone lab JSON'){$bad}
+        elseif($script:importStage -ceq 'choose-memory' -and $caption -ceq 'Select standalone memory JSON'){$memorySource}
         else{throw 'Unexpected exact owned modal stage.'}
     if($candidatePath -cne $expected -or [IO.Path]::GetFullPath($candidatePath) -cne $candidatePath -or
        [IO.Path]::GetDirectoryName($candidatePath) -cne $work -or $candidatePath.Length -gt 2048){throw 'Expected exact private fixture leaf.'}
     $directory=Get-Item -LiteralPath $work
     if(!$directory.PSIsContainer -or $directory.FullName -cne $work -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Private fixture directory changed.'}
         $file=Get-Item -LiteralPath $candidatePath
-        $expectedHash=if($script:importStage -ceq 'choose-source'){$sourceHash}else{$badHash}
+        $expectedHash=switch -CaseSensitive ($script:importStage){'choose-source'{$sourceHash} 'choose-malformed'{$badHash} 'choose-memory'{$memoryHash} default{throw 'Unexpected exact owned input stage.'}}
         if($file.FullName -cne $candidatePath -or $file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
            (Get-FileHash -LiteralPath $candidatePath -Algorithm SHA256).Hash -cne $expectedHash){throw 'Exact private input fixture changed.'}
 }
@@ -1020,6 +1033,12 @@ function Dialog-Path([string]$okName,[string]$path){
                 if($null -eq $retiredNode -or $retiredNode.Current.ProcessId -ne $script:process.Id -or $retiredNode.Current.ControlType -ne [Windows.Automation.ControlType]::Edit){return}
                 $retiredPattern=$retiredNode.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
                 if(!$retiredPattern.Current.IsReadOnly -or $retiredPattern.Current.Value -cne ''){return}
+            }
+            if($script:importStage -ceq 'choose-memory'){
+                $currentDoc=Read-Document;if($null -eq $currentDoc){return}
+                $currentStatus=Find-Id $currentDoc 'imported-memory-status'
+                if($null -eq $currentStatus -or $currentStatus.Current.ProcessId -ne $script:process.Id -or $currentStatus.Current.Name -cne 'Choose standalone memory JSON.' -or
+                   $null -ne (Find-Id $currentDoc 'imported-memory-source') -or $null -ne (Find-Id $currentDoc 'stale-action')){return}
             }
             Assert-CurrentNativeModal $modalHwnd
             return [pscustomobject]@{Hwnd=$modalHwnd;Bound=$native.Bound}
@@ -1192,12 +1211,25 @@ try{
     if($null -eq $afterMalformed -or $afterMalformed.Id -cne $exportReceipt.Id){throw 'Malformed replacement changed exact native output identity.'}
     $afterCsv=[GgeOwnedDocumentsExport]::Observe($documents,$documentsId,$csvLeaf,[uint64]$csvLength,$csvHash)
     if($null -eq $afterCsv -or $afterCsv.Id -cne $csvReceipt.Id){throw 'Later operations changed exact CSV output identity or bytes.'}
+    # Separate actual WARP memory report. A valid memory import must not
+    # fabricate a budget, revive the malformed timeline or write clipboard.
+    [void](Control 'imported-memory-status' 'No memory report selected.')
+    $script:importStage='choose-memory'
+    Invoke-Button 'imported-memory-open' 'Open standalone memory budget report'
+    Dialog-Path 'Select standalone memory JSON' $memorySource
+    $script:importStage='memory-receipt'
+    [void](Control 'imported-memory-status' 'Memory report structure checked. Source unauthenticated.')
+    [void](Control 'imported-memory-source' 'Unauthenticated source · Requested driver: WARP · Observed adapter: software (reported)')
+    [void](Control 'imported-memory-unavailable' 'Software adapter (WARP); no numeric memory observation.')
+    $doc=Read-Document
+    if($null -eq $doc -or $null -ne (Find-Id $doc 'imported-memory-local') -or $null -ne (Find-Id $doc 'imported-memory-non-local') -or
+       $null -ne (Find-Id $doc 'imported-lab-source') -or (Get-Clipboard -Raw) -cne $text){throw 'Memory import fabricated numeric rows, revived timeline or changed clipboard.'}
     if(Test-Path -LiteralPath $profile){throw 'Read-only lab fixture created a profile store.'}
     if((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -cne $sourceHash -or (Get-FileHash -LiteralPath $bad -Algorithm SHA256).Hash -cne $badHash -or
-       (Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash -cne $savedHash -or (Get-FileHash -LiteralPath $csvSaved -Algorithm SHA256).Hash -cne $csvHash -or (Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash -cne $managerHash -or
+       (Get-FileHash -LiteralPath $memorySource -Algorithm SHA256).Hash -cne $memoryHash -or (Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash -cne $savedHash -or (Get-FileHash -LiteralPath $csvSaved -Algorithm SHA256).Hash -cne $csvHash -or (Get-FileHash -LiteralPath $manager.FullName -Algorithm SHA256).Hash -cne $managerHash -or
        (Get-FileHash -LiteralPath $recorder.FullName -Algorithm SHA256).Hash -cne $recorderHash){throw 'Fixture inputs/export or actual build artifacts changed.'}
     $ok=$true
-    Write-Output 'PASS actual standalone WARP source, exact owned native Open import, all 11 summary+4 raw UIA row controls, explicit copy and accessible Documents new-file Save, no-overwrite collision/malformed refusal, no runtime/game authority.'
+    Write-Output 'PASS actual standalone WARP source, exact owned native Open import, all 11 summary+4 raw UIA row controls, explicit copy and accessible Documents new-file Save, no-overwrite collision/malformed refusal and separate actual WARP nonnumeric memory import, no runtime/game authority.'
 } catch {
     Show-ImportDiagnostic
     throw
@@ -1209,9 +1241,9 @@ try{
         # Verify the exact private inputs as before. Remove only the uniquely
         # created own Documents output through its exact held identity/hash,
         # single-link/no-ADS proof (never a path-based broad cleanup).
-        $expected=@{'standalone.json'=$sourceHash;'malformed.json'=$badHash}
+        $expected=@{'standalone.json'=$sourceHash;'malformed.json'=$badHash;'standalone-memory.json'=$memoryHash}
         $items=@(Get-ChildItem -LiteralPath $work -Force)
-        if($items.Count -ne 2){throw 'Unexpected import fixture residue; preserve.'}
+        if($items.Count -ne 3){throw 'Unexpected import fixture residue; preserve.'}
         foreach($item in $items){
             if(!$expected.ContainsKey($item.Name) -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
                (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -cne $expected[$item.Name]){throw 'Unexpected import fixture evidence; preserve.'}

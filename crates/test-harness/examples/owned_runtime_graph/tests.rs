@@ -502,8 +502,8 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
     let mut lifecycle = OwnedLifecycle::new().unwrap();
     let initial = lifecycle.start(Driver::Warp, budget()).unwrap();
     let a = layout(16, 12);
-    let b = layout(24, 18);
-    let generation_a = lifecycle.configure(initial, a, &[demo_desc(a)]).unwrap();
+    let b = layout(83, 41);
+    let generation_a = configure_demo_generation(&mut lifecycle, initial, a, None).unwrap();
     let (mut runtime, handle) = RuntimeOwner::new().unwrap();
     let first = lifecycle
         .with_generation_checked(generation_a, |lease| {
@@ -725,10 +725,34 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
             .unwrap()
         })
         .unwrap();
+    let state = checked_next(&first).unwrap();
     let (server, epoch, off, on) = first.value;
     assert!(first.fault.is_none());
     assert_eq!(first.retired_arena.native_refs, 0);
-    let state = first.next_state.unwrap();
+    assert!(server.is_running());
+
+    // The production cycle's same-extent transition must also retire and
+    // recreate the actual resource generation under the unchanged runtime.
+    let before_recreate = runtime.submitted_frames();
+    let recreated_generation =
+        configure_demo_generation(&mut lifecycle, state, a, Some(generation_a.epoch())).unwrap();
+    assert_ne!(recreated_generation.epoch(), generation_a.epoch());
+    let recreated = lifecycle
+        .with_generation_checked(recreated_generation, |lease| {
+            with_demo(lease, |graph, demo| {
+                let state = sentinel(graph);
+                let frame =
+                    checked_step(&mut runtime, graph, demo, &state, SubmitMode::Actual).unwrap();
+                assert_eq!(
+                    (frame.session, frame.revision, frame.frame),
+                    (epoch, 3, before_recreate + 1)
+                );
+                assert!(frame.original_selected && !frame.master_requested && !frame.demo_drawn);
+            })
+            .unwrap()
+        })
+        .unwrap();
+    let state = suspend_without_layout(&mut lifecycle, checked_next(&recreated).unwrap()).unwrap();
     let frame_before_resize = runtime.submitted_frames();
     assert!(server.is_running());
 
@@ -766,7 +790,15 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
         lifecycle.with_generation_checked::<()>(generation_a, |_| panic!("retired graph resumed")),
         Err(LifecycleError::StaleGeneration)
     ));
-    let generation_b = lifecycle.configure(state, b, &[demo_desc(b)]).unwrap();
+    assert!(matches!(
+        lifecycle.with_generation_checked::<()>(recreated_generation, |_| panic!(
+            "retired same-extent graph resumed"
+        )),
+        Err(LifecycleError::StaleGeneration)
+    ));
+    let generation_b =
+        configure_demo_generation(&mut lifecycle, state, b, Some(recreated_generation.epoch()))
+            .unwrap();
     assert_ne!(generation_b.epoch(), generation_a.epoch());
     assert_eq!(
         generation_b.epoch().device_generation,
@@ -840,6 +872,7 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
         })
         .unwrap();
     assert_eq!(second.retired_arena.native_refs, 0);
+    let state = checked_next(&second).unwrap();
     let prior_revision = second.value;
     assert_eq!(prior_revision, 104);
     assert_eq!(runtime.revision(), prior_revision);
@@ -854,9 +887,8 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
     // this new authoritative baseline. Native graph generation is also new.
     let (mut fresh, handle) = RuntimeOwner::new().unwrap();
     assert_ne!(fresh.session(), epoch);
-    let generation_c = lifecycle
-        .configure(second.next_state.unwrap(), a, &[demo_desc(a)])
-        .unwrap();
+    let generation_c =
+        configure_demo_generation(&mut lifecycle, state, a, Some(generation_b.epoch())).unwrap();
     let third = lifecycle
         .with_generation_checked(generation_c, |lease| {
             with_demo(lease, |graph, demo| {
@@ -891,5 +923,6 @@ fn actual_owned_runtime_graph_native_ack_master_modes_failure_resize_and_restart
         })
         .unwrap();
     assert_eq!(third.retired_arena.native_refs, 0);
+    checked_next(&third).unwrap();
     lifecycle.shutdown();
 }

@@ -145,3 +145,55 @@ The existing checked-graph native fixture additionally exercises this separate
 actual WARP route and independent f64 spatial oracle, including current support,
 separate unfiltered history and original OFF. It does not claim measured FPS,
 physical GPU timing, gameplay source authority or GTA visual acceptance.
+
+## Distinct owned analytical hemisphere ambient (G04)
+
+The optional `gge.d3d11.hemisphere-ambient-owned-lab.v1` is a current
+analytical replacement of an explicitly known additive ambient component,
+not an extension or reinterpretation of the earlier visible-sky aperture
+gather. It uses a trusted owned producer's paired exact scene-linear original
+and its actual separated prior ambient component, real current D32-capable
+native depth/SRV, qualified world normal, explicit diffuse albedo, and a
+distinct current normal-specific upper/lower irradiance visibility view.
+The paired component must already be part of the original, not inferred
+from its RGB. Generic AO, mask, depth-clear value or unknown sky radiance
+does not authorize this route.
+
+Private 80B b0: projection, uniform upper incident radiance RGB in [0,16]
+(reserved zero), uniform lower incident radiance RGB in [0,16] (reserved
+zero), strength [0,1] and reserved zeros, extent/reserved. Fixed world/view
+axes with exact world up Y. The explicit current visibility view has
+x/y cosine-weighted upper/lower irradiance availability in [0,1], z raw
+reserved zero and w exact 1. These coefficients belong to this particular
+receiver normal and uniform incident-radiance model, not to an inferred AO
+buffer. Each input is a distinct canonical native current texture/SRV
+pinned by the private current holder; the depth must have an actual D32
+depth-stencil-capable backing. No history or mixed old G03/G04/AO/material
+ambient recipe in this closed route.
+
+For a qualified front-facing receiver with unit normal N, the uniform
+upper/lower hemisphere's projected cosine integrals, divided by pi, are
+`u=(1+N.y)/2` and `1-u`. These produce a Lambertian RGB contribution
+`albedo*(u*upperVisibility*upperRadiance+(1-u)*lowerVisibility*lowerRadiance)`.
+The pi division in the diffuse BRDF cancels the projected integration;
+the owner rows are incident radiance, not already-integrated irradiance.
+Equal radiance and full visibility make the target independent of normal
+direction. Bounded actual target ambient replaces only the known old
+component at the authored strength; direct, emissive and unrelated residual
+remain in the original. Invalid geometry/authority/component or depth-clear
+sky returns the raw valid original; malformed original is finite diagnostic
+zero. Zero strength/OFF alone requires no optional allocation or dispatch.
+Exact cancellation, raw inactive channels and original alpha are retained.
+The two diagnostic outputs are actual current target ambient RGB/reserved
+zero and [upper cosine weight, upper visibility, lower visibility, valid].
+
+Offline build/verify: `build-hemisphere-ambient-owned-lab` and
+`verify-hemisphere-ambient-owned-lab` with the original GI bundle options.
+This fixed developer bundle is distinct from all existing roles, shader ABIs
+and old profiler markers. No automatic sky/ground occlusion, unseen scene
+radiance, game data, physical GPU timing or FPS claim. The existing named
+checked diffuse WARP fixture continues its old tests and sequentially checks
+the actual new native route on explicit floor/wall/ceiling/sky geometry,
+independent f64 orientation and equal-hemisphere invariance, known ambient
+pair, exact raw cancellation, invalid source/depth authority, current alias/
+stale refusal and actual OFF. No new named test or temporal feedback.

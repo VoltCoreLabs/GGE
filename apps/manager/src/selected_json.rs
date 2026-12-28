@@ -1,15 +1,17 @@
-//! Bounded, read-only exact selected JSON. Only the two typed local consumers
+//! Bounded, read-only exact selected JSON. Only the typed local consumers
 //! choose their fixed input envelope; no file path is retained or exported.
 use gge_installer::native::NativeRoot;
 use std::{io::Read, path::Path};
 
 pub(crate) enum Kind {
     OwnedLab,
+    OwnedMemory,
     Preset,
 }
 pub(crate) fn read_selected(path: &Path, kind: Kind) -> Result<Vec<u8>, ()> {
     let max = match kind {
         Kind::OwnedLab => gge_ipc::diagnostics::MAX_DIAGNOSTIC_BYTES + 2,
+        Kind::OwnedMemory => gge_ipc::diagnostics::MAX_VIDEO_MEMORY_REPORT_BYTES + 2,
         Kind::Preset => gge_presets::MAX_DOCUMENT_BYTES,
     };
     if !path.is_absolute() || path.extension().and_then(|s| s.to_str()) != Some("json") {

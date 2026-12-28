@@ -16,6 +16,13 @@ fn source() -> Vec<u8> {
 fn report() -> ImportedLabReport {
     ImportedLabReport::parse_stdout(&source()).unwrap()
 }
+fn memory_source() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "schema":"owned_video_memory_v1","scope":"owned_d3d11_process_node0",
+        "producer":"owned_g01_diagnostic","sample_boundary":"after_owned_submissions_and_bounded_profile_collection",
+        "requested_driver":"warp","observation":{"status":"unavailable","observed_adapter":"software","reason":{"kind":"software_adapter"}},
+    })).unwrap()
+}
 #[test]
 fn exact_standalone_import_and_export_lease_never_retargets() {
     for name in [
@@ -72,6 +79,32 @@ fn exact_standalone_import_and_export_lease_never_retargets() {
     assert!(s.admit_read(a));
     s.finish_import(a, Some(Ok(report())));
     assert!(s.can_export());
+    let memory = ImportedVideoMemoryReport::parse_stdout(&memory_source()).unwrap();
+    let mt = s.begin_memory_import().unwrap();
+    assert!(
+        s.memory_report().is_none()
+            && s.busy()
+            && s.begin_import().is_none()
+            && s.begin_export().is_none()
+            && s.begin_csv_export().is_none()
+    );
+    assert!(s.admit_memory_read(mt));
+    s.finish_memory_import(a, Some(Ok(memory)));
+    assert!(s.memory_report().is_none() && s.busy());
+    s.finish_memory_import(mt, Some(Ok(memory)));
+    assert_eq!(s.memory_report(), Some(memory));
+    assert_eq!(s.status, Status::Ready); // independent timeline state and bytes
+    assert_eq!(s.report().unwrap().canonical_bytes(), source());
+    let replace = s.begin_memory_import().unwrap();
+    assert!(s.memory_report().is_none());
+    s.finish_memory_import(replace, None);
+    assert_eq!(s.memory_status(), MemoryStatus::Canceled);
+    let refused = s.begin_memory_import().unwrap();
+    assert!(s.admit_memory_read(refused));
+    s.finish_memory_import(refused, Some(Err(())));
+    assert!(
+        s.memory_report().is_none() && s.memory_status() == MemoryStatus::Refused && s.can_export()
+    );
     let csv = s.copy_timing_csv().unwrap();
     assert_eq!(s.status, Status::CsvCopyRequested);
     assert!(csv.ends_with(
@@ -81,6 +114,7 @@ fn exact_standalone_import_and_export_lease_never_retargets() {
     assert_eq!(copy.bytes(), source());
     let save = s.begin_export().unwrap();
     assert!(s.begin_import().is_none());
+    assert!(s.begin_memory_import().is_none());
     assert!(s.admit_write(a).is_none());
     assert!(s.copy_timing_csv().is_none());
     let bytes = s.admit_write(save).unwrap();
@@ -277,4 +311,13 @@ fn actual_native_read_preserves_bytes_and_refuses_unsafe_or_oversized_input() {
     assert!(read_selected(&invalid).is_err());
     assert_eq!(fs::read(&invalid).unwrap(), b"{private}");
     assert_eq!(read_selected(&path).unwrap().canonical_bytes(), bytes);
+    assert!(read_memory_selected(&path).is_err());
+    let memory = memory_source();
+    fs::write(&path, &memory).unwrap();
+    assert_eq!(
+        read_memory_selected(&path).unwrap(),
+        ImportedVideoMemoryReport::parse_stdout(&memory).unwrap()
+    );
+    assert!(read_selected(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), memory);
 }

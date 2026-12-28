@@ -2442,6 +2442,102 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::HemisphereAmbientOwnedLab => {
+            let program = "hemisphere_ambient_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs: Vec<_> = [
+                ("owned_original_linear_with_known_prior_ambient", f),
+                ("actual_current_native_forward_d32", "R32_FLOAT"),
+                ("explicit_current_world_normal_valid", f),
+                ("explicit_current_owned_diffuse_albedo_valid", f),
+                (
+                    "actual_known_additive_prior_ambient_component_reserved_zero",
+                    f,
+                ),
+                (
+                    "explicit_current_normal_specific_upper_lower_cosine_visibility_reserved_valid",
+                    f,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (name, format))| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("metric_projection_near_far_tan_xy", "FLOAT4", 0),
+                (
+                    "known_upper_uniform_incident_radiance_rgb_reserved",
+                    "FLOAT4",
+                    16,
+                ),
+                (
+                    "known_lower_uniform_incident_radiance_rgb_reserved",
+                    "FLOAT4",
+                    32,
+                ),
+                ("explicit_strength_reserved_zero", "FLOAT4", 48),
+                ("extent_reserved_zero", "UINT4", 64),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = [
+                "owned_linear_color_replaced_ambient_original_alpha",
+                "actual_current_hemisphere_target_ambient_rgb_reserved",
+                "actual_upper_cosine_weight_upper_lower_visibility_valid",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, name)| {
+                port(
+                    name,
+                    f,
+                    Binding::ProgramUav {
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            (
+                "gge.reference.owned-hemisphere-ambient-lab",
+                inputs,
+                outputs,
+                vec![
+                    "exact_current_owned_six_distinct_native_inputs_and_known_original_prior_ambient_pair",
+                    "native_d32_front_receiver_fixed_axis_world_y_up_normal_albedo_no_sky_inference",
+                    "explicit_uniform_upper_lower_incident_radiance_cosine_convolved_lambert_hemisphere",
+                    "explicit_current_normal_specific_cosine_weighted_availability_not_ao",
+                    "bounded_known_ambient_only_replacement_no_bounce_specular_or_direct_feedback",
+                    "raw_inactive_channels_and_original_alpha_preserved_invalid_geometry_or_authority_original",
+                    "off_or_zero_strength_original_no_optional_work_no_history_or_combined_old_sky_lane",
+                    "compute_b0_80_bytes_t0_to_5_u0_to_2_8x8_at_most_262144_lab_pixels",
+                    "no_inferred_game_offscreen_visibility_or_physical_timing_claim",
+                ],
+                "compute_no_viewport",
+                "native_clear_depth_is_not_a_receiver",
+                0,
+                0,
+            )
+        }
         Layout::DiffuseOwnedLab => {
             let gather = "diffuse_gather_cs";
             let resolve = "diffuse_temporal_cs";
@@ -3662,6 +3758,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::DiffuseOwnedLab
                     | Layout::DiffuseHierarchyOwnedLab
                     | Layout::DiffuseSpatialOwnedLab
+                    | Layout::HemisphereAmbientOwnedLab
                     | Layout::ContactOwnedLab
                     | Layout::ContactDiskOwnedLab
                     | Layout::WeatherLightLab

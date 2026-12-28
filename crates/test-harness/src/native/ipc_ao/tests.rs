@@ -1,6 +1,7 @@
 //! Actual serial same-user WARP witness reuses the existing independent AO
 //! chart oracle and test-only strict compiler; live owner never compiles.
 use super::*;
+use crate::native::test_compiler as compiler;
 use gge_ipc::{
     protocol::{Availability, Command, ConfigDocument, ErrorCode, Reply, Request},
     transport,
@@ -10,8 +11,6 @@ use gge_shader_pack::Layout;
 use gge_test_harness::owned_ao::{BIAS, COLOR, FAR, H, LIGHT, NEAR, PIXELS, RADIUS, TAN, W};
 use std::time::Instant;
 use windows::core::s;
-#[path = "../../../tests/ao_checked_graph/compiler.rs"]
-mod compiler;
 #[path = "../../../tests/ao_checked_graph/oracle.rs"]
 mod oracle;
 fn bundle(dir: &std::path::Path) {

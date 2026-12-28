@@ -7,6 +7,9 @@ mod preview;
 mod scene;
 mod surface;
 mod swapchain;
+#[cfg(test)]
+#[path = "../tests/ao_checked_graph/compiler.rs"]
+mod test_compiler;
 
 use crate::Options;
 use crate::fixture::{FRAMES, HEIGHT, PATCH_H, PATCH_W, WIDTH, row_offset};

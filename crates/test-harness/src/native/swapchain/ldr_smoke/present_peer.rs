@@ -452,8 +452,7 @@ pub(super) fn run(options: &Options, max_frames: u32) -> Result<(), String> {
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/ao_checked_graph/compiler.rs"]
-mod compiler;
+use crate::native::test_compiler as compiler;
 
 #[cfg(test)]
 pub(super) fn exercise() {

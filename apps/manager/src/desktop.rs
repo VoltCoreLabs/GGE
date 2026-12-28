@@ -174,6 +174,15 @@ struct InactiveDuplicateContext {
     name_generation: u64,
 }
 
+/// Exact logical catalogue and new display-name editor for an inactive rename.
+/// The existing native CAS remains the authority for the actual saved profile.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InactiveRenameContext {
+    catalogue: crate::preset_files::CatalogBinding,
+    name: String,
+    name_generation: u64,
+}
+
 struct Desktop {
     state: ManagerState,
     focus: FocusHandle,
@@ -1032,6 +1041,67 @@ impl Desktop {
             self.change_local(Operation::Rename { profile, name }, cx);
         }
     }
+    fn inactive_rename_context(&self, cx: &Context<Self>) -> Option<InactiveRenameContext> {
+        if self.state.runtime_busy()
+            || self.preset_files.busy()
+            || self.history_preview.busy()
+            || self.removal.pending()
+            || self.safety_confirmation.is_some()
+        {
+            return None;
+        }
+        let snapshot = self.state.confirmed_saved_comparison_snapshot()?;
+        let catalogue = self.state.preset_file_binding()?;
+        if snapshot.revision >= gge_presets::storage::MAX_REVISIONS {
+            return None;
+        }
+        let editor = self.name.read(cx);
+        let name_generation = editor.edit_generation();
+        if name_generation == u64::MAX
+            || gge_presets::Preset::builtin(gge_presets::BuiltinProfile::Natural)
+                .and_then(|preset| preset.with_name(&editor.text))
+                .is_err()
+        {
+            return None;
+        }
+        // Only the name codec is reused. No inactive profile document was
+        // inferred from the built-in; native Rename uses the actual saved ID.
+        Some(InactiveRenameContext {
+            catalogue,
+            name: editor.text.clone(),
+            name_generation,
+        })
+    }
+
+    fn rename_inactive_saved(
+        &mut self,
+        binding: &InactiveRenameContext,
+        row: &preset_store::ProfileRow,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inactive_rename_context(cx).as_ref() != Some(binding)
+            || row.builtin
+            || row.id == binding.catalogue.profile
+            || row.name == binding.name
+            || !self
+                .state
+                .confirmed_saved_comparison_snapshot()
+                .is_some_and(|snapshot| {
+                    snapshot.profiles.iter().find(|r| r.id == row.id) == Some(row)
+                })
+        {
+            self.stale_action = true;
+            return;
+        }
+        self.change_local(
+            Operation::Rename {
+                profile: row.id.clone(),
+                name: binding.name.clone(),
+            },
+            cx,
+        );
+    }
+
     fn reset_local(&mut self, cx: &mut Context<Self>) {
         if let Some(profile) = self.active_profile() {
             self.change_local(Operation::Reset { profile }, cx);
@@ -3112,6 +3182,7 @@ impl Desktop {
         let valid_name = !name.is_empty() && name.len() <= gge_presets::MAX_NAME_BYTES;
         let valid_json =
             gge_presets::Preset::from_json(self.state.local_draft.text.as_bytes()).is_ok();
+        let rename_context = self.inactive_rename_context(cx);
         panel().id("preset-panel").role(Role::Group).aria_label(self.label("Локальные пресеты","Local presets"))
             .child(heading("preset-title",self.label("Локальные пресеты","Local presets")))
             .child(self.label("Сохранение меняет только локальные настройки. Без подтверждённого движка ничего не применяется.","Saving changes local intent only. Nothing is applied without a confirmed engine."))
@@ -3127,8 +3198,20 @@ impl Desktop {
                     .child(row().children(s.profiles.iter().map(|profile|{
                         let id=profile.id.clone();let selected=Some(&id)==s.active_profile.as_ref();
                         let label=format!("{} · v{}{} · {}",profile.name,profile.schema_version,if selected{" ✓"}else{""},if profile.builtin{self.label("встроенный","built-in").to_owned()}else{id[id.len().saturating_sub(8)..].to_owned()});
-                        self.button(format!("profile-{id}"),label,!busy&&!selected,move|this,cx|this.change_local(Operation::Select{profile:id.clone()},cx),cx)
+                        let rename = rename_context.clone();
+                        let reviewed = profile.clone();
+                        let rename_label = rename.as_ref().map_or_else(
+                            ||format!("{} · {}",self.label("Переименовать невыбранный","Rename inactive"),profile.name),
+                            |binding|format!("{} · {} → {}",self.label("Переименовать невыбранный","Rename inactive"),profile.name,binding.name),
+                        );
+                        row().child(self.button(format!("profile-{id}"),label,!busy&&!selected,move|this,cx|this.change_local(Operation::Select{profile:id.clone()},cx),cx))
+                            .when(!profile.builtin&&!selected,|el|el.child(self.button(
+                                format!("profile-rename-inactive-{}",profile.id),
+                                rename_label,
+                                rename.as_ref().is_some_and(|binding|binding.name!=profile.name && binding.catalogue.profile!=profile.id),
+                                move|this,cx|if let Some(binding)=rename.as_ref(){this.rename_inactive_saved(binding,&reviewed,cx)},cx)))
                     })))
+                    .child(self.label("Для переименования невыбранного профиля введите новое имя в поле ниже, затем нажмите его отдельную кнопку. Выбранный профиль и черновик не меняются.","To rename an inactive profile, enter a new name below and choose its separate action. The selected profile and draft do not change."))
                     .child(self.safety_profile_panel(cx))
                     .child(self.removal_panel(cx))
                     .child(field_label(self.label("Имя нового / выбранного пресета","Name for a new / selected preset"))).child(self.name.clone())

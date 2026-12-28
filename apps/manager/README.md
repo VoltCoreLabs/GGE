@@ -51,6 +51,15 @@ The historical P00.3 wireframes are design references, not shipped UI code.
   are retained and requalified; selection, other profile records, history,
   and the unsaved draft remain intact. Select another profile first to remove
   the selected one. No file deletion, runtime change or external remove command.
+  To rename an inactive custom saved profile, enter its new name in the
+  existing name editor and use that profile's separate **Rename inactive**
+  action; selection is not required. The exact current confirmed catalogue,
+  inactive row and name input qualify one existing local revision CAS. A
+  stale, failed, busy, built-in, already selected or unchanged-name target
+  cannot use this action. Only the target's saved display name changes;
+  original presets, all other saved content, active selection and dirty draft
+  remain unchanged (the draft retains its prior revision). No implicit
+  Save, Select, runtime application or physical-root continuity claim.
   Read-only recovery preserves last-good data, current/original export and
   explicit profile selection. JSON import/export remains bounded plain text
   (paste/copy) and the original local preset files/format are unchanged.

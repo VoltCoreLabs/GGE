@@ -683,8 +683,10 @@ impl Host {
         policy.pointer_motion_at(self.epoch, hit)
     }
     pub(super) fn pointer_leave(&self, policy: &mut Overlay) {
-        let (window, kind, _) = local_pointer(&self.window, WM_MOUSELEAVE, [0, 0]);
-        assert_eq!((window, kind), (self.window.0, WM_MOUSELEAVE));
+        // Winuser.h WM_MOUSELEAVE (client area), not WM_NCMOUSELEAVE.
+        const WM_MOUSELEAVE_CLIENT: u32 = 0x02A3;
+        let (window, kind, _) = local_pointer(&self.window, WM_MOUSELEAVE_CLIENT, [0, 0]);
+        assert_eq!((window, kind), (self.window.0, WM_MOUSELEAVE_CLIENT));
         policy.pointer_cancel(self.epoch);
     }
     pub(super) fn pointer_click(

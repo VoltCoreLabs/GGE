@@ -86,6 +86,8 @@ pub enum Error {
     MissingObject,
     Native(i32),
     Graph(GraphError),
+    Profile(ProfileError),
+    ProfileCapture,
     Arena(ArenaError),
     Plan,
     Foreign,

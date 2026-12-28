@@ -392,6 +392,34 @@ pub struct RenderPlan {
     pub owned_overlay_cpu: Option<CpuTiming>,
 }
 
+/// A hit observed by the explicitly owned native adapter against the
+/// actual presented panel, not standalone input or mutation authority.
+/// The policy independently verifies its exact current presented ticket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PointerHit {
+    ticket: FrameTicket,
+    target: Focus,
+}
+impl PointerHit {
+    pub fn owned_presented(ticket: FrameTicket, target: Focus) -> Self {
+        Self { ticket, target }
+    }
+    pub fn target(self) -> Focus {
+        self.target
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PointerView {
+    serial: NonZeroU64,
+    plan: RenderPlan,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PointerPress {
+    serial: NonZeroU64,
+    target: Focus,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Capture {
     Closed,
@@ -491,6 +519,12 @@ pub struct Overlay {
     render_binding: Option<ActionBinding>,
     presented_binding: Option<ActionBinding>,
     timing: Option<CpuTiming>,
+    // Separate bounded pointer authority. Semantic serial never wraps;
+    // keyboard handling and its existing presented binding stay unchanged.
+    pointer_serial: Option<NonZeroU64>,
+    pointer_issued: Option<PointerView>,
+    pointer_presented: Option<PointerView>,
+    pointer_press: Option<PointerPress>,
 }
 impl Overlay {
     pub fn new(binding: Binding) -> Self {
@@ -520,6 +554,10 @@ impl Overlay {
             render_binding: None,
             presented_binding: None,
             timing: None,
+            pointer_serial: NonZeroU64::new(1),
+            pointer_issued: None,
+            pointer_presented: None,
+            pointer_press: None,
         }
     }
 
@@ -530,7 +568,16 @@ impl Overlay {
         self.host
             .is_some_and(|current| current.epoch == host && current.foreground)
     }
+    fn invalidate_pointer_view(&mut self) {
+        self.pointer_press = None;
+        self.pointer_issued = None;
+        self.pointer_presented = None;
+        self.pointer_serial = self
+            .pointer_serial
+            .and_then(|serial| serial.get().checked_add(1).and_then(NonZeroU64::new));
+    }
     fn invalidate_render(&mut self) {
+        self.invalidate_pointer_view();
         self.render_ticket = None;
         self.render_binding = None;
         self.presented_binding = None;
@@ -542,6 +589,7 @@ impl Overlay {
         }
     }
     fn invalidate_runtime(&mut self) {
+        self.invalidate_pointer_view();
         self.snapshot = None;
         self.last_ack = None;
         self.presented_binding = None;
@@ -567,6 +615,7 @@ impl Overlay {
         }
     }
     fn reset_routes(&mut self) {
+        self.pointer_press = None;
         self.keys.fill(Held::Idle);
         self.buttons.fill(Held::Idle);
     }
@@ -660,6 +709,7 @@ impl Overlay {
             host: epoch,
             serial,
         };
+        self.invalidate_pointer_view();
         self.capture = Capture::Opening(token);
         LifecycleActions {
             capture: Some(CaptureAction::Acquire(token)),
@@ -683,6 +733,7 @@ impl Overlay {
             };
         }
         if acquired {
+            self.invalidate_pointer_view();
             self.capture = Capture::Open(token);
             self.focus = Focus::Master;
             LifecycleActions::default()
@@ -716,6 +767,9 @@ impl Overlay {
         if !self.foreground(epoch) {
             return InputDecision::route(Route::Unowned);
         }
+        // A keyboard chord/edge interrupts a pressed pointer intent;
+        // it does not change the existing initial-route latch.
+        self.pointer_press = None;
         let index = key.index();
         if event == KeyEvent::Up {
             let route = self.keys[index].route();
@@ -741,10 +795,13 @@ impl Overlay {
         } else if key == self.binding.close {
             decision.actions = self.close_capture(true);
         } else if key == self.binding.next {
+            self.invalidate_pointer_view();
             self.focus = self.focus.step(true);
         } else if key == self.binding.previous {
+            self.invalidate_pointer_view();
             self.focus = self.focus.step(false);
         } else if key == self.binding.activate {
+            self.invalidate_pointer_view();
             if self.focus == Focus::Close {
                 decision.actions = self.close_capture(true);
             } else {
@@ -759,7 +816,21 @@ impl Overlay {
         decision
     }
 
+    /// Existing coordinate-free route: never a pointer activation. Mixing
+    /// it with an owned coordinate-aware press permanently retires the press.
     pub fn pointer_button(
+        &mut self,
+        epoch: HostEpoch,
+        button: PointerButton,
+        event: KeyEvent,
+    ) -> Route {
+        if self.owns(epoch) {
+            self.pointer_press = None;
+        }
+        self.route_pointer_button(epoch, button, event)
+    }
+
+    fn route_pointer_button(
         &mut self,
         epoch: HostEpoch,
         button: PointerButton,
@@ -797,6 +868,126 @@ impl Overlay {
             Route::Overlay
         } else {
             Route::Host
+        }
+    }
+
+    /// True only for the exact latest successful Presented pointer view,
+    /// not a submitted or merely issued frame. Timing measured by that
+    /// completion is not pointer intent. A still outstanding new frame,
+    /// observation or request does not confer any hit/activation authority.
+    pub fn is_current_presented_pointer_plan(&self, plan: &RenderPlan) -> bool {
+        self.pointer_presented
+            .is_some_and(|view| Some(view.serial) == self.pointer_serial && view.plan == *plan)
+            && self.render_ticket.is_none()
+            && self.observation.is_none()
+            && self.pending.is_none()
+            && !plan.pending
+            && self.capture.open() == Some(plan.ticket.capture)
+            && self.foreground(plan.ticket.capture.host)
+            && self
+                .host
+                .is_some_and(|host| host.layout == plan.ticket.layout && host.layout == plan.layout)
+            && self.focus == plan.focus
+            && plan.runtime
+                == self
+                    .snapshot
+                    .map_or(RuntimeView::Unavailable, RuntimeView::Observed)
+            && plan.last_ack == self.last_ack
+            && plan.action_binding == self.presented_binding
+            && plan.action_binding == self.current_binding()
+    }
+
+    fn pointer_target(&self, epoch: HostEpoch, hit: Option<PointerHit>) -> Option<PointerPress> {
+        let view = self.pointer_presented?;
+        let hit = hit?;
+        if hit.ticket != view.plan.ticket
+            || hit.ticket.capture.host != epoch
+            || !self.is_current_presented_pointer_plan(&view.plan)
+        {
+            return None;
+        }
+        Some(PointerPress {
+            serial: view.serial,
+            target: hit.target,
+        })
+    }
+
+    fn pointer_chord(&self) -> bool {
+        self.keys.iter().any(|held| *held != Held::Idle)
+            || self.buttons[1..].iter().any(|held| *held != Held::Idle)
+            || self.buttons[0] == Held::Host
+    }
+
+    /// Explicit owned-primary event using a fresh renderer hit (or None on
+    /// outside/gap/unqualified state). Initial route and paired release
+    /// are unchanged. Only a complete same-row, same semantic Presented
+    /// press/release can choose focus or activate an already focused control.
+    pub fn pointer_primary(
+        &mut self,
+        epoch: HostEpoch,
+        event: KeyEvent,
+        hit: Option<PointerHit>,
+    ) -> InputDecision {
+        if !self.owns(epoch) {
+            return InputDecision::route(Route::Unowned);
+        }
+        let held = self.buttons[PointerButton::Primary.index()];
+        let initial = held == Held::Idle && event == (KeyEvent::Down { repeated: false });
+        // Consume before any action; repeated down/unknown up never rearm.
+        let pressed = self.pointer_press.take();
+        let route = self.route_pointer_button(epoch, PointerButton::Primary, event);
+        let mut decision = InputDecision::route(route);
+        if route != Route::Overlay || self.pointer_chord() {
+            return decision;
+        }
+        let Some(target) = self.pointer_target(epoch, hit) else {
+            return decision;
+        };
+        if initial {
+            self.pointer_press = Some(target);
+        } else if event == KeyEvent::Up && held == Held::Overlay && pressed == Some(target) {
+            if self.focus != target.target {
+                self.focus = target.target;
+                self.invalidate_pointer_view();
+                // New focus is not yet a displayed action binding.
+            } else if self.focus == Focus::Close {
+                decision.actions = self.close_capture(true);
+            } else if self.focus == Focus::Master
+                && let Some(binding) = self.presented_binding
+            {
+                // Inert/unavailable rows do not gain mutation permission.
+                decision.activation = Some(Activation {
+                    focus: Focus::Master,
+                    binding: Some(binding),
+                });
+                // Preserve the existing exact ActionBinding for the
+                // typed adapter's begin_request; pointer must present anew.
+                self.invalidate_pointer_view();
+            }
+        }
+        decision
+    }
+
+    /// No hover action. Even a single observed miss/other-row/foreign
+    /// current view during a held primary press retires it; coming back
+    /// before the paired release cannot resurrect it.
+    pub fn pointer_motion_at(&mut self, epoch: HostEpoch, hit: Option<PointerHit>) -> Route {
+        let route = self.pointer_motion(epoch);
+        if self.owns(epoch)
+            && (route != Route::Overlay
+                || self.pointer_chord()
+                || self.pointer_press != self.pointer_target(epoch, hit))
+        {
+            self.pointer_press = None;
+        }
+        route
+    }
+
+    /// Exact owned local leave/cancel/ambiguous route notification. Never
+    /// synthesizes an up event or changes the existing latched release route.
+    pub fn pointer_cancel(&mut self, epoch: HostEpoch) {
+        if self.owns(epoch) {
+            self.pointer_press = None;
         }
     }
 
@@ -872,6 +1063,7 @@ impl Overlay {
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or(ObservationError::Exhausted)?;
+        self.invalidate_pointer_view();
         self.observation_serial = serial.get();
         let ticket = ObservationTicket {
             capture: token,
@@ -904,6 +1096,7 @@ impl Overlay {
         let Some(pending) = self.observation.filter(|pending| pending.ticket == ticket) else {
             return ObservationResult::Stale;
         };
+        self.invalidate_pointer_view();
         self.observation = None;
         if !pending.eligible
             || self.capture.open() != Some(ticket.capture)
@@ -966,6 +1159,9 @@ impl Overlay {
         if !self.foreground(token.host) {
             return Err(RequestError::Unowned);
         }
+        // Even a refused attempted mutation on this exact owned host
+        // invalidates a held pointer gesture; keyboard behavior stays intact.
+        self.invalidate_pointer_view();
         if self.capture.open() != Some(token) {
             return Err(RequestError::Closed);
         }
@@ -1022,6 +1218,7 @@ impl Overlay {
         let Some(pending) = self.pending.filter(|pending| pending.ticket == ticket) else {
             return SettlementResult::Stale;
         };
+        self.invalidate_pointer_view();
         self.pending = None;
         if !pending.eligible
             || self.capture.open() != Some(ticket.capture)
@@ -1084,6 +1281,7 @@ impl Overlay {
         let layout = self.host?.layout;
         // A missing preceding completion is unavailable, not zero-duration timing.
         if self.render_ticket.is_some() {
+            self.invalidate_pointer_view();
             self.timing = None;
         }
         let ticket = FrameTicket {
@@ -1095,7 +1293,7 @@ impl Overlay {
         self.render_ticket = Some(ticket);
         let action_binding = self.current_binding();
         self.render_binding = action_binding;
-        Some(RenderPlan {
+        let plan = RenderPlan {
             ticket,
             layout,
             focus: self.focus,
@@ -1106,7 +1304,11 @@ impl Overlay {
             last_ack: self.last_ack,
             action_binding,
             owned_overlay_cpu: self.timing,
-        })
+        };
+        self.pointer_issued = self
+            .pointer_serial
+            .map(|serial| PointerView { serial, plan });
+        Some(plan)
     }
 
     /// Before any native upload or draw, verify the entire plan against this
@@ -1144,15 +1346,23 @@ impl Overlay {
         }
         self.render_ticket = None;
         let binding = self.render_binding.take();
+        let pointer_view = self.pointer_issued.take();
         match completion {
             FrameCompletion::Presented { cpu_duration_ns } => {
                 self.presented_binding = binding;
+                self.pointer_presented = pointer_view.filter(|view| {
+                    view.plan.ticket == ticket && Some(view.serial) == self.pointer_serial
+                });
+                if self.pointer_presented.is_none() {
+                    self.pointer_press = None;
+                }
                 self.timing = cpu_duration_ns.map(|duration_ns| CpuTiming {
                     frame: ticket.frame,
                     duration_ns,
                 });
             }
             FrameCompletion::Skipped => {
+                self.invalidate_pointer_view();
                 self.presented_binding = None;
                 self.timing = None;
             }

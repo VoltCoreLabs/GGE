@@ -8,6 +8,8 @@ mod material_example;
 mod native_profile_support;
 #[path = "material_checked_graph/skin_diffusion.rs"]
 mod skin_diffusion;
+#[path = "material_checked_graph/spotlight.rs"]
+mod spotlight;
 use gge_core::{execution_plan::*, frame_graph::*};
 use gge_gfx_d3d11::{graph_executor::*, resources::*};
 use std::num::NonZeroU64;
@@ -891,6 +893,7 @@ fn actual_owned_material_graph_stamped_controls_native_inputs_and_original_off()
     let old = run_material_profile(false);
     run_clear_coat(&old);
     skin_diffusion::run();
+    spotlight::run();
 }
 #[test]
 fn actual_profiled_material_graph_current_native_pixels_and_markers() {

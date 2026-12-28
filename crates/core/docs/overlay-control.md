@@ -34,10 +34,24 @@ explicit parameters, not a claimed default from the original specification.
   is still foreground. Focus gain never reopens the overlay.
 - Deterministic keyboard focus cycles Master/Preset/Effects/Comparison/Close.
   Activation is a typed UI control plus an optional exact displayed action
-  binding, not a successful runtime mutation. Actual
-  preset selection/effect inputs, UI rendering/localization, and native mouse
-  hit testing are future owned-host work. All positions, focus, release and DPI
-  must be proven in native integration; this policy does not claim it happened.
+  binding, not a successful runtime mutation. The separate owned pointer
+  route requires a fresh native hit for each observed event on an actual
+  Presented panel, not coordinate-free routing or a merely prepared frame.
+  A monotonic semantic/navigation serial fences capture, layout, focus,
+  observation/current runtime view and pending request changes, including
+  away/back ABA. Skipped/failed or superseded unsubmitted views, observed
+  move outside/to a different row, missing hit, repeated/mixed/chord input,
+  local leave/cancel and focus/capture loss retire a press, without changing
+  its original paired down/up route. Unobserved out-of-window movement is
+  not guaranteed: the owner supplies its real local leave/cancel events and
+  never installs global capture/hooks. A newer actual successful Presented
+  frame can finish a held press only with identical stable semantics and row.
+  Release consumes the press before selecting an unfocused row (requires
+  a fresh actual Presented view), activating an already focused Master
+  through its unchanged exact ActionBinding, or closing an already focused
+  Close with the existing capture release. Pending/observation blocks
+  pointer authority. Inert rows do not invent mutation actions; other
+  preset/effect inputs and localization remain future work.
 
 ## Runtime and frame evidence
 

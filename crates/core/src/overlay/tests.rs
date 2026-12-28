@@ -283,6 +283,239 @@ fn held_pointer_routes_and_drag_are_paired_even_across_capture_changes() {
         m.pointer_button(h, PointerButton::Middle, KeyEvent::Up),
         Route::Host
     );
+
+    // Coordinate-aware policy only. The real panel/native hit witness is
+    // separate; these typed hits exercise the existing paired-route policy.
+    assert_eq!(
+        m.pointer_button(h, PointerButton::Secondary, first_down),
+        Route::Host
+    );
+    let token = open(&mut m, h);
+    let runtime = session(1);
+    connect(&mut m, token, runtime, 1);
+    let presented = |m: &mut Overlay| {
+        let plan = next_plan(m, h);
+        assert!(m.finish_frame(
+            plan.ticket,
+            FrameCompletion::Presented {
+                cpu_duration_ns: None
+            }
+        ));
+        plan
+    };
+    let hit = |plan: RenderPlan, focus| Some(PointerHit::owned_presented(plan.ticket, focus));
+    let mut plan = presented(&mut m);
+    let master = hit(plan, Focus::Master);
+    // Host-started secondary drag/chord remains Host even after opening.
+    assert_eq!(
+        m.pointer_primary(h, first_down, master).route,
+        Route::Overlay
+    );
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, master)
+            .activation
+            .is_none()
+    );
+    assert_eq!(
+        m.pointer_button(h, PointerButton::Secondary, KeyEvent::Up),
+        Route::Host
+    );
+    assert_eq!(
+        m.pointer_primary(h, first_down, master).route,
+        Route::Overlay
+    );
+    assert_eq!(m.pointer_motion_at(h, None), Route::Overlay);
+    assert_eq!(m.pointer_motion_at(h, master), Route::Overlay);
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, master)
+            .activation
+            .is_none()
+    );
+
+    // Duplicate/coordinate-free edges and a host-owned chord cannot arm
+    // an action, even though routing and release remain paired.
+    assert!(
+        m.pointer_primary(h, first_down, master)
+            .activation
+            .is_none()
+    );
+    assert!(
+        m.pointer_primary(h, first_down, master)
+            .activation
+            .is_none()
+    );
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, master)
+            .activation
+            .is_none()
+    );
+    m.pointer_primary(h, first_down, master);
+    assert_eq!(
+        m.pointer_button(h, PointerButton::Primary, KeyEvent::Up),
+        Route::Overlay
+    );
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, master)
+            .activation
+            .is_none()
+    );
+    assert_eq!(
+        m.pointer_button(h, PointerButton::Secondary, first_down),
+        Route::Overlay
+    );
+    m.pointer_primary(h, first_down, master);
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, master)
+            .activation
+            .is_none()
+    );
+    assert_eq!(
+        m.pointer_button(h, PointerButton::Secondary, KeyEvent::Up),
+        Route::Overlay
+    );
+
+    // Semantic/navigation ABA is not restored by same focus/layout/data.
+    m.pointer_primary(h, first_down, master);
+    tap(&mut m, h, 3);
+    tap(&mut m, h, 4);
+    plan = presented(&mut m);
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, hit(plan, Focus::Master))
+            .activation
+            .is_none()
+    );
+    m.pointer_primary(h, first_down, hit(plan, Focus::Master));
+    assert!(m.layout_changed(h, metrics(192)));
+    assert!(m.layout_changed(h, metrics(96)));
+    plan = presented(&mut m);
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, hit(plan, Focus::Master))
+            .activation
+            .is_none()
+    );
+    m.pointer_primary(h, first_down, hit(plan, Focus::Master));
+    assert_eq!(
+        read(&mut m, token, snapshot(runtime, 1, Some(10), true)),
+        ObservationResult::Adopted
+    );
+    plan = presented(&mut m);
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, hit(plan, Focus::Master))
+            .activation
+            .is_none()
+    );
+
+    // A skipped or superseded/unsubmitted newer view permanently retires
+    // the press, even if a later real completion has identical data.
+    m.pointer_primary(h, first_down, hit(plan, Focus::Master));
+    let skipped = next_plan(&mut m, h);
+    assert!(!m.is_current_presented_pointer_plan(&plan));
+    assert!(m.finish_frame(skipped.ticket, FrameCompletion::Skipped));
+    plan = presented(&mut m);
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, hit(plan, Focus::Master))
+            .activation
+            .is_none()
+    );
+    m.pointer_primary(h, first_down, hit(plan, Focus::Master));
+    let unsubmitted = next_plan(&mut m, h);
+    plan = presented(&mut m);
+    assert!(!m.finish_frame(
+        unsubmitted.ticket,
+        FrameCompletion::Presented {
+            cpu_duration_ns: None
+        }
+    ));
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, hit(plan, Focus::Master))
+            .activation
+            .is_none()
+    );
+    m.pointer_primary(h, first_down, hit(plan, Focus::Master));
+    m.pointer_cancel(h);
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, hit(plan, Focus::Master))
+            .activation
+            .is_none()
+    );
+
+    // Unfocused row only selects. The old view cannot be retargeted.
+    m.pointer_primary(h, first_down, hit(plan, Focus::Preset));
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, hit(plan, Focus::Preset))
+            .activation
+            .is_none()
+    );
+    assert_eq!(m.focus, Focus::Preset);
+    assert!(!m.is_current_presented_pointer_plan(&plan));
+    plan = presented(&mut m);
+    m.pointer_primary(h, first_down, hit(plan, Focus::Preset));
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, hit(plan, Focus::Preset))
+            .activation
+            .is_none()
+    );
+    m.pointer_primary(h, first_down, hit(plan, Focus::Master));
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, hit(plan, Focus::Master))
+            .activation
+            .is_none()
+    );
+    plan = presented(&mut m);
+
+    // Newer actual Presented frame with unchanged semantics can finish
+    // a real click across frames; it is not retargeted to a new view.
+    let binding = plan.action_binding.unwrap();
+    m.pointer_primary(h, first_down, hit(plan, Focus::Master));
+    let next = presented(&mut m);
+    assert_eq!(next.action_binding, Some(binding));
+    let activated = m.pointer_primary(h, KeyEvent::Up, hit(next, Focus::Master));
+    assert_eq!(
+        activated.activation,
+        Some(Activation {
+            focus: Focus::Master,
+            binding: Some(binding)
+        })
+    );
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, hit(next, Focus::Master))
+            .activation
+            .is_none()
+    );
+    let request = m
+        .begin_request(binding, id(1), IntentControl::Master)
+        .unwrap();
+    let pending = presented(&mut m);
+    assert!(!m.is_current_presented_pointer_plan(&pending));
+    m.pointer_primary(h, first_down, hit(pending, Focus::Close));
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, hit(pending, Focus::Close))
+            .actions
+            .capture
+            .is_none()
+    );
+    assert_eq!(
+        m.settle_request(request, Settlement::Refused),
+        SettlementResult::Reconcile
+    );
+    plan = presented(&mut m);
+    assert_eq!(plan.runtime, RuntimeView::Unavailable);
+    m.pointer_primary(h, first_down, hit(plan, Focus::Close));
+    assert!(
+        m.pointer_primary(h, KeyEvent::Up, hit(plan, Focus::Close))
+            .actions
+            .capture
+            .is_none()
+    );
+    plan = presented(&mut m);
+    assert_eq!(plan.focus, Focus::Close);
+    m.pointer_primary(h, first_down, hit(plan, Focus::Close));
+    assert_eq!(
+        m.pointer_primary(h, KeyEvent::Up, hit(plan, Focus::Close))
+            .actions
+            .capture,
+        Some(release(token, true))
+    );
 }
 
 #[test]

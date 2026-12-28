@@ -14,10 +14,14 @@ use crate::{
         TextureFormat, TextureRole, Ticket,
     },
 };
-use gge_core::overlay::{FrameTicket, HostEpoch, Layout, Overlay, RenderPlan};
+use gge_core::overlay::{FrameTicket, HostEpoch, Layout, Overlay, PointerHit, RenderPlan};
 use panel::{MAX_BYTES, PanelSpec, Visual, paint};
 use std::{marker::PhantomData, num::NonZeroU64, rc::Rc, time::Instant};
-use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM};
+use windows::Win32::{
+    Foundation::{HWND, RECT},
+    Graphics::{Direct3D11::*, Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM},
+    UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetClientRect, GetForegroundWindow},
+};
 
 const VS: &[u8] = include_bytes!("../../../shaders/post/reference-sm5/fullscreen_vs.dxbc");
 const PS: &[u8] = include_bytes!("../../../shaders/post/reference-sm5/copy_ps.dxbc");
@@ -85,6 +89,9 @@ pub struct OverlayRenderer {
     rs: ID3D11RasterizerState,
     blend: ID3D11BlendState,
     last_frame: Option<NonZeroU64>,
+    // Successful native submission, distinct from attempted last_frame
+    // and the pre-draw panel pixel cache. Not itself actual presentation.
+    last_submitted: Option<FrameTicket>,
     _thread: PhantomData<Rc<()>>,
 }
 impl OverlayRenderer {
@@ -157,6 +164,7 @@ impl OverlayRenderer {
             rs: rs.ok_or(OverlayRenderError::Missing)?,
             blend: blend.ok_or(OverlayRenderError::Missing)?,
             last_frame: None,
+            last_submitted: None,
             _thread: PhantomData,
         };
         this.configure_layout(layout)?;
@@ -168,6 +176,7 @@ impl OverlayRenderer {
             Err(error) => {
                 if matches!(error, ArenaError::DeviceRemoved(_) | ArenaError::NoDevice) {
                     self.panel = None;
+                    self.last_submitted = None;
                 }
                 Err(error.into())
             }
@@ -203,6 +212,7 @@ impl OverlayRenderer {
                 Err(CheckedRetireError::Arena(error)) => {
                     if matches!(error, ArenaError::DeviceRemoved(_) | ArenaError::NoDevice) {
                         self.panel = None;
+                        self.last_submitted = None;
                     }
                     return Err(error.into());
                 }
@@ -212,6 +222,7 @@ impl OverlayRenderer {
         // Only now discard panel metadata/cache; last_frame remains the
         // existing per-host serial, including through a successful resize.
         self.panel = None;
+        self.last_submitted = None;
         let spec = PanelSpec::for_layout(layout).ok_or(OverlayRenderError::LayoutUnsupported)?;
         let mut pixels = Vec::new();
         pixels
@@ -240,7 +251,59 @@ impl OverlayRenderer {
     }
     pub fn suspend(&mut self) {
         self.panel = None;
+        self.last_submitted = None;
         self.arena.suspend();
+    }
+
+    /// Getter-only hit test for an explicitly delivered own top-level HOST
+    /// client event. The cooperating owner freshly observes actual client
+    /// extent and native DPI for every event (never infer DPI from texture
+    /// format or the child focus sink). This adapter independently checks
+    /// actual foreground/focus, client extent and native device health.
+    /// No hit from an attempted, skipped, unpresented, stale or failed draw.
+    pub fn hit_test_owned(
+        &self,
+        focus: &OwnedFocus,
+        policy: &Overlay,
+        plan: &RenderPlan,
+        event_host: HWND,
+        actual_layout: Layout,
+        point: [i32; 2],
+    ) -> Option<PointerHit> {
+        let capture = plan.ticket.capture();
+        let panel = self.panel.as_ref()?;
+        if capture.host() != self.host
+            || focus.epoch() != self.host
+            || self.last_submitted != Some(plan.ticket)
+            || panel.layout != plan.layout
+            || actual_layout != plan.layout
+            || !policy.is_current_presented_pointer_plan(plan)
+            || !focus.authorizes(capture)
+        {
+            return None;
+        }
+        // OwnedFocus authorizes only its exact owning foreground host.
+        // Match that native top-level HWND, never the dedicated child sink.
+        let mut client = RECT::default();
+        unsafe {
+            if event_host.0.is_null()
+                || GetForegroundWindow() != event_host
+                || GetAncestor(event_host, GA_ROOT) != event_host
+                || GetClientRect(event_host, &mut client).is_err()
+                || client.left != 0
+                || client.top != 0
+                || u32::try_from(client.right).ok()? != actual_layout.width.get()
+                || u32::try_from(client.bottom).ok()? != actual_layout.height.get()
+                || self.device.GetDeviceRemovedReason().is_err()
+            {
+                return None;
+            }
+        }
+        if !focus.authorizes(capture) || unsafe { GetForegroundWindow() } != event_host {
+            return None;
+        }
+        let target = panel.spec.hit(point)?;
+        Some(PointerHit::owned_presented(plan.ticket, target))
     }
     fn context(
         &self,
@@ -312,6 +375,7 @@ impl OverlayRenderer {
         output: &ID3D11RenderTargetView,
     ) -> Result<RenderOutcome, OverlayRenderError> {
         let Some(plan) = plan else {
+            self.last_submitted = None;
             return Ok(RenderOutcome::Bypassed);
         };
         let capture = plan.ticket.capture();
@@ -332,6 +396,9 @@ impl OverlayRenderer {
         if !policy.is_current_render_plan(plan) {
             return Err(OverlayRenderError::StalePlan);
         }
+        // The newly admitted view may fail native focus/context/health or
+        // subsequent draw. No old successful pointer receipt survives it.
+        self.last_submitted = None;
         if !focus.authorizes(capture) {
             return Err(OverlayRenderError::NotFocused);
         }
@@ -415,6 +482,7 @@ impl OverlayRenderer {
         let cpu_duration_ns = u64::try_from(started.elapsed().as_nanos())
             .ok()
             .and_then(NonZeroU64::new);
+        self.last_submitted = Some(plan.ticket);
         Ok(RenderOutcome::Submitted(Submission {
             ticket: plan.ticket,
             cpu_duration_ns,

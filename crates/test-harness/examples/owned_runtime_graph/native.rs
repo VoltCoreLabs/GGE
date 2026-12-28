@@ -7,7 +7,7 @@ use gge_core::{
     frame_graph::*,
 };
 use gge_gfx_d3d11::{
-    device_session::Driver,
+    device_session::{Driver, NativeOutcome, Phase},
     graph_executor::{GraphicsRecipe, PassRecipe},
     owned_lifecycle::{
         ArenaBinding, Generation, GenerationEnd, GenerationLease, GraphGeneration, Layout,
@@ -25,7 +25,10 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    Win32::Graphics::{Direct3D11::*, Dxgi::Common::*},
+    Win32::{
+        Foundation::S_OK,
+        Graphics::{Direct3D11::*, Dxgi::Common::*},
+    },
     core::{IUnknown, Interface},
 };
 
@@ -148,6 +151,120 @@ fn suspend_without_layout(
         return Err(Error::InvalidReceipt);
     }
     Ok(next)
+}
+
+/// Explicit, healthy device-replacement boundary, separate from a real
+/// removal/fault. All graph resources must already be checked-retired;
+/// no implicit layout retirement, recovery, ClearState or Flush here.
+fn planned_device_next<T>(
+    lifecycle: &OwnedLifecycle,
+    generation: Generation,
+    ended: &GenerationEnd<T>,
+) -> Result<StateTicket> {
+    let next = checked_next(ended)?;
+    if lifecycle.phase() != Phase::Active
+        || lifecycle.last_fault().is_some()
+        || lifecycle.state() != Some(next)
+        || lifecycle.generation().is_some()
+        || next.device_generation() != generation.epoch().device_generation
+        || generation.state().revision().checked_add(1) != Some(next.revision())
+    {
+        return Err(Error::InvalidReceipt);
+    }
+    Ok(next)
+}
+
+fn planned_suspend_device(lifecycle: &mut OwnedLifecycle, state: StateTicket) -> Result<()> {
+    if lifecycle.phase() != Phase::Active
+        || lifecycle.state() != Some(state)
+        || lifecycle.generation().is_some()
+        || lifecycle.last_fault().is_some()
+    {
+        return Err(Error::InvalidReceipt);
+    }
+    match lifecycle.check_health(state)? {
+        NativeOutcome::Forward(hr) if hr == S_OK => (),
+        NativeOutcome::Retired(fault) => {
+            return Err(Error::Lifecycle(LifecycleError::DeviceFault(fault)));
+        }
+        NativeOutcome::Forward(_) => return Err(Error::InvalidReceipt),
+    }
+    lifecycle.suspend_device(state)?;
+    require_no_device(lifecycle)?;
+    if lifecycle.check_health(state) != Err(LifecycleError::StaleState) {
+        return Err(Error::InvalidReceipt);
+    }
+    Ok(())
+}
+
+fn require_no_device(lifecycle: &OwnedLifecycle) -> Result<()> {
+    if lifecycle.phase() != Phase::Suspended
+        || lifecycle.state().is_some()
+        || lifecycle.generation().is_some()
+        || lifecycle.last_fault().is_some()
+    {
+        return Err(Error::InvalidReceipt);
+    }
+    Ok(())
+}
+
+fn start_planned_device(
+    lifecycle: &mut OwnedLifecycle,
+    driver: Driver,
+    previous: Option<StateTicket>,
+) -> Result<StateTicket> {
+    if previous.is_some() {
+        require_no_device(lifecycle)?;
+    } else if lifecycle.phase() != Phase::Uninitialized
+        || lifecycle.state().is_some()
+        || lifecycle.generation().is_some()
+        || lifecycle.last_fault().is_some()
+    {
+        return Err(Error::InvalidReceipt);
+    }
+    // Actual fresh same-thread D3D11CreateDevice through DeviceSession;
+    // no held previous native handle, fault retry or driver fallback.
+    let state = lifecycle.start(driver, budget())?;
+    if lifecycle.phase() != Phase::Active
+        || lifecycle.state() != Some(state)
+        || lifecycle.generation().is_some()
+        || lifecycle.last_fault().is_some()
+        || state.revision() != 1
+        || state.device_generation() == 0
+        || previous.is_some_and(|old| {
+            old.device_generation().checked_add(1) != Some(state.device_generation())
+        })
+    {
+        return Err(Error::InvalidReceipt);
+    }
+    Ok(state)
+}
+
+fn configure_planned_device(
+    lifecycle: &mut OwnedLifecycle,
+    state: StateTicket,
+    extent: Layout,
+    previous: Option<(StateTicket, Generation)>,
+) -> Result<Generation> {
+    // A genuinely new device arena may restart its resource generation.
+    // The full GraphEpoch, not raw pointers or resource serial alone, fences it.
+    let generation = configure_demo_generation(lifecycle, state, extent, None)?;
+    if let Some((old_state, old_generation)) = previous {
+        let old = old_generation.epoch();
+        let current = generation.epoch();
+        if old.device_owner != current.device_owner
+            || old.device_generation.checked_add(1) != Some(current.device_generation)
+            || lifecycle.check_health(old_state) != Err(LifecycleError::StaleState)
+            || !matches!(
+                lifecycle.with_generation_checked::<()>(old_generation, |_| ()),
+                Err(LifecycleError::StaleGeneration)
+            )
+            || lifecycle.generation() != Some(generation)
+        {
+            return Err(Error::InvalidReceipt);
+        }
+    }
+    Ok(generation)
 }
 
 fn plans(layout: Layout) -> Result<Vec<CheckedExecutionPlan>> {
@@ -705,6 +822,210 @@ pub(super) fn run_layout_cycle(
         if cancelled { "cancelled" } else { "complete" },
         runtime.submitted_frames(),
         runtime.revision(),
+    );
+    Ok(())
+}
+
+const DEVICE_CYCLE_DEVICES: u32 = 3;
+const NO_DEVICE_PAUSE: Duration = Duration::from_secs(3);
+const DEVICE_CYCLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Explicit bounded replacement of healthy developer-owned D3D11 device
+/// generations. A single RuntimeOwner/IPC epoch is kept without native
+/// submission during the no-device pause. Not device-loss/TDR recovery.
+pub(super) fn run_device_cycle(
+    driver: Driver,
+    frames_per_device: u32,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if !(1..=MAX_LAYOUT_CYCLE_FRAMES).contains(&frames_per_device) {
+        return Err("device-cycle frames-per-device out of range".into());
+    }
+    let console = ConsoleStop::install()?;
+    let (mut runtime, handle) = RuntimeOwner::new()?;
+    let session = runtime.session();
+    let mut handle = Some(handle);
+    let mut server: Option<OwnedServer> = None;
+    let mut lifecycle = OwnedLifecycle::new().map_err(Error::from)?;
+    let deadline = Instant::now() + DEVICE_CYCLE_LIMIT;
+    let result = (|| -> std::result::Result<_, Box<dyn std::error::Error>> {
+        let mut previous: Option<(StateTicket, Generation)> = None;
+        let mut completed_devices = 0u32;
+        let mut completed_pauses = 0u32;
+        let mut cancelled = false;
+        let first = layout(64, 48);
+        for (index, extent) in [first, first, layout(83, 41)].into_iter().enumerate() {
+            if console.requested() {
+                cancelled = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("owned device-cycle cooperative deadline exceeded".into());
+            }
+            if server.as_ref().is_some_and(|s| !s.is_running()) {
+                return Err("owned local IPC worker stopped".into());
+            }
+            if previous.is_some() {
+                require_no_device(&lifecycle)?;
+                let active_server = server.as_ref().ok_or(Error::InvalidReceipt)?;
+                let frame = runtime.submitted_frames();
+                let revision = runtime.revision();
+                let pause_until = Instant::now() + NO_DEVICE_PAUSE;
+                loop {
+                    if console.requested() {
+                        cancelled = true;
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err("owned device-cycle cooperative deadline exceeded".into());
+                    }
+                    if !active_server.is_running() {
+                        return Err("owned local IPC worker stopped during no device".into());
+                    }
+                    let remaining = pause_until.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        completed_pauses += 1;
+                        break;
+                    }
+                    // No RuntimeOwner pump, producer, render or ACK while
+                    // absent; a late still-valid request may be processed
+                    // only on a later actual successful native frame.
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                require_no_device(&lifecycle)?;
+                if runtime.session() != session
+                    || runtime.submitted_frames() != frame
+                    || runtime.revision() != revision
+                {
+                    return Err(Error::InvalidReceipt.into());
+                }
+                println!(
+                    "OWNED_GRAPH_DEVICE_SUSPENDED pause_complete={} actual_submissions=0 frame={frame} revision={revision} scope=owned_offscreen",
+                    !cancelled
+                );
+                if cancelled {
+                    break;
+                }
+            }
+
+            let before_frame = runtime.submitted_frames();
+            let before_revision = runtime.revision();
+            let state = start_planned_device(&mut lifecycle, driver, previous.map(|p| p.0))?;
+            let generation = configure_planned_device(&mut lifecycle, state, extent, previous)?;
+            let epoch = generation.epoch();
+            let ended = lifecycle
+                .with_generation_checked(generation, |lease| {
+                    with_demo(lease, |graph, demo| {
+                        let mut submitted = 0u32;
+                        let mut last_revision = before_revision;
+                        let mut cancelled = false;
+                        while submitted < frames_per_device {
+                            if console.requested() {
+                                cancelled = true;
+                                break;
+                            }
+                            if Instant::now() >= deadline {
+                                return Err("owned device-cycle cooperative deadline exceeded".into());
+                            }
+                            if server.as_ref().is_some_and(|s| !s.is_running()) {
+                                return Err("owned local IPC worker stopped".into());
+                            }
+                            let observation = step(&mut runtime, graph, demo, SubmitMode::Actual)?;
+                            submitted += 1;
+                            if runtime.session() != session
+                                || graph.epoch() != epoch
+                                || before_frame.checked_add(u64::from(submitted)) != Some(observation.frame)
+                                || observation.revision != runtime.revision()
+                                || (observation.revision != last_revision
+                                    && last_revision.checked_add(1) != Some(observation.revision))
+                            {
+                                return Err(Box::<dyn std::error::Error>::from(Error::InvalidReceipt));
+                            }
+                            last_revision = observation.revision;
+                            // Same one actual session/server; not started
+                            // until the first native selected copy commits.
+                            if server.is_none() {
+                                server = Some(OwnedServer::start(handle.take().ok_or(Error::InvalidReceipt)?)?);
+                                println!(
+                                    "GGE owned runtime graph device cycle ready: scope=owned_offscreen frame={} revision={} effects_applied=false; Ctrl+C to stop",
+                                    observation.frame, observation.revision,
+                                );
+                            }
+                            if submitted < frames_per_device {
+                                std::thread::sleep(Duration::from_millis(16));
+                            }
+                        }
+                        // Scalar-only result. No COM clone or graph borrower
+                        // survives checked arena retirement or device suspension.
+                        Ok::<_, Box<dyn std::error::Error>>((submitted, cancelled))
+                    })
+                })
+                .map_err(Error::from)?;
+            let next = planned_device_next(&lifecycle, generation, &ended)?;
+            let retired = ended.retired_arena;
+            let (submitted, phase_cancelled) = ended.value??;
+            if runtime.session() != session
+                || before_frame.checked_add(u64::from(submitted))
+                    != Some(runtime.submitted_frames())
+                || runtime.revision() < before_revision
+            {
+                return Err(Error::InvalidReceipt.into());
+            }
+            let [width, height] = extent.extent();
+            println!(
+                "OWNED_GRAPH_DEVICE_LAYOUT_RETIRED extent={width}x{height} device_generation={} resource_generation={} state_revision={} actual_submitted={submitted} revision_before={before_revision} revision_after={} retired_allocations={} retired_native_refs={} retired_logical_bytes={} scope=owned_offscreen",
+                epoch.device_generation,
+                epoch.resource_generation,
+                next.revision(),
+                runtime.revision(),
+                retired.allocations,
+                retired.native_refs,
+                retired.logical_bytes
+            );
+            if phase_cancelled || console.requested() {
+                cancelled = true;
+                break;
+            }
+            if submitted != frames_per_device {
+                return Err(Error::InvalidReceipt.into());
+            }
+            if Instant::now() >= deadline {
+                return Err("owned device-cycle cooperative deadline exceeded".into());
+            }
+            completed_devices += 1;
+            // Interim planned release only after complete healthy checked
+            // retirement, with the endpoint idle until the explicit next start.
+            // Final/cancel teardown instead stops the endpoint before shutdown.
+            if index + 1 < DEVICE_CYCLE_DEVICES as usize {
+                planned_suspend_device(&mut lifecycle, next)?;
+                previous = Some((next, generation));
+            }
+        }
+        if !cancelled
+            && (completed_devices != DEVICE_CYCLE_DEVICES
+                || completed_pauses != DEVICE_CYCLE_DEVICES - 1
+                || runtime.submitted_frames()
+                    != u64::from(frames_per_device) * u64::from(DEVICE_CYCLE_DEVICES)
+                || Instant::now() >= deadline)
+        {
+            return Err(Error::InvalidReceipt.into());
+        }
+        Ok((completed_devices, completed_pauses, cancelled))
+    })();
+
+    // Terminal on actual failure/cancellation, including a real removal
+    // observed by the lifecycle itself. No retry or fabricated healthy handoff.
+    let stopped = match server.take() {
+        Some(server) => server.stop(),
+        None => Ok(()),
+    };
+    lifecycle.shutdown();
+    let (completed_devices, completed_pauses, cancelled) = result?;
+    stopped?;
+    println!(
+        "GGE owned runtime graph device cycle stopped: status={} completed_devices={completed_devices} complete_no_device_pauses={completed_pauses} submitted_frames={} revision={} scope=owned_offscreen effects_applied=false",
+        if cancelled { "cancelled" } else { "complete" },
+        runtime.submitted_frames(),
+        runtime.revision()
     );
     Ok(())
 }

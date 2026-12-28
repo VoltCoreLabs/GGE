@@ -51,6 +51,7 @@ impl Kind {
             PassRecipe::ContactTrace(_) => key(6, 0),
             // New finite disk route is excluded from old directional profile registration.
             PassRecipe::ContactDiskTrace(_) => Self::Unattributed,
+            PassRecipe::ContactRelief(_)|PassRecipe::ContactReliefGeometry(_)=>Self::Unattributed,
             PassRecipe::ContactResolve(_) => key(6, 1),
             PassRecipe::ContactComposite(_) => key(6, 2),
             PassRecipe::FogVolume(_) => key(7, 0),
@@ -64,7 +65,9 @@ impl Kind {
             PassRecipe::WaterWetness(_) => key(9, 0),
             PassRecipe::WaterDetailFoam(_) | PassRecipe::WaterMediumBaseline(_) | PassRecipe::WaterMedium(_) => Self::Unattributed,
             PassRecipe::MaterialLighting(_) => key(10, 0),
-            PassRecipe::MaterialClearCoat(_) | PassRecipe::SkinDiffusionBaseline(_) | PassRecipe::SkinDiffusion(_) => Self::Unattributed,
+            PassRecipe::MaterialClearCoat(_) | PassRecipe::SkinDiffusionBaseline(_) | PassRecipe::SkinDiffusion(_)
+            | PassRecipe::MaterialSpotlightBaseline(_)
+            | PassRecipe::MaterialSpotlight(_) => Self::Unattributed,
             PassRecipe::HemisphereAmbient(_) => Self::Unattributed,
             PassRecipe::WeatherLight(_) => key(11, 0),
             PassRecipe::WeatherAtmosphere(_) => Self::Unattributed,
@@ -92,6 +95,7 @@ impl Kind {
             | PassRecipe::CloudMultipleScatterSingle(_)
             | PassRecipe::CloudMultipleScatter(_)
             | PassRecipe::DepthOfField(_)
+            | PassRecipe::DisplayLensOptics(_)
             | PassRecipe::DisplaySharpen(_)
             | PassRecipe::Bloom(_)
             // Excluded from profile_keys during graph attachment, so

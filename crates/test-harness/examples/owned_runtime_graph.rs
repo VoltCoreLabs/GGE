@@ -13,7 +13,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("--hardware") => Driver::Hardware,
         _ => {
             return Err(
-                "usage: owned_runtime_graph (--warp | --hardware) [--layout-cycle <frames-per-layout>]".into(),
+                "usage: owned_runtime_graph (--warp | --hardware) [--layout-cycle <frames-per-layout> | --device-cycle <frames-per-device>]".into(),
             );
         }
     };
@@ -31,6 +31,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("no additional paths, endpoint or arguments accepted".into());
             }
             native::run_layout_cycle(driver, count)
+        }
+        Some(mode) if mode.to_str() == Some("--device-cycle") => {
+            let count = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| (1..=native::MAX_LAYOUT_CYCLE_FRAMES).contains(n))
+                .ok_or("device-cycle frames-per-device must be an integer in 1..=240")?;
+            if args.next().is_some() {
+                return Err("no additional paths, endpoint or arguments accepted".into());
+            }
+            native::run_device_cycle(driver, count)
         }
         Some(_) => Err("no additional paths, endpoint or arguments accepted".into()),
     }

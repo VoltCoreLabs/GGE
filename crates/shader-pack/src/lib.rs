@@ -17,6 +17,7 @@ pub mod color_grade;
 pub mod color_lut;
 pub mod contact;
 pub mod contact_disk;
+pub mod contact_relief;
 mod contract;
 pub mod diffuse;
 pub mod dof;
@@ -24,6 +25,7 @@ mod dxbc;
 pub mod exposure;
 pub mod fog;
 pub mod hemisphere_ambient;
+pub mod lens_optics;
 pub mod material;
 pub mod preview;
 pub mod sharpen;
@@ -147,6 +149,7 @@ pub enum Layout {
     HemisphereAmbientOwnedLab,
     ContactOwnedLab,
     ContactDiskOwnedLab,
+    ContactReliefOwnedLab,
     WeatherLightLab,
     WeatherAtmosphereOwnedLab,
     WeatherSolarDiskOwnedLab,
@@ -159,6 +162,7 @@ pub enum Layout {
     MaterialOwnedLab,
     MaterialClearCoatOwnedLab,
     SkinDiffusionOwnedLab,
+    MaterialSpotlightOwnedLab,
     CloudShadowLab,
     CloudSelfShadowOwnedLab,
     CloudMultipleScatterOwnedLab,
@@ -167,6 +171,7 @@ pub enum Layout {
     SpatialAaOwnedLab,
     SharpenOwnedLab,
     DofOwnedLab,
+    LensOpticsOwnedLab,
     BloomOwnedLab,
     LinearG01OwnedLab,
     LdrGainOwnedLab,
@@ -201,6 +206,7 @@ impl Layout {
             Self::HemisphereAmbientOwnedLab => "gge.d3d11.hemisphere-ambient-owned-lab.v1",
             Self::ContactOwnedLab => "gge.d3d11.contact-owned-lab.v1",
             Self::ContactDiskOwnedLab => "gge.d3d11.contact-disk-owned-lab.v1",
+            Self::ContactReliefOwnedLab => "gge.d3d11.contact-relief-owned-lab.v1",
             Self::WeatherLightLab => "gge.d3d11.weather-light-lab.v1",
             Self::WeatherAtmosphereOwnedLab => "gge.d3d11.weather-atmosphere-owned-lab.v2",
             Self::WeatherSolarDiskOwnedLab => "gge.d3d11.weather-solar-disk-owned-lab.v1",
@@ -213,6 +219,7 @@ impl Layout {
             Self::MaterialOwnedLab => "gge.d3d11.material-owned-lab.v1",
             Self::MaterialClearCoatOwnedLab => "gge.d3d11.material-clear-coat-owned-lab.v2",
             Self::SkinDiffusionOwnedLab => "gge.d3d11.skin-diffusion-owned-lab.v1",
+            Self::MaterialSpotlightOwnedLab => "gge.d3d11.material-spotlight-owned-lab.v1",
             Self::CloudShadowLab => "gge.d3d11.cloud-shadow-lab.v1",
             Self::CloudSelfShadowOwnedLab => "gge.d3d11.cloud-self-shadow-owned-lab.v1",
             Self::CloudMultipleScatterOwnedLab => "gge.d3d11.cloud-multiple-scatter-owned-lab.v1",
@@ -221,6 +228,7 @@ impl Layout {
             Self::SpatialAaOwnedLab => "gge.d3d11.spatial-aa-owned-lab.v1",
             Self::SharpenOwnedLab => "gge.d3d11.sharpen-owned-lab.v1",
             Self::DofOwnedLab => "gge.d3d11.dof-owned-lab.v1",
+            Self::LensOpticsOwnedLab => "gge.d3d11.lens-optics-owned-lab.v1",
             Self::BloomOwnedLab => "gge.d3d11.bloom-owned-lab.v1",
             Self::LinearG01OwnedLab => "gge.d3d11.linear-g01-owned-lab.v1",
             Self::LdrGainOwnedLab => "gge.d3d11.ldr-gain-owned-lab.v1",
@@ -327,6 +335,14 @@ impl Layout {
                 entry: "CSDepthOfField",
                 profile: "cs_5_0",
                 file: "owned_dof_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::LensOpticsOwnedLab => &[ShaderSpec {
+                id: "owned_lens_optics_cs",
+                source: "owned_lens_optics_cs.hlsl",
+                entry: "CSOwnedLensOptics",
+                profile: "cs_5_0",
+                file: "owned_lens_optics_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::SharpenOwnedLab => &[ShaderSpec {
@@ -447,6 +463,24 @@ impl Layout {
                     version: 0x0005_0050,
                 },
             ],
+            Self::MaterialSpotlightOwnedLab => &[
+                ShaderSpec {
+                    id: "material_lighting_cs",
+                    source: "material_lighting_cs.hlsl",
+                    entry: "CSMaterialLighting",
+                    profile: "cs_5_0",
+                    file: "material_lighting_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+                ShaderSpec {
+                    id: "material_spotlight_cs",
+                    source: "material_spotlight_cs.hlsl",
+                    entry: "CSMaterialSpotlight",
+                    profile: "cs_5_0",
+                    file: "material_spotlight_cs.dxbc",
+                    version: 0x0005_0050,
+                },
+            ],
             Self::WaterOwnedLab => &[ShaderSpec {
                 id: "water_wetness_cs",
                 source: "water_wetness_cs.hlsl",
@@ -539,6 +573,14 @@ impl Layout {
                 entry: "CSContactDisk",
                 profile: "cs_5_0",
                 file: "contact_disk_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::ContactReliefOwnedLab => &[ShaderSpec {
+                id: "contact_relief_cs",
+                source: "contact_relief_cs.hlsl",
+                entry: "CSContactRelief",
+                profile: "cs_5_0",
+                file: "contact_relief_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::WeatherAtmosphereOwnedLab => &[ShaderSpec {
@@ -1246,6 +1288,12 @@ pub fn verify_contact_disk_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackErr
     Ok(disk)
 }
 
+/// Separate current authored material heightfield micro-shadow program.
+pub fn verify_contact_relief_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [relief] = read_fixed(dir, Layout::ContactReliefOwnedLab)?;
+    Ok(relief)
+}
+
 /// Exact checked development program for explicit owned weather lighting.
 #[derive(Debug)]
 pub struct WeatherLightPack {
@@ -1394,6 +1442,11 @@ pub fn verify_dof_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
     Ok(dof)
 }
 
+pub fn verify_lens_optics_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [lens] = read_fixed(dir, Layout::LensOpticsOwnedLab)?;
+    Ok(lens)
+}
+
 /// Exact first-party owned display-linear sharpen program, not publisher authentication.
 pub fn verify_sharpen_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
     let [sharpen] = read_fixed(dir, Layout::SharpenOwnedLab)?;
@@ -1459,6 +1512,22 @@ pub fn verify_skin_diffusion_owned_bundle(dir: &Path) -> Result<SkinDiffusionOwn
     Ok(SkinDiffusionOwnedPack {
         baseline,
         diffusion,
+    })
+}
+
+/// Exact distinct trusted-development G10 baseline and spotlight programs.
+#[derive(Debug)]
+pub struct MaterialSpotlightOwnedPack {
+    pub baseline: Box<[u8]>,
+    pub spotlight: Box<[u8]>,
+}
+pub fn verify_material_spotlight_owned_bundle(
+    dir: &Path,
+) -> Result<MaterialSpotlightOwnedPack, PackError> {
+    let [baseline, spotlight] = read_fixed(dir, Layout::MaterialSpotlightOwnedLab)?;
+    Ok(MaterialSpotlightOwnedPack {
+        baseline,
+        spotlight,
     })
 }
 

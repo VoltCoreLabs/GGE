@@ -464,18 +464,22 @@ fn actual_fxc_reflection_warp_temporal_and_native_cli_refusal() {
         &["Composite", "ResolvedScatterT", "Diagnostic"],
     );
     let run = |bundle: &Path, quality: &str| {
-        bounded(
-            Command::new(env!("CARGO_BIN_EXE_gge-test-harness"))
-                .args([
-                    "--warp",
-                    "--cloud-lab",
-                    "--cloud-quality",
-                    quality,
-                    "--cloud-bundle",
-                ])
-                .arg(bundle),
-            "native cloud CLI",
-        )
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gge-test-harness"));
+        command
+            .args([
+                "--warp",
+                "--cloud-lab",
+                "--cloud-quality",
+                quality,
+                "--cloud-bundle",
+            ])
+            .arg(bundle);
+        // Only this explicit balanced engineering check opens the hidden
+        // actual Manager peer. Ordinary and visible mouse-tour CLI unchanged.
+        if quality == "balanced" {
+            command.arg("--check-cloud-manager");
+        }
+        bounded(&mut command, "native cloud CLI")
     };
     for (quality, steps) in [("low", 16), ("balanced", 32), ("high", 64)] {
         let r = run(&a, quality);
@@ -515,8 +519,54 @@ fn actual_fxc_reflection_warp_temporal_and_native_cli_refusal() {
                 .expect("actual owned light-cycle fixture receipt");
             assert!(cycle.contains("clear_original=1 active_frames=5 actual_dispatches=10"));
             assert!(cycle.contains("lighting_change=Settings cut=Cut sunset=Clock"));
+            let peer = stdout
+                .lines()
+                .find(|line| line.starts_with("PASS GGE_CLOUD_MANAGER_NATIVE "))
+                .expect("actual owned cloud Manager peer receipt");
+            for required in [
+                "initial=Original",
+                "revisions=1,2,3",
+                "full_dispatches=2",
+                "partial_dispatches=2",
+                "off_dispatches=0",
+                "original_exact=true",
+                "history=NoPrevious,Weather,Original",
+                "cached_rtv=1",
+                "game_capabilities_unavailable=11",
+                "effects_applied=false",
+            ] {
+                assert!(
+                    peer.split_whitespace().any(|field| field == required),
+                    "{peer}"
+                );
+            }
+            let count = |key: &str| {
+                let key = format!("{key}=");
+                peer.split_whitespace()
+                    .find_map(|s| s.strip_prefix(&key))
+                    .expect("actual cloud Manager field")
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            let (full, partial, off) = (
+                count("full_frame"),
+                count("partial_frame"),
+                count("off_frame"),
+            );
+            assert!(1 < full && full < partial && partial < off);
+            let frames = count("submitted_frames");
+            assert!(off <= frames && frames <= 1025 && count("present_accepted") == frames);
+            for key in [
+                "full_changed_pixels",
+                "partial_changed_pixels",
+                "distinct_coverage_pixels",
+                "distinct_sdr_pixels",
+            ] {
+                assert!((1..=384).contains(&count(key)), "{peer}");
+            }
         } else {
             assert!(!stdout.contains("GGE_CLOUD_PROFILE"));
+            assert!(!stdout.contains("GGE_CLOUD_MANAGER_NATIVE"));
         }
         // Bypass libtest output capture for the already validated *actual* child receipt.
         let mut out = std::io::stdout().lock();
@@ -699,6 +749,23 @@ fn actual_fxc_reflection_warp_temporal_and_native_cli_refusal() {
     let missing_bundle = temp.path().join("not-present");
     let never_created = temp.path().join("never-created");
     for (args, message) in [
+        (
+            vec!["--preview-cloud-manager", "--preview-cloud-light-cycle"],
+            "--preview-cloud-manager is separate",
+        ),
+        (
+            vec!["--check-cloud-manager"],
+            "--check-cloud-manager requires explicit",
+        ),
+        (
+            vec![
+                "--check-cloud-manager",
+                "--cloud-quality",
+                "balanced",
+                "--preview-cloud-manager",
+            ],
+            "--check-cloud-manager requires explicit",
+        ),
         (vec!["--cloud-coverage"], "--cloud-coverage requires"),
         (vec!["--cloud-coverage", "NaN"], "invalid cloud coverage"),
         (vec!["--cloud-coverage", "inf"], "invalid cloud coverage"),

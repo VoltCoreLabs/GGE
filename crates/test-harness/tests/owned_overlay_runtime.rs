@@ -296,7 +296,8 @@ fn actual_owned_overlay_presented_master_intent_to_g01_native_boundary() {
     let old = refresh(&mut policy, token, &mut requests, &mut peer);
     assert_eq!(old.config, source);
     let (plan, off_label) = host.draw(&mut policy, 3);
-    let binding = presented_binding(plan, old.snapshot);
+    let old_plan = plan.unwrap();
+    let binding = presented_binding(Some(old_plan), old.snapshot);
     host.assert_master_label(&off_label, b"OFF");
     assert_ne!(
         off_label, unknown_label,
@@ -314,17 +315,81 @@ fn actual_owned_overlay_presented_master_intent_to_g01_native_boundary() {
         Err(RequestError::StaleView)
     ));
     assert_eq!(peer.last, before);
+    // Actual locally posted primary event against stale native Presented
+    // coordinates cannot retarget the now newer authoritative view.
+    let stale_click = host.pointer_click(&mut policy, &old_plan, [20, 70]);
+    assert!(stale_click.activation.is_none() && stale_click.actions.capture.is_none());
     let (plan, _) = host.draw(&mut policy, 4);
-    let binding = actual_activation(
-        &host,
-        &mut policy,
-        presented_binding(plan, current.snapshot),
+    let plan = plan.unwrap();
+    // Native row edge/gap, signed outside coordinate, drag out and back,
+    // duplicate down, and a real local leave cannot issue a mutation.
+    for point in [[20, 84], [-1, 70], [348, 70]] {
+        let refused = host.pointer_click(&mut policy, &plan, point);
+        assert!(refused.activation.is_none() && refused.actions.capture.is_none());
+    }
+    assert_eq!(
+        host.pointer_primary(&mut policy, &plan, [20, 70], true)
+            .route,
+        Route::Overlay
     );
+    assert_eq!(
+        host.pointer_motion(&mut policy, &plan, [20, 84]),
+        Route::Overlay
+    );
+    assert_eq!(
+        host.pointer_motion(&mut policy, &plan, [20, 70]),
+        Route::Overlay
+    );
+    assert!(
+        host.pointer_primary(&mut policy, &plan, [20, 70], false)
+            .activation
+            .is_none()
+    );
+    host.pointer_primary(&mut policy, &plan, [20, 70], true);
+    host.pointer_primary(&mut policy, &plan, [20, 70], true);
+    assert!(
+        host.pointer_primary(&mut policy, &plan, [20, 70], false)
+            .activation
+            .is_none()
+    );
+    host.pointer_primary(&mut policy, &plan, [20, 70], true);
+    host.pointer_leave(&mut policy);
+    assert!(
+        host.pointer_primary(&mut policy, &plan, [20, 70], false)
+            .activation
+            .is_none()
+    );
+    // Actual local focus navigation away/back restores the same visible
+    // control fields but not the old semantic press.
+    host.pointer_primary(&mut policy, &plan, [20, 70], true);
+    host.focus_aba(&mut policy);
+    assert!(
+        host.pointer_primary(&mut policy, &plan, [20, 70], false)
+            .activation
+            .is_none()
+    );
+    assert_eq!(peer.last, before);
+    let (plan, _) = host.draw(&mut policy, 5);
+    let plan = plan.unwrap();
+    let binding = presented_binding(Some(plan), current.snapshot);
+    // Genuine locally posted mouse click now uses the same exact action
+    // binding as keyboard activation, without a new runtime protocol.
+    let decision = host.pointer_click(&mut policy, &plan, [20, 70]);
+    assert_eq!(
+        decision.activation,
+        Some(Activation {
+            focus: Focus::Master,
+            binding: Some(binding)
+        })
+    );
+    assert_eq!(decision.actions, LifecycleActions::default());
     let (ticket, request, on) =
         admit_toggle(&mut policy, binding, &current, requests.next()).unwrap();
-    let (pending, _) = host.draw(&mut policy, 5);
+    let (pending, _) = host.draw(&mut policy, 6);
     let pending = pending.unwrap();
     assert!(pending.pending);
+    let pending_click = host.pointer_click(&mut policy, &pending, [20, 70]);
+    assert!(pending_click.activation.is_none() && pending_click.actions.capture.is_none());
     // Pending may preserve the displayed source binding; it is not permission
     // for a second request. Execute a real second local activation and prove
     // policy refuses Busy before transport, while the first is still pending.
@@ -349,7 +414,7 @@ fn actual_owned_overlay_presented_master_intent_to_g01_native_boundary() {
     assert_eq!(active.snapshot.revision, 2);
     assert!(active.snapshot.master_requested);
     assert_eq!(peer.last.route, NativeRoute::Warm);
-    let (plan, on_label) = host.draw(&mut policy, 6);
+    let (plan, on_label) = host.draw(&mut policy, 7);
     host.assert_master_label(&on_label, b"ON ");
     assert_ne!(on_label, unknown_label);
     assert_ne!(
@@ -385,11 +450,11 @@ fn actual_owned_overlay_presented_master_intent_to_g01_native_boundary() {
         policy.settle_request(stale, Settlement::Conflict),
         SettlementResult::Reconcile
     );
-    let (unknown, _) = host.draw(&mut policy, 7);
+    let (unknown, _) = host.draw(&mut policy, 8);
     assert_eq!(unknown.unwrap().runtime, RuntimeView::Unavailable);
     let current = refresh(&mut policy, token, &mut requests, &mut peer);
     assert_eq!((current.snapshot.revision, &current.config), (3, &off));
-    let (plan, _) = host.draw(&mut policy, 8);
+    let (plan, _) = host.draw(&mut policy, 9);
     let binding = actual_activation(
         &host,
         &mut policy,
@@ -422,11 +487,11 @@ fn actual_owned_overlay_presented_master_intent_to_g01_native_boundary() {
         policy.settle_request(timed, Settlement::Uncertain),
         SettlementResult::Reconcile
     );
-    let (unknown, _) = host.draw(&mut policy, 9);
+    let (unknown, _) = host.draw(&mut policy, 10);
     assert_eq!(unknown.unwrap().runtime, RuntimeView::Unavailable);
     let current = refresh(&mut policy, token, &mut requests, &mut peer);
     assert_eq!((current.snapshot.revision, &current.config), (3, &off));
-    let (plan, _) = host.draw(&mut policy, 10);
+    let (plan, _) = host.draw(&mut policy, 11);
     let binding = actual_activation(
         &host,
         &mut policy,
@@ -455,21 +520,37 @@ fn actual_owned_overlay_presented_master_intent_to_g01_native_boundary() {
         policy.settle_request(late, Settlement::Acknowledged(actual)),
         SettlementResult::Stale
     );
-    assert!(host.draw(&mut policy, 11).0.is_none());
+    assert!(host.draw(&mut policy, 12).0.is_none());
     let retry = host.acquire(&mut policy);
     assert_ne!(retry, token);
-    let (unknown, _) = host.draw(&mut policy, 12);
+    let (unknown, _) = host.draw(&mut policy, 13);
     let unknown = unknown.unwrap();
     assert_eq!(unknown.runtime, RuntimeView::Unavailable);
     assert!(unknown.action_binding.is_none() && unknown.last_ack.is_none());
     assert!(host.activate(&mut policy).binding.is_none());
-    host.released(policy.close(retry).unwrap(), retry);
-    assert!(host.draw(&mut policy, 13).0.is_none());
+    // Unfocused Close click first selects only; no fabricated release,
+    // then a new real Presented view enables exact focused Close even
+    // while runtime stays unavailable.
+    // The existing unavailable keyboard activation was an input edge;
+    // take a fresh actual Presented view before a new pointer gesture.
+    let (choice_plan, _) = host.draw(&mut policy, 14);
+    let choice_plan = choice_plan.unwrap();
+    assert_eq!(choice_plan.runtime, RuntimeView::Unavailable);
+    let selected = host.pointer_click(&mut policy, &choice_plan, [20, 150]);
+    assert!(selected.activation.is_none() && selected.actions.capture.is_none());
+    let (close_plan, _) = host.draw(&mut policy, 15);
+    let close_plan = close_plan.unwrap();
+    assert_eq!(close_plan.focus, Focus::Close);
+    let closed = host.pointer_click(&mut policy, &close_plan, [20, 150]);
+    assert!(closed.activation.is_none());
+    host.released(closed.actions, retry);
+    assert!(host.draw(&mut policy, 16).0.is_none());
     assert!(
         start.elapsed() < Duration::from_secs(120),
         "cooperative bound, not a native API latency promise"
     );
     let mut output = std::io::stdout().lock();
     output.write_all(b"OWNED_OVERLAY_RUNTIME_OK actual_present+same_user+separate_WARP_G01 exact_ACK=1 conflict=1 timeout=1 late_disconnect=1 applied=false scope=owned_lab\n").unwrap();
+    output.write_all(b"OWNED_OVERLAY_POINTER_OK local_host_messages=true actual_mouse_master_ack=1 stale_gap_drag_repeat_leave_aba_pending_refused=true actual_close_focus_restore=1 applied=false scope=owned_lab\n").unwrap();
     output.flush().unwrap();
 }

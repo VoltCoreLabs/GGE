@@ -7,6 +7,7 @@ mod defence;
 mod profile_matrix;
 mod timing;
 mod visible;
+mod visible_peer;
 
 use super::{ReadMap, checked, create_device, debug, output, texture};
 use crate::{
@@ -1170,6 +1171,17 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     }
     let driver = if software { "warp" } else { "hardware" };
     let name = String::from_utf16_lossy(info.Description.split(|&v| v == 0).next().unwrap_or(&[]));
+    if options.preview_cloud_manager {
+        let receipt = visible_peer::run(&device, &ctx, &pack, quality)?;
+        if let Some(audit) = audit {
+            audit.verify()?;
+        }
+        checked("cloud Manager preview final device status", unsafe {
+            device.GetDeviceRemovedReason()
+        })?;
+        println!("{receipt}");
+        return Ok(());
+    }
     if options.preview_cloud_light_cycle {
         let receipt = visible::run(&device, &ctx, &pack, quality)?;
         if let Some(audit) = audit {
@@ -1233,6 +1245,9 @@ pub(super) fn run(options: Options) -> Result<(), String> {
         println!("{raw}");
         if software && quality == Quality::Balanced {
             capture::exercise_light_cycle(&device, &ctx, &pack, quality, driver)?;
+            if options.check_cloud_manager {
+                visible_peer::exercise(&device, &ctx, &pack, quality)?;
+            }
             profile_receipt = Some(profile_matrix::run(&device, &ctx, &pack, &info, level.0)?);
         }
         None

@@ -177,6 +177,39 @@ fn local_key(
     }
 }
 
+// Deliberate local fixture messages to the actual top-level HOST, never
+// the 10x10 focus sink and never OS/global mouse injection. Decode the
+// observed signed client LPARAM exactly as an owned message adapter would.
+fn local_pointer(window: &Window, kind: u32, point: [i16; 2]) -> (HWND, u32, [i32; 2]) {
+    let packed = u32::from(point[0] as u16) | (u32::from(point[1] as u16) << 16);
+    unsafe {
+        PostMessageW(
+            Some(window.0),
+            kind,
+            WPARAM(usize::from(kind == WM_LBUTTONDOWN || kind == WM_MOUSEMOVE)),
+            LPARAM(packed as isize),
+        )
+        .expect("post only to explicitly owned host mouse fixture");
+        let mut message = MSG::default();
+        assert!(PeekMessageW(&mut message, Some(window.0), kind, kind, PM_REMOVE).as_bool());
+        assert_eq!(
+            (message.hwnd, message.message, message.wParam.0),
+            (
+                window.0,
+                kind,
+                usize::from(kind == WM_LBUTTONDOWN || kind == WM_MOUSEMOVE)
+            )
+        );
+        let raw = message.lParam.0 as u32;
+        let observed = [
+            i32::from(raw as u16 as i16),
+            i32::from((raw >> 16) as u16 as i16),
+        ];
+        assert_eq!(observed, point.map(i32::from));
+        (message.hwnd, message.message, observed)
+    }
+}
+
 fn tap(window: &Window, policy: &mut Overlay, epoch: HostEpoch, raw: u8) -> InputDecision {
     let down = local_key(
         window,
@@ -602,6 +635,83 @@ impl Host {
         assert_eq!(decision.route, Route::Overlay);
         assert_eq!(decision.actions, LifecycleActions::default());
         decision.activation.expect("actual local activation")
+    }
+
+    fn pointer_hit(
+        &self,
+        policy: &Overlay,
+        plan: &RenderPlan,
+        kind: u32,
+        base: [i32; 2],
+    ) -> (u32, Option<PointerHit>) {
+        // Fresh owner-observed actual GetClientRect + GetDpiForWindow on
+        // every event; scale the test's authored base coordinate only.
+        let at_post = self.window.layout();
+        let scale = ((u32::from(at_post.dpi.get()) + 48) / 96).clamp(1, 3) as i32;
+        let point = base.map(|axis| i16::try_from(axis * scale).unwrap());
+        let (window, observed_kind, observed_point) = local_pointer(&self.window, kind, point);
+        let actual = self.window.layout();
+        let hit =
+            self.renderer
+                .hit_test_owned(&self.focus, policy, plan, window, actual, observed_point);
+        (observed_kind, hit)
+    }
+    pub(super) fn pointer_primary(
+        &self,
+        policy: &mut Overlay,
+        plan: &RenderPlan,
+        base: [i32; 2],
+        down: bool,
+    ) -> InputDecision {
+        let kind = if down { WM_LBUTTONDOWN } else { WM_LBUTTONUP };
+        let (observed, hit) = self.pointer_hit(policy, plan, kind, base);
+        let event = match observed {
+            WM_LBUTTONDOWN => KeyEvent::Down { repeated: false },
+            WM_LBUTTONUP => KeyEvent::Up,
+            _ => panic!("unexpected local primary event"),
+        };
+        policy.pointer_primary(self.epoch, event, hit)
+    }
+    pub(super) fn pointer_motion(
+        &self,
+        policy: &mut Overlay,
+        plan: &RenderPlan,
+        base: [i32; 2],
+    ) -> Route {
+        let (observed, hit) = self.pointer_hit(policy, plan, WM_MOUSEMOVE, base);
+        assert_eq!(observed, WM_MOUSEMOVE);
+        policy.pointer_motion_at(self.epoch, hit)
+    }
+    pub(super) fn pointer_leave(&self, policy: &mut Overlay) {
+        // Winuser.h WM_MOUSELEAVE (client area), not WM_NCMOUSELEAVE.
+        const WM_MOUSELEAVE_CLIENT: u32 = 0x02A3;
+        let (window, kind, _) = local_pointer(&self.window, WM_MOUSELEAVE_CLIENT, [0, 0]);
+        assert_eq!((window, kind), (self.window.0, WM_MOUSELEAVE_CLIENT));
+        policy.pointer_cancel(self.epoch);
+    }
+    pub(super) fn pointer_click(
+        &self,
+        policy: &mut Overlay,
+        plan: &RenderPlan,
+        base: [i32; 2],
+    ) -> InputDecision {
+        let down = self.pointer_primary(policy, plan, base, true);
+        let up = self.pointer_primary(policy, plan, base, false);
+        assert_eq!(down.route, Route::Overlay);
+        assert_eq!(up.route, down.route);
+        assert!(down.activation.is_none());
+        assert_eq!(down.actions, LifecycleActions::default());
+        up
+    }
+    pub(super) fn focus_aba(&self, policy: &mut Overlay) {
+        assert_eq!(
+            tap(&self.window, policy, self.epoch, NEXT).route,
+            Route::Overlay
+        );
+        assert_eq!(
+            tap(&self.window, policy, self.epoch, PREVIOUS).route,
+            Route::Overlay
+        );
     }
     pub(super) fn released(&mut self, actions: LifecycleActions, token: CaptureToken) {
         let action = actions.capture.expect("actual policy focus release");

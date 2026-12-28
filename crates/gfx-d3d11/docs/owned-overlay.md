@@ -48,6 +48,24 @@ handoff and rendering of a supplied current plan.
   no policy mutation or new frame issue between those operations.
   A replayed capture/frame, wrong epoch/layout/device/target or lost native focus
   cannot authorize a new pass.
+* Owned host mouse hit testing shares the actual raster row bounds (half-open
+  base pixels x12..348, y66+20r..84+20r) and actual bounded panel DPI scale;
+  gaps, negative/outside coordinates and different rows are not actionable.
+  For every event the trusted owner supplies freshly native-observed client
+  extent/DPI (actual GetClientRect/GetDpiForWindow), signed coordinates from
+  its exact top-level HOST client message, not the dedicated focus-sink
+  child's coordinates. The renderer independently checks actual current
+  foreground top-level/capture, client extent, current device health, exact
+  layout and its last truly successful native Submitted ticket against the
+  policy's exact actual Presented view. Attempted draws, cached pixels,
+  skipped/failed/unsubmitted views and stale semantic generations confer no
+  hit. This getter-only operation performs no GPU submission or allocation.
+  The owner's local down/up/motion/leave/cancel events preserve initial
+  routes; no claim about unobserved motion outside the window, global OS
+  pointer capture or input hook. Focus-first selection requires another
+  actual Presented frame before activation. Focused Master uses the existing
+  exact typed action binding; focused Close uses the exact owned release,
+  and other rows remain inert. Pending/observation refuses pointer actions.
 * Runtime display is sourced only from the typed observation/ack in the policy
   plan. An unavailable runtime stays unavailable, and a requested intent is not
   an applied effect. Actions require the policy's exact displayed/presented

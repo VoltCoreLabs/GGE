@@ -298,3 +298,58 @@ counts and actual owner Present statuses are separate from the optional
 GGE counts. This native host simulation is still owned H0 only: no H1
 adapter/source-stage authorization, external provider compatibility,
 physical display, GTA Legacy or game-effect claim.
+
+## Direct current-backbuffer gain backend
+
+`presentation::backbuffer` is the GGE-native preparation path when a
+cooperating renderer fully produces **its actual current** backbuffer
+instead of lending a separate final-color RTV. It is not a loader, hook,
+external ABI or GTA adapter. Only the existing explicitly owned subject is
+admitted; the Story Mode/source authority and reviewed catalogue remain
+unchanged. This is post-UI display-encoded sRGB: gain can affect the UI, not
+the separately verified pre-HUD route, HDR or other inputs.
+
+The owner lends its exact ordinary two-buffer D3D11 FLIP_DISCARD chain and
+canonical immediate context for one fixed-size, fixed-gain generation.
+Both the actual chain and current GetBuffer(0) texture are inspected. The
+initial implementation accepts only ordinary RGBA8 UNORM, sample count 1,
+one mip/layer, DEFAULT native texture, RTV or RTV+SRV, no CPU access or
+miscellaneous backing flags and no unqualified chain flags. These native
+descriptors do not prove transfer, stage, game mode or source ownership;
+the explicit legitimate local owner supplies the current stage offer.
+Other actual swap effects/layouts are refused until independently qualified.
+
+Identity setup creates no optional shader/target. OFF (including identity)
+leaves the actual backbuffer untouched, with no optional copies, draws or
+private per-frame work. An active generation retains one private SRV
+snapshot and the existing distinct graph output plus immutable gain CB,
+bounded before allocation by `2 * width * height * 4 + 16 <= 64 MiB`.
+The actual current backbuffer, private snapshot and graph output are distinct.
+Before snapshot the getter-only binding scan/health check must qualify all
+three resources; no implicit unbinding. Then one CopyResource to the snapshot,
+one existing checked SM5 gain draw with scoped native state restoration,
+and one CopyResource back to the exact same current owner buffer after
+reacquiring/requalifying its identity, selected native output, all three
+bindings and actual health. No frame allocation, readback, wait, Flush,
+Present, guessed buffer index or global reset by this route. Temporary
+backbuffer references end within preparation; none is cached across Present.
+
+The returned scalar `BackbufferSubmission` distinguishes untouched original
+and gain copyback issued, with current generation/submission and actual
+snapshot/draw/copyback counts. It is **not** GPU completion, a Present result,
+a successful display or a runtime/configuration ACK. The owner performs
+its own actual native Present separately, after all temporary buffer
+references drop; it must end this generation on non-S_OK/health failure.
+An admitted error before copyback did not write the actual backbuffer;
+`BackbufferError::CopybackIssued` explicitly allows mutation after an issued
+copyback and never reports rollback/success or permits retry. No fabricated
+Present notification is produced. End the scoped generation before any
+ResizeBuffers/device replacement or teardown, even when extent is unchanged.
+
+The existing native owned lifecycle fixture directly authors the actual
+backbuffer, checks raw OFF/identity, independent f64 gain RGB and preserved
+alpha plus actual native state, bound/foreign/stale refusal, actual separate
+owner S_OK calls and same-chain same-size ResizeBuffers/new generation.
+These are own-host WARP checks, not a game admission, physical benchmark or
+GTA result. No new standalone executable, provider dependency or external
+renderer-loading authority is introduced.

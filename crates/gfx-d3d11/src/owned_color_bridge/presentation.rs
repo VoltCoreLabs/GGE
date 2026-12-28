@@ -23,6 +23,7 @@ const OWNED_HUD_DISPLAY_STRAIGHT_ALPHA: u32 = 1;
 const RTV: u32 = D3D11_BIND_RENDER_TARGET.0 as u32;
 const SRV: u32 = D3D11_BIND_SHADER_RESOURCE.0 as u32;
 
+pub mod backbuffer;
 pub mod events;
 
 #[derive(Clone, Copy)]
@@ -57,8 +58,8 @@ impl HostOfferV1 {
     }
 
     /// The cooperating owner already composed its complete UI. This
-    /// separate meaning is admitted only by the explicit post-UI events
-    /// route; it is not the earlier pre-HUD or HUD-preserving contract.
+    /// separate meaning is admitted only by the explicit post-UI owner
+    /// routes; it is not the earlier pre-HUD or HUD-preserving contract.
     pub fn owned_post_ui_srgb(
         extent: [u32; 2],
         generation: ColorGenerationToken,

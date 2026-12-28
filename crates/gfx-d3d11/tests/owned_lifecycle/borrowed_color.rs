@@ -12,6 +12,7 @@ use gge_gfx_d3d11::{
             HostOfferV1, HostPreHudOfferV1, HudFrame, PreHudFrame, PreHudReceipt, PreHudSetup,
             PresentationChoice, PresentationError, PresentationFrame, PresentationFrameError,
             PresentationRoute, PresentationSetup,
+            backbuffer::{BackbufferError, BackbufferFrame, BackbufferRoute, BackbufferSetup},
             events::{
                 BeforePresentError, EventError, EventFrame, EventSetup, OwnerReportedStatus,
                 PreparedStamp,
@@ -769,6 +770,7 @@ fn gain_witness(
         &chart,
         before,
     );
+    backbuffer_gain_witness(bridge, device, context, chain, &program, &chart, before);
     assert_eq!(statuses.len(), 5);
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout,"OWNED_FINAL_LDR_GAIN_OK actual_owner_present_statuses={:?} active_gain_draws=2 identity_off=1 off_after_gain=2 applied_effects=0 game=0", statuses.iter().map(|hr|hr.0).collect::<Vec<_>>()).unwrap();
@@ -2263,5 +2265,297 @@ fn post_ui_event_witness(
     );
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout,"OWNED_POST_UI_EVENTS_OK actual_owner_present_statuses={actual_present_statuses:?} native_copies={} native_draws={} host_post_ui_compositions={host_compositions} host_backbuffer_copies={host_copies} bound_destination_refusal=1 cancelled_without_present=1 applied_effects=0 game=0",first.value.0,first.value.1).unwrap();
+    stdout.flush().unwrap();
+}
+
+fn direct_backbuffer_chart(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    chain: &IDXGISwapChain1,
+    extent: [u32; 2],
+    chart: &[[u8; 4]; 12],
+) {
+    // The host produces the complete actual backbuffer directly. There is
+    // no separate source texture/consumer copy or pre-existing GGE output.
+    assert_eq!(extent[0] * extent[1], chart.len() as u32);
+    let back: ID3D11Texture2D = unsafe { chain.GetBuffer(0) }.unwrap();
+    unsafe {
+        context.UpdateSubresource(&back, 0, None, chart.as_ptr().cast(), extent[0] * 4, 0);
+    }
+    assert_eq!(chart_pixels(device, context, &back), *chart);
+}
+
+fn direct_backbuffer_offer(
+    chain: &IDXGISwapChain1,
+    extent: [u32; 2],
+    generation: gge_gfx_d3d11::owned_color_bridge::ColorGenerationToken,
+    serial: u64,
+) -> BackbufferFrame<'_> {
+    BackbufferFrame {
+        chain,
+        subject: Subject::OwnedSyntheticHost,
+        generation,
+        offer: HostOfferV1::owned_post_ui_srgb(
+            extent,
+            generation,
+            NonZeroU64::new(serial).unwrap(),
+        ),
+    }
+}
+
+// Sequential inside the existing named native fixture, after all preceding
+// generation scopes returned. Keep the actual current buffer producer,
+// exact gain oracle and Present witness on the same cooperating owner thread.
+#[inline(never)]
+fn backbuffer_gain_witness(
+    bridge: &mut OwnedColorBridge,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    chain: &IDXGISwapChain1,
+    program: &gge_shader_pack::VerifiedLdrGainProgram,
+    chart: &[[u8; 4]; 12],
+    before: &NativeState,
+) {
+    let subject = Subject::OwnedSyntheticHost;
+    let extent = [3, 4]; // previous actual post-UI resize
+    let chain_id = identity(chain);
+    let other_window = Window::new();
+    let other_chain = swapchain(device, other_window.0, layout(extent[0], extent[1]));
+    assert_ne!(identity(&other_chain), chain_id);
+    let mut actual_present_statuses = Vec::new();
+    let first = unsafe {
+        bridge.with_backbuffer_gain_generation(
+            subject,
+            device,
+            context,
+            BackbufferSetup {
+                chain,
+                extent,
+                gain: LdrGainSetup {
+                    gain: LdrGain::new(1.5).unwrap(),
+                    program: Some(program),
+                },
+            },
+            |g| {
+                let token = g.token();
+                let offer = |serial| direct_backbuffer_offer(chain, extent, token, serial);
+                assert_eq!(
+                    g.prepare(
+                        direct_backbuffer_offer(&other_chain, extent, token, 1),
+                        PresentationChoice::Gain,
+                    ),
+                    Err(BackbufferError::WrongChain)
+                );
+                assert!(g.last_prepared().is_none());
+                assert_eq!(
+                    (
+                        g.issued_snapshot_copies(),
+                        g.issued_draws(),
+                        g.issued_copybacks()
+                    ),
+                    (0, 0, 0)
+                );
+                for (serial, choice) in [
+                    (1, PresentationChoice::Off),
+                    (2, PresentationChoice::Gain),
+                    (3, PresentationChoice::Off),
+                ] {
+                    direct_backbuffer_chart(device, context, chain, extent, chart);
+                    let receipt = g.prepare(offer(serial), choice).unwrap();
+                    let active = choice == PresentationChoice::Gain;
+                    let delta = u64::from(active);
+                    assert_eq!(receipt.generation(), token);
+                    assert_eq!(receipt.submission().get(), serial);
+                    assert_eq!(
+                        receipt.route(),
+                        if active {
+                            BackbufferRoute::GainCopybackIssued
+                        } else {
+                            BackbufferRoute::OriginalUntouched
+                        }
+                    );
+                    assert_eq!(
+                        (
+                            receipt.snapshot_copies(),
+                            receipt.draws(),
+                            receipt.copybacks()
+                        ),
+                        (delta, delta, delta)
+                    );
+                    assert_eq!(g.last_prepared(), Some(receipt.submission()));
+                    assert_eq!(&snapshot(context), before);
+                    {
+                        let back: ID3D11Texture2D = chain.GetBuffer(0).unwrap();
+                        let actual = chart_pixels(device, context, &back);
+                        assert_eq!(actual.len(), chart.len());
+                        if active {
+                            for (src, dst) in chart.iter().zip(&actual) {
+                                assert_eq!(dst[3], src[3]);
+                                for c in 0..3 {
+                                    let expected = expected_gain(src[c], 1.5);
+                                    assert!(dst[c].abs_diff(expected) <= 1);
+                                    if expected == 0 || expected == 255 {
+                                        assert_eq!(dst[c], expected);
+                                    }
+                                }
+                            }
+                            assert_ne!(actual.as_slice(), chart);
+                        } else {
+                            assert_eq!(actual.as_slice(), chart);
+                        }
+                    }
+                    assert_eq!(&snapshot(context), before);
+                    // Independent actual owner call, no GGE receipt claims
+                    // Present success. All temporary actual buffer refs ended.
+                    let hr = owner_present(context, chain);
+                    assert_eq!(hr, S_OK);
+                    device.GetDeviceRemovedReason().unwrap();
+                    actual_present_statuses.push(hr.0);
+                    assert_eq!(&snapshot(context), before);
+                }
+                assert_eq!(
+                    (
+                        g.issued_snapshot_copies(),
+                        g.issued_draws(),
+                        g.issued_copybacks()
+                    ),
+                    (1, 1, 1)
+                );
+                // Prove the actual bound current resource is refused before
+                // either native copy, with no silent unbind or pixel change.
+                direct_backbuffer_chart(device, context, chain, extent, chart);
+                let back: ID3D11Texture2D = chain.GetBuffer(0).unwrap();
+                let mut rtv = None;
+                device
+                    .CreateRenderTargetView(&back, None, Some(&mut rtv))
+                    .unwrap();
+                let rtv = rtv.unwrap();
+                let mut prior: [Option<ID3D11RenderTargetView>; 8] = std::array::from_fn(|_| None);
+                let mut depth = None;
+                context.OMGetRenderTargets(Some(&mut prior), Some(&mut depth));
+                context.OMSetRenderTargets(
+                    Some(&[Some(rtv.clone())]),
+                    None::<&ID3D11DepthStencilView>,
+                );
+                let bound = snapshot(context);
+                assert_eq!(bound.rtvs[0], identity(&rtv).as_raw() as usize);
+                assert!(matches!(
+                    g.prepare(offer(4), PresentationChoice::Gain),
+                    Err(BackbufferError::BeforeCopyback {
+                        error: PresentationError::StillBound,
+                        device_error: None
+                    })
+                ));
+                assert_eq!(snapshot(context), bound);
+                assert_eq!(g.last_prepared().unwrap().get(), 3);
+                assert_eq!(
+                    (
+                        g.issued_snapshot_copies(),
+                        g.issued_draws(),
+                        g.issued_copybacks()
+                    ),
+                    (1, 1, 1)
+                );
+                context.OMSetRenderTargets(Some(&prior), depth.as_ref());
+                assert_eq!(&snapshot(context), before);
+                assert_eq!(chart_pixels(device, context, &back), *chart);
+                // No owner Present on the failed attempt. Native refs and
+                // the entire generation end before the actual resize.
+            },
+        )
+    }
+    .unwrap();
+    assert!(first.rejected_or_faulted);
+    let retired = first.retired_arena.unwrap();
+    assert!(!retired.active);
+    assert_eq!(
+        (
+            retired.allocations,
+            retired.native_refs,
+            retired.logical_bytes
+        ),
+        (0, 0, 0)
+    );
+    // Actual same-size positive resize on the exact same live owner chain.
+    unsafe {
+        chain
+            .ResizeBuffers(
+                0,
+                extent[0],
+                extent[1],
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+            .unwrap();
+    }
+    assert_eq!(identity(chain), chain_id);
+    let resized = unsafe {
+        bridge.with_backbuffer_gain_generation(
+            subject,
+            device,
+            context,
+            BackbufferSetup {
+                chain,
+                extent,
+                gain: LdrGainSetup {
+                    gain: LdrGain::new(1.0).unwrap(),
+                    program: None,
+                },
+            },
+            |g| {
+                assert_ne!(g.token(), first.token);
+                assert!(matches!(
+                    g.prepare(
+                        direct_backbuffer_offer(chain, extent, first.token, 1),
+                        PresentationChoice::Gain
+                    ),
+                    Err(BackbufferError::BeforeCopyback {
+                        error: PresentationError::Bridge(BridgeError::StaleGeneration),
+                        device_error: None
+                    })
+                ));
+                assert!(g.last_prepared().is_none());
+                direct_backbuffer_chart(device, context, chain, extent, chart);
+                let receipt = g
+                    .prepare(
+                        direct_backbuffer_offer(chain, extent, g.token(), 1),
+                        PresentationChoice::Gain,
+                    )
+                    .unwrap();
+                assert_eq!(receipt.route(), BackbufferRoute::OriginalUntouched);
+                assert_eq!(
+                    (
+                        receipt.snapshot_copies(),
+                        receipt.draws(),
+                        receipt.copybacks()
+                    ),
+                    (0, 0, 0)
+                );
+                assert_eq!(
+                    (
+                        g.issued_snapshot_copies(),
+                        g.issued_draws(),
+                        g.issued_copybacks()
+                    ),
+                    (0, 0, 0)
+                );
+                {
+                    let back: ID3D11Texture2D = chain.GetBuffer(0).unwrap();
+                    assert_eq!(chart_pixels(device, context, &back), *chart);
+                }
+                assert_eq!(&snapshot(context), before);
+                let hr = owner_present(context, chain);
+                assert_eq!(hr, S_OK);
+                device.GetDeviceRemovedReason().unwrap();
+                actual_present_statuses.push(hr.0);
+            },
+        )
+    }
+    .unwrap();
+    assert!(!resized.rejected_or_faulted && resized.retired_arena.is_none());
+    assert_eq!(&snapshot(context), before);
+    assert_eq!(actual_present_statuses.len(), 4);
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "OWNED_CURRENT_BACKBUFFER_GAIN_OK actual_owner_present_statuses={actual_present_statuses:?} snapshot_copies=1 gain_draws=1 copybacks=1 untouched=3 bound_refusal=1 same_size_resize=1 applied_effects=0 game=0").unwrap();
     stdout.flush().unwrap();
 }

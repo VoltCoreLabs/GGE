@@ -125,6 +125,109 @@ fn exact_stdout_rebuilds_wide_interval_counts_missing_and_zero() {
             "standalone_owned_lab,source_unauthenticated,,,,,,report_unavailable,not_measured,,,,\r\n"
         )
     );
+    // Separate memory envelope policy, not hardware execution evidence.
+    use serde_json::json;
+    let memory = |requested: &str, observation: Value| {
+        serde_json::to_vec(&json!({
+        "schema":"owned_video_memory_v1","scope":"owned_d3d11_process_node0",
+        "producer":"owned_g01_diagnostic","sample_boundary":"after_owned_submissions_and_bounded_profile_collection",
+        "requested_driver":requested,"observation":observation,
+    })).unwrap()
+    };
+    let hardware = json!({
+        "status":"hardware_segments","observed_adapter":"hardware",
+        "local":{"status":"reported","budget_bytes":"1","current_usage_bytes":u64::MAX.to_string(),"available_for_reservation_bytes":"0","current_reservation_bytes":"0"},
+        "non_local":{"status":"unavailable","reason":"zero_budget"},
+    });
+    let parsed =
+        ImportedVideoMemoryReport::parse_stdout(&memory("hardware", hardware.clone())).unwrap();
+    assert_eq!(parsed.requested_driver(), Backend::Hardware);
+    assert_eq!(
+        parsed.observation(),
+        ImportedMemoryObservation::Hardware {
+            local: ImportedMemorySegment::Reported(ImportedSegmentMemory {
+                budget_bytes: std::num::NonZeroU64::MIN,
+                current_usage_bytes: u64::MAX,
+                available_for_reservation_bytes: 0,
+                current_reservation_bytes: 0,
+            }),
+            non_local: ImportedMemorySegment::ZeroBudget,
+        }
+    );
+    // Fixed wire literals, independent of this test binary's serde_json
+    // feature setting. Both legitimate producer orders are exact, including
+    // recursively sorted nested segment fields; an arbitrary third is not.
+    let producer = concat!(
+        r#"{"schema":"owned_video_memory_v1","scope":"owned_d3d11_process_node0","producer":"owned_g01_diagnostic","sample_boundary":"after_owned_submissions_and_bounded_profile_collection","requested_driver":"hardware","observation":{"status":"hardware_segments","observed_adapter":"hardware","#,
+        r#""local":{"status":"reported","budget_bytes":"1","current_usage_bytes":"18446744073709551615","available_for_reservation_bytes":"0","current_reservation_bytes":"0"},"non_local":{"status":"unavailable","reason":"zero_budget"}}}"#,
+    );
+    let sorted = concat!(
+        r#"{"observation":{"local":{"available_for_reservation_bytes":"0","budget_bytes":"1","current_reservation_bytes":"0","current_usage_bytes":"18446744073709551615","status":"reported"},"non_local":{"reason":"zero_budget","status":"unavailable"},"observed_adapter":"hardware","status":"hardware_segments"},"#,
+        r#""producer":"owned_g01_diagnostic","requested_driver":"hardware","sample_boundary":"after_owned_submissions_and_bounded_profile_collection","schema":"owned_video_memory_v1","scope":"owned_d3d11_process_node0"}"#,
+    );
+    for wire in [producer, sorted] {
+        assert_eq!(
+            ImportedVideoMemoryReport::parse_stdout(wire.as_bytes()).unwrap(),
+            parsed
+        );
+    }
+    let third = producer.replace(
+        r#""schema":"owned_video_memory_v1","scope":"owned_d3d11_process_node0""#,
+        r#""scope":"owned_d3d11_process_node0","schema":"owned_video_memory_v1""#,
+    );
+    assert_ne!(third, producer);
+    assert!(ImportedVideoMemoryReport::parse_stdout(third.as_bytes()).is_err());
+    let duplicate = sorted.replace(
+        r#""budget_bytes":"1""#,
+        r#""budget_bytes":"1","budget_bytes":"1""#,
+    );
+    assert_ne!(duplicate, sorted);
+    assert!(ImportedVideoMemoryReport::parse_stdout(duplicate.as_bytes()).is_err());
+    let warp_producer = r#"{"schema":"owned_video_memory_v1","scope":"owned_d3d11_process_node0","producer":"owned_g01_diagnostic","sample_boundary":"after_owned_submissions_and_bounded_profile_collection","requested_driver":"warp","observation":{"status":"unavailable","observed_adapter":"software","reason":{"kind":"software_adapter"}}}"#;
+    let warp_sorted = r#"{"observation":{"observed_adapter":"software","reason":{"kind":"software_adapter"},"status":"unavailable"},"producer":"owned_g01_diagnostic","requested_driver":"warp","sample_boundary":"after_owned_submissions_and_bounded_profile_collection","schema":"owned_video_memory_v1","scope":"owned_d3d11_process_node0"}"#;
+    assert_eq!(
+        ImportedVideoMemoryReport::parse_stdout(warp_producer.as_bytes()).unwrap(),
+        ImportedVideoMemoryReport::parse_stdout(warp_sorted.as_bytes()).unwrap()
+    );
+    let warp = json!({"status":"unavailable","observed_adapter":"software","reason":{"kind":"software_adapter"}});
+    assert_eq!(
+        ImportedVideoMemoryReport::parse_stdout(&memory("warp", warp.clone()))
+            .unwrap()
+            .observation(),
+        ImportedMemoryObservation::Unavailable {
+            observed_adapter: Some(ImportedMemoryAdapter::Software),
+            reason: ImportedMemoryUnavailable::SoftwareAdapter,
+        }
+    );
+    assert!(ImportedLabReport::parse_stdout(&memory("warp", warp.clone())).is_err());
+    assert!(ImportedVideoMemoryReport::parse_stdout(&bytes).is_err());
+    for (field, value) in [
+        ("budget_bytes", json!("0")),
+        ("current_usage_bytes", json!("01")),
+        ("current_reservation_bytes", json!(0)),
+        (
+            "available_for_reservation_bytes",
+            json!("18446744073709551616"),
+        ),
+        ("total_vram_bytes", json!("8")),
+    ] {
+        let mut bad = hardware.clone();
+        bad["local"][field] = value;
+        assert!(
+            ImportedVideoMemoryReport::parse_stdout(&memory("hardware", bad)).is_err(),
+            "{field}"
+        );
+    }
+    assert!(ImportedVideoMemoryReport::parse_stdout(&memory("warp", hardware)).is_err());
+    assert!(ImportedVideoMemoryReport::parse_stdout(&memory("hardware", warp.clone())).is_err());
+    let mut bad = warp;
+    bad["reason"] = json!({"kind":"adapter_identity_failed","native_hresult":-1});
+    assert!(ImportedVideoMemoryReport::parse_stdout(&memory("warp", bad.clone())).is_err());
+    bad["observed_adapter"] = Value::Null;
+    bad["reason"]["native_hresult"] = json!(0);
+    assert!(ImportedVideoMemoryReport::parse_stdout(&memory("warp", bad)).is_err());
+    let duplicate = String::from_utf8(memory("warp", json!({"status":"unavailable","observed_adapter":"software","reason":{"kind":"software_adapter"}}))).unwrap().replace("\"requested_driver\":\"warp\"", "\"requested_driver\":\"warp\",\"requested_driver\":\"warp\"");
+    assert!(ImportedVideoMemoryReport::parse_stdout(duplicate.as_bytes()).is_err());
 }
 #[test]
 fn duplicate_unknown_private_and_forged_fields_refuse_not_redact_by_guessing() {

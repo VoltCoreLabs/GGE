@@ -3,15 +3,15 @@
 //! copy demo, not G01 or any applied game effect. Existing protocol capabilities
 //! remain unavailable/unapplied even while the demo runs.
 use gge_core::{
-    execution_plan::{CheckedExecutionPlan, ExportOrigin, Mode, PlanId, PlanSpec},
+    execution_plan::{CheckedExecutionPlan, ExportOrigin, GraphEpoch, Mode, PlanId, PlanSpec},
     frame_graph::*,
 };
 use gge_gfx_d3d11::{
     device_session::Driver,
     graph_executor::{GraphicsRecipe, PassRecipe},
     owned_lifecycle::{
-        ArenaBinding, GenerationLease, GraphGeneration, Layout, LifecycleError, OwnedLifecycle,
-        RenderChoice,
+        ArenaBinding, Generation, GenerationEnd, GenerationLease, GraphGeneration, Layout,
+        LifecycleError, OwnedLifecycle, RenderChoice, StateTicket,
     },
     resources::{ResourceDesc, TextureFormat, TextureRole},
 };
@@ -20,7 +20,10 @@ use gge_ipc::{
     runtime::{FrameError, RuntimeOwner},
     transport::{ConsoleStop, OwnedServer},
 };
-use std::{num::NonZeroU64, time::Duration};
+use std::{
+    num::NonZeroU64,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::Graphics::{Direct3D11::*, Dxgi::Common::*},
     core::{IUnknown, Interface},
@@ -85,6 +88,66 @@ fn demo_desc(layout: Layout) -> ResourceDesc {
         format: TextureFormat::Rgba8Unorm,
         role: TextureRole::Color,
     }
+}
+
+/// The same checked owner handoff is used by the bounded layout-cycle route
+/// and the existing actual native resize/ACK fixture. A same-size rebuild
+/// is a new native resource generation, not reuse of an old graph.
+fn configure_demo_generation(
+    lifecycle: &mut OwnedLifecycle,
+    state: StateTicket,
+    extent: Layout,
+    previous: Option<GraphEpoch>,
+) -> Result<Generation> {
+    // Never use configure() as an implicit retirement of a live generation.
+    if lifecycle.generation().is_some() {
+        return Err(Error::InvalidReceipt);
+    }
+    let generation = lifecycle.configure(state, extent, &[demo_desc(extent)])?;
+    let epoch = generation.epoch();
+    if generation.layout() != extent
+        || epoch.device_generation != state.device_generation()
+        || previous.is_some_and(|prior| {
+            prior.device_owner != epoch.device_owner
+                || prior.device_generation != epoch.device_generation
+                || prior.resource_generation >= epoch.resource_generation
+        })
+    {
+        return Err(Error::InvalidReceipt);
+    }
+    Ok(generation)
+}
+
+fn checked_next<T>(ended: &GenerationEnd<T>) -> Result<StateTicket> {
+    if let Some(fault) = ended.fault {
+        return Err(Error::Lifecycle(LifecycleError::DeviceFault(fault)));
+    }
+    let retired = ended.retired_arena;
+    if retired.active
+        || retired.allocations != 0
+        || retired.native_refs != 0
+        || retired.logical_bytes != 0
+    {
+        return Err(Error::InvalidReceipt);
+    }
+    ended.next_state.ok_or(Error::InvalidReceipt)
+}
+
+fn suspend_without_layout(
+    lifecycle: &mut OwnedLifecycle,
+    state: StateTicket,
+) -> Result<StateTicket> {
+    if lifecycle.generation().is_some() {
+        return Err(Error::InvalidReceipt);
+    }
+    let next = lifecycle.suspend_layout(state)?;
+    if lifecycle.generation().is_some()
+        || next.device_generation() != state.device_generation()
+        || state.revision().checked_add(1) != Some(next.revision())
+    {
+        return Err(Error::InvalidReceipt);
+    }
+    Ok(next)
 }
 
 fn plans(layout: Layout) -> Result<Vec<CheckedExecutionPlan>> {
@@ -449,6 +512,199 @@ pub(super) fn run(driver: Driver) -> std::result::Result<(), Box<dyn std::error:
     println!(
         "GGE owned runtime graph copy demo stopped: submitted_frames={}",
         runtime.submitted_frames()
+    );
+    Ok(())
+}
+
+pub(super) const MAX_LAYOUT_CYCLE_FRAMES: u32 = 240;
+const CYCLE_POSITIVE_LAYOUTS: u32 = 4;
+const NO_LAYOUT_PAUSE: Duration = Duration::from_secs(3);
+
+/// Explicit bounded owner-controlled layout cycle. The IPC epoch stays the
+/// same while actual native resource generations change; the owner never
+/// pumps RuntimeOwner during the no-layout pause.
+pub(super) fn run_layout_cycle(
+    driver: Driver,
+    frames_per_layout: u32,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if !(1..=MAX_LAYOUT_CYCLE_FRAMES).contains(&frames_per_layout) {
+        return Err("layout-cycle frames-per-layout out of range".into());
+    }
+    let console = ConsoleStop::install()?;
+    let (mut runtime, handle) = RuntimeOwner::new()?;
+    let session = runtime.session();
+    let mut handle = Some(handle);
+    let mut server: Option<OwnedServer> = None;
+    let mut lifecycle = OwnedLifecycle::new().map_err(Error::from)?;
+    let mut state = lifecycle.start(driver, budget()).map_err(Error::from)?;
+    let result = (|| -> std::result::Result<_, Box<dyn std::error::Error>> {
+        let mut previous = None;
+        let mut completed_layouts = 0u32;
+        let mut pause_complete = false;
+        let mut cancelled = false;
+        let first = layout(64, 48);
+        let phases = [
+            Some(first),
+            Some(first),
+            None,
+            Some(layout(83, 41)),
+            Some(first),
+        ];
+        for phase in phases {
+            if console.requested() {
+                cancelled = true;
+                break;
+            }
+            if server.as_ref().is_some_and(|s| !s.is_running()) {
+                return Err("owned local IPC worker stopped".into());
+            }
+            let Some(extent) = phase else {
+                // Both earlier native generations were checked-retired. No
+                // submit_frame call, GPU producer, or fabricated IPC ACK.
+                state = suspend_without_layout(&mut lifecycle, state)?;
+                let active_server = server.as_ref().ok_or(Error::InvalidReceipt)?;
+                let before_frame = runtime.submitted_frames();
+                let before_revision = runtime.revision();
+                let deadline = Instant::now() + NO_LAYOUT_PAUSE;
+                loop {
+                    if console.requested() {
+                        cancelled = true;
+                        break;
+                    }
+                    if !active_server.is_running() {
+                        return Err("owned local IPC worker stopped during no layout".into());
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        pause_complete = true;
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                if runtime.session() != session
+                    || runtime.submitted_frames() != before_frame
+                    || runtime.revision() != before_revision
+                    || lifecycle.generation().is_some()
+                {
+                    return Err(Error::InvalidReceipt.into());
+                }
+                println!(
+                    "OWNED_GRAPH_LAYOUT_SUSPENDED pause_complete={pause_complete} actual_submissions=0 frame={before_frame} revision={before_revision} scope=owned_offscreen"
+                );
+                if cancelled {
+                    break;
+                }
+                continue;
+            };
+
+            let before_frame = runtime.submitted_frames();
+            let before_revision = runtime.revision();
+            let generation = configure_demo_generation(&mut lifecycle, state, extent, previous)?;
+            let epoch = generation.epoch();
+            let ended = lifecycle
+                .with_generation_checked(generation, |lease| {
+                    with_demo(lease, |graph, demo| {
+                        let mut submitted = 0u32;
+                        let mut last_revision = before_revision;
+                        let mut cancelled = false;
+                        while submitted < frames_per_layout {
+                            if console.requested() {
+                                cancelled = true;
+                                break;
+                            }
+                            if server.as_ref().is_some_and(|s| !s.is_running()) {
+                                return Err("owned local IPC worker stopped".into());
+                            }
+                            let observation = step(&mut runtime, graph, demo, SubmitMode::Actual)?;
+                            submitted += 1;
+                            if runtime.session() != session
+                                || graph.epoch() != epoch
+                                || before_frame.checked_add(u64::from(submitted))
+                                    != Some(observation.frame)
+                                || observation.revision != runtime.revision()
+                                || (observation.revision != last_revision
+                                    && last_revision.checked_add(1)
+                                        != Some(observation.revision))
+                            {
+                                return Err(Box::<dyn std::error::Error>::from(
+                                    Error::InvalidReceipt,
+                                ));
+                            }
+                            last_revision = observation.revision;
+                            // One endpoint, and only after the actual first
+                            // selected native consumer submission succeeded.
+                            if server.is_none() {
+                                server = Some(OwnedServer::start(
+                                    handle.take().ok_or(Error::InvalidReceipt)?,
+                                )?);
+                                println!(
+                                    "GGE owned runtime graph layout cycle ready: scope=owned_offscreen frame={} revision={} effects_applied=false; Ctrl+C to stop",
+                                    observation.frame, observation.revision,
+                                );
+                            }
+                            if submitted < frames_per_layout {
+                                // CPU pacing after actual owner submission.
+                                std::thread::sleep(Duration::from_millis(16));
+                            }
+                        }
+                        Ok::<_, Box<dyn std::error::Error>>((submitted, cancelled))
+                    })
+                })
+                .map_err(Error::from)?;
+            state = checked_next(&ended)?;
+            let retired = ended.retired_arena;
+            let (submitted, phase_cancelled) = ended.value??;
+            if runtime.session() != session
+                || before_frame.checked_add(u64::from(submitted))
+                    != Some(runtime.submitted_frames())
+                || runtime.revision() < before_revision
+            {
+                return Err(Error::InvalidReceipt.into());
+            }
+            let [width, height] = extent.extent();
+            println!(
+                "OWNED_GRAPH_LAYOUT_RETIRED extent={width}x{height} resource_generation={} actual_submitted={submitted} revision_before={before_revision} revision_after={} retired_allocations={} retired_native_refs={} retired_logical_bytes={} scope=owned_offscreen",
+                epoch.resource_generation,
+                runtime.revision(),
+                retired.allocations,
+                retired.native_refs,
+                retired.logical_bytes,
+            );
+            previous = Some(epoch);
+            if phase_cancelled {
+                cancelled = true;
+                break;
+            }
+            if submitted != frames_per_layout {
+                return Err(Error::InvalidReceipt.into());
+            }
+            completed_layouts += 1;
+        }
+        if !cancelled
+            && (!pause_complete
+                || completed_layouts != CYCLE_POSITIVE_LAYOUTS
+                || runtime.submitted_frames()
+                    != u64::from(frames_per_layout) * u64::from(CYCLE_POSITIVE_LAYOUTS))
+        {
+            return Err(Error::InvalidReceipt.into());
+        }
+        Ok((completed_layouts, pause_complete, cancelled))
+    })();
+
+    // Stop the one endpoint before actual device shutdown, even on an
+    // ordinary phase error. Never retry a failed producer/native submission.
+    let stopped = match server.take() {
+        Some(server) => server.stop(),
+        None => Ok(()),
+    };
+    lifecycle.shutdown();
+    let (completed_layouts, pause_complete, cancelled) = result?;
+    stopped?;
+    println!(
+        "GGE owned runtime graph layout cycle stopped: status={} completed_layouts={completed_layouts} pause_complete={pause_complete} submitted_frames={} revision={} scope=owned_offscreen effects_applied=false",
+        if cancelled { "cancelled" } else { "complete" },
+        runtime.submitted_frames(),
+        runtime.revision(),
     );
     Ok(())
 }

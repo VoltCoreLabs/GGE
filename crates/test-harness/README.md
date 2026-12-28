@@ -185,10 +185,18 @@ follows failed native work. Actual route changes reset meter lineage as
 before, and an omitted display route has no current meter or encoded-display diagnostic.
 
 Six immutable variants: OFF original F4; AO-only F4; original HDR Auto
-cold/warm; actual AO-result HDR Auto cold/warm. The same complete history
-schema contains two independent meter keys and distinct physical meter/
-histogram backings, because a meter from the original HDR stream is never
-the meter for the AO-composed HDR stream. AO remains cold; exposure may
+cold/warm; actual AO-result HDR Auto cold/warm. The combined owner allocates
+one checked graph storage family from those exact registered plans. Two
+gather-only current intermediates are transient; the six retained IDs
+include distinct original/AO histograms and the common SDR export. Three
+explicit current AO history backings and four stream-local meter backings
+are independent extras, not implicitly previous-history authority. The
+actual arena has the same 15 allocations/101112 logical bytes as before;
+no physical VRAM or savings claim. Current plan tickets bind the real
+scratch/retained resources, never inactive roles, with no frame allocation.
+The same complete history schema contains two independent meter keys and
+distinct physical meter/histogram backings, because a meter from the
+original HDR stream is never the meter for the AO-composed HDR stream. AO remains cold; exposure may
 use the exact preceding accepted same-stream meter only with unchanged
 active AO strength. Route/strength changes start cold. The fixed, explicitly
 synthetic 33x25 chart cycles three known luminance palettes (not game time,
@@ -200,6 +208,14 @@ Exact distinct F4 or RGBA8 consumer copy + Flush + native device health
 precedes the single RuntimeOwner frame/revision acceptance. Optional
 readback is post-accept diagnostic only; no live waits, HUD, timing,
 display or GTA/physical claim. No second IPC peer or intermediate ACK.
+After an actual successful owner return, including IPC stop, the graph
+lease ends before getter-only checked retirement of the exact arena on
+the same canonical immediate context. Bound or unqualified retirement
+refuses without clearing bindings, flushing or waiting. Successful
+retirement checks zero tracked owner allocations/references/bytes, stale
+old history ticket and terminal generation; it does not prove physical
+driver destruction. A failed owner return never prints the clean
+retirement receipt.
 
 ### Explicit standalone adaptive cloud owner (P04.2)
 

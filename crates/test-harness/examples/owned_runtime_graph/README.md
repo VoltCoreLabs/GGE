@@ -15,12 +15,49 @@ cargo run --release --locked -p gge-test-harness --example owned_runtime_graph -
 cargo run --release --locked -p gge-test-harness --example owned_runtime_graph -- --hardware
 ```
 
-The example accepts exactly one backend argument. No user-supplied path,
+The example requires exactly one backend argument, with the separate
+explicit layout-cycle mode below as the only optional modifier. No user-supplied path,
 arbitrary endpoint, game location, global input, file writes, cloud service or
 network listener. It starts the existing fixed local named pipe only after its
 first genuine own frame submission, refuses an already occupied endpoint,
 exposes the same bounded protocol and stops with Ctrl+C. Do not start it at the
 same time as the existing owned IPC test peer. It does not launch GTA.
+
+## Explicit bounded owned layout cycle (P02.2)
+
+```powershell
+cargo run --release --locked -p gge-test-harness --example owned_runtime_graph -- --warp --layout-cycle 120
+```
+
+The optional `--layout-cycle <frames-per-layout>` accepts 1–240 actual
+native submissions per positive layout. The fixed standalone sequence is
+64×48, same-extent recreation at 64×48, no-layout suspension for an
+authored three-second pause, odd 83×41, then back to 64×48. The default
+single-layout entry above is unchanged. The mode uses one actual owned
+D3D11 device and one RuntimeOwner/fixed local server for the whole
+sequence, starts the endpoint only after its first real native consumer
+submission, and keeps the adopted config and monotonic frame/revision
+timeline across the checked resource generations. Each old generation's
+graph/consumer lease ends before the actual getter-only checked retirement;
+the next positive extent is admitted only after zero tracked arena
+allocations/references/bytes. Same-size recreation also requires a new
+resource generation. No cached old resource is retagged.
+
+There is no native frame or RuntimeOwner submission during no-layout, so
+no fabricated ACK/revision or native timing is produced. Existing bounded
+request semantics still apply (for example a request can expire before
+the next real submission). Ctrl+C cancels the remaining authored steps;
+a native failure refuses later submissions, stops the endpoint and
+shuts down the owner without retry or device fallback. The pause checks
+cancellation and server health in bounded waits. Actual CPU pacing is
+after native submission, not measured FPS. Per-layout retirement and
+pause receipts report observed counts only; a partially cancelled layout
+is not counted as complete. This is actual native **offscreen resource
+layout rotation**, not DXGI ResizeBuffers, a visible presentation, physical
+GPU performance or GTA integration. The existing named native fixture
+reuses these checked handoff/suspension helpers and verifies same-extent
+recreation, the odd extent, old stale generations, real pixel/ACK lineage
+and no-layout request expiry without a new test suite.
 
 ## Owned frame/intent contract
 

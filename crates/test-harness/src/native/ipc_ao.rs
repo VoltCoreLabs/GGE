@@ -72,9 +72,22 @@ fn with_combined<T>(
         // no other graph/consumer/context alias for the combined graph.
         let mut setup = unsafe { combined::Setup::new(d, generation, bundle) }
             .map_err(|e| format!("owned AO+Auto setup: {e:?}"))?;
-        let mut lab =
-            unsafe { setup.attach(c) }.map_err(|e| format!("owned AO+Auto graph: {e:?}"))?;
-        work(&mut lab)
+        let result = {
+            let mut lab =
+                unsafe { setup.attach(c) }.map_err(|e| format!("owned AO+Auto graph: {e:?}"))?;
+            work(&mut lab)
+        };
+        // Only a successful owner return (including its IPC stop) can claim
+        // clean retirement. The graph lease is already gone, and the same
+        // actual canonical context must have no binding of this arena.
+        let value = result?;
+        let retired = unsafe { setup.retire_storage_checked(c) }
+            .map_err(|e| format!("owned AO+Auto storage retirement: {e:?}"))?;
+        println!(
+            "OWNED_AO_AUTO_STORAGE_RETIRED generation={} allocations={} native_refs={} logical_bytes={} stale_history_ticket=true scope=owned_harness",
+            retired.generation, retired.allocations, retired.native_refs, retired.logical_bytes
+        );
+        Ok(value)
     })
 }
 // Both explicit AO modes use the same single exclusive IPC owner loop. The

@@ -11,6 +11,12 @@ use std::{fmt, io};
 
 mod import;
 pub use import::{ImportedAdapter, ImportedCounts, ImportedLabReport, ImportedSample};
+mod memory_import;
+pub use memory_import::{
+    ImportedMemoryAdapter, ImportedMemoryObservation, ImportedMemorySegment,
+    ImportedMemoryUnavailable, ImportedSegmentMemory, ImportedVideoMemoryReport,
+    MAX_VIDEO_MEMORY_REPORT_BYTES,
+};
 
 pub const DIAGNOSTIC_SCHEMA_VERSION: u32 = 1;
 pub const MAX_RAW_SAMPLES: usize = 512;

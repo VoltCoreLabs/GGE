@@ -11,12 +11,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let driver = match args.next().as_deref().and_then(|v| v.to_str()) {
         Some("--warp") => Driver::Warp,
         Some("--hardware") => Driver::Hardware,
-        _ => return Err("usage: owned_runtime_graph --warp | --hardware".into()),
+        _ => {
+            return Err(
+                "usage: owned_runtime_graph (--warp | --hardware) [--layout-cycle <frames-per-layout>]".into(),
+            );
+        }
     };
-    if args.next().is_some() {
-        return Err("no additional paths, endpoint or arguments accepted".into());
+    match args.next() {
+        None => native::run(driver),
+        Some(mode) if mode.to_str() == Some("--layout-cycle") => {
+            let count = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| (1..=native::MAX_LAYOUT_CYCLE_FRAMES).contains(n))
+                .ok_or("layout-cycle frames-per-layout must be an integer in 1..=240")?;
+            if args.next().is_some() {
+                return Err("no additional paths, endpoint or arguments accepted".into());
+            }
+            native::run_layout_cycle(driver, count)
+        }
+        Some(_) => Err("no additional paths, endpoint or arguments accepted".into()),
     }
-    native::run(driver)
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]

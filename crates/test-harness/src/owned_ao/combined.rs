@@ -2,6 +2,10 @@
 //! game data, no HUD, no separate effect peer or intermediate consumer ACK.
 use super::*;
 use crate::owned_exposure::ExposureProgram;
+use gge_gfx_d3d11::{
+    graph_scratch::Writer,
+    graph_storage::{GraphStorageArena, GraphStorageFamily, StorageError, StorageVariant},
+};
 
 const AO_ONLY: PlanId = PlanId(1);
 const AUTO_COLD: PlanId = PlanId(2);
@@ -9,6 +13,43 @@ const AUTO_WARM: PlanId = PlanId(3);
 const BOTH_COLD: PlanId = PlanId(4);
 const BOTH_WARM: PlanId = PlanId(5);
 const PLANS: [PlanId; 6] = [OFF, AO_ONLY, AUTO_COLD, AUTO_WARM, BOTH_COLD, BOTH_WARM];
+const ARENA_ALLOCATIONS: usize = 15;
+const ARENA_LOGICAL_BYTES: u64 = W as u64 * H as u64 * (4 + 7 * 16 + 4) + 2 * 1024 + 4 * 16;
+// Meter resolve (60/61) writes only the explicit NextHistory extra.
+const AO_WRITERS: [(PassId, Writer); 4] = [
+    (PassId(10), Writer::Fullscreen),
+    (PassId(20), Writer::Compute),
+    (PassId(30), Writer::Compute),
+    (PassId(40), Writer::Compute),
+];
+const AUTO_WRITERS: [(PassId, Writer); 2] = [
+    (PassId(50), Writer::Compute),
+    (PassId(70), Writer::Fullscreen),
+];
+const BOTH_WRITERS: [(PassId, Writer); 6] = [
+    AO_WRITERS[0],
+    AO_WRITERS[1],
+    AO_WRITERS[2],
+    AO_WRITERS[3],
+    AUTO_WRITERS[0],
+    AUTO_WRITERS[1],
+];
+fn storage_error(error: StorageError) -> Error {
+    match error {
+        StorageError::Arena(error) => Error::Arena(error),
+        _ => Error::Plan,
+    }
+}
+fn writers(which: PlanId) -> Result<&'static [(PassId, Writer)], Error> {
+    match which {
+        OFF => Ok(&[]),
+        AO_ONLY => Ok(&AO_WRITERS),
+        AUTO_COLD | AUTO_WARM => Ok(&AUTO_WRITERS),
+        BOTH_COLD | BOTH_WARM => Ok(&BOTH_WRITERS),
+        _ => Err(Error::Plan),
+    }
+}
+
 const HIST: Shape = Shape {
     width: 256,
     height: 1,
@@ -62,11 +103,8 @@ impl Stream {
             Self::Ao => (9, 16, 17, 18),
         }
     }
-    fn physical(self) -> (usize, [usize; 2]) {
-        match self {
-            Self::Original => (8, [9, 10]),
-            Self::Ao => (11, [12, 13]),
-        }
+    fn histogram(self) -> ResourceId {
+        ResourceId(self.ids().1)
     }
 }
 fn stream(which: PlanId) -> Option<Stream> {
@@ -90,10 +128,21 @@ fn checked_plan(which: PlanId) -> Result<CheckedExecutionPlan, Error> {
     let v = Variant::new(which.0).ok_or(Error::Plan)?;
     let active = Variants::only(v);
     let decl: [Resource; 20] = std::array::from_fn(|i| {
-        if i < DECL.len() {
+        let r = if i < DECL.len() {
             DECL[i]
         } else {
             EXTRA[i - DECL.len()]
+        };
+        // Only the two actual gather outputs are transient here. They are
+        // fully consumed by the cold resolve and never exported, read back
+        // or lent as a previous/next history resource.
+        if matches!(r.id.0, 5 | 6) {
+            Resource {
+                storage: Storage::Transient,
+                ..r
+            }
+        } else {
+            r
         }
     });
     let history: [HistoryLink; 5] = std::array::from_fn(|i| {
@@ -298,7 +347,7 @@ struct PreviousMeter {
     stream: Stream,
     strength_bits: Option<u32>,
     frame: u64,
-    index: usize,
+    ticket: Ticket,
 }
 fn select(
     p: &Preset,
@@ -366,11 +415,151 @@ impl Palette {
         }
     }
 }
+// Extras are independently allocated physical backing only. Their actual
+// previous/next authority remains the selected checked plan, current epoch
+// and previously accepted stream-local meter receipt.
+#[derive(Clone, Copy)]
+struct HistoryTickets {
+    depth: Ticket,
+    normal: Ticket,
+    resolved_ao: Ticket,
+    original_meters: [Ticket; 2],
+    ao_meters: [Ticket; 2],
+}
+impl HistoryTickets {
+    fn new(arena: &GraphStorageArena) -> Result<Self, Error> {
+        let extra = |index| arena.extra_ticket(index).map_err(storage_error);
+        Ok(Self {
+            depth: extra(0)?,
+            normal: extra(1)?,
+            resolved_ao: extra(2)?,
+            original_meters: [extra(3)?, extra(4)?],
+            ao_meters: [extra(5)?, extra(6)?],
+        })
+    }
+
+    fn meters(self, stream: Stream) -> [Ticket; 2] {
+        match stream {
+            Stream::Original => self.original_meters,
+            Stream::Ao => self.ao_meters,
+        }
+    }
+}
+
+fn qualify_storage(arena: &GraphStorageArena, history: HistoryTickets) -> Result<(), Error> {
+    let plan = |id| {
+        arena
+            .plans()
+            .iter()
+            .find(|plan| plan.id() == id)
+            .ok_or(Error::Plan)
+    };
+    let ao = plan(AO_ONLY)?;
+    let auto = plan(AUTO_COLD)?;
+    let both = plan(BOTH_COLD)?;
+    let scratch = |plan, id| {
+        arena
+            .scratch_ticket(plan, ResourceId(id))
+            .map_err(storage_error)
+    };
+    let retained = |plan, id| {
+        arena
+            .retained_ticket(plan, ResourceId(id))
+            .map_err(storage_error)
+    };
+    let gather = [(5, scratch(ao, 5)?), (6, scratch(ao, 6)?)];
+    let ao_output = [
+        (4, retained(ao, 4)?),
+        (8, retained(ao, 8)?),
+        (9, retained(ao, 9)?),
+    ];
+    let original_hist = retained(auto, 13)?;
+    let ao_hist = retained(both, 16)?;
+    let display = retained(auto, 19)?;
+    // OwnedResources independently checks all native backings are distinct
+    // at allocation. These exact typed tickets prove the mapping accounts
+    // for every one of those allocations without duplicate roles.
+    let all = [
+        gather[0].1,
+        gather[1].1,
+        ao_output[0].1,
+        ao_output[1].1,
+        ao_output[2].1,
+        original_hist,
+        ao_hist,
+        display,
+        history.depth,
+        history.normal,
+        history.resolved_ao,
+        history.original_meters[0],
+        history.original_meters[1],
+        history.ao_meters[0],
+        history.ao_meters[1],
+    ];
+    if all
+        .iter()
+        .enumerate()
+        .any(|(i, ticket)| all[..i].contains(ticket))
+    {
+        return Err(Error::Plan);
+    }
+    // Same physical scratch/retained ticket across the real mutually
+    // exclusive variants, and no authority at all for inactive IDs.
+    for member in arena.plans() {
+        let which = member.id();
+        for (id, ticket) in gather {
+            let resource = ResourceId(id);
+            let expected = if has_ao(which) {
+                Ok(ticket)
+            } else {
+                Err(StorageError::NotScratch(resource))
+            };
+            if arena.scratch_ticket(member, resource) != expected {
+                return Err(Error::Plan);
+            }
+        }
+        for (id, ticket) in ao_output {
+            let resource = ResourceId(id);
+            let expected = if has_ao(which) {
+                Ok(ticket)
+            } else {
+                Err(StorageError::NotRetained(resource))
+            };
+            if arena.retained_ticket(member, resource) != expected {
+                return Err(Error::Plan);
+            }
+        }
+        for (id, ticket, active) in [
+            (13, original_hist, stream(which) == Some(Stream::Original)),
+            (16, ao_hist, stream(which) == Some(Stream::Ao)),
+            (19, display, stream(which).is_some()),
+        ] {
+            let resource = ResourceId(id);
+            let expected = if active {
+                Ok(ticket)
+            } else {
+                Err(StorageError::NotRetained(resource))
+            };
+            if arena.retained_ticket(member, resource) != expected {
+                return Err(Error::Plan);
+            }
+        }
+    }
+    let stats = arena.arena().stats();
+    if !stats.active
+        || stats.allocations != ARENA_ALLOCATIONS
+        || stats.logical_bytes != ARENA_LOGICAL_BYTES
+    {
+        return Err(Error::Plan);
+    }
+    Ok(())
+}
+
 pub struct Setup {
     device: ID3D11Device,
     epoch: GraphEpoch,
-    arena: OwnedResources,
-    tickets: [Ticket; 15],
+    arena: GraphStorageArena,
+    history: HistoryTickets,
     original: Input,
     ambient: Input,
     hdr_consumer: ID3D11Texture2D,
@@ -412,42 +601,42 @@ impl Setup {
         let ao = Program::new(device, bundle)?;
         let exposure =
             unsafe { ExposureProgram::prepare(device) }.map_err(Error::ExposureProgram)?;
-        let mut arena =
-            unsafe { OwnedResources::new(device, NonZeroU64::new(1_000_000).unwrap()) }?;
+        let plans = PLANS
+            .into_iter()
+            .map(checked_plan)
+            .collect::<Result<Vec<_>, _>>()?;
+        let variants = plans
+            .iter()
+            .map(|plan| {
+                Ok(StorageVariant {
+                    plan,
+                    writers: writers(plan.id())?,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
         let meter = ResourceDesc::Texture {
             width: 1,
             height: 1,
             format: TextureFormat::Rgba32Float,
             role: TextureRole::Storage,
         };
-        let display = ResourceDesc::Texture {
-            width: W,
-            height: H,
-            format: TextureFormat::Rgba8Unorm,
-            role: TextureRole::Color,
-        };
-        let mut descriptors = ao_descriptors().to_vec();
-        // Truly distinct original/AO meter and histogram native backings.
-        descriptors.extend([
-            ResourceDesc::LuminanceHistogram,
-            meter,
-            meter,
-            ResourceDesc::LuminanceHistogram,
-            meter,
-            meter,
-            display,
-        ]);
-        let Configured::Allocated(set) = arena.configure(&descriptors)? else {
+        let [depth, normal, _, _, _, resolved_ao, ..] = ao_descriptors();
+        let extras = [depth, normal, resolved_ao, meter, meter, meter, meter];
+        let family = GraphStorageFamily::new(&variants, &extras).map_err(storage_error)?;
+        if family.scratch_descriptors().len() != 2
+            || family.retained_descriptors().len() != 6
+            || family.logical_bytes() != ARENA_LOGICAL_BYTES
+        {
             return Err(Error::Plan);
-        };
-        let mut tickets = [arena.ticket(set, 0)?; 15];
-        for (i, t) in tickets.iter_mut().enumerate() {
-            *t = arena.ticket(set, i)?;
         }
+        let arena = unsafe { family.allocate(device, NonZeroU64::new(1_000_000).unwrap()) }
+            .map_err(storage_error)?;
+        let history = HistoryTickets::new(&arena)?;
+        qualify_storage(&arena, history)?;
         let epoch = GraphEpoch {
             device_owner: owner,
             device_generation: generation,
-            resource_generation: set.generation(),
+            resource_generation: arena.generation(),
         };
         let palettes = [Palette::new(1.), Palette::new(0.5), Palette::new(2.)];
         let original = Input::new(device, palettes[0].original[0])?;
@@ -491,7 +680,7 @@ impl Setup {
             device: device.clone(),
             epoch,
             arena,
-            tickets,
+            history,
             original,
             ambient,
             hdr_consumer,
@@ -501,6 +690,48 @@ impl Setup {
             palettes,
         })
     }
+    fn require_current_generation(&self) -> Result<(), Error> {
+        if self
+            .arena
+            .arena()
+            .current()
+            .is_none_or(|set| set.generation() != self.epoch.resource_generation)
+        {
+            return Err(Error::Arena(ArenaError::StaleTicket));
+        }
+        Ok(())
+    }
+
+    /// Retire the exact owned storage after the graph/consumer lease ended.
+    /// A healthy bound-resource refusal keeps the exact current generation;
+    /// successful retirement is terminal, even for an OFF-only reattach.
+    /// # Safety
+    /// Same actual exclusive canonical owning immediate context, no loan or
+    /// independent owner mutations. No implicit unbind, flush or wait.
+    pub unsafe fn retire_storage_checked(
+        &mut self,
+        context: &ID3D11DeviceContext,
+    ) -> Result<Stats, CheckedRetireError> {
+        unsafe { self.arena.retire_layout_unbound(context) }?;
+        let stats = self.arena.arena().stats();
+        if stats.active
+            || stats.allocations != 0
+            || stats.native_refs != 0
+            || stats.logical_bytes != 0
+            || !matches!(
+                self.arena.arena().view(self.history.depth),
+                Err(ArenaError::StaleTicket)
+            )
+            || !matches!(
+                self.require_current_generation(),
+                Err(Error::Arena(ArenaError::StaleTicket))
+            )
+        {
+            return Err(CheckedRetireError::Arena(ArenaError::NativeMismatch));
+        }
+        Ok(stats)
+    }
+
     /// # Safety
     /// One exclusive serialized immediate owner context on the same live
     /// device. No independent private resource use for the whole Lab lease;
@@ -509,6 +740,7 @@ impl Setup {
         &'a mut self,
         context: &'a ID3D11DeviceContext,
     ) -> Result<Lab<'a>, Error> {
+        self.require_current_generation()?;
         if !same(&self.device, &native(unsafe { context.GetDevice() })?)? {
             return Err(Error::Foreign);
         }
@@ -529,11 +761,9 @@ impl Setup {
                 ));
             }
         }
-        let plans = PLANS
-            .into_iter()
-            .map(checked_plan)
-            .collect::<Result<Vec<_>, _>>()?;
-        let graph = unsafe { GraphExecutor::attach_mixed(context, self.epoch, plans, &recipes) }?;
+        let graph = unsafe {
+            GraphExecutor::attach_mixed(context, self.epoch, self.arena.plans().to_vec(), &recipes)
+        }?;
         Ok(Lab {
             setup: self,
             context,
@@ -584,6 +814,9 @@ pub struct Lab<'a> {
 impl Lab<'_> {
     pub fn counts(&self) -> (u64, u64) {
         (self.graph.issued_dispatches(), self.graph.issued_draws())
+    }
+    pub fn arena_stats(&self) -> Stats {
+        self.setup.arena.arena().stats()
     }
     pub fn latest(&self) -> Option<Submission> {
         self.last
@@ -689,12 +922,15 @@ impl Lab<'_> {
         };
         let meter = stream
             .map(|stream| {
-                let (_, pair) = stream.physical();
-                let index = if warm(which) {
+                let pair = s.history.meters(stream);
+                let ticket = if warm(which) {
                     let prior = self.previous.ok_or(Error::Receipt)?;
-                    if prior.index == pair[0] {
+                    if prior.stream != stream {
+                        return Err(Error::Receipt);
+                    }
+                    if prior.ticket == pair[0] {
                         pair[1]
-                    } else if prior.index == pair[1] {
+                    } else if prior.ticket == pair[1] {
                         pair[0]
                     } else {
                         return Err(Error::Receipt);
@@ -706,7 +942,7 @@ impl Lab<'_> {
                     stream,
                     strength_bits: strength.map(f32::to_bits),
                     frame,
-                    index,
+                    ticket,
                 })
             })
             .transpose()?;
@@ -748,14 +984,15 @@ impl Lab<'_> {
         native(unsafe { s.device.GetDeviceRemovedReason() })?;
         let original = offer.original.input.binding(0, s.epoch, frame);
         let mut bindings = [original; 20];
-        let planned = self.graph.plan(which).ok_or(Error::Plan)?.resources();
+        let selected_plan = self.graph.plan(which).ok_or(Error::Plan)?;
+        let planned = selected_plan.resources();
         let n = planned.len();
         if n > bindings.len() {
             return Err(Error::Plan);
         }
         for (slot, p) in bindings.iter_mut().zip(planned) {
             let id = p.resource.id.0;
-            let (index, backing) = match id {
+            let (ticket, backing) = match id {
                 0 => {
                     *slot = original;
                     continue;
@@ -767,23 +1004,47 @@ impl Lab<'_> {
                         .binding(1, s.epoch, frame);
                     continue;
                 }
-                2..=9 => (usize::from(id - 2), None),
-                13 => (8, None),
-                16 => (11, None),
-                14 | 17 => (
-                    self.previous.ok_or(Error::Receipt)?.index,
-                    Some(100 + u64::from(id)),
+                2 => (s.history.depth, None),
+                3 => (s.history.normal, None),
+                7 => (s.history.resolved_ao, None),
+                5 | 6 => (
+                    s.arena
+                        .scratch_ticket(selected_plan, p.resource.id)
+                        .map_err(storage_error)?,
+                    None,
                 ),
-                15 | 18 => (meter.ok_or(Error::Receipt)?.index, None),
-                19 => (14, None),
+                4 | 8 | 9 | 13 | 16 | 19 => (
+                    s.arena
+                        .retained_ticket(selected_plan, p.resource.id)
+                        .map_err(storage_error)?,
+                    None,
+                ),
+                14 | 17 => {
+                    let prior = self.previous.ok_or(Error::Receipt)?;
+                    if stream != Some(prior.stream)
+                        || prior.stream.ids().2 != id
+                        || !s.history.meters(prior.stream).contains(&prior.ticket)
+                    {
+                        return Err(Error::Receipt);
+                    }
+                    (prior.ticket, Some(100 + u64::from(id)))
+                }
+                15 | 18 => {
+                    let next = meter.ok_or(Error::Receipt)?;
+                    if stream != Some(next.stream)
+                        || next.stream.ids().3 != id
+                        || !s.history.meters(next.stream).contains(&next.ticket)
+                    {
+                        return Err(Error::Receipt);
+                    }
+                    (next.ticket, None)
+                }
                 _ => return Err(Error::Plan),
             };
             *slot = NativeBinding {
                 id: ResourceId(id),
                 declared_backing: backing,
-                source: Source::Arena {
-                    ticket: s.tickets[index],
-                },
+                source: Source::Arena { ticket },
             };
         }
         let (expected, target, format) = if which == OFF {
@@ -793,8 +1054,12 @@ impl Lab<'_> {
                 DXGI_FORMAT_R32G32B32A32_FLOAT,
             )
         } else {
-            let index = if stream.is_some() { 14 } else { 7 };
-            let NativeView::Texture { texture, .. } = s.arena.view(s.tickets[index])?.native else {
+            let id = ResourceId(if stream.is_some() { 19 } else { 9 });
+            let ticket = s
+                .arena
+                .retained_ticket(selected_plan, id)
+                .map_err(storage_error)?;
+            let NativeView::Texture { texture, .. } = s.arena.arena().view(ticket)?.native else {
                 return Err(Error::Plan);
             };
             if stream.is_some() {
@@ -813,7 +1078,7 @@ impl Lab<'_> {
                     which,
                     s.epoch,
                     frame,
-                    (which != OFF).then_some(&s.arena),
+                    (which != OFF).then_some(s.arena.arena()),
                     &bindings[..n],
                 )
             }?;
@@ -897,8 +1162,8 @@ impl ExposureCapture {
         self.meter
     }
 }
-fn texture_at(s: &Setup, index: usize) -> Result<&ID3D11Texture2D, Error> {
-    match s.arena.view(s.tickets[index])?.native {
+fn texture_at(s: &Setup, ticket: Ticket) -> Result<&ID3D11Texture2D, Error> {
+    match s.arena.arena().view(ticket)?.native {
         NativeView::Texture { texture, .. } | NativeView::Depth { texture, .. } => Ok(texture),
         _ => Err(Error::Plan),
     }
@@ -966,15 +1231,21 @@ impl Lab<'_> {
         }
         let receipt = self.last.ok_or(Error::Receipt)?;
         let s = self.setup;
+        let plan = self.graph.plan(receipt.route.plan()).ok_or(Error::Plan)?;
         let (d, c) = (&s.device, self.context);
         let read4 =
             |t: &ID3D11Texture2D| capture::read::<4>(d, c, t, DXGI_FORMAT_R32G32B32A32_FLOAT);
         let depth = if receipt.route.ao_strength().is_some() {
             Some(
-                capture::read::<1>(d, c, texture_at(s, 0)?, DXGI_FORMAT_R32_TYPELESS)?
-                    .into_iter()
-                    .map(|p| p[0])
-                    .collect(),
+                capture::read::<1>(
+                    d,
+                    c,
+                    texture_at(s, s.history.depth)?,
+                    DXGI_FORMAT_R32_TYPELESS,
+                )?
+                .into_iter()
+                .map(|p| p[0])
+                .collect(),
             )
         } else {
             None
@@ -988,16 +1259,22 @@ impl Lab<'_> {
                 return Err(Error::Receipt);
             }
             let hdr = if prior.stream == Stream::Ao {
-                read4(texture_at(s, 7)?)?
+                let ticket = s
+                    .arena
+                    .retained_ticket(plan, ResourceId(9))
+                    .map_err(storage_error)?;
+                read4(texture_at(s, ticket)?)?
             } else {
                 read4(&s.original.texture)?
             };
-            let (hist, pair) = prior.stream.physical();
-            if !pair.contains(&prior.index) {
+            if !s.history.meters(prior.stream).contains(&prior.ticket) {
                 return Err(Error::Receipt);
             }
-            let NativeView::LuminanceHistogram { buffer, .. } =
-                s.arena.view(s.tickets[hist])?.native
+            let hist = s
+                .arena
+                .retained_ticket(plan, prior.stream.histogram())
+                .map_err(storage_error)?;
+            let NativeView::LuminanceHistogram { buffer, .. } = s.arena.arena().view(hist)?.native
             else {
                 return Err(Error::Plan);
             };
@@ -1005,7 +1282,7 @@ impl Lab<'_> {
             let raw = capture::read_bytes(
                 d,
                 c,
-                texture_at(s, prior.index)?,
+                texture_at(s, prior.ticket)?,
                 DXGI_FORMAT_R32G32B32A32_FLOAT,
                 [1, 1],
             )?;

@@ -3,9 +3,9 @@
 //! appears in the presentation/export. Only one chooser/worker per operation.
 use crate::advanced_diagnostics::{ExportBytes, ReportStatus};
 use crate::selected_json::{self, Kind};
-use gge_ipc::diagnostics::ImportedLabReport;
 #[cfg(test)]
 use gge_ipc::diagnostics::MAX_DIAGNOSTIC_BYTES;
+use gge_ipc::diagnostics::{ImportedLabReport, ImportedVideoMemoryReport};
 use std::path::Path;
 
 mod timing_graph;
@@ -88,6 +88,16 @@ pub(crate) enum Status {
     Refused,
     Uncertain,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MemoryStatus {
+    #[default]
+    Empty,
+    Choosing,
+    Reading,
+    Ready,
+    Canceled,
+    Refused,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ticket(u64);
 #[derive(Default)]
@@ -96,6 +106,8 @@ pub(crate) struct LabDiagnostics {
     pub(crate) status: Status,
     report: Option<ImportedLabReport>,
     graph: timing_graph::Selection,
+    memory_status: MemoryStatus,
+    memory_report: Option<ImportedVideoMemoryReport>,
 }
 impl LabDiagnostics {
     pub(crate) fn binding(&self) -> (u64, Status) {
@@ -103,6 +115,9 @@ impl LabDiagnostics {
     }
     pub(crate) fn busy(&self) -> bool {
         matches!(
+            self.memory_status,
+            MemoryStatus::Choosing | MemoryStatus::Reading
+        ) || matches!(
             self.status,
             Status::ChoosingImport
                 | Status::Reading
@@ -111,6 +126,53 @@ impl LabDiagnostics {
                 | Status::PreparingCsvExport
                 | Status::WritingCsv
         )
+    }
+    pub(crate) fn memory_binding(&self) -> (u64, MemoryStatus) {
+        (self.sequence, self.memory_status)
+    }
+    pub(crate) fn memory_status(&self) -> MemoryStatus {
+        self.memory_status
+    }
+    pub(crate) fn memory_report(&self) -> Option<ImportedVideoMemoryReport> {
+        (self.memory_status == MemoryStatus::Ready)
+            .then_some(self.memory_report)
+            .flatten()
+    }
+    /// Share the existing monotonic worker lease. Only the previous memory
+    /// selection retires; the independent timeline/CSV report stays intact.
+    pub(crate) fn begin_memory_import(&mut self) -> Option<Ticket> {
+        if self.busy() {
+            return None;
+        }
+        self.sequence = self.sequence.checked_add(1)?;
+        self.memory_status = MemoryStatus::Choosing;
+        self.memory_report = None;
+        Some(Ticket(self.sequence))
+    }
+    pub(crate) fn admit_memory_read(&mut self, ticket: Ticket) -> bool {
+        if self.memory_binding() != (ticket.0, MemoryStatus::Choosing) {
+            return false;
+        }
+        self.memory_status = MemoryStatus::Reading;
+        true
+    }
+    pub(crate) fn finish_memory_import(
+        &mut self,
+        ticket: Ticket,
+        result: Option<Result<ImportedVideoMemoryReport, ()>>,
+    ) {
+        if !matches!(self.memory_binding(), (sequence, MemoryStatus::Choosing | MemoryStatus::Reading) if sequence == ticket.0)
+        {
+            return;
+        }
+        self.memory_status = match result {
+            Some(Ok(report)) if self.memory_status == MemoryStatus::Reading => {
+                self.memory_report = Some(report);
+                MemoryStatus::Ready
+            }
+            Some(_) => MemoryStatus::Refused,
+            None => MemoryStatus::Canceled,
+        };
     }
     pub(crate) fn graph_binding(&self) -> (u64, Option<SeriesKey>) {
         self.graph.binding()
@@ -256,6 +318,12 @@ impl LabDiagnostics {
 pub(crate) fn read_selected(path: &Path) -> Result<ImportedLabReport, ()> {
     let data = selected_json::read_selected(path, Kind::OwnedLab)?;
     ImportedLabReport::parse_stdout(&data).map_err(|_| ())
+}
+
+/// Separate exact selected memory envelope, never a timeline or preset.
+pub(crate) fn read_memory_selected(path: &Path) -> Result<ImportedVideoMemoryReport, ()> {
+    let data = selected_json::read_selected(path, Kind::OwnedMemory)?;
+    ImportedVideoMemoryReport::parse_stdout(&data).map_err(|_| ())
 }
 
 #[cfg(test)]

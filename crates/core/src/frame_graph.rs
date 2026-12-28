@@ -112,6 +112,14 @@ pub enum Domain {
     DiffuseSpatialSky,
     /// Actual current accepted neighbor taps and changed lanes.
     DiffuseSpatialDiagnostic,
+    /// Explicit current known-component hemisphere ambient replacement.
+    HemisphereAmbientDepth,
+    HemisphereAmbientNormal,
+    HemisphereAmbientAlbedo,
+    HemisphereAmbientPrior,
+    HemisphereAmbientVisibility,
+    HemisphereAmbientTarget,
+    HemisphereAmbientDiagnostic,
     /// Explicit same-frame background radiance for the owned fog producer.
     FogBackground,
     /// Distinct ordinary opaque/known-sky D32 source (forward depth).
@@ -328,6 +336,18 @@ impl Shape {
                 | Domain::DiffuseSpatialBounce
                 | Domain::DiffuseSpatialSky
                 | Domain::DiffuseSpatialDiagnostic
+        )
+    }
+    pub const fn is_hemisphere_ambient_domain(self) -> bool {
+        matches!(
+            self.domain,
+            Domain::HemisphereAmbientDepth
+                | Domain::HemisphereAmbientNormal
+                | Domain::HemisphereAmbientAlbedo
+                | Domain::HemisphereAmbientPrior
+                | Domain::HemisphereAmbientVisibility
+                | Domain::HemisphereAmbientTarget
+                | Domain::HemisphereAmbientDiagnostic
         )
     }
     pub const fn is_fog_domain(self) -> bool {
@@ -571,6 +591,21 @@ impl Shape {
                     } else {
                         Format::Rgba32Float
                     }
+                && (1..=4096).contains(&self.width)
+                && (1..=4096).contains(&self.height)
+                && self
+                    .width
+                    .checked_mul(self.height)
+                    .is_some_and(|n| n <= 262144);
+        }
+        if self.is_hemisphere_ambient_domain() {
+            let format = if self.domain == Domain::HemisphereAmbientDepth {
+                Format::R32DepthFamily
+            } else {
+                Format::Rgba32Float
+            };
+            return self.samples == 1
+                && self.format == format
                 && (1..=4096).contains(&self.width)
                 && (1..=4096).contains(&self.height)
                 && self
@@ -908,6 +943,22 @@ pub fn compile(
                 return Err(PlanError::InternalOnly(r.id));
             }
         }
+        if r.shape.is_hemisphere_ambient_domain() {
+            let allowed = match r.shape.domain {
+                Domain::HemisphereAmbientDepth
+                | Domain::HemisphereAmbientNormal
+                | Domain::HemisphereAmbientAlbedo
+                | Domain::HemisphereAmbientPrior
+                | Domain::HemisphereAmbientVisibility => matches!(r.storage, Storage::Input { .. }),
+                Domain::HemisphereAmbientTarget | Domain::HemisphereAmbientDiagnostic => {
+                    matches!(r.storage, Storage::Transient | Storage::Retained)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(PlanError::InternalOnly(r.id));
+            }
+        }
         // G07 semantic inputs must be explicit current owned producer loans;
         // diagnostic outputs are internal scratch/retained only, not history/imports.
         if r.shape.is_fog_domain() {
@@ -1126,6 +1177,7 @@ pub fn compile(
             || res[&id].shape.is_ao_domain()
             || res[&id].shape.is_ssr_domain()
             || res[&id].shape.is_gi_domain()
+            || res[&id].shape.is_hemisphere_ambient_domain()
             || res[&id].shape.is_fog_domain()
             || res[&id].shape.is_contact_domain()
             || res[&id].shape.is_weather_domain()

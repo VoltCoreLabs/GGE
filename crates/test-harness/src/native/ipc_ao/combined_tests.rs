@@ -44,6 +44,7 @@ impl Proof {
         owner: &mut RuntimeOwner,
         offer: Option<OwnedFrameOffer>,
     ) {
+        let storage_before = lab.arena_stats();
         let before = (
             owner.submitted_frames(),
             owner.revision(),
@@ -67,6 +68,7 @@ impl Proof {
                     before
                 );
                 assert_eq!(bytes(lab.readback().unwrap().pixels()), self.last_bytes);
+                assert_eq!(lab.arena_stats(), storage_before);
                 self.refused += 1;
                 return;
             }
@@ -180,6 +182,7 @@ impl Proof {
             self.previous = None;
         }
         self.last_bytes = bytes(capture.pixels());
+        assert_eq!(lab.arena_stats(), storage_before);
         self.first[receipt.revision() as usize].get_or_insert(receipt);
     }
 }
@@ -201,6 +204,9 @@ fn expect_offer(
 pub(super) fn exercise(options: &Options) {
     with_combined(options,|lab|{
         let (mut owner,handle)=RuntimeOwner::new().unwrap();
+        let storage=lab.arena_stats();
+        assert!(storage.active);
+        assert_eq!((storage.allocations,storage.logical_bytes),(15,101112));
         let mut proof=Proof::default();proof.step(lab,&mut owner);
         assert_eq!(proof.first[0].unwrap().route(),Route::Original);
         let server=OwnedServer::start(handle).unwrap();
@@ -263,6 +269,7 @@ pub(super) fn exercise(options: &Options) {
         proof.step(lab,&mut owner);
         expect_offer(lab.latest().unwrap(),Route::AoAuto{strength:0.75,meter:MeterMode::Cold},None,None);
         assert_eq!(owner.revision(),7);
+        assert_eq!(lab.arena_stats(),storage);
         server.stop().unwrap();
         use std::io::Write;
         writeln!(std::io::stdout().lock(),"OWNED_IPC_AO_AUTO_OK rev={} submitted={} warm_original={} warm_ao={} shifted_hist={} adapted={} refused={} dispatches={} draws={} effects_applied=0",owner.revision(),owner.submitted_frames(),proof.warm[0],proof.warm[1],proof.shifted,proof.adapted,proof.refused,lab.counts().0,lab.counts().1).unwrap();

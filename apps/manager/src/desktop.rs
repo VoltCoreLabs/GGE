@@ -213,6 +213,7 @@ struct ButtonBinding {
     advanced_open: bool,
     imported_lab: (u64, LabStatus),
     imported_lab_graph: (u64, Option<lab_diagnostics::SeriesKey>),
+    imported_memory: (u64, lab_diagnostics::MemoryStatus),
     imported_lab_name_generation: u64,
     preset_files: (u64, PresetFileStatus, bool),
     release: (bool, release_preflight::Binding),
@@ -563,6 +564,7 @@ impl Desktop {
             advanced_open: self.show_advanced_diagnostics,
             imported_lab: self.lab_diagnostics.binding(),
             imported_lab_graph: self.lab_diagnostics.graph_binding(),
+            imported_memory: self.lab_diagnostics.memory_binding(),
             imported_lab_name_generation: self.imported_lab_name.read(cx).edit_generation(),
             preset_files: self.preset_files.binding(),
             release: (
@@ -1800,6 +1802,62 @@ impl Desktop {
             };
             let _ = entity.update(cx, |this, cx| {
                 this.lab_diagnostics.finish_import(ticket, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn import_memory_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let Some(ticket) = self.lab_diagnostics.begin_memory_import() else {
+            return;
+        };
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                self.label(
+                    "Выбрать JSON памяти отдельного стенда",
+                    "Select standalone memory JSON",
+                )
+                .into(),
+            ),
+        });
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |entity, cx| {
+            let result = match prompt.await {
+                Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                    let admitted = entity
+                        .update(cx, |this, cx| {
+                            let admitted = this.show_advanced_diagnostics
+                                && this.lab_diagnostics.admit_memory_read(ticket);
+                            cx.notify();
+                            admitted
+                        })
+                        .unwrap_or(false);
+                    if admitted {
+                        let selected = paths.pop().expect("one exact selected path");
+                        Some(
+                            executor
+                                .spawn(
+                                    async move { lab_diagnostics::read_memory_selected(&selected) },
+                                )
+                                .await,
+                        )
+                    } else {
+                        None
+                    }
+                }
+                Ok(Ok(None)) => None,
+                _ => Some(Err(())),
+            };
+            let _ = entity.update(cx, |this, cx| {
+                let result = if this.show_advanced_diagnostics {
+                    result
+                } else {
+                    None
+                };
+                this.lab_diagnostics.finish_memory_import(ticket, result);
                 cx.notify();
             });
         })
@@ -3196,6 +3254,158 @@ impl Desktop {
             })))
             .child(field_label(self.label("Круги — заявленные интервалы (ноль на нижней оси); квадраты в отдельной нижней полосе — без времени. Пустые кадры не заполнены; точки могут перекрываться на экране. Точные исходные строки ниже.", "Circles are reported intervals (zero on the lower numeric axis); squares in the separate lower lane have no timing. Unreported frames stay blank; points may overlap at screen resolution. Exact raw rows below.")))
     }
+    fn memory_segment_panel(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        segment: gge_ipc::diagnostics::ImportedMemorySegment,
+    ) -> impl IntoElement {
+        use gge_ipc::diagnostics::ImportedMemorySegment;
+        let mut group = div()
+            .id(id)
+            .accessibility_id(id)
+            .role(Role::Group)
+            .aria_label(title)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(title);
+        let segment_status = match segment {
+            ImportedMemorySegment::Reported(_) => self
+                .label(
+                    "Заявленное наблюдение процесса",
+                    "Reported process observation",
+                )
+                .to_owned(),
+            ImportedMemorySegment::NativeQueryFailed(hr) => format!(
+                "{} · HRESULT {hr}",
+                self.label(
+                    "Недоступно: отказ запроса DXGI",
+                    "Unavailable: DXGI query failed"
+                )
+            ),
+            ImportedMemorySegment::ZeroBudget => self
+                .label(
+                    "Недоступно: DXGI вернул нулевой бюджет; числового наблюдения нет.",
+                    "Unavailable: zero DXGI budget; no numeric observation.",
+                )
+                .to_owned(),
+        };
+        let status_id = SharedString::from(format!("{id}-status"));
+        group = group.child(
+            div()
+                .id(status_id.clone())
+                .accessibility_id(status_id)
+                .role(Role::Status)
+                .aria_label(segment_status.clone())
+                .child(segment_status),
+        );
+        if let ImportedMemorySegment::Reported(info) = segment {
+            for (field, label, bytes) in [
+                (
+                    "budget",
+                    self.label("Бюджет", "Budget"),
+                    info.budget_bytes.get(),
+                ),
+                (
+                    "usage",
+                    self.label("Текущее использование процесса", "Current process usage"),
+                    info.current_usage_bytes,
+                ),
+                (
+                    "available-reservation",
+                    self.label("Доступно для резервирования", "Available for reservation"),
+                    info.available_for_reservation_bytes,
+                ),
+                (
+                    "reservation",
+                    self.label("Текущее резервирование", "Current reservation"),
+                    info.current_reservation_bytes,
+                ),
+            ] {
+                let id = SharedString::from(format!("{id}-{field}"));
+                let label = format!("{label}: {bytes} {}", self.label("байт", "bytes"));
+                group = group.child(
+                    div()
+                        .id(id.clone())
+                        .accessibility_id(id)
+                        .role(Role::Status)
+                        .aria_label(label.clone())
+                        .child(label),
+                );
+            }
+        }
+        group
+    }
+    fn imported_memory_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        use gge_ipc::diagnostics::{
+            Backend, ImportedMemoryAdapter, ImportedMemoryObservation, ImportedMemoryUnavailable,
+        };
+        use lab_diagnostics::MemoryStatus;
+        let lab = &self.lab_diagnostics;
+        let detail = match lab.memory_status() {
+            MemoryStatus::Empty => {
+                self.label("Отчёт памяти не выбран.", "No memory report selected.")
+            }
+            MemoryStatus::Choosing => self.label(
+                "Выберите отдельный JSON памяти.",
+                "Choose standalone memory JSON.",
+            ),
+            MemoryStatus::Reading => self.label(
+                "Проверяем выбранные данные…",
+                "Checking selected memory data…",
+            ),
+            MemoryStatus::Ready => self.label(
+                "Структура отчёта памяти проверена. Источник не подтверждён.",
+                "Memory report structure checked. Source unauthenticated.",
+            ),
+            MemoryStatus::Canceled => self.label(
+                "Выбор отчёта памяти отменён.",
+                "Memory report selection canceled.",
+            ),
+            MemoryStatus::Refused => self.label(
+                "Отчёт памяти отклонён; прежнее наблюдение скрыто.",
+                "Memory report refused; prior observation retired.",
+            ),
+        };
+        panel().id("imported-memory-panel").accessibility_id("imported-memory-panel").role(Role::Group)
+            .aria_label(self.label("Отдельный отчёт бюджета видеопамяти", "Standalone video-memory budget report"))
+            .child(self.label("Заявленное разовое наблюдение процесса отдельного D3D11-стенда после его собственных отправок и сбора запросов. Источник не подтверждён. Это не текущий runtime, не общий объём VRAM, не физическая резидентность, FPS или данные GTA.", "Reported one-shot process observation of a standalone D3D11 lab after its own submissions and bounded query collection. Source unauthenticated. Not current runtime, total VRAM, physical residency, FPS or GTA data."))
+            .child(self.button("imported-memory-open", self.label("Открыть отчёт бюджета видеопамяти", "Open standalone memory budget report"), !lab.busy(), Self::import_memory_diagnostics, cx))
+            .child(status("imported-memory-status", detail))
+            .when_some(lab.memory_report(), |el, report| {
+                let requested = match report.requested_driver() {
+                    Backend::Warp => "WARP",
+                    Backend::Hardware => self.label("Аппаратный", "Hardware"),
+                };
+                let observed = match report.observation() {
+                    ImportedMemoryObservation::Hardware { .. } => Some(ImportedMemoryAdapter::Hardware),
+                    ImportedMemoryObservation::Unavailable { observed_adapter, .. } => observed_adapter,
+                };
+                let observed = match observed {
+                    Some(ImportedMemoryAdapter::Hardware) => self.label("аппаратный (заявлено)", "hardware (reported)"),
+                    Some(ImportedMemoryAdapter::Software) => self.label("программный (заявлено)", "software (reported)"),
+                    None => self.label("недоступно", "unavailable"),
+                };
+                let el = el.child(status("imported-memory-source", format!("{} · {}: {requested} · {}: {observed}", self.label("Неподтверждённый источник", "Unauthenticated source"), self.label("Запрошенный драйвер", "Requested driver"), self.label("Наблюдаемый адаптер", "Observed adapter"))));
+                match report.observation() {
+                    ImportedMemoryObservation::Hardware { local, non_local } => el
+                        .child(self.label("Независимые сегменты node 0. Не суммировать и не считать их выделенной физической VRAM.", "Independent node 0 segments. Do not sum or infer dedicated physical VRAM."))
+                        .child(self.memory_segment_panel("imported-memory-local", "LOCAL", local))
+                        .child(self.memory_segment_panel("imported-memory-non-local", "NON_LOCAL", non_local)),
+                    ImportedMemoryObservation::Unavailable { reason, .. } => {
+                        let label = match reason {
+                            ImportedMemoryUnavailable::DeviceRemoved(hr) => format!("{} · HRESULT {hr}", self.label("Устройство удалено", "Device removed")),
+                            ImportedMemoryUnavailable::AdapterIdentityFailed(hr) => format!("{} · HRESULT {hr}", self.label("Идентификация адаптера не удалась", "Adapter identity failed")),
+                            ImportedMemoryUnavailable::BackendMismatch => self.label("Несоответствие запрошенного и наблюдаемого адаптера", "Requested/observed adapter mismatch").to_owned(),
+                            ImportedMemoryUnavailable::SoftwareAdapter => self.label("Программный адаптер (WARP); числовых данных памяти нет.", "Software adapter (WARP); no numeric memory observation.").to_owned(),
+                            ImportedMemoryUnavailable::Adapter3Unavailable(hr) => format!("{} · HRESULT {hr}", self.label("IDXGIAdapter3 недоступен", "IDXGIAdapter3 unavailable")),
+                        };
+                        el.child(status("imported-memory-unavailable", label))
+                    }
+                }
+            })
+    }
     fn imported_lab_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         use gge_ipc::diagnostics::{Backend, FeatureLevel};
         let lab = &self.lab_diagnostics;
@@ -3380,6 +3590,7 @@ impl Desktop {
                     .child(self.button("advanced-copy",self.label("Копировать очищенный JSON","Copy redacted JSON"),export,Self::copy_advanced_diagnostics,cx))
                     .child(self.button("advanced-save",self.label("Сохранить новый JSON","Save new JSON"),export,Self::save_advanced_diagnostics,cx)))
                 .child(self.imported_lab_panel(cx))
+                .child(self.imported_memory_panel(cx))
             )
     }
     fn owned_gpu_panel(&self, cx: &Context<Self>) -> impl IntoElement {

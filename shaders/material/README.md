@@ -165,3 +165,57 @@ standalone baseline raw comparison, independent f64 thin-share spread,
 distinct region/profile/no-support and raw zero tint/non-skin, plus current
 alias/stale/OFF/old marker refusal. No new named test, hardware timing/FPS,
 GTA Legacy character or actual visual acceptance claim.
+
+## Distinct owned finite authored spotlight
+
+The `gge.d3d11.material-spotlight-owned-lab.v1` path uses the exact unchanged
+80B native v1 material shader and four transient actual baseline outputs,
+followed by a separate private 128B program. Its three additional rows are
+camera-relative world-metre light position/range (1–64m), qualified unit forward
+direction/outer cosine [.5,.98], and bounded linear intensity RGB [0,8]/inner
+cosine (at least outer+.01, at most .9999). These are engineering incident
+scales, not calibrated candela or headlamp measurements.
+
+The actual owner explicitly supplies a nonzero source key and separate current
+semantic absence evidence for the entire original (including its residual),
+old direct and old ambient resources: none contains that exact keyed
+spotlight. The exact same key and raw current source descriptor, current stamp and
+actual native receiver visibility view are independently provided, not derived from source color.
+The ninth owner input (second shader t10) is explicit Rgba32Float
+visibility x normal/zero [0,1], y/z raw zero and w exact 1. This effect does
+not render a shadow map or infer blockers. The other eight inputs, including
+actual D32 depth capability, are the exact same current canonical texture/SRV
+pins. The closed second recipe reads the exact first writer's four outputs
+and the same native source roles. Invalid/stale/foreign or aliased proof
+cannot acquire optional work. Zero authored intensity uses literal v1;
+global material OFF/effective-zero returns Original before optional evidence.
+
+Only old qualified dielectric/conductor receivers (classes 1 and 2, actual
+diagnostic and current D32/normal/albedo/roughness/view concordance) are
+eligible, not skin/clearcoat. Reconstruct the camera-relative metric position
+from the actual fixed-axis D32 projection. Refuse distance <=.25m or outside
+range, wrong-facing normal/light, outside the forward cone or absent/malformed
+visibility. Smooth cubic cone and .25–.5m near fades, squared range cutoff and
+bounded inverse-square response multiply the explicit visibility and RGB
+intensity; incident RGB is capped at 8. The local light evaluates the same
+single-scatter GGX/Smith/Schlick direct convention for this actual L (the
+specular term already accounts for NL). It does not re-add the old directional
+or ambient contribution. Per lane add only the positive representable new
+direct target fraction up to 64 to the actual old direct target and apply
+that represented delta at the old material strength to actual old color
+(clamped 0–64). Preserve raw old no-change/zero/invalid/capped lanes,
+original alpha, and ambient/diagnostic data. No temporal history, global
+energy conservation, physical shadow casting, vehicle identification,
+game or FPS claim.
+
+Trusted offline development build/verify:
+`build-material-spotlight-owned-lab`, `verify-material-spotlight-owned-lab`
+with the same options as original G10. This distinct manifest/byte pair does
+not authenticate a publisher or game source and refuses the old profiling
+marker. The existing named Windows G10 native fixture runs sequential actual
+old/new WARP programs with exact four-output old comparison, independent f64
+direct reference, known authored spotlight-free scene and explicit test-owned
+receiver visibility from known plane/patch geometry. Center/cone edge,
+partial visibility, near fade, range, behind/facing, ineligible skin,
+malformed/zero, exact alpha, tiny lane, source key, current alias/foreign
+visibility/actual D32 binding refusal and OFF are checked in that same fixture.

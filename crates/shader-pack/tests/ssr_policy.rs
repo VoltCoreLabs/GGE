@@ -7,7 +7,10 @@ mod scene;
 use gge_shader_pack::{
     Layout,
     ao::{self, Format, Refusal, View},
-    ssr::{self, Action, Frame, History, Inputs, Layers, Proven, Quality, Role, Settings, Surface},
+    ssr::{
+        self, Action, Frame, History, Inputs, Layers, MotionSchedule, Proven, Quality, Role,
+        Settings, Surface,
+    },
 };
 use std::num::NonZeroU64;
 fn frame(seq: u64, origin: [f32; 3], quality: Quality) -> Frame {
@@ -56,6 +59,11 @@ fn active(f: Frame, old: Option<Frame>, i: Inputs) -> ssr::Work {
     };
     w
 }
+fn planning_matches(f: Frame, prior: Option<Frame>, motion: MotionSchedule, work: ssr::Work) {
+    let plan = ssr::plan_history(true, f, prior, motion).unwrap().unwrap();
+    assert_eq!(plan.history(), work.history());
+    assert_eq!(plan.resolve_constants(), work.resolve_constants());
+}
 #[test]
 fn additive_exact_wire_and_admission() {
     assert_eq!(Layout::SsrOwnedLab.abi(), "gge.d3d11.ssr-owned-lab.v1");
@@ -80,8 +88,13 @@ fn additive_exact_wire_and_admission() {
         assert_eq!([u(8), u(9), u(10), u(11)], [32, 24, n, 5]);
         assert_eq!(f32::from_bits(u(4)), 8.);
         assert_eq!(f32::from_bits(u(5)), 0.25);
-        let w = active(f, Some(frame(1, [0.; 3], q)), inputs(f));
+        let prior = Some(frame(1, [0.; 3], q));
+        let w = active(f, prior, inputs(f));
         assert_eq!(w.history(), History::Reproject);
+        planning_matches(f, prior, MotionSchedule::Scheduled, w);
+        let cold = active(f, None, inputs(f));
+        assert_eq!(cold.history(), History::NoPrior);
+        planning_matches(f, None, MotionSchedule::Scheduled, cold);
         let wire = w.resolve_constants();
         assert_eq!(wire.len(), 64);
         assert_eq!(&wire[56..60], &1u32.to_le_bytes());
@@ -91,71 +104,100 @@ fn additive_exact_wire_and_admission() {
     f.settings.distance_m = f32::NAN;
     assert_eq!(ssr::select(false, f, None, None), Ok(Action::Original));
     assert_eq!(
+        ssr::plan_history(false, f, None, MotionSchedule::Scheduled),
+        Ok(None)
+    );
+    assert_eq!(
         ssr::select(true, f, None, None),
+        Err(Refusal::InvalidSettings)
+    );
+    assert_eq!(
+        ssr::plan_history(true, f, None, MotionSchedule::Scheduled),
         Err(Refusal::InvalidSettings)
     );
     f = frame(2, [0.; 3], Quality::Low);
     f.settings.strength = 0.;
     assert_eq!(ssr::select(true, f, None, None), Ok(Action::Original));
-    f = frame(2, [0.; 3], Quality::Low);
     assert_eq!(
-        ssr::select(true, f, None, None),
+        ssr::plan_history(true, f, None, MotionSchedule::Scheduled),
+        Ok(None)
+    );
+    f = frame(2, [0.; 3], Quality::Low);
+    let prior = frame(1, [0.; 3], Quality::Low);
+    // A proposed warm plan cannot satisfy native input evidence.
+    assert_eq!(
+        ssr::plan_history(true, f, Some(prior), MotionSchedule::Scheduled)
+            .unwrap()
+            .unwrap()
+            .history(),
+        History::Reproject
+    );
+    assert_eq!(
+        ssr::select(true, f, None, Some(prior)),
         Err(Refusal::MissingInputs)
     );
     let i = inputs(f);
     let mut bad = i;
     bad.material.role = Role::LinearBase;
     assert_eq!(
-        ssr::select(true, f, Some(bad), None),
+        ssr::select(true, f, Some(bad), Some(prior)),
         Err(Refusal::StaleEvidence)
     );
     bad = i;
     bad.material.view.resource = i.base.view.resource;
     assert_eq!(
-        ssr::select(true, f, Some(bad), None),
+        ssr::select(true, f, Some(bad), Some(prior)),
         Err(Refusal::AliasedViews)
     );
     bad = i;
     bad.depth.view.format = Format::Float4;
     assert_eq!(
-        ssr::select(true, f, Some(bad), None),
+        ssr::select(true, f, Some(bad), Some(prior)),
         Err(Refusal::InvalidViews)
     );
-    let prior = frame(1, [0.; 3], Quality::Low);
     bad = i;
     bad.motion = None;
-    assert_eq!(active(f, Some(prior), bad).history(), History::Motion);
+    let w = active(f, Some(prior), bad);
+    assert_eq!(w.history(), History::Motion);
+    planning_matches(f, Some(prior), MotionSchedule::Unavailable, w);
     let mut f2 = f;
     f2.geometry.camera_cut = true;
-    assert_eq!(active(f2, Some(prior), inputs(f2)).history(), History::Cut);
+    let w = active(f2, Some(prior), inputs(f2));
+    assert_eq!(w.history(), History::Cut);
+    planning_matches(f2, Some(prior), MotionSchedule::Scheduled, w);
     f2 = f;
     f2.settings.thickness_m = 0.125;
-    assert_eq!(
-        active(f2, Some(prior), inputs(f2)).history(),
-        History::Settings
-    );
+    let w = active(f2, Some(prior), inputs(f2));
+    assert_eq!(w.history(), History::Settings);
+    planning_matches(f2, Some(prior), MotionSchedule::Scheduled, w);
     f2 = frame(4, [0.; 3], Quality::Low);
-    assert_eq!(
-        active(f2, Some(prior), inputs(f2)).history(),
-        History::Sequence
-    );
+    let w = active(f2, Some(prior), inputs(f2));
+    assert_eq!(w.history(), History::Sequence);
+    planning_matches(f2, Some(prior), MotionSchedule::Scheduled, w);
     f2 = frame(2, [0.; 3], Quality::Low);
     f2.geometry.clock_ns = 500_000_000;
-    assert_eq!(
-        active(f2, Some(prior), inputs(f2)).history(),
-        History::Clock
-    );
+    let w = active(f2, Some(prior), inputs(f2));
+    assert_eq!(w.history(), History::Clock);
+    planning_matches(f2, Some(prior), MotionSchedule::Scheduled, w);
     f2 = frame(2, [1.75, 0., 0.], Quality::Low);
-    assert_eq!(
-        active(f2, Some(prior), inputs(f2)).history(),
-        History::Camera
-    );
+    let w = active(f2, Some(prior), inputs(f2));
+    assert_eq!(w.history(), History::Camera);
+    planning_matches(f2, Some(prior), MotionSchedule::Scheduled, w);
     f2 = f;
     f2.geometry.stamp.generation = NonZeroU64::new(2).unwrap();
-    assert_eq!(
-        active(f2, Some(prior), inputs(f2)).history(),
-        History::Generation
-    );
+    let w = active(f2, Some(prior), inputs(f2));
+    assert_eq!(w.history(), History::Generation);
+    planning_matches(f2, Some(prior), MotionSchedule::Scheduled, w);
+
+    // Unlike diffuse's effective lane controls, the old SSR selector keeps
+    // raw finite positive strength and raw settings equality.
+    f2 = f;
+    f2.settings.strength = f32::from_bits(1);
+    let mut previous = prior;
+    previous.settings.strength = 0.;
+    let w = active(f2, Some(previous), inputs(f2));
+    assert_eq!(w.history(), History::Settings);
+    planning_matches(f2, Some(previous), MotionSchedule::Scheduled, w);
 }
 struct Owned {
     depth: Vec<f32>,

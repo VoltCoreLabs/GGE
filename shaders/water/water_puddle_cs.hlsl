@@ -76,12 +76,17 @@ bool controlsValid()
       rawFinite(TraceMetric.x)&&TraceMetric.x>=1.f&&TraceMetric.x<=12.f&&
       rawFinite(TraceMetric.y)&&TraceMetric.y>=.025f&&TraceMetric.y<=.5f&&positiveBound(TraceMetric.z,1.f)&&rawZero(TraceMetric.w);
 }
-uint composeLane(uint oldBits,float diffuse,float reflected,float wetness,float weight)
+uint composeLane(uint oldBits,uint originalBits,float diffuse,float reflected,float wetness,float weight)
 {
-    // Do not assume knowledge of the contribution after old cap saturation.
-    if(oldBits==asuint(64.f)||rawZero(diffuse)||tiny(weight))return oldBits;
+    // Old cap or bitwise unchanged net wet color cannot prove a represented
+    // change of the known diffuse proxy. No independent solar reconstruction.
+    if(oldBits==asuint(64.f)||oldBits==originalBits||rawZero(diffuse)||tiny(weight))return oldBits;
     precise float base=asfloat(oldBits);
-    precise float retained=diffuse*(1.f-.35f*wetness);
+    precise float darkScale=.35f*wetness;
+    if(tiny(darkScale))return oldBits;
+    precise float darkening=darkScale*diffuse;
+    if(tiny(darkening))return oldBits;
+    precise float retained=diffuse*(1.f-darkScale);
     if(!positiveBound(retained,64.f)||asuint(retained)>(oldBits&0x7fffffffu))return oldBits;
     precise float residual=max(base-retained,0.f);
     if((oldBits&0x7fffffffu)>asuint(retained)&&tiny(residual))return oldBits;
@@ -179,8 +184,8 @@ void CSWaterPuddle(uint3 id:SV_DispatchThreadID)
     precise float weight=film.x*wetness*fm.y*reflected.w*fresnel;
     if(!positiveBound(weight,1.f))return;
     WaterColor[id.xy]=asfloat(uint4(
-        composeLane(raw.x,diffuse.x,reflected.x,wetness,weight),
-        composeLane(raw.y,diffuse.y,reflected.y,wetness,weight),
-        composeLane(raw.z,diffuse.z,reflected.z,wetness,weight),
+        composeLane(raw.x,asuint(original.x),diffuse.x,reflected.x,wetness,weight),
+        composeLane(raw.y,asuint(original.y),diffuse.y,reflected.y,wetness,weight),
+        composeLane(raw.z,asuint(original.z),diffuse.z,reflected.z,wetness,weight),
         raw.w));
 }

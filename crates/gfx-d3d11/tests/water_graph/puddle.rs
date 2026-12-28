@@ -23,6 +23,7 @@ const BAD_FILM: usize = DRY + 1;
 const ZERO_FILM: usize = DRY + 2;
 const BAD_ROUGH: usize = DRY + 3;
 const TINY: usize = DRY + 5;
+const ROUNDED: usize = TINY + W as usize;
 const CAP: usize = DRY + 6;
 const MISS: usize = 4 * W as usize + 20;
 const EDGE: usize = 18 * W as usize + W as usize - 1;
@@ -381,6 +382,14 @@ fn scene(d: &ID3D11Device, ep: GraphEpoch) -> Sources {
         if i == TINY {
             rgb[0] = f32::MIN_POSITIVE;
             diffuse[0] = f32::MIN_POSITIVE;
+            // G keeps its ordinary original. The old wet darkening is
+            // subnormal even though the retained diffuse proxy is normal.
+            diffuse[1] = 2. * f32::MIN_POSITIVE;
+        }
+        if i == ROUNDED {
+            // Normal positive darkening, too small to change the old raw
+            // normal original in the known zero-sun fixture.
+            diffuse[0] = 1e-8;
         }
         if i == CAP {
             rgb[0] = 64.;
@@ -902,10 +911,13 @@ pub(super) fn run() {
             * fresnel;
         for k in 0..3 {
             let old_lane = f64::from(old[i][k]);
+            let darkening = 0.35 * f64::from(diag[i][1]) * f64::from(p.diffuse[k]);
             let known = f64::from(p.diffuse[k]) * (1. - 0.35 * f64::from(diag[i][1]));
-            if known < f64::from(f32::MIN_POSITIVE)
+            if darkening < f64::from(f32::MIN_POSITIVE)
+                || known < f64::from(f32::MIN_POSITIVE)
                 || known > old_lane
                 || old[i][k].to_bits() == 64f32.to_bits()
+                || old[i][k].to_bits() == p.original[k].to_bits()
             {
                 assert_eq!(final_color[i][k].to_bits(), old[i][k].to_bits());
                 continue;
@@ -931,8 +943,30 @@ pub(super) fn run() {
         );
     }
     assert!(hit[TINY][3] == 1. && reflected[TINY][3] > 0. && diag[TINY][0] == 2.);
-    assert_eq!(final_color[TINY][0].to_bits(), old[TINY][0].to_bits());
-    assert!(final_color[TINY][1] < old[TINY][1]);
+    let min_normal = f64::from(f32::MIN_POSITIVE);
+    let tiny_dark = 0.35 * f64::from(diag[TINY][1]) * f64::from(src.values[TINY].diffuse[1]);
+    let tiny_retained = f64::from(src.values[TINY].diffuse[1]) - tiny_dark;
+    assert!(tiny_dark > 0. && tiny_dark < min_normal && tiny_retained > min_normal);
+    for k in [0, 1] {
+        assert_eq!(
+            old[TINY][k].to_bits(),
+            src.values[TINY].original[k].to_bits()
+        );
+        assert_eq!(final_color[TINY][k].to_bits(), old[TINY][k].to_bits());
+    }
+    assert!(final_color[TINY][2] > old[TINY][2]);
+    assert!(hit[ROUNDED][3] == 1. && reflected[ROUNDED][3] > 0. && diag[ROUNDED][0] == 2.);
+    let rounded_dark =
+        0.35 * f64::from(diag[ROUNDED][1]) * f64::from(src.values[ROUNDED].diffuse[0]);
+    let original = src.values[ROUNDED].original[0];
+    assert!(rounded_dark >= min_normal);
+    assert_eq!(
+        ((f64::from(original) - rounded_dark) as f32).to_bits(),
+        original.to_bits()
+    );
+    assert_eq!(old[ROUNDED][0].to_bits(), original.to_bits());
+    assert_eq!(final_color[ROUNDED][0].to_bits(), old[ROUNDED][0].to_bits());
+    assert!(final_color[ROUNDED][2] > old[ROUNDED][2]);
     assert!(hit[CAP][3] == 1. && old[CAP][0] == 64.);
     assert_eq!(final_color[CAP][0].to_bits(), old[CAP][0].to_bits());
     assert_eq!(hit[MISS], [0.; 4]);

@@ -270,6 +270,7 @@ pub(in crate::native) fn exercise() {
         stdout.flush().unwrap();
         Ok(())
     }).unwrap();
+    post_peer();
 }
 
 // One report witness on the same actual existing native peer sequence. It
@@ -543,4 +544,177 @@ fn verify_profile(lab: &mut Lab<'_>, witness: &Witness) {
     writeln!(stdout).unwrap();
     stdout.write_all(&report).unwrap();
     stdout.flush().unwrap();
+}
+
+// Sequential explicit second owner after the original Auto-only peer and
+// its server/device/profile have all been dropped. Same native parent test.
+fn post_peer() {
+    use gge_test_harness::owned_exposure::post::{PostKind, PostLab, PostSetup, PostSubmission};
+    struct PostWitness {
+        prior_meter: Option<f64>,
+        first: [Option<PostSubmission>; 5],
+        neutral_distinct: bool,
+    }
+    impl PostWitness {
+        fn step(&mut self, lab: &mut PostLab<'_>, owner: &mut RuntimeOwner) {
+            let frame = owner.submitted_frames() + 1;
+            let prior = lab.counts();
+            let receipt = lab.submit_frame(owner).unwrap();
+            assert_eq!((receipt.frame, receipt.revision), (frame, owner.revision()));
+            assert_eq!(lab.latest(), Some(receipt));
+            let pixels = source_pixels(frame);
+            let captured = lab.readback().unwrap();
+            assert_eq!(captured.receipt, receipt);
+            let after = lab.counts();
+            match receipt.kind {
+                PostKind::Original => {
+                    let raw: Vec<u8> = pixels
+                        .into_iter()
+                        .flatten()
+                        .flat_map(f32::to_le_bytes)
+                        .collect();
+                    assert_eq!(captured.bytes, raw);
+                    self.prior_meter = None;
+                    assert_eq!(after, prior);
+                }
+                PostKind::Neutral => {
+                    assert_eq!(captured.bytes.len(), COUNT * 4);
+                    for (actual, source) in captured.bytes.as_chunks::<4>().0.iter().zip(pixels) {
+                        let expected = crate::native::preview::reference_code(source).unwrap();
+                        assert!(
+                            actual[..3]
+                                .iter()
+                                .zip(expected)
+                                .all(|(a, b)| a.abs_diff(b) <= 1)
+                        );
+                        assert_eq!(actual[3], expected[3]);
+                    }
+                    // Compare independently with the existing Auto cold oracle;
+                    // a real neutral frame is not a relabelled Auto result.
+                    let neutral = crate::native::preview::reference_code(pixels[0]).unwrap()[0];
+                    let (_, _, automatic) = oracle(pixels[0][0], None);
+                    if neutral.abs_diff(automatic) > 2 {
+                        assert!(captured.bytes[0].abs_diff(automatic) > 1);
+                        self.neutral_distinct = true;
+                    }
+                    self.prior_meter = None;
+                    assert_eq!(
+                        (after.auto_dispatches, after.auto_draws, after.neutral_draws),
+                        (
+                            prior.auto_dispatches,
+                            prior.auto_draws,
+                            prior.neutral_draws + 1
+                        )
+                    );
+                }
+                PostKind::AutoCold | PostKind::AutoWarm => {
+                    assert_eq!(
+                        receipt.kind,
+                        if self.prior_meter.is_none() {
+                            PostKind::AutoCold
+                        } else {
+                            PostKind::AutoWarm
+                        }
+                    );
+                    let (_, meter, code) = oracle(pixels[0][0], self.prior_meter);
+                    self.prior_meter = Some(meter[0]);
+                    assert_eq!(captured.bytes.len(), COUNT * 4);
+                    for (actual, source) in captured.bytes.as_chunks::<4>().0.iter().zip(pixels) {
+                        assert!(actual[..3].iter().all(|v| v.abs_diff(code) <= 1));
+                        assert_eq!(actual[3], (source[3] * 255.).round() as u8);
+                    }
+                    assert_eq!(
+                        (after.auto_dispatches, after.auto_draws, after.neutral_draws),
+                        (
+                            prior.auto_dispatches + 2,
+                            prior.auto_draws + 1,
+                            prior.neutral_draws
+                        )
+                    );
+                }
+            }
+            self.first[usize::try_from(receipt.revision).unwrap()].get_or_insert(receipt);
+        }
+        fn pump(
+            &mut self,
+            lab: &mut PostLab<'_>,
+            owner: &mut RuntimeOwner,
+            id: u64,
+            command: Command,
+        ) -> Response {
+            let request = Request::new(id, Some(owner.session()), command).unwrap();
+            std::thread::scope(|scope| {
+                let (send, recv) = std::sync::mpsc::sync_channel(1);
+                scope.spawn(move || {
+                    let _ = send.send(transport::request(&request));
+                });
+                let deadline = Instant::now() + Duration::from_secs(8);
+                for _ in 0..1024 {
+                    if let Ok(response) = recv.try_recv() {
+                        let response = response.unwrap();
+                        assert_eq!(
+                            (response.request_id(), response.session()),
+                            (id, owner.session())
+                        );
+                        return response;
+                    }
+                    assert!(Instant::now() < deadline, "bounded owned post pump");
+                    self.step(lab, owner);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                panic!("bounded owned post pump");
+            })
+        }
+    }
+
+    let mut device = DeviceSession::<()>::new().unwrap();
+    let ticket = device
+        .start_with(Driver::Warp, |_, _| Ok::<(), String>(()))
+        .unwrap();
+    device.with_current(ticket, |_, d, c| {
+        let dxgi = d.cast::<IDXGIDevice>().unwrap();
+        let adapter: IDXGIAdapter1 = unsafe { dxgi.GetAdapter() }.unwrap().cast().unwrap();
+        assert_ne!(unsafe { adapter.GetDesc1() }.unwrap().Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        let mut setup = unsafe { PostSetup::new(d, ticket.generation()) }.unwrap();
+        let mut lab = unsafe { setup.attach(c) }.unwrap();
+        let (mut owner, handle) = RuntimeOwner::new().unwrap();
+        let mut witness = PostWitness { prior_meter: None, first: [None; 5], neutral_distinct: false };
+        witness.step(&mut lab, &mut owner);
+        assert_eq!(lab.latest().unwrap().kind, PostKind::Original);
+        let server = OwnedServer::start(handle).unwrap();
+        for (index, (candidate, kind)) in [
+            (config(true, true, "auto"), PostKind::AutoCold),
+            (config(true, true, "neutral"), PostKind::Neutral),
+            (config(true, true, "auto"), PostKind::AutoCold),
+            (config(false, true, "neutral"), PostKind::Original),
+        ].into_iter().enumerate() {
+            let revision = index as u64 + 1;
+            let response = witness.pump(&mut lab, &mut owner, revision, Command::ApplyConfig {
+                expected_revision: revision - 1, config: candidate.clone(),
+            });
+            assert_eq!(response.runtime_revision(), revision);
+            let first = witness.first[index + 1].unwrap();
+            assert!(matches!(response.reply(), Reply::AppliedConfig { frame_id, config }
+                if *frame_id == first.frame && config == &candidate));
+            assert_eq!(first.kind, kind);
+            if kind == PostKind::AutoCold {
+                witness.step(&mut lab, &mut owner);
+                assert_eq!(lab.latest().unwrap().kind, PostKind::AutoWarm);
+            } else if kind == PostKind::Neutral {
+                // Three successive chart values guarantee a non-vacuous
+                // distinction even if the ACK lands on the middle gray.
+                for _ in 0..2 {
+                    witness.step(&mut lab, &mut owner);
+                    assert_eq!(lab.latest().unwrap().kind, PostKind::Neutral);
+                }
+                assert!(witness.neutral_distinct);
+            }
+        }
+        let caps = witness.pump(&mut lab, &mut owner, 5, Command::GetCapabilities);
+        assert!(matches!(caps.reply(), Reply::Capabilities { effects }
+            if effects.len() == 11 && effects.iter().all(|e| e.availability == Availability::Unavailable && !e.applied)));
+        server.stop().unwrap();
+        println!("OWNED_IPC_POST_PEER_OK WARP original=raw neutral=actual_sdr1 auto=actual2dispatch1draw resume=cold_then_warm revision=4 hud=absent effects_applied=false");
+    }).unwrap();
+    device.shutdown();
 }

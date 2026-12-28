@@ -197,4 +197,11 @@ fn two_process_warp_frame_ack_capture_conflict_replay_and_restart() {
     super::super::ipc_ao::exercise();
     // Same fixed endpoint, only after the actual AO peer has stopped.
     super::super::swapchain::exercise_ldr_present_peer();
+    // Same fixed endpoint, only after the actual LDR peer has stopped.
+    fog::exercise();
+    // Same fixed endpoint, only after the actual G07 peer has stopped.
+    ambient::exercise();
 }
+
+mod ambient;
+mod fog;

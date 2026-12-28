@@ -17,4 +17,7 @@ pub mod owned_ao;
 pub mod owned_exposure;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod owned_fog;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod owned_timing_projection;

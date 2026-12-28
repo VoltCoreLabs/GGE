@@ -81,6 +81,8 @@ pub enum Domain {
     ReflectionMaterial,
     /// Explicit current optical RGB F0 and raw validity, never history.
     ReflectionOpticalF0,
+    /// Actual current native Fresnel reference for authored environment fallback; scratch only.
+    ReflectionEnvironmentReference,
     /// Internal HDR reflected radiance and current confidence, never scene color.
     ReflectionSignal,
     /// Presentation-only spatially filtered current reflection; never temporal history.
@@ -307,6 +309,7 @@ impl Shape {
             self.domain,
             Domain::ReflectionMaterial
                 | Domain::ReflectionOpticalF0
+                | Domain::ReflectionEnvironmentReference
                 | Domain::ReflectionSignal
                 | Domain::ReflectionSpatialSignal
                 | Domain::ReflectionHit
@@ -869,6 +872,7 @@ pub fn compile(
                 ),
                 Domain::ReflectionDiagnostic
                 | Domain::ReflectionSpatialSignal
+                | Domain::ReflectionEnvironmentReference
                 | Domain::ReflectionTraceCounts => {
                     matches!(r.storage, Storage::Transient | Storage::Retained)
                 }

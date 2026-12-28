@@ -44,6 +44,11 @@ pub use diffuse_hierarchy::{
     DiffuseHierarchyConstants, DiffuseHierarchyError, DiffuseHierarchyQuality,
     DiffuseHierarchyRecipe, DiffuseHierarchyWork,
 };
+pub use ssr_environment::{
+    SsrEnvironmentConstants, SsrEnvironmentControlError, SsrEnvironmentNativeInput,
+    SsrEnvironmentRecipe,
+};
+use ssr_fresnel::environment as ssr_environment;
 pub use ssr_fresnel::{SsrFresnelConstants, SsrFresnelControlError, SsrFresnelRecipe};
 pub use ssr_hierarchy::{
     SsrHierarchyConstants, SsrHierarchyError, SsrHierarchyQuality, SsrHierarchyRecipe,
@@ -181,6 +186,7 @@ pub enum GraphError {
     StaleCloudTemporalControls(PlanId),
     InvalidCloudReducedControls(PlanId, PassId),
     InvalidSsrFresnelControls(PlanId),
+    InvalidSsrEnvironmentControls(PlanId, PassId),
     CombinedCloudMismatch(PlanId, PassId),
     ProfilingSchedule,
 }
@@ -306,6 +312,10 @@ pub enum PassRecipe<'a> {
     ReflectionFresnelTrace(SsrFresnelRecipe<'a>),
     ReflectionFresnelResolve(SsrFresnelRecipe<'a>),
     ReflectionFresnelComposite(SsrFresnelRecipe<'a>),
+    ReflectionEnvironmentTrace(SsrEnvironmentRecipe<'a>),
+    ReflectionEnvironmentResolve(SsrEnvironmentRecipe<'a>),
+    ReflectionEnvironmentReference(SsrEnvironmentRecipe<'a>),
+    ReflectionEnvironmentComposite(SsrEnvironmentRecipe<'a>),
     /// Same explicit original base/material and actual resolved reflection only.
     ReflectionComposite(ComputeRecipe<'a>),
     /// Existing SSR composite reading the exact same layered trace source,
@@ -403,6 +413,10 @@ impl PassRecipe<'_> {
             Self::ReflectionFresnelTrace(r)
             | Self::ReflectionFresnelResolve(r)
             | Self::ReflectionFresnelComposite(r) => (r.plan, r.pass),
+            Self::ReflectionEnvironmentTrace(r)
+            | Self::ReflectionEnvironmentResolve(r)
+            | Self::ReflectionEnvironmentReference(r)
+            | Self::ReflectionEnvironmentComposite(r) => (r.plan, r.pass),
             Self::DiffuseHierarchyGather(r) => (r.plan, r.pass),
             Self::DiffuseSpatialGather(r)
             | Self::DiffuseSpatialResolve(r)
@@ -922,6 +936,7 @@ pub struct GraphExecutor<'a> {
     reduced_ao_controls: Vec<reduced_ao::Registration<'a>>,
     ssr_hierarchy_controls: Vec<ssr_hierarchy::Registration<'a>>,
     ssr_fresnel_controls: Vec<ssr_fresnel::Registration<'a>>,
+    ssr_environment_controls: Vec<ssr_environment::Registration<'a>>,
     diffuse_hierarchy_controls: Vec<diffuse_hierarchy::Registration<'a>>,
     diffuse_spatial_controls: Vec<diffuse_spatial::Registration<'a>>,
     // G11 exact current controls are checked before any active-frame admission.
@@ -1325,7 +1340,8 @@ fn check_reflection_recipe(
     let (constant_bytes, tail) = match selected {
         PassRecipe::ReflectionTrace(_)
         | PassRecipe::LayeredReflectionTrace(_)
-        | PassRecipe::ReflectionFresnelTrace(_) => {
+        | PassRecipe::ReflectionFresnelTrace(_)
+        | PassRecipe::ReflectionEnvironmentTrace(_) => {
             let layered = matches!(selected, PassRecipe::LayeredReflectionTrace(_));
             let [depth, normal, material, base, fresh, hit] = p else {
                 return Err(error);
@@ -1371,8 +1387,11 @@ fn check_reflection_recipe(
             }
             (48, 0)
         }
-        PassRecipe::ReflectionResolve(_) | PassRecipe::ReflectionFresnelResolve(_) => {
+        PassRecipe::ReflectionResolve(_)
+        | PassRecipe::ReflectionFresnelResolve(_)
+        | PassRecipe::ReflectionEnvironmentResolve(_) => {
             let fresnel = matches!(selected, PassRecipe::ReflectionFresnelResolve(_));
+            let environment = matches!(selected, PassRecipe::ReflectionEnvironmentResolve(_));
             let (fresh, hit, depth, normal, material, motion, previous, resolved, diag, tail) =
                 match p {
                     [f, h, d, n, m, o, g] => (f, h, d, n, m, None, None, o, g, 6),
@@ -1403,6 +1422,11 @@ fn check_reflection_recipe(
                 matches!(
                     registered_for(trace.id()),
                     Some(PassRecipe::ReflectionFresnelTrace(_))
+                )
+            } else if environment {
+                matches!(
+                    registered_for(trace.id()),
+                    Some(PassRecipe::ReflectionEnvironmentTrace(_))
                 )
             } else {
                 matches!(
@@ -1695,6 +1719,7 @@ impl<'a> GraphExecutor<'a> {
         let mut reduced_ao_controls = Vec::new();
         let mut ssr_hierarchy_controls = Vec::new();
         let mut ssr_fresnel_controls = Vec::new();
+        let mut ssr_environment_controls = Vec::new();
         let mut diffuse_hierarchy_controls = Vec::new();
         let mut diffuse_spatial_controls = Vec::new();
         let mut contact_lineages = Vec::new();
@@ -1767,6 +1792,10 @@ impl<'a> GraphExecutor<'a> {
                         | PassRecipe::ReflectionFresnelTrace(_)
                         | PassRecipe::ReflectionFresnelResolve(_)
                         | PassRecipe::ReflectionFresnelComposite(_)
+                        | PassRecipe::ReflectionEnvironmentTrace(_)
+                        | PassRecipe::ReflectionEnvironmentResolve(_)
+                        | PassRecipe::ReflectionEnvironmentReference(_)
+                        | PassRecipe::ReflectionEnvironmentComposite(_)
                         | PassRecipe::ReflectionComposite(_)
                         | PassRecipe::LayeredReflectionComposite(_)
                         | PassRecipe::DiffuseGather(_)
@@ -2093,6 +2122,54 @@ impl<'a> GraphExecutor<'a> {
                         let (groups, registration) =
                             ssr_fresnel::check_composite(plan, pass, r, recipes)?;
                         ssr_fresnel_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe: compute,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::ReflectionEnvironmentTrace(r)
+                    | PassRecipe::ReflectionEnvironmentResolve(r) => {
+                        let resolve = matches!(recipe, PassRecipe::ReflectionEnvironmentResolve(_));
+                        let compute = ssr_environment::reference_recipe(
+                            context, &device, epoch, plan, pass, r, resolve,
+                        )?;
+                        let (groups, null_read_tail) = check_reflection_recipe(
+                            &device,
+                            plan,
+                            pass,
+                            recipe,
+                            compute,
+                            recipes,
+                            &mut reflection_lineages,
+                        )?;
+                        checked.push(Recipe::Compute {
+                            recipe: compute,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail,
+                        });
+                    }
+                    PassRecipe::ReflectionEnvironmentReference(r) => {
+                        let compute = ssr_environment::reference_recipe(
+                            context, &device, epoch, plan, pass, r, false,
+                        )?;
+                        let (groups, registration) =
+                            ssr_environment::check_reference(plan, pass, r, recipes)?;
+                        ssr_fresnel_controls.push(registration);
+                        checked.push(Recipe::Compute {
+                            recipe: compute,
+                            groups,
+                            clear_histogram: false,
+                            null_read_tail: 0,
+                        });
+                    }
+                    PassRecipe::ReflectionEnvironmentComposite(r) => {
+                        let (compute, groups, registration) = ssr_environment::check_final(
+                            context, &device, epoch, plan, pass, r, recipes,
+                        )?;
+                        ssr_environment_controls.push(registration);
                         checked.push(Recipe::Compute {
                             recipe: compute,
                             groups,
@@ -2699,6 +2776,7 @@ impl<'a> GraphExecutor<'a> {
             diffuse_spatial::check_plan(plan.id(), recipes)?;
             cloud_reduced::check_plan(plan.id(), recipes)?;
             ssr_fresnel::check_plan(plan.id(), recipes)?;
+            ssr_environment::check_plan(plan.id(), recipes)?;
             // Exactly one actual march feeds exactly one resolve in a cloud
             // plan; never allow orphan March work without the paired stamp.
             let marches = recipes
@@ -2749,6 +2827,7 @@ impl<'a> GraphExecutor<'a> {
         cloud_reduced::check_family(recipes)?;
         cloud_self_shadow::check_family(recipes)?;
         ssr_fresnel::check_family(recipes)?;
+        ssr_environment::check_family(recipes)?;
         dof::check_family(recipes)?;
         fog_local::check_family(recipes)?;
         skin_diffusion::check_family(recipes)?;
@@ -2832,6 +2911,10 @@ impl<'a> GraphExecutor<'a> {
                         PassRecipe::ReflectionFresnelTrace(_)
                             | PassRecipe::ReflectionFresnelResolve(_)
                             | PassRecipe::ReflectionFresnelComposite(_)
+                            | PassRecipe::ReflectionEnvironmentTrace(_)
+                            | PassRecipe::ReflectionEnvironmentResolve(_)
+                            | PassRecipe::ReflectionEnvironmentReference(_)
+                            | PassRecipe::ReflectionEnvironmentComposite(_)
                     )
                 })
                 // No existing one-stage G07 marker can describe this two-pass route.
@@ -2858,6 +2941,7 @@ impl<'a> GraphExecutor<'a> {
             reduced_ao_controls,
             ssr_hierarchy_controls,
             ssr_fresnel_controls,
+            ssr_environment_controls,
             diffuse_hierarchy_controls,
             diffuse_spatial_controls,
             weather_controls,
@@ -3300,6 +3384,9 @@ impl<'a> GraphExecutor<'a> {
                 return Err(GraphError::InvalidCloudShadowControls(plan_id, pass_id));
             }
         }
+        for registration in &self.ssr_environment_controls {
+            registration.check_current(id, epoch, submission, resources)?;
+        }
         let fresnel_owner = self.session.ticket();
         let active_fresnel = self
             .ssr_fresnel_controls
@@ -3550,6 +3637,9 @@ impl<'a> GraphExecutor<'a> {
             registration.admit(id, epoch, submission)?;
         }
         for registration in &self.cloud_self_shadow_controls {
+            registration.admit(id, submission);
+        }
+        for registration in &self.ssr_environment_controls {
             registration.admit(id, submission);
         }
         let admitted_fresnel = active_fresnel

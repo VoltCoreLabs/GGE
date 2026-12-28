@@ -2708,6 +2708,91 @@ pub(super) fn expected(layout: Layout) -> Effect {
                 0,
             )
         }
+        Layout::SsrEnvironmentOwnedLab => {
+            let program = "ssr_environment_composite_cs";
+            let f = "R32G32B32A32_FLOAT";
+            let mut inputs: Vec<_> = [
+                ("current_owned_unreflected_linear_scene", f),
+                ("current_owned_roughness_legacy_blend_cap_valid_reserved", f),
+                (
+                    "actual_current_unweighted_resolved_reflection_rgb_confidence",
+                    f,
+                ),
+                ("current_exact_native_d32_receiver_and_hit", "R32_FLOAT"),
+                ("current_exact_world_normal_valid", f),
+                ("explicit_current_optical_f0_rgb_raw_valid1", f),
+                ("exact_current_nonself_hit_texel_xy_metric_z_valid", f),
+                ("actual_current_native_old_fresnel_reference_scratch", f),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (name, format))| {
+                port(
+                    name,
+                    format,
+                    Binding::ProgramResource {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: slot as u8,
+                    },
+                )
+            })
+            .collect();
+            for (name, format, offset_bytes) in [
+                ("same_current_trace_projection", "FLOAT4", 0),
+                ("same_current_trace_metric", "FLOAT4", 16),
+                ("same_current_trace_extent_steps", "UINT4", 32),
+                ("explicit_incident_positive_x_rgb_reserved", "FLOAT4", 48),
+                ("explicit_incident_negative_x_rgb_reserved", "FLOAT4", 64),
+                ("explicit_incident_positive_y_rgb_reserved", "FLOAT4", 80),
+                ("explicit_incident_negative_y_rgb_reserved", "FLOAT4", 96),
+                ("explicit_incident_positive_z_rgb_reserved", "FLOAT4", 112),
+                ("explicit_incident_negative_z_rgb_reserved", "FLOAT4", 128),
+                (
+                    "current_authored_environment_strength_reserved",
+                    "FLOAT4",
+                    144,
+                ),
+            ] {
+                inputs.push(port(
+                    name,
+                    format,
+                    Binding::ProgramConstantField {
+                        stage: "compute".into(),
+                        program: program.into(),
+                        slot: 0,
+                        offset_bytes,
+                    },
+                ));
+            }
+            let outputs = vec![port(
+                "current_environment_corrected_linear_composite_original_alpha",
+                f,
+                Binding::ProgramUav {
+                    program: program.into(),
+                    slot: 0,
+                },
+            )];
+            (
+                "gge.reference.ssr-environment-owned-lab",
+                inputs,
+                outputs,
+                vec![
+                    "same_actual_current_trace48_resolve64_environment160_holder_and_reference_writer",
+                    "actual_native_unweighted_ssr_history_and_same_current_explicit_f0",
+                    "explicit_fixed_axis_six_incident_radiance_rows_not_inferred_environment",
+                    "canonical_raw_zero_hit_and_signal_no_estimate_not_miss_reason",
+                    "remaining_old_trace_strength_roughness_ceiling_minus_actual_confidence",
+                    "bounded_directional_squared_weights_roughness_mean_and_convex_differential",
+                    "no_contribution_malformed_or_disabled_reference_raw_alpha",
+                    "environment_never_history_no_old_markers_no_game_authority",
+                ],
+                "compute_no_viewport",
+                "current_fixed_axis_six_directional_radiance_exact_hit_or_no_estimate",
+                0,
+                0,
+            )
+        }
         Layout::SsrSpatialOwnedLab => {
             let program = "ssr_spatial_cs";
             let f = "R32G32B32A32_FLOAT";
@@ -3658,6 +3743,7 @@ pub(super) fn expected(layout: Layout) -> Effect {
                     | Layout::SsrOwnedLab
                     | Layout::SsrSpatialOwnedLab
                     | Layout::SsrFresnelOwnedLab
+                    | Layout::SsrEnvironmentOwnedLab
                     | Layout::SsrHierarchyOwnedLab
                     | Layout::DiffuseOwnedLab
                     | Layout::DiffuseHierarchyOwnedLab

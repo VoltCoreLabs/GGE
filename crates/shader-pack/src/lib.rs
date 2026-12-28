@@ -132,6 +132,7 @@ pub enum Layout {
     SsrOwnedLab,
     SsrSpatialOwnedLab,
     SsrFresnelOwnedLab,
+    SsrEnvironmentOwnedLab,
     SsrHierarchyOwnedLab,
     DiffuseOwnedLab,
     DiffuseHierarchyOwnedLab,
@@ -182,6 +183,7 @@ impl Layout {
             Self::SsrOwnedLab => "gge.d3d11.ssr-owned-lab.v1",
             Self::SsrSpatialOwnedLab => "gge.d3d11.ssr-spatial-owned-lab.v1",
             Self::SsrFresnelOwnedLab => "gge.d3d11.ssr-fresnel-owned-lab.v1",
+            Self::SsrEnvironmentOwnedLab => "gge.d3d11.ssr-environment-owned-lab.v1",
             Self::SsrHierarchyOwnedLab => "gge.d3d11.ssr-hierarchy-owned-lab.v1",
             Self::DiffuseOwnedLab => "gge.d3d11.diffuse-owned-lab.v1",
             Self::DiffuseHierarchyOwnedLab => "gge.d3d11.diffuse-hierarchy-owned-lab.v1",
@@ -600,6 +602,14 @@ impl Layout {
                 entry: "CSSsrFresnelComposite",
                 profile: "cs_5_0",
                 file: "ssr_fresnel_composite_cs.dxbc",
+                version: 0x0005_0050,
+            }],
+            Self::SsrEnvironmentOwnedLab => &[ShaderSpec {
+                id: "ssr_environment_composite_cs",
+                source: "ssr_environment_composite_cs.hlsl",
+                entry: "CSSsrEnvironmentComposite",
+                profile: "cs_5_0",
+                file: "ssr_environment_composite_cs.dxbc",
                 version: 0x0005_0050,
             }],
             Self::SsrHierarchyOwnedLab => &[ShaderSpec {
@@ -1130,6 +1140,12 @@ pub fn verify_ao_runtime_bundle(dir: &Path) -> Result<AoRuntimePack, PackError> 
 /// Exact current optical Fresnel presentation; original SSR pack unchanged.
 pub fn verify_ssr_fresnel_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
     let [composite] = read_fixed(dir, Layout::SsrFresnelOwnedLab)?;
+    Ok(composite)
+}
+
+/// Exact authored environment presentation; original trace/resolve/Fresnel packs required separately.
+pub fn verify_ssr_environment_owned_bundle(dir: &Path) -> Result<Box<[u8]>, PackError> {
+    let [composite] = read_fixed(dir, Layout::SsrEnvironmentOwnedLab)?;
     Ok(composite)
 }
 

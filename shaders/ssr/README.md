@@ -134,3 +134,58 @@ floor/wall rays, separately authored dielectric/conductor optical colors,
 independent f64 per-pixel angle/convex blend, real cold/warm unweighted history
 and malformed/zero/matte/miss/alias/current/OFF admission. This specifies
 authored native checks, not a claimed physical performance or GTA result.
+
+
+## Owned authored directional environment fallback
+
+The optional independent environment route uses the actual unchanged compiled
+and reflected trace, temporal resolve and native Fresnel composite in a closed
+current graph. That third pass writes a distinct current-only reference
+scratch, never history or an arbitrary imported color. The fourth pass reads
+the exact same native original/F0, current rasterized D32/normal/material,
+actual hit/resolved signal and genuine private reference writer. A private
+paired trace48/resolve64/environment160 holder pins current original/F0
+backing+SRV and exact epoch/submission. No old shader/ABI or unweighted
+history is changed. Old G05 timing marker refuses this distinct route.
+
+The owner explicitly supplies six incident RGB linear radiance rows [0,64]
+in +X/-X/+Y/-Y/+Z/-Z fixed world axes and strength [0,1], with normal-or-zero
+raw bounds and reserved zero. This is a bounded directional approximation,
+not a captured cube map, an inferred environment, a physical probe or GTA
+authority. Actual reflected direction uses the same fixed-axis forward
+perspective, current depth and valid front-facing native normal. Signed-axis
+radiance is interpolated by normalized squared reflected components, with
+roughness squared blending toward the six-axis mean. The receiver needs
+actual explicit F0, valid reflective material and existing old facing gate.
+
+Actual old fresh confidence c already includes edge, trace strength and
+squared (1−roughness). Its unweighted resolve retains c exactly. The new
+per-channel weight is `blendCap * Schlick * envStrength * max(q-c,0)` where
+`q=(1−roughness)^2 * traceStrength`. It fills only remaining budget, never
+adds a second full reflection. Actual native old color receives bounded
+`(authoredEnv−original)*weight` differential, clamped within the channel
+envelope of actual old, original, known resolved hit and authored environment.
+The mathematical weights are convex; binary32 output is bounded but is not
+a physical energy-conservation proof. Observed c>=q (including rounding),
+zero or subnormal new weight, unchanged radiance, malformed input or matte
+keep raw old including alpha. A canonical all raw +0 hit AND resolved signal
+means no supported current estimate, not why the old trace terminated;
+only the separate explicitly trusted authored source may supply that
+otherwise valid receiver. Inconsistent nonzero tuples never masquerade as
+a missing estimate. Positive hits require exact current discrete nonself
+texel, native metric D32 concordance and old front-face gates. The original
+malformed-source finite diagnostic remains unchanged. Zero authored strength
+selects the literal old Fresnel route; trace OFF returns actual Original
+without optional work.
+
+Offline development bundle, additional to separately verified existing old
+trace/resolve and Fresnel bundles:
+```powershell
+cargo run --locked -p gge-shader-pack -- build-ssr-environment-owned-lab --fxc 'C:\absolute\SDK\fxc.exe' --shaders shaders/ssr --out target/ssr-environment-new
+cargo run --locked -p gge-shader-pack -- verify-ssr-environment-owned-lab --bundle target/ssr-environment-new
+```
+The existing checked native SSR test extends sequentially with actual old
+and new private programs, exact binary .5 roughness floor geometry plus actual reflective/matte wall
+strips, current hit/edge/canonical missing estimation, independent f64
+interpolation/remaining budget, explicit F0 rejection, current identity
+and OFF. No claim of physical timing, captured lighting or GTA integration.

@@ -169,6 +169,28 @@ impl Focus {
     }
 }
 
+/// Immutable native control scope. Prototype keeps the original planning
+/// surface; MasterOnly exposes a real Master intent and a local Close action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverlayControls {
+    Prototype,
+    MasterOnly,
+}
+impl OverlayControls {
+    pub fn allows_focus(self, focus: Focus) -> bool {
+        self == Self::Prototype || matches!(focus, Focus::Master | Focus::Close)
+    }
+    fn step(self, current: Focus, forward: bool) -> Focus {
+        match self {
+            Self::Prototype => current.step(forward),
+            Self::MasterOnly => match current {
+                Focus::Master => Focus::Close,
+                _ => Focus::Master,
+            },
+        }
+    }
+}
+
 /// An activation identifies a UI control, not a configuration result. A future
 /// typed preset/runtime adapter must explicitly validate and submit the intent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -284,6 +306,21 @@ pub enum RuntimeView {
     Observed(RuntimeSnapshot),
 }
 
+/// Checked process-local request sequence. The adapter supplies a fresh
+/// randomized seed; this is not endpoint authentication or a collision proof.
+/// A replay/collision must still be refused by the actual runtime.
+pub struct RequestSequence(NonZeroU64);
+impl RequestSequence {
+    pub fn from_seed(seed: u64) -> Self {
+        Self(NonZeroU64::new((seed & (u64::MAX >> 1)).max(1)).expect("nonzero masked seed"))
+    }
+    pub fn advance(&mut self) -> Option<NonZeroU64> {
+        let next = NonZeroU64::new(self.0.get().checked_add(1)?)?;
+        self.0 = next;
+        Some(next)
+    }
+}
+
 /// Bounded mutating intent categories only. Concrete preset/effect payloads are
 /// validated by the typed runtime adapter, not this pure focus state machine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -384,8 +421,10 @@ pub enum FrameCompletion {
 pub struct RenderPlan {
     pub ticket: FrameTicket,
     pub layout: Layout,
+    pub controls: OverlayControls,
     pub focus: Focus,
     pub runtime: RuntimeView,
+    pub reading: bool,
     pub pending: bool,
     pub last_ack: Option<Ack>,
     pub action_binding: Option<ActionBinding>,
@@ -495,6 +534,7 @@ fn monotonic(old: RuntimeSnapshot, new: RuntimeSnapshot) -> bool {
 /// an HWND, device, timer, IPC peer, or arbitrary runtime command endpoint.
 pub struct Overlay {
     binding: Binding,
+    controls: OverlayControls,
     host: Option<Host>,
     last_host: Option<HostEpoch>,
     serial: u64,
@@ -528,8 +568,17 @@ pub struct Overlay {
 }
 impl Overlay {
     pub fn new(binding: Binding) -> Self {
+        Self::with_controls(binding, OverlayControls::Prototype)
+    }
+
+    pub fn new_master_only(binding: Binding) -> Self {
+        Self::with_controls(binding, OverlayControls::MasterOnly)
+    }
+
+    fn with_controls(binding: Binding, controls: OverlayControls) -> Self {
         Self {
             binding,
+            controls,
             host: None,
             last_host: None,
             serial: 0,
@@ -760,6 +809,20 @@ impl Overlay {
         Some(actions)
     }
 
+    /// A real local cancellation (e.g. lost mouse release) retires the
+    /// MasterOnly capture and its held routes. Restore only via the owning
+    /// native focus adapter, which independently checks exact current focus.
+    /// Genuine native focus loss must instead use capture_lost.
+    pub fn cancel_master_input(&mut self, token: CaptureToken) -> Option<LifecycleActions> {
+        if self.controls != OverlayControls::MasterOnly || self.capture.open() != Some(token) {
+            return None;
+        }
+        let mut actions = self.close_capture(self.foreground(token.host));
+        self.reset_routes();
+        actions.reset_owned_input = Some(token.host);
+        Some(actions)
+    }
+
     /// Latch each initial route. A host-down release is never swallowed by an
     /// overlay opened mid-hold, and an overlay-down release never leaks after close.
     /// Unknown repeated down is not a new toggle/activation edge.
@@ -796,10 +859,10 @@ impl Overlay {
             decision.actions = self.close_capture(true);
         } else if key == self.binding.next {
             self.invalidate_pointer_view();
-            self.focus = self.focus.step(true);
+            self.focus = self.controls.step(self.focus, true);
         } else if key == self.binding.previous {
             self.invalidate_pointer_view();
-            self.focus = self.focus.step(false);
+            self.focus = self.controls.step(self.focus, false);
         } else if key == self.binding.activate {
             self.invalidate_pointer_view();
             if self.focus == Focus::Close {
@@ -882,6 +945,8 @@ impl Overlay {
             && self.observation.is_none()
             && self.pending.is_none()
             && !plan.pending
+            && !plan.reading
+            && plan.controls == self.controls
             && self.capture.open() == Some(plan.ticket.capture)
             && self.foreground(plan.ticket.capture.host)
             && self
@@ -901,6 +966,7 @@ impl Overlay {
         let view = self.pointer_presented?;
         let hit = hit?;
         if hit.ticket != view.plan.ticket
+            || !self.controls.allows_focus(hit.target)
             || hit.ticket.capture.host != epoch
             || !self.is_current_presented_pointer_plan(&view.plan)
         {
@@ -1054,7 +1120,9 @@ impl Overlay {
         if self.capture.open() != Some(token) {
             return Err(ObservationError::Closed);
         }
-        if self.observation.is_some() {
+        if self.observation.is_some()
+            || (self.controls == OverlayControls::MasterOnly && self.pending.is_some())
+        {
             return Err(ObservationError::Busy);
         }
         let link = self.runtime.ok_or(ObservationError::Unavailable)?;
@@ -1064,6 +1132,13 @@ impl Overlay {
             .and_then(NonZeroU64::new)
             .ok_or(ObservationError::Exhausted)?;
         self.invalidate_pointer_view();
+        if self.controls == OverlayControls::MasterOnly {
+            // A real explicit read retires the old displayed authority but
+            // keeps the link and monotonic watermark for the new observation.
+            self.snapshot = None;
+            self.last_ack = None;
+            self.invalidate_render();
+        }
         self.observation_serial = serial.get();
         let ticket = ObservationTicket {
             capture: token,
@@ -1132,6 +1207,11 @@ impl Overlay {
     }
 
     fn current_binding(&self) -> Option<ActionBinding> {
+        if self.controls == OverlayControls::MasterOnly
+            && (self.focus != Focus::Master || self.observation.is_some())
+        {
+            return None;
+        }
         let capture = self.capture.open()?;
         let host = self.host?;
         if !host.foreground || host.epoch != capture.host {
@@ -1165,8 +1245,13 @@ impl Overlay {
         if self.capture.open() != Some(token) {
             return Err(RequestError::Closed);
         }
-        if self.pending.is_some() {
+        if self.pending.is_some()
+            || (self.controls == OverlayControls::MasterOnly && self.observation.is_some())
+        {
             return Err(RequestError::Busy);
+        }
+        if self.controls == OverlayControls::MasterOnly && control != IntentControl::Master {
+            return Err(RequestError::ControlMismatch);
         }
         let snapshot = self.snapshot.ok_or(RequestError::Unavailable)?;
         if self.presented_binding != Some(binding) || self.current_binding() != Some(binding) {
@@ -1296,10 +1381,12 @@ impl Overlay {
         let plan = RenderPlan {
             ticket,
             layout,
+            controls: self.controls,
             focus: self.focus,
             runtime: self
                 .snapshot
                 .map_or(RuntimeView::Unavailable, RuntimeView::Observed),
+            reading: self.controls == OverlayControls::MasterOnly && self.observation.is_some(),
             pending: self.pending.is_some(),
             last_ack: self.last_ack,
             action_binding,
@@ -1327,6 +1414,9 @@ impl Overlay {
                 == self
                     .snapshot
                     .map_or(RuntimeView::Unavailable, RuntimeView::Observed)
+            && plan.controls == self.controls
+            && plan.reading
+                == (self.controls == OverlayControls::MasterOnly && self.observation.is_some())
             && plan.pending == self.pending.is_some()
             && plan.last_ack == self.last_ack
             && plan.action_binding == self.render_binding

@@ -316,3 +316,53 @@ retirement produce `OWNED_LDR_SMOKE_OK`. An occlusion status is explicitly
 reported, never inferred to mean visible scanout. Readback is intentionally
 blocking evidence collection, not a timing/FPS/physical performance test.
 No screenshots, recordings, reports or other files are written by this mode.
+
+
+### Explicit standalone Master-only overlay preview (development)
+
+In one Windows x64 terminal explicitly start the existing isolated local peer:
+
+```powershell
+cargo run --locked -p gge-test-harness --target x86_64-pc-windows-msvc -- --ipc-owned-exposure --warp
+```
+
+In another terminal explicitly open the independently owned visible WARP
+compositor:
+
+```powershell
+cargo run --locked -p gge-test-harness --target x86_64-pc-windows-msvc --example owned_overlay_preview
+```
+
+No peer is started, discovered or contacted by opening the preview. Activate
+its own window in the normal Windows way. F10 opens/closes the overlay; F9
+while open explicitly reads the fixed same-user endpoint, then only the exact
+known session/revision with typed status/config/capabilities may become current.
+Up/Down move between Master and Close, Enter activates the focused control,
+and the owned host's actual primary click selects/activates a current Presented
+row. Escape/Close closes this local panel. Preset/Effects/Compare are N/A; no
+fake buttons or automatic dispatch. Master sends only one exact bound
+Master intent CAS to the explicitly started peer when the displayed authority
+is valid; each preview process starts from a randomized nonzero half-range
+request sequence so a surviving peer does not deterministically see replayed
+IDs. IDs advance with checked arithmetic; collisions are still refused, not
+authentication or a reason to retry. No optimistic update, polling, automatic reconnect, retry or other
+configuration control. Refusal/uncertainty needs another explicit read. A
+request from a retired capture cannot authorize the next capture; a Master
+CAS already admitted to the transport may still settle after local close.
+Successful
+acknowledgement is local owned-runtime intent, not game or publisher proof.
+
+The actual separate WARP compositor has a fixed own extent and DPI, with
+separate initialized synthetic original and composed RGBA8 textures. It
+never shows the IPC peer's pixels. A native focus/extent change or ambiguous
+local input retires old authority, and drawing suspends while the fixed extent
+or DPI is not current. A genuine S_OK Present and healthy device alone may
+complete the exact submitted overlay frame as Presented; no occluded/failed
+Present success and no measured FPS/GPU/game performance. Closed overlay
+presents only the original. Close the preview using its own window chrome;
+the bounded endpoint worker stops and joins before the native resources and
+window are destroyed. Ctrl+C separately stops the explicit peer. There are no
+global input hooks/capture, synthesized input, foreign focus, GTA access,
+installation, screenshots or file writes. This is a developer example; native
+interactive manual use and physical/game acceptance are not established by
+source/static review or the pre-existing controlled native fixture.

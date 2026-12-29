@@ -302,7 +302,10 @@ impl OverlayRenderer {
         if !focus.authorizes(capture) || unsafe { GetForegroundWindow() } != event_host {
             return None;
         }
-        let target = panel.spec.hit(point)?;
+        let target = panel
+            .spec
+            .hit(point)
+            .filter(|target| plan.controls.allows_focus(*target))?;
         Some(PointerHit::owned_presented(plan.ticket, target))
     }
     fn context(
